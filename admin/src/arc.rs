@@ -301,3 +301,30 @@ mod tests {
         assert!(rules_update().is_none());
     }
 }
+
+/// Den Schalter "arcseed" (Apps, apps.rs) an den eigenen ARCADE-Knoten geben: jede Minute vergleichen, bei Abweichung
+/// setzen (arcnode merkt ihn sich in seinem Datenordner; so stimmt er auch nach einem Neustart eines der beiden).
+pub fn run_seed_switch() {
+    let mut said: Option<String> = None;
+    loop {
+        let want = crate::apps::builtin_on("arcseed");
+        let r = one("getseedhelper", json!([])).and_then(|s| match s["enabled"].as_bool() {
+            Some(on) if on == want => Ok(None),
+            Some(_) => one("setseedhelper", json!([want])).map(|_| Some(want)),
+            None => Err("arcnode kennt den Seed-Helfer nicht".to_string()),
+        });
+        match r {
+            Ok(Some(on)) => {
+                crate::log(&format!("ARCADE-Knoten: Seed-Helfer {}", if on { "an" } else { "aus" }));
+                said = None;
+            }
+            Ok(None) => said = None,
+            Err(e) if said.as_deref() != Some(&e) => {
+                crate::log(&format!("ARCADE-Knoten: Seed-Helfer-Schalter nicht weitergegeben: {e}"));
+                said = Some(e);
+            }
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}

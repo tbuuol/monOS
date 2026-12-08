@@ -13,6 +13,8 @@ tiny_http = "0.12"
 heed = "0.20"
 hex = "0.4"
 bs58 = "0.5"
+# Prioritaet je Faden (Seed-Helfer nice 5, der Rest nice 10)
+libc = "0.2"
 # dieselben Regeln wie der Admin und arcade-v1 (crates/arcade-arc), mit Chias echtem Zeitbeweis
 arcade-chain = { path = "../chaind/vendor/arcade-chain" }
 arcade-arc = { path = "../chaind/vendor/arcade-arc", features = ["vdf"] }

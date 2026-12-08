@@ -175,6 +175,13 @@ pub fn call(method: &str, p: &Value) -> R {
     let param = |i: usize| p.get(i).cloned().unwrap_or(Value::Null);
     match method {
         "status" => Ok(status()),
+        // Seed-Helfer an/aus (nur der volle Port; die Admin-Oberflaeche schaltet hierueber)
+        "getseedhelper" => Ok(crate::seed::status()),
+        "setseedhelper" => {
+            let on = param(0).as_bool().ok_or_else(|| err(-8, "setseedhelper true|false"))?;
+            crate::seed::set_enabled(on).map_err(|e| err(-1, e))?;
+            Ok(crate::seed::status())
+        }
         "getblockcount" => Ok(json!(node::st().chain.tip().height)),
         "getbestblockhash" => Ok(json!(node::st().chain.tip().id.to_hex())),
         "getblockhash" => {
@@ -386,7 +393,7 @@ pub fn status() -> Value {
         "disk_bytes": disk_bytes(&st), "txs_indexed": st.index.txs(),
         "rules": {"known": params::RULES_KNOWN, "active": d.net.rules_at(height + 1),
                   "update": update.map(|(v, h)| json!({"version": v, "from_block": h, "blocks_left": h.saturating_sub(height)}))},
-        "waiting": st.waiting, "tip_age_s": st.since.elapsed().as_secs(),
+        "waiting": st.waiting, "tip_age_s": st.since.elapsed().as_secs(), "seed": crate::seed::status(),
         "version": env!("CARGO_PKG_VERSION"),
     })
 }

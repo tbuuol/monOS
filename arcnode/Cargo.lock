@@ -48,6 +48,7 @@ dependencies = [
  "bs58",
  "heed",
  "hex",
+ "libc",
  "serde_json",
  "tiny_http",
 ]

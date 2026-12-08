@@ -10,6 +10,8 @@
 //!   ARCNODE_RPC     voller lokaler Port (Standard 127.0.0.1:47710)
 //!   ARCNODE_SHARE   Share-Port, nur Lesen + Weitergeben (Standard 127.0.0.1:47711)
 //!   ARCNODE_MESHD   meshd ext.sock (Standard /run/meshd/ext.sock)
+//!   ARCNODE_NICE    Prioritaet aller Faeden ausser dem Seed-Helfer (Standard 10; der Seed-Helfer behaelt die des
+//!                   Startskripts, nice 5; Plan arcnode-seed-helfer E1)
 //! Log auf stderr (das Startskript leitet es nach /state/arcnode/arcnode.log).
 
 mod blobs;
@@ -17,6 +19,7 @@ mod index;
 mod mesh;
 mod node;
 mod rpc;
+mod seed;
 mod settings;
 mod store;
 
@@ -34,11 +37,28 @@ fn local_only(addr: &str) -> String {
     }
 }
 
+/// Diesen Faden auf nice `to` (nur senken, nie heben; Faeden, die er danach startet, erben es)
+fn lower_rest(to: i32) {
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        *libc::__errno_location() = 0;
+        let now = libc::getpriority(libc::PRIO_PROCESS, tid);
+        if now < to && libc::setpriority(libc::PRIO_PROCESS, tid, to) != 0 {
+            eprintln!("arcnode: couldn't set nice {to} for the node's threads");
+        }
+    }
+}
+
 fn main() {
     let dir = env("ARCNODE_DIR", "/state/arcnode/data");
     let rpc = local_only(&env("ARCNODE_RPC", "127.0.0.1:47710"));
     let share = local_only(&env("ARCNODE_SHARE", "127.0.0.1:47711"));
     let sock = env("ARCNODE_MESHD", "/run/meshd/ext.sock");
+    // Der Seed-Helfer zuerst: er behaelt die Prioritaet des Startskripts; danach dieser Faden (und damit jeder, den er
+    // startet) auf ARCNODE_NICE. Ohne Recht dazu kann ein Faden seine Prioritaet nur senken, nicht heben.
+    seed::init(std::path::Path::new(&dir));
+    std::thread::Builder::new().name("seed".into()).spawn(seed::run).expect("seed thread");
+    lower_rest(env("ARCNODE_NICE", "10").parse().unwrap_or(10));
     let d = settings::def();
     eprintln!("arcnode {} starting: {} block 0 {}, rules known up to {}, data {dir}", env!("CARGO_PKG_VERSION"), settings::NET, d.zero_hex, arcade_arc::params::RULES_KNOWN);
     if let Err(e) = node::start(std::path::Path::new(&dir)) {

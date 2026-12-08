@@ -671,6 +671,7 @@ fn main() {
     std::thread::spawn(move || share::run(a));
     // ARCADE: den eigenen Knoten (arcnode) beobachten, ob er erreichbar ist und was er warnt (arc.rs)
     std::thread::spawn(arc::run);
+    std::thread::spawn(arc::run_seed_switch);
     // Atomic Swaps (Testnet): Wachposten fuer Sperren, Secret, Abholen und Refunds (swaps.rs)
     std::thread::spawn(swaps::run);
     // Raeume fuer App-Fenster (rt.rs; Caddy: /rt/* der Arcade-Seite)

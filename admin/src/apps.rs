@@ -39,6 +39,16 @@ pub const BUILTIN: &[BuiltIn] = &[
         about: "HTLC swaps between tARC, tLTC and tBTC on this box's own nodes; the box never holds keys or coins.",
         default_on: true,
     },
+    // nur ein Schalter: der eigene ARCADE-Knoten rechnet den Draw-Seed-Zeitbeweis jeder Epoche mit (arcnode seed.rs);
+    // arc::run_seed_switch gibt ihn an arcnode weiter (Plan /state/log/arcnode-seed-helfer-plan-2026-12-08.md)
+    BuiltIn {
+        id: "arcseed",
+        image: "",
+        name: "ARCADE seed helper",
+        url: "",
+        about: "This box's ARCADE node computes each epoch's draw seed proof of time (one CPU core for about 1.5 hours every 4 hours) and shares it, so the chain does not stall when the writers are late.",
+        default_on: true,
+    },
 ];
 
 /// Ist dieser eingebaute Schalter an? (ohne App, z. B. "swaps")

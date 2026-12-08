@@ -7,7 +7,8 @@
 //!   txr                         was die Gegenseite mit unseren Transaktionen tat (nur Log)
 //!   bl {id,seq,end}             Stueck eines wartenden Blobs
 //!   bq {id,b,at} -> a {id,len,kind,gz} | {err}   Blob-Stuecke (blobs.rs)
-//! Schreiber-, Zeitwaechter- und Betrugsbeweis-Rahmen (it, lq, la, cand, tp, sp) sind Stufe 2 und werden ignoriert.
+//!   sp {c,steps,ol}             Zeitbeweis des naechsten Draw-Seeds (seed.rs: pruefen, weiterreichen, selbst rechnen)
+//! Schreiber-, Zeitwaechter- und Betrugsbeweis-Rahmen (it, lq, la, cand, tp) sind Stufe 2 und werden ignoriert.
 //!
 //! Jeder Rahmen traegt g (Block 0), pv (Protokoll) und rules (die Regel-Versionen, die die Arcade kennt). Kuendigt
 //! eine Arcade eine Regel-Version an, die dieser Knoten nicht kennt, warnt er (Plan Schritt 8): Log + status.
@@ -239,7 +240,7 @@ fn session(s: &mut UnixStream, chain: &Sender<(String, Value, Vec<u8>)>) -> std:
                         send(peer, "a", head, &bytes);
                     }
                     "bl" => crate::blobs::on_piece(peer, f, &blob),
-                    "tip" | "get" | "a" | "inv" | "gtx" | "txs" | "txr" => {
+                    "tip" | "get" | "a" | "inv" | "gtx" | "txs" | "txr" | "sp" => {
                         let _ = chain.send((peer.to_string(), f.clone(), blob));
                     }
                     _ => {}
@@ -741,6 +742,7 @@ fn on_chain_frame(peer: &str, f: &Value, blob: &[u8]) {
             }
         }
         "txs" => on_txs(peer, f, blob),
+        "sp" => crate::seed::on_frame(peer, f, blob),
         "txr" => {
             for r in f["r"].as_array().into_iter().flatten().take(ASK_TXS) {
                 if let (Some(id), Some(code)) = (r[0].as_str(), r[1].as_str()) {
@@ -802,6 +804,7 @@ fn tick(peer: &str) {
     if ask_again {
         ask(peer);
     }
+    crate::seed::tick(peer);
     let (due, tx_due) = {
         let mut m = mesh();
         let p = m.peers.entry(peer.to_string()).or_default();
