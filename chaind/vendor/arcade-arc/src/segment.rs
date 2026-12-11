@@ -53,7 +53,7 @@ pub const FAMILY_DOGEFEED: u8 = 12;
 /// on, [`FAMILY_BLOBS`] holds only Permanent and Release blobs, as before.
 pub const FAMILY_BLOBS_TEMP: u8 = 13;
 /// The dunes index's journals (arcade_chaindb::journal::DUNES, docs/DUNES.md), in the same layout as ord's: listed
-/// from rules version [`params::RULES_DUNES`] ([`params::dunes_listed`]: scheduled on no network yet); before that an
+/// from rules version [`params::RULES_DUNES`] (10, with arc roots: [`params::dunes_listed`]); before that an
 /// arcade seals and keeps them, and the catalog refuses them as an unknown family.
 pub const FAMILY_DUNES: u8 = 14;
 
@@ -65,8 +65,67 @@ pub fn family_at(net: &params::Net, family: u8, height: u64) -> bool {
         && (family != FAMILY_DUNES || params::dunes_listed(net, height))
 }
 
+/// Is `chain` (V1.0's key) merge-mined: may its blocks carry AuxPoW (`Format::auxpow`)? Only these have a canonical
+/// form that differs from the bytes as the chain sends them (docs/ARC-ROOTS.md).
+pub fn merge_mined(chain: &str) -> bool {
+    arcade_chain::params::by_key(chain).is_some_and(|p| p.format.auxpow)
+}
+
+/// Whether a catalog entry offered in the ARCADE block at `height` for `family` of `chain` has a canonical root (rules
+/// version 10, docs/ARC-ROOTS.md): the blocks of a merge-mined chain, each block with its AuxPoW left out
+/// ([`canonical_block`]). Every other family and chain, and everything before version 10: the bytes as they are.
+pub fn canonical_at(net: &params::Net, chain: &str, family: u8, height: u64) -> bool {
+    family == FAMILY_BLOCKS && params::rules_v10(net, height) && merge_mined(chain)
+}
+
+/// A block in canonical form (rules version 10): as its chain sends it with the AuxPoW cut out, so `header (80) ‖ tx
+/// count ‖ transactions ‖ [signature] ‖ [trailing bytes]`. The id fixes the header and the header's Merkle root every
+/// transaction, so every valid copy of a block has the same canonical form whatever AuxPoW it travelled with. A block
+/// without AuxPoW (and every block of a chain whose format has none) is its own canonical form. Fails when the header
+/// or the AuxPoW doesn't parse.
+pub fn canonical_block<'a>(fmt: &arcade_chain::Format, raw: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, arcade_chain::DecodeError> {
+    let Some((at, len)) = auxpow_span(fmt, raw)? else { return Ok(std::borrow::Cow::Borrowed(raw)) };
+    let mut out = Vec::with_capacity(raw.len() - len);
+    out.extend_from_slice(&raw[..at]);
+    out.extend_from_slice(&raw[at + len..]);
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// Where a block's AuxPoW lies in it (offset, length), if it has one.
+pub fn auxpow_span(fmt: &arcade_chain::Format, raw: &[u8]) -> Result<Option<(usize, usize)>, arcade_chain::DecodeError> {
+    let mut r = arcade_chain::Reader::new(raw);
+    let header = arcade_chain::Header::decode(&mut r)?;
+    if !fmt.has_auxpow(&header) {
+        return Ok(None);
+    }
+    let at = r.pos();
+    arcade_chain::auxpow::AuxPow::decode(&mut r)?;
+    Ok(Some((at, r.pos() - at)))
+}
+
+/// A canonical block made whole again with an AuxPoW (`auxpow` empty: none): what its chain sends.
+pub fn with_auxpow(canonical: &[u8], auxpow: &[u8]) -> Vec<u8> {
+    let at = canonical.len().min(80);
+    let mut out = Vec::with_capacity(canonical.len() + auxpow.len());
+    out.extend_from_slice(&canonical[..at]);
+    out.extend_from_slice(auxpow);
+    out.extend_from_slice(&canonical[at..]);
+    out
+}
+
 /// Bytes of one table row.
 pub const ROW: u64 = 8;
+
+/// The fewest bytes one height's unit of `family` can hold: a block is at least its 80-byte header (in any form); a
+/// journal or coins record at least its 4-byte count, a blobs record its count's byte (1 for every family but blocks).
+/// The size floor of an entry that replaces a listing (rules version 10, catalog::Catalog::offer).
+pub fn least_unit(family: u8) -> u64 {
+    if family == FAMILY_BLOCKS {
+        80
+    } else {
+        1
+    }
+}
 
 /// A run of whole ranges that makes one segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +175,14 @@ pub fn cut(range_bytes: &[u64], full: u64) -> Vec<Span> {
         }
     }
     out
+}
+
+/// [`cut`] from range `from` on (heights `from * RANGE` up), the ranges before it left as they are: a family whose
+/// units changed form (rules version 10, canonical merge-mined blocks) is cut on from where its listed segments end.
+pub fn cut_from(range_bytes: &[u64], from: usize, full: u64) -> Vec<Span> {
+    let rest = range_bytes.get(from..).unwrap_or(&[]);
+    let shift = from as u64 * params::RANGE;
+    cut(rest, full).into_iter().map(|s| Span { first: s.first + shift, last: s.last + shift, ..s }).collect()
 }
 
 /// The table of a segment whose blocks have these sizes, in height order (it follows the blocks).
@@ -244,15 +311,21 @@ impl Run {
 mod tests {
     use super::*;
 
-    /// Dunes segments are listed on no network yet: rules version 9 (ord packs, testnet from 13,000) doesn't take them.
+    /// Dunes segments come with rules version 10 (the testnet from 15,000), not with version 9 (ord packs, testnet from
+    /// 13,000); mainnet lists none.
     #[test]
-    fn dunes_are_not_listed_with_ord_packs() {
-        for net in [&params::TESTNET, &params::MAINNET] {
-            for h in [0, params::RULES_V9_HEIGHT, u64::MAX] {
-                assert!(!family_at(net, FAMILY_DUNES, h), "dunes listed at {h}");
-            }
+    fn dunes_are_listed_with_arc_roots_not_with_ord_packs() {
+        let (v9, v10) = (params::RULES_V9_HEIGHT, params::RULES_V10_HEIGHT);
+        for h in [0, v9, v10 - 1] {
+            assert!(!family_at(&params::TESTNET, FAMILY_DUNES, h), "dunes listed at {h}");
         }
-        assert!(family_at(&params::TESTNET, FAMILY_ORD, params::RULES_V9_HEIGHT));
+        for h in [v10, v10 + 1, u64::MAX] {
+            assert!(family_at(&params::TESTNET, FAMILY_DUNES, h), "dunes not listed at {h}");
+        }
+        for h in [0, v9, v10, u64::MAX] {
+            assert!(!family_at(&params::MAINNET, FAMILY_DUNES, h), "dunes listed on mainnet at {h}");
+        }
+        assert!(family_at(&params::TESTNET, FAMILY_ORD, v9));
     }
 
     #[test]
@@ -405,5 +478,106 @@ mod tests {
         assert_eq!(leaves_of(0, 127), (0, 1));
         assert_eq!(leaves_of(126, 2), (0, 2));
         assert_eq!(leaves_of(127, 1), (1, 1));
+    }
+
+    /// A segment's root from its units, made as every arcade makes it: the units, then the table.
+    fn root_of(units: &[Vec<u8>]) -> Hash {
+        let mut r = Rooter::new();
+        for u in units {
+            r.push(u);
+        }
+        r.push(&table(&units.iter().map(|u| u.len() as u64).collect::<Vec<_>>()));
+        r.finish().unwrap().0
+    }
+
+    /// Flopcoin block 335,921 as its P2P peers sent it (2026-12-06), merge-mined.
+    const FLOP: &[u8] = include_bytes!("testdata/flop-335921.bin");
+
+    /// Rules version 10 (docs/ARC-ROOTS.md): two copies of one merge-mined block that differ only in their AuxPoW have
+    /// one canonical form, so one root; a changed transaction byte is another root; a block (or chain) without AuxPoW
+    /// is its own canonical form, so its roots are as they were.
+    #[test]
+    fn merge_mined_blocks_with_other_auxpow_have_one_canonical_root() {
+        let flop = arcade_chain::params::by_key("flop").unwrap();
+        let fmt = &flop.format;
+        let id = arcade_chain::Block::parse_with(FLOP, fmt).unwrap().id;
+        let (at, len) = auxpow_span(fmt, FLOP).unwrap().expect("merge-mined");
+        assert_eq!(at, 80);
+        // Another, equally shaped AuxPoW: a byte inside the parent coinbase's script (header 80, then its version 4,
+        // one input, outpoint 36, script length 1). The same block (the id covers the header only).
+        let mut other = FLOP.to_vec();
+        other[80 + 4 + 1 + 36 + 1 + 2] ^= 1;
+        assert_eq!(arcade_chain::Block::parse_with(&other, fmt).unwrap().id, id);
+        let (a, b) = (canonical_block(fmt, FLOP).unwrap(), canonical_block(fmt, &other).unwrap());
+        assert_eq!(a, b);
+        assert_eq!(a.len(), FLOP.len() - len);
+        assert_eq!(&a[..80], &FLOP[..80]);
+        assert_eq!(&a[80..], &FLOP[80 + len..]);
+        // The raw roots differ (the tester's 94 Dogecoin segments); the canonical ones don't.
+        let filler = vec![7u8; 300];
+        let raw1 = root_of(&[filler.clone(), FLOP.to_vec()]);
+        let raw2 = root_of(&[filler.clone(), other.clone()]);
+        assert_ne!(raw1, raw2);
+        let c1 = root_of(&[filler.clone(), a.to_vec()]);
+        assert_eq!(c1, root_of(&[filler.clone(), b.to_vec()]));
+        // Made whole again with its own AuxPoW: the block as its chain sends it.
+        assert_eq!(with_auxpow(&a, &FLOP[at..at + len]), FLOP);
+        assert_eq!(with_auxpow(&a, &other[at..at + len]), other);
+        // A changed transaction byte (the last transaction's lock time): another canonical form, another root.
+        let mut txs = FLOP.to_vec();
+        *txs.last_mut().unwrap() ^= 1;
+        let t = canonical_block(fmt, &txs).unwrap();
+        assert_ne!(t, a);
+        assert_ne!(root_of(&[filler.clone(), t.to_vec()]), c1);
+        // A bad AuxPoW (cut short) doesn't parse: no canonical form.
+        assert!(canonical_block(fmt, &FLOP[..120]).is_err());
+        // A format without merge mining (Litecoin, Bitcoin): the bytes as they are, the root as it was.
+        for k in ["ltc", "btc", "dgb"] {
+            let p = arcade_chain::params::by_key(k).unwrap();
+            assert!(!p.format.auxpow && !merge_mined(k));
+            assert!(matches!(canonical_block(&p.format, FLOP).unwrap(), std::borrow::Cow::Borrowed(x) if x == FLOP));
+        }
+        // A merge-mined chain's block without the AuxPoW flag (Dogecoin before 371,337): its own canonical form.
+        let mut plain = FLOP.to_vec();
+        plain[1] &= !1; // version bit 8 (the AuxPoW flag) off
+        assert!(auxpow_span(fmt, &plain).unwrap().is_none());
+        assert!(matches!(canonical_block(fmt, &plain).unwrap(), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_canonical_form_applies_to_merge_mined_blocks_from_rules_version_10() {
+        let net = params::Net { rules: &[(3, 0), (9, 50), (10, 100)], ..params::TESTNET };
+        for k in ["doge", "dogetest", "pep", "peptest", "flop", "shic", "bel", "lky", "jkc"] {
+            assert!(merge_mined(k), "{k}");
+            assert!(!canonical_at(&net, k, FAMILY_BLOCKS, 99) && canonical_at(&net, k, FAMILY_BLOCKS, 100), "{k}");
+            // Only the blocks: every index family, the coins family, keep their bytes.
+            for f in [FAMILY_ORD, FAMILY_COINS, FAMILY_DOGEFEED] {
+                assert!(!canonical_at(&net, k, f, u64::MAX));
+            }
+        }
+        for k in ["ltc", "ltctest", "btc", "dgb", "dgbtest", "kot", "arctest", "arc", "nosuchchain"] {
+            assert!(!canonical_at(&net, k, FAMILY_BLOCKS, u64::MAX), "{k}");
+        }
+        // The testnet from its version 10 height; mainnet not at all.
+        let v10 = params::RULES_V10_HEIGHT;
+        assert!(!canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, v10 - 1));
+        assert!(canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, v10) && canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, u64::MAX));
+        assert!(!canonical_at(&params::TESTNET, "ltc", FAMILY_BLOCKS, u64::MAX) && !canonical_at(&params::TESTNET, "doge", FAMILY_ORD, u64::MAX));
+        assert!([0, v10, u64::MAX].iter().all(|h| !canonical_at(&params::MAINNET, "doge", FAMILY_BLOCKS, *h)));
+    }
+
+    #[test]
+    fn a_family_is_cut_on_from_a_range_as_it_is_from_zero() {
+        let full = 100;
+        let ranges = [60, 50, 120, 10, 30, 70, 100];
+        // From range 0, the same as cut.
+        assert_eq!(cut_from(&ranges, 0, full), cut(&ranges, full));
+        // From range 2 (where an earlier cut's listed segments end): only what comes after, shifted.
+        let r = params::RANGE;
+        let from2 = cut_from(&ranges, 2, full);
+        assert_eq!(from2[0], Span { first: 2 * r, last: 3 * r - 1, block_bytes: 120 });
+        assert_eq!(from2[1], Span { first: 3 * r, last: 6 * r - 1, block_bytes: 110 });
+        assert_eq!(from2[2], Span { first: 6 * r, last: 7 * r - 1, block_bytes: 100 });
+        assert!(cut_from(&ranges, 99, full).is_empty());
     }
 }
