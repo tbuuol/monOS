@@ -462,8 +462,13 @@ pub fn find_secret(raw: &[u8], net: &str, h: &[u8; 32]) -> Option<[u8; 32]> {
 
 /// Gebuehrensatz der Swaps (je 1000 vByte). Pepecoin: 0.01 PEP/kB, die empfohlene Gebuehr der Dogecoin-Familie - mit
 /// der Mindestgebuehr fuers Weiterleiten (0.001) kann eine Transaktion liegen bleiben, und hier laeuft eine Frist.
+/// Bitcoin bleibt hier bei 1 sat/vByte (die Senkung auf 0.1 am 2026-12-12 gilt nur fuers Senden; Swaps haben Fristen).
 pub fn rate(net: &str) -> u64 {
-    if net == "main" { 1_000_000 } else { crate::wallets::fee_policy(net).0 }
+    match net {
+        "main" => 1_000_000,
+        "btctest" | "btc" => 1_000,
+        _ => crate::wallets::fee_policy(net).0,
+    }
 }
 
 /// Gebuehr einer Ausgabe-Transaktion: 3 x Satz (Plan S4), geschaetzte Groesse

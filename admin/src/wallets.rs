@@ -612,7 +612,9 @@ pub fn list(app: &App, _account: &str, addrs: &Value) -> Value {
 /// DigiByte 100 (0.001 DGB/kB, v1 floor), Dogecoin-Familie 100 (Dogecoin Core 1.14.6: 0.001 DOGE/kB).
 pub(crate) fn fee_policy(net: &str) -> (u64, u64) {
     match net {
-        "ltc" | "ltctest" | "bel" | "btctest" => (1_000, 1_000),
+        "ltc" | "ltctest" | "bel" => (1_000, 1_000),
+        // Bitcoin: Core 29.1+ leitet ab 0.1 sat/vByte weiter (minrelaytxfee 100 sat/kvB; Nutzer 2026-12-12), Staub wie bisher
+        "btctest" | "btc" => (100, 1_000),
         "dgb" | "dgbtest" => (100_000, 5_460),
         "test" | "main" | "doge" | "flop" | "wjk" | "shic" | "lky" => (100_000, 1_000_000),
         // Kotia: 10 sat/vByte reichen (Nutzer 2026-12-01; chaind kotia chain.conf min_fee_per_kb=10000)
@@ -630,27 +632,50 @@ pub fn min_rate(net: &str) -> f64 {
 }
 
 
-/// Median der Gebuehrensaetze im Mempool eines eigenen Knotens
+/// Platz eines Blocks in vByte (1 MB bzw. 4 M Gewichtseinheiten), abzueglich Coinbase/Kopf
+const BLOCK_VBYTES: f64 = 996_000.0;
+
+/// Der naechste Block aus dem Mempool nachgebaut (Nutzer 2026-12-12): Saetze absteigend, Groessen aufsummiert, bis der
+/// Block voll ist. Passt alles hinein -> (None, belegt); sonst (Some(Satz an der Blockgrenze), belegt = Platz).
+/// `entries` = (sat/vByte, vByte). Eltern/Kinder (CPFP) werden nicht zusammengefasst.
+fn next_block(mut entries: Vec<(f64, f64)>, cap: f64) -> (Option<f64>, f64) {
+    entries.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut used = 0.0;
+    for (rate, vs) in entries {
+        if used + vs > cap {
+            return (Some(rate), used);
+        }
+        used += vs;
+    }
+    (None, used)
+}
+
+/// Vorschlag eines eigenen Knotens: ist im naechsten Block noch Platz, reicht die Mindestgebuehr; sonst der Satz an
+/// der Blockgrenze + 0.1 sat/vByte
 fn own_hint(port: &str, min: f64, round: impl Fn(f64) -> f64) -> Value {
     match share_rpc(port, "getrawmempool", json!([true])) {
         Ok(m) => {
-            let mut rates: Vec<f64> = m.as_object().map(|o| o.values().filter_map(|e| {
+            let entries: Vec<(f64, f64)> = m.as_object().map(|o| o.values().filter_map(|e| {
                 let fee = e["fees"]["base"].as_f64().or_else(|| e["fee"].as_f64())?;
                 let vs = e["vsize"].as_f64().or_else(|| e["size"].as_f64())?;
-                (vs > 0.0).then_some(fee * 1e8 / vs)
+                (vs > 0.0).then_some((fee * 1e8 / vs, vs))
             }).collect()).unwrap_or_default();
-            if rates.is_empty() {
+            if entries.is_empty() {
                 return json!({"min": min, "suggest": min, "note": "Mempool empty – the minimum fee is enough."});
             }
-            rates.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let med = rates[rates.len() / 2];
-            json!({"min": min, "suggest": round(med.max(min)), "note": format!("Mempool: {} transactions, median {:.1} sat/vByte (own node).", rates.len(), med)})
+            let n = entries.len();
+            match next_block(entries, BLOCK_VBYTES) {
+                (None, used) => json!({"min": min, "suggest": min, "note": format!(
+                    "Mempool: {n} transactions, next block {:.0} % full – the minimum fee is enough (own node).", 100.0 * used / BLOCK_VBYTES)}),
+                (Some(edge), _) => json!({"min": min, "suggest": round((edge + 0.1).max(min)), "note": format!(
+                    "Mempool: {n} transactions, more than one block – the next block ends at {edge:.1} sat/vByte (own node).")}),
+            }
         }
         Err(e) => json!({"min": min, "note": e}),
     }
 }
 
-/// Ein Vorschlag aus dem Mempool (sat/vByte): eigener Knoten - Median der Gebuehrensaetze im Mempool (leer: Mindest);
+/// Ein Vorschlag aus dem Mempool (sat/vByte): eigener Knoten - der naechste Block nachgebaut (Platz: Mindest);
 /// geliehen - estimatesmartfee des Teilers fuer 2 Bloecke (sein Wort). Nie unter der Mindestgebuehr.
 pub fn fee_hint(net: &str) -> Value {
     let min = min_rate(net);
@@ -912,6 +937,17 @@ mod tests {
     }
 
     #[test]
+    fn suggestion_is_the_next_block() {
+        // Platz im Block: Mindestgebuehr, auch wenn der Median hoch ist
+        let (edge, used) = next_block(vec![(50.0, 200.0), (20.0, 300.0), (1.0, 500.0)], 10_000.0);
+        assert_eq!((edge, used), (None, 1_000.0));
+        // voll: der Satz der ersten Transaktion, die nicht mehr hineinpasst
+        let (edge, used) = next_block(vec![(1.0, 400.0), (30.0, 400.0), (5.0, 400.0), (12.0, 400.0)], 1_000.0);
+        assert_eq!((edge, used), (Some(5.0), 800.0));
+        assert_eq!(next_block(vec![], 1_000.0), (None, 0.0));
+    }
+
+    #[test]
     fn fees_addresses_and_bech32() {
         let get = |net: &str| params(net).unwrap();
         assert_eq!(fee_policy("doge"), (100_000, 1_000_000));
@@ -919,6 +955,9 @@ mod tests {
         assert_eq!(fee_policy("ltc"), (1_000, 1_000));
         assert_eq!(min_rate("ltc"), 1.0);
         assert_eq!(min_rate("doge"), 100.0);
+        assert_eq!(min_rate("btctest"), 0.1);
+        assert_eq!(min_rate("btc"), 0.1);
+        assert_eq!(fee_policy("btctest").1, 1_000);
         let doge = get("doge");
         assert!(script_to(doge, "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC").unwrap().starts_with("76a914"));
         assert!(script_to(doge, "nZVmfmUtKPmskB9Ds4P9GUJy9eYFqPKHqH").is_err());
