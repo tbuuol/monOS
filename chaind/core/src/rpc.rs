@@ -434,6 +434,8 @@ fn stage_json(ctx: &RpcCtx) -> Value {
         "indexes": indexes,
         "stage": c.stage().name(), "init_phase": c.init_phase_name(), "headers": c.htip(), "blocks_on_disk": c.stored(),
         "indexed": c.progress.indexed.load(std::sync::atomic::Ordering::SeqCst), "network_height": c.network_height(),
+        // with what the index holds in memory, not written yet (never below `indexed`)
+        "indexed_ram": c.progress.indexed_ram.load(std::sync::atomic::Ordering::SeqCst).max(c.progress.indexed.load(std::sync::atomic::Ordering::SeqCst)),
         "init_slot": ctx.slot.holder(), "memory_mb": ctx.pool.used_by(&c.name) >> 20, "pool_mb": ctx.pool.total() >> 20,
         "peers": {"known": p.known, "connected": p.connected, "resting": p.paused, "connects": p.connects, "drops": p.drops},
     })
@@ -558,6 +560,16 @@ mod http_tests {
         assert_eq!(v["result"]["headers"], json!(3));
         assert_eq!(v["result"]["initialblockdownload"], json!(true));
         assert_eq!(v["result"]["chaind"]["stage"], json!("init"));
+        // indexed_ram: what the index holds in memory, never below what is written
+        assert_eq!((v["result"]["chaind"]["indexed"].clone(), v["result"]["chaind"]["indexed_ram"].clone()), (json!(0), json!(0)));
+        c.progress.indexed_ram.store(2, std::sync::atomic::Ordering::SeqCst);
+        let (_, v) = ask(&a1, Some(&cookie), r#"{"method":"getblockchaininfo","params":[],"id":1}"#);
+        assert_eq!((v["result"]["chaind"]["indexed"].clone(), v["result"]["chaind"]["indexed_ram"].clone()), (json!(0), json!(2)));
+        c.progress.indexed.store(3, std::sync::atomic::Ordering::SeqCst);
+        let (_, v) = ask(&a1, Some(&cookie), r#"{"method":"getblockchaininfo","params":[],"id":1}"#);
+        assert_eq!(v["result"]["chaind"]["indexed_ram"], json!(3));
+        c.progress.indexed.store(0, std::sync::atomic::Ordering::SeqCst);
+        c.progress.indexed_ram.store(0, std::sync::atomic::Ordering::SeqCst);
 
         // the share port: no cookie needed, reads only
         let (code, v) = ask(&a2, None, r#"{"method":"getblockcount","params":[],"id":1}"#);

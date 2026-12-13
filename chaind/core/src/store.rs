@@ -169,6 +169,20 @@ impl ChainStore {
         Some(v)
     }
 
+    /// A raw block from byte `off` to its end (the txindex: one transaction, as Core seeks to it in the block file)
+    pub fn block_from(&self, height: u32, off: u32) -> Option<Vec<u8>> {
+        let mut p = [0u8; 12];
+        self.blkpos.read_exact_at(&mut p, height as u64 * 12).ok()?;
+        let at = u64::from_le_bytes(p[..8].try_into().unwrap());
+        let n = u32::from_le_bytes(p[8..].try_into().unwrap());
+        if n == 0 || off >= n {
+            return None;
+        }
+        let mut v = vec![0u8; (n - off) as usize];
+        self.blocks.read_exact_at(&mut v, at + off as u64).ok()?;
+        Some(v)
+    }
+
     pub fn sync_files(&self) {
         let _ = self.headers.sync_data();
         let _ = self.blocks.sync_data();

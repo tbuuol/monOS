@@ -125,7 +125,13 @@ struct Inner {
     /// every column family there is ("default" too)
     all: RwLock<std::collections::BTreeSet<String>>,
     writer: Mutex<()>,
+    /// writers on their own lane (`write_txn_lane`): one per lane, lanes run side by side; each lane writes only its
+    /// own tables (Ord in parts, user 2026-12-13: one thread per part)
+    lanes: [Mutex<()>; LANES],
 }
+
+/// How many writer lanes an `Env` has
+pub const LANES: usize = 8;
 
 #[derive(Clone)]
 pub struct Env(Arc<Inner>);
@@ -149,7 +155,7 @@ impl Env {
         // CURRENT is there as soon as a database is; what else fails to list is an error, not an empty database
         let have = if dir.join("CURRENT").exists() { Db::list_cf(&o, dir)? } else { vec!["default".to_string()] };
         let db = Db::open_cf_with_opts(&o, dir, have.iter().map(|n| (n.as_str(), table_options(kind_of(n)))))?;
-        Ok(Env(Arc::new(Inner { db, all: RwLock::new(have.into_iter().collect()), tables: RwLock::new(Vec::new()), writer: Mutex::new(()) })))
+        Ok(Env(Arc::new(Inner { db, all: RwLock::new(have.into_iter().collect()), tables: RwLock::new(Vec::new()), writer: Mutex::new(()), lanes: Default::default() })))
     }
 
     /// Only read a database, also one another process has open (what it had committed to its files or log by now)
@@ -158,7 +164,7 @@ impl Env {
         let o = Options::default();
         let have = Db::list_cf(&o, dir)?;
         let db = Db::open_cf_descriptors_read_only(&o, dir, have.iter().map(|n| rocksdb::ColumnFamilyDescriptor::new(n, table_options(kind_of(n)))), false)?;
-        Ok(Env(Arc::new(Inner { db, all: RwLock::new(have.into_iter().collect()), tables: RwLock::new(Vec::new()), writer: Mutex::new(()) })))
+        Ok(Env(Arc::new(Inner { db, all: RwLock::new(have.into_iter().collect()), tables: RwLock::new(Vec::new()), writer: Mutex::new(()), lanes: Default::default() })))
     }
 
     /// Open a table that exists; None = there is none
@@ -210,6 +216,15 @@ impl Env {
         Ok(RwTxn { r: RoTxn { env: &self.0, opts: ReadOptions::default(), snap: None, changes: Arc::default(), held: Vec::new() }, tail: WriteBatch::default(), bytes: 0, _lock: lock })
     }
 
+    /// A writer on its own lane: waits only for another writer of the same lane, so writers of different lanes run side
+    /// by side. Only for tables no other lane writes (the caller's rule); its reads see the disk as it is, with what other
+    /// lanes have committed so far (no snapshot), and its own changes. Not together with `write_txn` on the same tables.
+    pub fn write_txn_lane(&self, lane: usize) -> Result<RwTxn<'_>> {
+        let m = self.0.lanes.get(lane).ok_or_else(|| Error(format!("writer lane {lane} of {LANES}")))?;
+        let lock = m.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(RwTxn { r: RoTxn { env: &self.0, opts: ReadOptions::default(), snap: None, changes: Arc::default(), held: Vec::new() }, tail: WriteBatch::default(), bytes: 0, _lock: lock })
+    }
+
     /// Merge each table into one sorted run (after a build: least space, fastest reads)
     pub fn compact(&self) -> Result<()> {
         let mut c = CompactOptions::default();
@@ -250,6 +265,19 @@ struct Changes {
 pub struct Layer(Arc<Vec<Changes>>);
 
 impl Layer {
+    /// Two layers of writers that wrote different tables (two lanes) as one: per table the one that changed it
+    pub fn merge(&self, other: &Layer) -> Layer {
+        let n = self.0.len().max(other.0.len());
+        let pick = |i: usize| -> Changes {
+            match (self.0.get(i), other.0.get(i)) {
+                (_, Some(o)) if o.cleared || !o.map.is_empty() => o.clone(),
+                (Some(s), _) => s.clone(),
+                _ => Changes::default(),
+            }
+        };
+        Layer(Arc::new((0..n).map(pick).collect()))
+    }
+
     /// Entries it holds (all tables), for status
     pub fn len(&self) -> usize {
         self.0.iter().map(|c| c.map.len()).sum()

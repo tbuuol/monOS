@@ -7,7 +7,24 @@ use std::str::FromStr;
 pub type Txid = [u8; 32];
 
 pub fn txid_hex(t: &Txid) -> String {
-  t.iter().rev().map(|b| format!("{b:02x}")).collect()
+  // ohne format! je Byte (Plan 2026-12-13, Punkt 2: ~5 % der Zeit der Protokolle)
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut out = Vec::with_capacity(64);
+  for b in t.iter().rev() {
+    out.push(HEX[(b >> 4) as usize]);
+    out.push(HEX[(b & 15) as usize]);
+  }
+  String::from_utf8(out).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod hex_tests {
+  #[test]
+  fn txid_hex_as_format() {
+    let t: super::Txid = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(5));
+    let want: String = t.iter().rev().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(super::txid_hex(&t), want);
+  }
 }
 
 /// `Txid::from_str` (hex-conservative): genau 64 Hex-Zeichen, gross/klein egal, umgekehrt eingelesen

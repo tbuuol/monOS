@@ -437,6 +437,18 @@ pub mod key {
     [&[b'w'][..], &o.store()].concat()
   }
 
+  /// Ord in Teilen: eine neue Inschrift (Hoehe, Tx-Position, Sequenznummer) -> Stelle in den Eingaengen (u64)
+  pub fn created(height: u32, pos: u32, seq: u32) -> Vec<u8> {
+    k(b'c', &[&height.to_be_bytes(), &pos.to_be_bytes(), &seq.to_be_bytes()])
+  }
+  pub fn created_prefix(height: u32) -> Vec<u8> {
+    k(b'c', &[&height.to_be_bytes()])
+  }
+  /// Ord in Teilen: die Sat-Nummer einer Inschrift (Sat-Teil, u64)
+  pub fn insc_sat(seq: u32) -> Vec<u8> {
+    k(b'e', &[&seq.to_be_bytes()])
+  }
+
   pub fn done() -> Vec<u8> {
     k(b'H', &[])
   }

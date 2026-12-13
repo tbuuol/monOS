@@ -53,8 +53,48 @@ impl Bufs {
     }
 }
 
+/// Ord in Teilen (Nutzer 2026-12-13): welcher Teil mit diesem `Store` schreibt bzw. liest
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Inschriften (die verbrauchten Betraege liest er aus dem Betrags-Log des Coin-Index) (Liste, Nummern, Orte, Bewegungs-Log)
+    Inscriptions,
+    /// Runen
+    Runes,
+    /// Sat-Index (Sat-Ranges, Sat-Orte, Sat-Nummern der Inschriften)
+    Sats,
+    /// Abfragen: lesen jede Art aus der Tabelle ihres Teils
+    Query,
+}
+
+/// Die Tabellen der Teile (eine Umgebung, eine Tabelle je Teil)
+#[derive(Clone, Copy, Debug)]
+pub struct Tables {
+    pub insc: Table,
+    pub runes: Table,
+    pub sats: Table,
+}
+
+/// Der Teil, dem eine Schluessel-Art gehoert (None: der schreibende Teil selbst, z. B. `H` done, `w`, LostSats)
+fn owner(key: &[u8]) -> Option<Part> {
+    match key.first()? {
+        b'S' | b'I' | b'N' | b'P' | b'U' | b'C' | b'L' | b'l' | b'G' | b'M' | b'V' | b'B' | b'c' => Some(Part::Inscriptions),
+        b'r' | b'n' | b'q' | b't' | b'b' => Some(Part::Runes),
+        b'R' | b'a' | b'z' | b'e' => Some(Part::Sats),
+        b'!' => match key.get(8)? {
+            1 | 3 | 16 => Some(Part::Inscriptions),
+            12 | 13 => Some(Part::Runes),
+            7 | 14 => Some(Part::Sats),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub struct Store {
+    /// die Tabelle (ein Index in einem Stueck) bzw. die des eigenen Teils
     kv: Table,
+    /// Ord in Teilen: die Tabellen aller Teile und der Teil dieses `Store`
+    split: Option<(Tables, Part)>,
     /// Beim Aufholen: die Sat-Listen (`R`) im Speicher (chaind_core::cache). Nur `Batch` (der Index-Faden) sieht sie;
     /// Abfragen lesen, was auf der Platte steht.
     sats: Mutex<Option<Bufs>>,
@@ -80,7 +120,46 @@ impl Store {
     /// Eine weitere Tabelle in derselben Umgebung (ord-metaprotocols: `ordmeta`)
     pub fn open_named(env: &Env, w: &mut RwTxn, kv: &str) -> Result<Store, String> {
         let kv = env.create_table(w, kv).map_err(e)?;
-        Ok(Store { kv, sats: Mutex::new(None) })
+        Ok(Store { kv, split: None, sats: Mutex::new(None) })
+    }
+
+    /// Ord in Teilen: die Tabellen `ord-i`, `ord-r`, `ord-s` (alle angelegt) und der Teil dieses `Store`
+    pub fn open_part(env: &Env, w: &mut RwTxn, part: Part) -> Result<Store, String> {
+        let t = Tables {
+            insc: env.create_table(w, "ord-i").map_err(e)?,
+            runes: env.create_table(w, "ord-r").map_err(e)?,
+            sats: env.create_table(w, "ord-s").map_err(e)?,
+        };
+        Ok(Store { kv: Self::home(&t, part), split: Some((t, part)), sats: Mutex::new(None) })
+    }
+
+    fn home(t: &Tables, part: Part) -> Table {
+        match part {
+            Part::Inscriptions | Part::Query => t.insc,
+            Part::Runes => t.runes,
+            Part::Sats => t.sats,
+        }
+    }
+
+    /// Der Teil dieses `Store` (None: Ord in einem Stueck)
+    pub fn part(&self) -> Option<Part> {
+        self.split.map(|(_, p)| p)
+    }
+
+    /// Die Tabelle fuer diesen Schluessel: in Teilen die des Teils, dem die Art gehoert, sonst die eigene
+    fn t(&self, key: &[u8]) -> Table {
+        match &self.split {
+            None => self.kv,
+            Some((t, part)) => match owner(key) {
+                Some(p) if p != *part => Self::home(t, p),
+                _ => self.kv,
+            },
+        }
+    }
+
+    /// Die Tabelle eines anderen Teils (Lesen aus fremden Teilen, z. B. LostSats des Sat-Index fuer den Status)
+    pub fn of(&self, part: Part) -> Option<Store> {
+        self.split.map(|(t, _)| Store { kv: Self::home(&t, part), split: Some((t, part)), sats: Mutex::new(None) })
     }
 
     /// Nur lesend an eine bestehende Tabelle haengen (Vergleichswerkzeug): legt nichts an
@@ -90,7 +169,7 @@ impl Store {
 
     pub fn open_ro_named(env: &Env, name: &str) -> Result<Store, String> {
         let kv = env.open_table(name).ok_or_else(|| format!("{name}: Tabelle fehlt"))?;
-        Ok(Store { kv, sats: Mutex::new(None) })
+        Ok(Store { kv, split: None, sats: Mutex::new(None) })
     }
 
     pub fn buffer_begin(&self) {
@@ -104,8 +183,8 @@ impl Store {
     /// Den Puffer in Schluessel-Reihenfolge schreiben; danach wird wieder direkt geschrieben
     pub fn buffer_flush(&self, w: &mut RwTxn) -> Result<(), String> {
         let Some(mut c) = self.sats.lock().unwrap().take() else { return Ok(()) };
-        w.append(self.kv, c.sats.drain_sorted()).map_err(e)?;
-        w.append(self.kv, c.rare.drain_sorted()).map_err(e)
+        w.append(self.t(b"R"), c.sats.drain_sorted()).map_err(e)?;
+        w.append(self.t(b"a"), c.rare.drain_sorted()).map_err(e)
     }
 
     pub fn buffer_drop(&self) {
@@ -114,7 +193,7 @@ impl Store {
 
 
     pub fn get(&self, r: &RoTxn, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.kv.get(r, key).map_err(e)?)
+        Ok(self.t(key).get(r, key).map_err(e)?)
     }
 
     /// Alle Eintraege, in Schluessel-Reihenfolge (fuer Vergleiche in den Tests)
@@ -131,7 +210,7 @@ impl Store {
     /// Alle Eintraege mit dieser Vorsilbe, in Schluessel-Reihenfolge
     pub fn prefix(&self, r: &RoTxn, pre: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let mut out = Vec::new();
-        for x in self.kv.prefix_iter(r, pre).map_err(e)? {
+        for x in self.t(pre).prefix_iter(r, pre).map_err(e)? {
             let (k, v) = x.map_err(e)?;
             out.push((k, v));
         }
@@ -147,7 +226,7 @@ impl Store {
             return Ok(out);
         }
         let bounds = (Bound::Included(start), Bound::Excluded(end));
-        for x in self.kv.range(r, bounds).map_err(e)? {
+        for x in self.t(start).range(r, bounds).map_err(e)? {
             let (k, v) = x.map_err(e)?;
             out.push((k, v));
         }
@@ -165,14 +244,14 @@ impl Store {
     ) -> Result<(), String> {
         let bounds = (std::ops::Bound::Included(lower), upper);
         if rev {
-            for x in self.kv.rev_range(r, bounds).map_err(e)? {
+            for x in self.t(lower).rev_range(r, bounds).map_err(e)? {
                 let (k, v) = x.map_err(e)?;
                 if !f(&k, &v)? {
                     break;
                 }
             }
         } else {
-            for x in self.kv.range(r, bounds).map_err(e)? {
+            for x in self.t(lower).range(r, bounds).map_err(e)? {
                 let (k, v) = x.map_err(e)?;
                 if !f(&k, &v)? {
                     break;
@@ -213,6 +292,11 @@ pub struct Batch<'a, 't> {
 }
 
 impl Batch<'_, '_> {
+    /// Der Teil, der schreibt (None: Ord in einem Stueck)
+    pub fn part(&self) -> Option<Part> {
+        self.s.part()
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
         if let (Some(k), Some(c)) = (sat_key(key), self.s.sats.lock().unwrap().as_ref()) {
             match c.get(&k) {
@@ -235,7 +319,7 @@ impl Batch<'_, '_> {
         }
         let v = self.s.get(self.w, key)?;
         if v.is_some() {
-            self.s.kv.delete(self.w, key).map_err(e)?;
+            self.s.t(key).delete(self.w, key).map_err(e)?;
         }
         Ok(v)
     }
@@ -273,7 +357,7 @@ impl Batch<'_, '_> {
             c.put(k, val);
             return Ok(());
         }
-        self.s.kv.put(self.w, key, val).map_err(e)
+        self.s.t(key).put(self.w, key, val).map_err(e)
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<(), String> {
@@ -281,7 +365,7 @@ impl Batch<'_, '_> {
             c.take(k);
             return Ok(());
         }
-        self.s.kv.delete(self.w, key).map_err(e)?;
+        self.s.t(key).delete(self.w, key).map_err(e)?;
         Ok(())
     }
 
@@ -298,11 +382,11 @@ impl Batch<'_, '_> {
 impl Store {
     /// Schreiben und Loeschen ausserhalb eines Blocks
     pub fn put_raw(&self, w: &mut RwTxn, key: &[u8], val: &[u8]) -> Result<(), String> {
-        self.kv.put(w, key, val).map_err(e)
+        self.t(key).put(w, key, val).map_err(e)
     }
 
     pub fn delete_raw(&self, w: &mut RwTxn, key: &[u8]) -> Result<(), String> {
-        self.kv.delete(w, key).map_err(e)?;
+        self.t(key).delete(w, key).map_err(e)?;
         Ok(())
     }
 
@@ -326,7 +410,7 @@ impl Store {
 impl Store {
     /// Gibt es einen Eintrag mit dieser Vorsilbe? (ohne alle zu lesen)
     pub fn any(&self, r: &RoTxn, pre: &[u8]) -> Result<bool, String> {
-        Ok(self.kv.prefix_iter(r, pre).map_err(e)?.next().is_some())
+        Ok(self.t(pre).prefix_iter(r, pre).map_err(e)?.next().is_some())
     }
 
     /// Die Eintraege mit dieser Vorsilbe von hinten (die letzten zuerst), hoechstens `max`
@@ -336,7 +420,7 @@ impl Store {
             return Ok(out);
         }
         // nach dem max-ten Eintrag sofort aufhoeren: das Weiterlesen koennte ueber viele Loeschmarken laufen
-        for x in self.kv.rev_prefix_iter(r, pre).map_err(e)? {
+        for x in self.t(pre).rev_prefix_iter(r, pre).map_err(e)? {
             let (k, v) = x.map_err(e)?;
             out.push((k, v));
             if out.len() >= max {
@@ -351,7 +435,7 @@ impl Store {
     /// Wie viele Eintraege mit dieser Vorsilbe
     pub fn count(&self, r: &RoTxn, pre: &[u8]) -> Result<u64, String> {
         let mut n = 0;
-        for x in self.kv.prefix_iter(r, pre).map_err(e)? {
+        for x in self.t(pre).prefix_iter(r, pre).map_err(e)? {
             x.map_err(e)?;
             n += 1;
         }

@@ -15,7 +15,7 @@ use super::entry::{is_unknown_sat, unknown_sat_ranges,
   is_special_outpoint, key, sat_range_load, sat_range_store, unbound_outpoint, InscriptionEntry, Loc, Move, MoveKind, OutPoint, SatPoint, Statistic,
   VOUT_NULL, VOUT_UNBOUND,
 };
-use super::store::{Batch, Store};
+use super::store::{Batch, Part, Store};
 use crate::inscriptions::inscription_id::Txid;
 use crate::inscriptions::{InscriptionId, ParsedEnvelope};
 use crate::{varint, Charm, Height, Sat};
@@ -160,6 +160,8 @@ pub struct InscriptionUpdater<'a, 'b, 't> {
   pub jubilee_height: u32,
   pub lost_sats: u64,
   pub next_sequence_number: u32,
+  /// Ord in Teilen: neue Inschriften mit Tx und Stelle in den Eingaengen merken (`c`), fuer ihre Sat-Nummer im Sat-Teil
+  pub log_created: bool,
   pub reward: u64,
   pub timestamp: u32,
   pub unbound_inscriptions: u64,
@@ -400,7 +402,7 @@ impl InscriptionUpdater<'_, '_, '_> {
     }
   }
 
-  fn calculate_sat(input_sat_ranges: Option<&Vec<&[u8]>>, input_offset: u64) -> R<Option<Sat>> {
+  pub(crate) fn calculate_sat(input_sat_ranges: Option<&Vec<&[u8]>>, input_offset: u64) -> R<Option<Sat>> {
     let Some(input_sat_ranges) = input_sat_ranges else {
       return Ok(None);
     };
@@ -467,6 +469,11 @@ impl InscriptionUpdater<'_, '_, '_> {
         self.b.put(&key::number(inscription_number), &sequence_number.to_be_bytes())?;
 
         let sat = if unbound { None } else { Self::calculate_sat(input_sat_ranges, flotsam.offset)? };
+
+        // in Teilen: der Sat-Teil rechnet die Sat-Nummer nach (dieselbe Stelle in den Eingaengen dieser Tx)
+        if self.log_created && !unbound {
+          self.b.put(&key::created(self.height, self.tx_pos, sequence_number), &flotsam.offset.to_be_bytes())?;
+        }
 
         let mut charms = 0;
 
@@ -723,9 +730,24 @@ fn index_block_body(
 ) -> R<()> {
   let mut b = store.batch(w, height);
 
+  // Ord in Teilen (Nutzer 2026-12-13): jeder Teil nur seine Arbeit. Betraege (eigene, ab 0), Inschriften (Betraege aus
+  // dem Log des Betraege-Teils, ab first_inscription), Sats (eigene Sat-Ranges, ab 0), Runen (nur der Runen-Teil)
+  let (sats, runes) = match store.part() {
+    None => (sats, runes),
+    Some(Part::Sats) => (true, None),
+    Some(Part::Runes) => (false, runes),
+    Some(_) => (false, None),
+  };
+  let utxo = match store.part() {
+    None => sats || height >= heights.first_inscription || inputs.own(),
+    Some(Part::Sats) => true,
+    Some(Part::Inscriptions) => height >= heights.first_inscription,
+    Some(Part::Runes | Part::Query) => false,
+  };
+
   // ord: index_utxo_entries laeuft, wenn Inscriptions, Adressen oder Sats indiziert werden; mit Sats ab Genesis.
   // Mit eigenen Betraegen ohne Sat-Index muss es immer laufen: es fuehrt `w`
-  if sats || height >= heights.first_inscription || inputs.own() {
+  if utxo {
     index_utxo_entries(store, &mut b, heights, sats, block, height, inputs)?;
   }
 
@@ -736,6 +758,19 @@ fn index_block_body(
   }
 
   Ok(())
+}
+
+/// Die neuen Inschriften eines Blocks (Schluessel `c`, vom Inschriften-Teil): je Tx-Position (Sequenznummer, Stelle in
+/// den Eingaengen)
+fn created_of(b: &Batch, height: u32) -> R<BTreeMap<u32, Vec<(u32, u64)>>> {
+  let mut out: BTreeMap<u32, Vec<(u32, u64)>> = BTreeMap::new();
+  for (k, v) in b.prefix(&key::created_prefix(height))? {
+    let pos = u32::from_be_bytes(k.get(5..9).and_then(|x| x.try_into().ok()).ok_or("ord: c-Schluessel unlesbar")?);
+    let seq = u32::from_be_bytes(k.get(9..13).and_then(|x| x.try_into().ok()).ok_or("ord: c-Schluessel unlesbar")?);
+    let offset = u64::from_be_bytes(v.as_slice().try_into().map_err(|_| "ord: c-Wert unlesbar")?);
+    out.entry(pos).or_default().push((seq, offset));
+  }
+  Ok(out)
 }
 
 /// Ein Ausgang, den man ausgeben kann (OP_RETURN nicht)
@@ -839,8 +874,12 @@ fn index_utxo_entries(
   height: u32,
   inputs: &Inputs,
 ) -> R<()> {
-  let index_inscriptions = height >= heights.first_inscription;
+  let part = store.part();
+  // in Teilen: Inschriften nur im Inschriften-Teil; Betraege `w` nur, wer sie selbst fuehrt (Sats)
+  let index_inscriptions = height >= heights.first_inscription && matches!(part, None | Some(Part::Inscriptions));
   let own = inputs.own();
+  // der Sat-Teil: die neuen Inschriften dieses Blocks (vom Inschriften-Teil) bekommen ihre Sat-Nummer
+  let created = if part == Some(Part::Sats) && height >= heights.first_inscription { created_of(b, height)? } else { BTreeMap::new() };
 
   let mut lost_sats = get_u64(b, &key::statistic(Statistic::LostSats))?.unwrap_or(0);
   let cursed_inscription_count = get_u64(b, &key::statistic(Statistic::CursedInscriptions))?.unwrap_or(0);
@@ -866,6 +905,7 @@ fn index_utxo_entries(
     jubilee_height: heights.jubilee,
     lost_sats,
     next_sequence_number,
+    log_created: part == Some(Part::Inscriptions),
     reward: Height(height).subsidy(),
     timestamp: block.header.time,
     unbound_inscriptions,
@@ -1038,6 +1078,16 @@ fn index_utxo_entries(
       input_sat_ranges = None;
     }
 
+    if let (Some(list), Some(ranges)) = (created.get(&(tx_offset as u32)), input_sat_ranges.as_ref()) {
+      for &(sequence_number, offset) in list {
+        // wie im Inschriften-Teil mit Sat-Index (update_inscription_location): der Sat an der Stelle in den Eingaengen
+        if let Some(Sat(n)) = InscriptionUpdater::calculate_sat(Some(ranges), offset)? {
+          inscription_updater.b.put(&key::insc_sat(sequence_number), &n.to_be_bytes())?;
+          inscription_updater.b.put(&key::sat_sequence(n, sequence_number), &[])?;
+        }
+      }
+    }
+
     if index_inscriptions {
       inscription_updater.index_inscriptions(
         tx,
@@ -1108,9 +1158,12 @@ fn index_utxo_entries(
 
   let lost = if sats { lost_sats } else { inscription_lost_sats };
   b.put(&key::statistic(Statistic::LostSats), &lost.to_be_bytes())?;
-  b.put(&key::statistic(Statistic::CursedInscriptions), &cursed.to_be_bytes())?;
-  b.put(&key::statistic(Statistic::BlessedInscriptions), &blessed.to_be_bytes())?;
-  b.put(&key::statistic(Statistic::UnboundInscriptions), &unbound.to_be_bytes())?;
+  // der Sat-Teil fuehrt keine Inschriften-Zaehler (die gehoeren dem Inschriften-Teil)
+  if part != Some(Part::Sats) {
+    b.put(&key::statistic(Statistic::CursedInscriptions), &cursed.to_be_bytes())?;
+    b.put(&key::statistic(Statistic::BlessedInscriptions), &blessed.to_be_bytes())?;
+    b.put(&key::statistic(Statistic::UnboundInscriptions), &unbound.to_be_bytes())?;
+  }
 
   if sat_ranges_since_flush > 0 {
     // commit(): Index::increment_statistic(SatRanges)

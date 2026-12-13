@@ -279,7 +279,7 @@ impl ChainSource {
   fn find(&self, txid: &bitcoin::Txid) -> Result<Option<(u32, bitcoin::Transaction)>, BitcoinRpcError> {
     use bitcoin::hashes::Hash;
     let ours = Hash256(txid.to_byte_array());
-    let found = self.tx.find(&ours, &|h| self.view.block(h).and_then(|raw| arcade_chain::Block::parse_with(&raw, &self.view.params.format).ok()))?;
+    let found = self.tx.find(&ours, &|h, off| self.view.block_from(h, off), &self.view.params.format)?;
     let Some((h, _, t)) = found else { return Ok(None) };
     let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&t.raw).map_err(|e| format!("prog: tx {txid}: {e}"))?;
     Ok(Some((h, tx)))

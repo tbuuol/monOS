@@ -22,6 +22,7 @@ use chaind_core::sink::BlockSource;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use store::Store;
+pub use store::Part;
 pub use updater::{Heights, BTC_TESTNET4, LTC_MAINNET, LTC_TESTNET, REGTEST};
 
 /// Bestaetigungen, die ein Block hat, bevor der Ord-Index ihn auf die Platte eintraegt (ohne Rueckweg, Nutzer 2026-12-06);
@@ -69,17 +70,49 @@ pub struct OrdSink {
   txids: Mutex<HashMap<u32, Arc<Vec<Txid>>>>,
   /// Die letzten Bloecke ueber der Platte, nur im RAM (Nutzer 2026-12-11: Ord bis zur Spitze); None beim Aufholen
   layer: Mutex<Option<Arc<OrdLayer>>>,
+  /// Ord in Teilen (Nutzer 2026-12-13): der Teil dieses Sinks (None: Ord in einem Stueck, Tabelle `ord`)
+  part: Option<Part>,
 }
 
 impl OrdSink {
   /// Nur Inscriptions (ord ohne --index-runes)
   pub fn new(heights: Heights) -> OrdSink {
-    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default(), layer: Mutex::default() }
+    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default(), layer: Mutex::default(), part: None }
+  }
+
+  /// Ord in Teilen (Nutzer 2026-12-13): ein Teil mit eigenem Faden und eigener Schreibspur in einer gemeinsamen
+  /// Umgebung. `runes`: das Netz der Runen (Runen-Teil, und der Abfrage-Teil, damit er Runen beantwortet); `sats`: der
+  /// Sat-Index ist an (der Sat-Teil selbst, und der Abfrage-Teil, damit er Sat-Abfragen beantwortet)
+  pub fn part(heights: Heights, part: Part, runes: Option<Network>, sats: bool) -> OrdSink {
+    OrdSink {
+      heights,
+      runes,
+      sats: sats || part == Part::Sats,
+      db: OnceLock::new(),
+      lag: LAG,
+      blocks: OnceLock::new(),
+      txids: Mutex::default(),
+      layer: Mutex::default(),
+      part: Some(part),
+    }
+  }
+
+  /// Der Teil dieses Sinks (None: Ord in einem Stueck)
+  pub fn part_of(&self) -> Option<Part> {
+    self.part
+  }
+
+  pub fn heights(&self) -> Heights {
+    self.heights
+  }
+
+  pub fn runes_network(&self) -> Option<Network> {
+    self.runes
   }
 
   /// Inscriptions und Runen (ord --index-runes)
   pub fn with_runes(heights: Heights, network: Network) -> OrdSink {
-    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default(), layer: Mutex::default() }
+    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default(), layer: Mutex::default(), part: None }
   }
 
   pub fn has_rune_index(&self) -> bool {
@@ -216,6 +249,29 @@ impl OrdSink {
     store.put_raw(w, DONE_ID, &id)
   }
 
+  /// Ord in Teilen, der Inschriften-Teil: einen Block mit den verbrauchten Betraegen von aussen (aus dem Log des
+  /// Betraege-Teils oder, ueber der Platte, aus dem Rueckweg des Coin-Index) eintragen, dazu Hoehe und Kennung
+  pub fn connect_coins(&self, w: &mut RwTxn, block: &Block, height: u32, id: [u8; 32], spent: &[Vec<Coin>]) -> Result<(), String> {
+    let (_, store) = self.db()?;
+    updater::index_block(store, w, self.heights, self.sats, self.runes, block, height, spent)?;
+    store.put_raw(w, &entry::key::done(), &height.to_be_bytes())?;
+    store.put_raw(w, DONE_ID, &id)
+  }
+
+  /// Ord in Teilen: einen Block ueberspringen, in dem dieser Teil nichts zu tun hat (unter seiner ersten Hoehe)
+  pub fn skip_to(&self, w: &mut RwTxn, height: u32, id: [u8; 32]) -> Result<(), String> {
+    let (_, store) = self.db()?;
+    store.put_raw(w, &entry::key::done(), &height.to_be_bytes())?;
+    store.put_raw(w, DONE_ID, &id)
+  }
+
+  /// Ord in Teilen: die Hoehe eines Teils auf der Platte (wie `done`, fuer einen anderen Teil gelesen)
+  pub fn done_of(&self, r: &RoTxn, part: Part) -> Result<u32, String> {
+    let (_, store) = self.db()?;
+    let s = store.of(part).ok_or("ord: nicht in Teilen")?;
+    Ok(s.get(r, &entry::key::done())?.map(|v| u32::from_be_bytes(v.as_slice().try_into().unwrap_or_default())).unwrap_or(0))
+  }
+
   /// Die Kennung des zuletzt eingetragenen Blocks (eigener Ord-Index; None = keiner oder der Sink im Index-Durchgang)
   pub fn done_id(&self, r: &chaind_core::kv::RoTxn) -> Result<Option<[u8; 32]>, String> {
     let (_, store) = self.db()?;
@@ -232,6 +288,21 @@ impl BlockSink for OrdSink {
   }
 
   fn open(&self, env: &Env, w: &mut RwTxn) -> Result<(), String> {
+    if let Some(part) = self.part {
+      // Ord in Teilen: jeder Teil seine Tabelle; was ein Teil beim Anlegen braucht, legt er selbst an
+      let s = Store::open_part(env, w, part)?;
+      let fresh = s.is_empty(w)?;
+      if fresh && part == Part::Sats {
+        s.put_raw(w, &entry::key::statistic(entry::Statistic::IndexSats), &1u64.to_be_bytes())?;
+        updater::index_genesis(&s, w, self.heights)?;
+      }
+      if part == Part::Runes && self.runes == Some(Network::Bitcoin) && s.get(w, &entry::key::statistic(entry::Statistic::Runes))?.is_none() {
+        let mut b = s.batch(w, 0);
+        rune_updater::genesis_rune(&mut b)?;
+      }
+      let _ = self.db.set((env.clone(), s));
+      return Ok(());
+    }
     let s = Store::open(env, w)?;
     // ord: index_sats wird beim Anlegen festgelegt (Statistik IndexSats) und laesst sich spaeter nicht aendern
     let fresh = s.is_empty(w)?;
@@ -299,6 +370,10 @@ impl BlockSink for OrdSink {
   }
 
   fn done(&self, r: &chaind_core::kv::RoTxn) -> Result<u32, String> {
+    // Ord in Teilen, Abfragen: so weit wie Inschriften UND Runen (beide Pflicht, z. B. fuer saubere Coins im Admin)
+    if self.part == Some(Part::Query) {
+      return Ok(self.done_of(r, Part::Inscriptions)?.min(self.done_of(r, Part::Runes)?));
+    }
     let (_, store) = self.db()?;
     Ok(store.get(r, &entry::key::done())?.map(|v| u32::from_be_bytes(v.as_slice().try_into().unwrap_or_default())).unwrap_or(0))
   }

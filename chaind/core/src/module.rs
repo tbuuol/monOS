@@ -91,6 +91,9 @@ pub struct Progress {
     pub stored: AtomicU32,
     /// set by the module: the highest block it has processed
     pub indexed: AtomicU32,
+    /// the highest block the module's index has taken in, also when it is not written yet (a rebuild collects many
+    /// blocks in memory first): for the monitor (plan monitor-ram-index 2026-12-12); never below `indexed`
+    pub indexed_ram: AtomicU32,
     /// The raw stage the core persists: false = Init, true = Live (Synchron is not stored: it is worked out, see `stage`).
     pub live: AtomicBool,
     /// Init only: 0 = headers (until the peers have no more), 1 = blocks up to `phase_target`. They run one after the other.
@@ -213,6 +216,13 @@ impl ChainView {
         }
         self.store.block(height)
     }
+    /// A raw block of the best chain from byte `off` to its end (the txindex reads one transaction)
+    pub fn block_from(&self, height: u32, off: u32) -> Option<Vec<u8>> {
+        if height > self.stored() {
+            return None;
+        }
+        self.store.block_from(height, off)
+    }
     /// A block id of the best chain, up to the best header only: after a reorg to a shorter branch with more work, the
     /// file still holds old headers above the tip, and a module must not take them for the chain.
     pub fn id_at(&self, height: u32) -> Option<Hash256> {
@@ -240,6 +250,11 @@ impl ChainView {
     }
     pub fn set_indexed(&self, height: u32) {
         self.progress.indexed.store(height, Ordering::SeqCst);
+        self.progress.indexed_ram.store(height, Ordering::SeqCst);
+    }
+    /// The index has taken in block `height`, not written yet (getblockchaininfo `indexed_ram`)
+    pub fn set_indexed_ram(&self, height: u32) {
+        self.progress.indexed_ram.store(height, Ordering::SeqCst);
     }
     /// Sleep until the core has stored more blocks, the chain is stopped, or `d` has passed.
     pub fn wait_for_blocks(&self, d: Duration) {
@@ -273,5 +288,16 @@ mod tests {
         p.confirm(b);
         assert!(p.tip_confirmed(b, Duration::from_secs(120)).is_ok());
         assert!(p.tip_confirmed(a, Duration::from_secs(120)).is_err());
+    }
+}
+
+/// Lower the scheduling priority of the calling thread by `n` (nice; Linux: per thread). For work that should give way,
+/// e.g. Ord's optional parts (user 2026-12-13)
+pub fn nice_thread(n: i32) {
+    // SAFETY: plain syscalls on the calling thread
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        let now = libc::getpriority(libc::PRIO_PROCESS, tid);
+        libc::setpriority(libc::PRIO_PROCESS, tid, now + n);
     }
 }

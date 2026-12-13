@@ -8,9 +8,13 @@
 //!                           together under it; a standard script is never stored, it is made again from the owner)
 //!   ids   height u32 BE  -> block id (32)      the last UNDO_KEEP blocks: tells a reorg
 //!   undo  height u32 BE  -> what the block spent and made, to take it back (the last UNDO_KEEP blocks)
+//!   amounts height u32 BE -> the amounts of the coins the block spent, in input order, VARINT(CompressAmount) each
+//!                           (EVERY block, kept for ever, as Core keeps its rev files; user 2026-12-13: Ord reads the
+//!                           amounts of the inputs from here instead of keeping its own)
 //!   meta  "indexed"      -> the highest block the index holds; "utxos" -> how many coins `out` holds (u64 BE);
 //!         "addr_later"   -> while set, `addr` is incomplete: a rebuild from block 0 leaves it out and makes it from
-//!                           `out` in one pass once it is through (as Core keeps no address index at all)
+//!                           `out` in one pass once it is through (as Core keeps no address index at all);
+//!         "amounts"      -> set when the index was made with `amounts` from block 0 (an older one needs a rebuild)
 //!
 //! `out` stays because an input names only an outpoint: it points at the owner, small; the owner's UTXOs are in `addr`.
 //! The index run reads the raw blocks the core has put on disk and never touches the network. Every block is checked
@@ -68,6 +72,7 @@ pub struct Index {
     addr: Table,
     ids: Table,
     undo: Table,
+    amounts: Table,
     /// while a bulk batch runs: its changes in memory, written before its commit
     buffer: Mutex<Option<Buffer>>,
     /// `addr` is made at the end of a rebuild (meta "addr_later"); until then queries by address are not answered
@@ -85,11 +90,13 @@ struct Buffer {
     addr: Cache<[u8; OWNER_LEN + ADDR_LEN]>,
     /// the last blocks only: id and undo record
     undo: BTreeMap<u32, ([u8; 32], Vec<u8>)>,
+    /// every block's amount log, in height order
+    amounts: Vec<(u32, Vec<u8>)>,
 }
 
 impl Buffer {
     fn bytes(&self) -> u64 {
-        self.out.bytes() + self.addr.bytes() + self.undo.values().map(|u| u.1.len() as u64).sum::<u64>()
+        self.out.bytes() + self.addr.bytes() + self.undo.values().map(|u| u.1.len() as u64).sum::<u64>() + self.amounts.iter().map(|a| a.1.len() as u64 + 40).sum::<u64>()
     }
 }
 
@@ -225,6 +232,15 @@ impl Index {
         let addr = env.create_table(&mut w, "addr").map_err(e)?;
         let ids = env.create_table(&mut w, "ids").map_err(e)?;
         let undo = env.create_table(&mut w, "undo").map_err(e)?;
+        let amounts = env.create_table(&mut w, "amounts").map_err(e)?;
+        // the amount log from block 0 (user 2026-12-13): an index made before it has none and needs a rebuild
+        let indexed0 = meta.get(&w, &b"indexed"[..]).map_err(e)?.and_then(|v| <[u8; 4]>::try_from(v).ok()).map(u32::from_be_bytes).unwrap_or(0);
+        if meta.get(&w, &b"amounts"[..]).map_err(e)?.is_none() {
+            if indexed0 > 0 {
+                return Err(format!("the index holds blocks up to {indexed0} without the amount log; it needs a rebuild (move {} aside)", path.display()));
+            }
+            meta.put(&mut w, b"amounts", &[1]).map_err(e)?;
+        }
         // A sink reads every block from its start on (Ord from genesis, Omni from its start). An index that already
         // holds blocks without a sink's table would let it begin at the tip and give wrong answers: refuse, it needs a
         // rebuild (the index directory moved aside). The table carries the sink's name ("ord", "omni").
@@ -243,7 +259,7 @@ impl Index {
         }
         let later = meta.get(&w, &b"addr_later"[..]).map_err(e)?.is_some();
         w.commit().map_err(|x| x.to_string())?;
-        Ok(Index { env, meta, out, addr, ids, undo, buffer: Mutex::new(None), addr_later: later.into(), sinks })
+        Ok(Index { env, meta, out, addr, ids, undo, amounts, buffer: Mutex::new(None), addr_later: later.into(), sinks })
     }
 
     pub fn indexed(&self) -> u32 {
@@ -396,6 +412,7 @@ impl Index {
         let e = |x: kv::Error| x.to_string();
         w.append(self.out, b.out.drain_sorted()).map_err(e)?;
         w.append(self.addr, b.addr.drain_sorted()).map_err(e)?;
+        w.append(self.amounts, b.amounts.drain(..).map(|(h, v)| (h.to_be_bytes(), Some(v.into_boxed_slice())))).map_err(e)?;
         // the records of earlier batches, below the ones kept
         if let Some(last) = b.undo.keys().next_back() {
             let below = last.saturating_sub(self.settled_keep()).to_be_bytes();
@@ -542,8 +559,11 @@ impl Index {
         for tx in &b.txs {
             spent.push(self.apply_tx_with(w, tx, height, &mut undo, &mut looked_up)?);
         }
+        // the amounts the block spent, for ever (Core's rev files, only the amounts)
+        let log = chaind_core::coreenc::put_amounts(spent.iter().flatten().map(|c| c.value));
         let buffered = match self.buffer.lock().unwrap().as_mut() {
             Some(buf) => {
+                buf.amounts.push((height, log.clone()));
                 buf.undo.insert(height, (b.id.0, undo.encode()));
                 while buf.undo.len() > self.settled_keep() as usize {
                     buf.undo.pop_first();
@@ -553,6 +573,7 @@ impl Index {
             None => false,
         };
         if !buffered {
+            self.amounts.put(w, &height.to_be_bytes(), &log).map_err(|e| e.to_string())?;
             self.ids.put(w, &height.to_be_bytes(), &b.id.0).map_err(|e| e.to_string())?;
             self.undo.put(w, &height.to_be_bytes(), &undo.encode()).map_err(|e| e.to_string())?;
             if height > UNDO_KEEP {
@@ -580,6 +601,17 @@ impl Index {
 
     /// Die Muenzen, die der eingetragene Block `height` ausgab, je Transaktion in der Reihenfolge der Eingaenge (aus
     /// seinem Rueckweg, der die letzten UNDO_KEEP Bloecke haelt)
+    /// The amounts block `height` spent, in input order (its amount log; every block the index holds). None: the
+    /// index does not hold the block (yet). Ord's inscriptions read them (user 2026-12-13).
+    pub fn amounts(&self, height: u32) -> Result<Option<Vec<u64>>, String> {
+        let r = self.env.read_txn().map_err(|e| e.to_string())?;
+        if height > self.meta.get(&r, &b"indexed"[..]).map_err(|e| e.to_string())?.and_then(|v| <[u8; 4]>::try_from(v).ok()).map(u32::from_be_bytes).unwrap_or(0) {
+            return Ok(None);
+        }
+        let Some(v) = self.amounts.get(&r, &height.to_be_bytes()).map_err(|e| e.to_string())? else { return Ok(None) };
+        chaind_core::coreenc::get_amounts(&v).map(Some).ok_or_else(|| format!("amount log of block {height} unreadable"))
+    }
+
     fn spent_of(&self, w: &RwTxn, b: &Block, height: u32) -> Result<Vec<Vec<Coin>>, String> {
         let held = self.buffer.lock().unwrap().as_ref().and_then(|b| b.undo.get(&height).map(|u| Undo::decode(&u.1)));
         let u = match held {
@@ -622,17 +654,21 @@ impl Index {
             }
         }
         self.count_utxos(w, u.spent.len(), u.made.len())?;
-        for (op, owner, value) in u.made.iter().rev() {
-            self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
-            self.addr.delete(w, &addr_key(&owner, &addr_val(op, *value, height))).map_err(|e| e.to_string())?;
-        }
+        // the spent coins back first, then the block's own away: a coin the block made and spent again is in both
+        // lists and must end up gone (as Core's DisconnectBlock; the other way round it came back as a coin that
+        // does not exist, tBTC reorgs 2026-12-13)
         for (op, raw) in u.spent.iter().rev() {
             let r = Rec::decode(raw).ok_or("undo: out record unreadable")?;
             self.out.put(w, &op[..], &raw[..]).map_err(|e| e.to_string())?;
             self.addr.put(w, &addr_key(&r.owner, &addr_val(op, r.value, r.height)), &[]).map_err(|e| e.to_string())?;
         }
+        for (op, owner, value) in u.made.iter().rev() {
+            self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
+            self.addr.delete(w, &addr_key(&owner, &addr_val(op, *value, height))).map_err(|e| e.to_string())?;
+        }
         self.ids.delete(w, &key[..]).map_err(|e| e.to_string())?;
         self.undo.delete(w, &key[..]).map_err(|e| e.to_string())?;
+        self.amounts.delete(w, &key[..]).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -722,6 +758,8 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
     let rules = consensus::enforced_only(view.params);
     let mut last_say = Instant::now();
     say(&format!("starts at block {}", idx.indexed()));
+    // what is on disk counts from the start (else a chain catching up showed 0 until its first write)
+    view.set_indexed(idx.indexed());
     while !view.stopping() {
         // a reorg: the blocks we hold above the fork are of the old branch
         let mut indexed = idx.indexed();
@@ -851,6 +889,7 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                 }
                 h = next;
                 n += 1;
+                view.set_indexed_ram(h);
                 if bulk {
                     let bytes = idx.buffered() + w.bytes();
                     while held < bytes && held + LEASE <= BUFFER_MAX && view.mem.try_take(&view.chain, LEASE) {
@@ -900,6 +939,8 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                 }
             }
             Err(e) => {
+                // what was in memory is gone with the failed piece
+                view.set_indexed_ram(indexed);
                 say(&format!("stopped at block {}: {e}; trying again in a minute", indexed + 1));
                 view.wait_for_blocks(Duration::from_secs(60));
             }
@@ -1085,6 +1126,33 @@ mod tests {
         assert_eq!(i.utxos_of(&a).len(), 1);
         assert_eq!(i.coin(&cb.txid, 1).unwrap().script, bare);
         assert!(i.utxos_of(&owner_of(&p2pkh(2)).unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn undo_drops_a_coin_the_block_made_and_spent_again() {
+        // tBTC reorgs 2026-12-13: such a coin came back (in out and addr) after the block was taken back
+        let (i, d) = open_tmp("undo-chain");
+        let cb = tx(&[(Hash256::ZERO, 0xffff_ffff)], &[(50, p2pkh(1))]);
+        apply(&i, &cb, 1);
+        let before = i.counts();
+        // block 2: pays owner 2, who passes it on to owner 3 in the same block
+        let pay = tx(&[(cb.txid, 0)], &[(50, p2pkh(2))]);
+        let on = tx(&[(pay.txid, 0)], &[(50, p2pkh(3))]);
+        let mut u = Undo::default();
+        let mut w = i.env.write_txn().unwrap();
+        i.apply_tx(&mut w, &pay, 2, &mut u).unwrap();
+        i.apply_tx(&mut w, &on, 2, &mut u).unwrap();
+        i.undo.put(&mut w, &2u32.to_be_bytes()[..], &u.encode()).unwrap();
+        w.commit().unwrap();
+        let mut w = i.env.write_txn().unwrap();
+        i.unapply_block(&mut w, 2).unwrap();
+        w.commit().unwrap();
+        assert_eq!(i.counts(), before);
+        assert!(i.coin(&pay.txid, 0).is_none(), "the coin made and spent in block 2 came back");
+        assert!(i.utxos_of(&owner_of(&p2pkh(2)).unwrap()).is_empty(), "its address entry came back");
+        assert!(i.utxos_of(&owner_of(&p2pkh(3)).unwrap()).is_empty());
+        assert_eq!(i.utxos_of(&owner_of(&p2pkh(1)).unwrap()).len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -20,6 +20,7 @@ pub mod ahead;
 pub mod cache;
 pub mod config;
 pub mod consensus;
+pub mod coreenc;
 pub mod engine;
 pub mod kv;
 pub mod listen;

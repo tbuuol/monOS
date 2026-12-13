@@ -13,4 +13,6 @@ serde_json = "1"
 # the database of the modules' indexes (kv.rs), linked into the static binary
 rocksdb = { version = "=0.25.0", default-features = false, features = ["lz4", "zstd", "bindgen-runtime", "multi-threaded-cf"] }
 libc = "0.2"
+# the txindex keys as Bitcoin Core makes them (salted SipHash-2-4, user 2026-12-13)
+siphasher = "1"
 bitcoinconsensus = { path = "../vendor/bitcoinconsensus" }

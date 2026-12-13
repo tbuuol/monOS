@@ -36,6 +36,18 @@ impl ProtocolsSink {
     ProtocolsSink { cfg, ord, table: "protocols", db: OnceLock::new(), prog: OnceLock::new(), active: AtomicBool::new(true) }
   }
 
+  /// Ord in parts (user 2026-12-13): only plugin `p`, in a table of its own (`protocols-<plugin>`), with its own done
+  /// height and catch-up, so each protocol is switched on by itself and builds by itself
+  pub fn with_plugin(mut self, p: crate::store::Plugin) -> ProtocolsSink {
+    self.cfg.only = Some(p);
+    self.table = match p {
+      crate::store::Plugin::Litemaps => "protocols-litemaps",
+      crate::store::Plugin::Ltc20 => "protocols-ltc20",
+      crate::store::Plugin::Names => "protocols-names",
+    };
+    self
+  }
+
   /// Another table name (tests run two of them side by side)
   pub fn with_table(mut self, table: &'static str) -> ProtocolsSink {
     self.table = table;

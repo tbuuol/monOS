@@ -177,7 +177,7 @@ impl Drop for Context {
 
 /// The protocol config of the test chain: replay floor 1 (chaind indexes from block 1)
 pub fn config(jubilee: u32) -> Config {
-  Config { start: 1, jubilee, network: "main", network_report: "Mainnet", chain: chaind_protocols::Chain::Litecoin }
+  Config { start: 1, jubilee, network: "main", network_report: "Mainnet", chain: chaind_protocols::Chain::Litecoin, only: None }
 }
 
 impl Context {
@@ -559,7 +559,7 @@ impl Context {
 
 /// The Bitcoin protocol config of the test chain (testnet4 addresses), replay floor 1 as `config`
 pub fn btc_config() -> Config {
-  Config { start: 1, jubilee: 0, network: "testnet4", network_report: "Testnet4", chain: chaind_protocols::Chain::Bitcoin }
+  Config { start: 1, jubilee: 0, network: "testnet4", network_report: "Testnet4", chain: chaind_protocols::Chain::Bitcoin, only: None }
 }
 
 impl Context {

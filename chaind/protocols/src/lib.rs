@@ -39,12 +39,21 @@ pub struct Config {
   pub network_report: &'static str,
   /// Litecoin or Bitcoin rules
   pub chain: Chain,
+  /// Ord in parts (user 2026-12-13): each protocol switched on by itself, with its own table and catch-up; None = all
+  pub only: Option<crate::store::Plugin>,
+}
+
+impl Config {
+  /// Does this sink run plugin `p`?
+  pub fn has(&self, p: crate::store::Plugin) -> bool {
+    self.only.is_none_or(|o| o == p)
+  }
 }
 
 /// Litecoin mainnet (spec: replay floor 2 424 429, jubilee 2 608 704)
-pub const LTC_MAINNET: Config = Config { start: 2_424_429, jubilee: 2_608_704, network: "main", network_report: "Mainnet", chain: Chain::Litecoin };
+pub const LTC_MAINNET: Config = Config { start: 2_424_429, jubilee: 2_608_704, network: "main", network_report: "Mainnet", chain: Chain::Litecoin, only: None };
 /// Litecoin testnet (user 2026-12-11, test bed): ord-litecoin's first inscription and jubilee heights of Chain::Testnet
-pub const LTC_TESTNET: Config = Config { start: 2_669_127, jubilee: 3_096_576, network: "test", network_report: "Testnet", chain: Chain::Litecoin };
+pub const LTC_TESTNET: Config = Config { start: 2_669_127, jubilee: 3_096_576, network: "test", network_report: "Testnet", chain: Chain::Litecoin, only: None };
 
 /// The chain the protocols run on: Litecoin (LTC-20, .ltc, .litemap; spec /state/log/meta-spec-2026-12-07.md) or
 /// Bitcoin (BRC-20, SNS, Bitmap; OPI rules, /state/log/brc20-spec-2026-12-11.md)
@@ -95,4 +104,4 @@ impl Chain {
 
 /// Bitcoin testnet4 (user 2026-12-11): BRC-20, SNS and Bitmap from block 0 (OPI: every height of testnet4 is 0; ord's
 /// jubilee of testnet4 is 0)
-pub const BTC_TESTNET4: Config = Config { start: 0, jubilee: 0, network: "testnet4", network_report: "Testnet4", chain: Chain::Bitcoin };
+pub const BTC_TESTNET4: Config = Config { start: 0, jubilee: 0, network: "testnet4", network_report: "Testnet4", chain: Chain::Bitcoin, only: None };

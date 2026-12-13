@@ -366,6 +366,10 @@ fn call_(sink: &ProtocolsSink, chain: &dyn ProtoChain, method: &str, p: &[Value]
   if fam.is_none() && !method.starts_with("ordmeta_") {
     return None;
   }
+  // Ord in parts: a sink of one plugin answers only its own methods (the chain asks the next sink)
+  if fam.is_some_and(|f| !sink.config().has(f)) {
+    return None;
+  }
   // one picture for the whole call: Ord's RAM layer as it is now (user 2026-12-11: Ord up to the tip)
   Some(sink.ord().pinned(|| dispatch(sink, chain, fam, method, p)))
 }
@@ -389,6 +393,7 @@ fn dispatch(sink: &ProtocolsSink, chain: &dyn ProtoChain, fam: Option<Plugin>, m
     let cfg = sink.config();
     let list: Vec<Value> = PLUGINS
       .iter()
+      .filter(|&&p| cfg.has(p))
       .map(|&p| {
         let (kind, version, params, _) = identity(p, cfg);
         json!({"id": p.id(), "version": version, "chain": crate::chain().name(), "kind": kind, "parameters": params})
@@ -761,7 +766,7 @@ fn state_hashes(rd: &Rd, q: &Q, plugin: Option<Plugin>) -> Res {
   rd.at_tip(q, "height", CHANGED)?;
   let cfg = rd.sink.config();
   let mut plugins = Vec::new();
-  for p in PLUGINS {
+  for p in PLUGINS.into_iter().filter(|&p| cfg.has(p)) {
     if plugin.is_none_or(|x| x == p) {
       let (h, n) = state::plugin_hash(&rd.r, rd.db, cfg, p).map_err(internal)?;
       plugins.push((p, h, n));

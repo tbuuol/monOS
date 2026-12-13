@@ -10,7 +10,10 @@
 //!                           the difficulty rule read back from here)
 //!   ids   height u32 BE  -> block id (32)      the last UNDO_KEEP blocks: tells a reorg
 //!   undo  height u32 BE  -> what the block spent and made, to take it back (the last UNDO_KEEP blocks)
-//!   meta  "indexed"      -> the highest block the index holds; "utxos" -> how many coins `out` holds (u64 BE)
+//!   amounts height u32 BE -> the amounts of the coins the block spent, in input order, VARINT(CompressAmount) each
+//!                           (EVERY block, kept for ever, as Core keeps its rev files; user 2026-12-13: on all chains)
+//!   meta  "indexed"      -> the highest block the index holds; "utxos" -> how many coins `out` holds (u64 BE);
+//!         "amounts"      -> set when the index was made with `amounts` from block 0 (an older one needs a rebuild)
 //!
 //! Kotia's own (as chaind-old and Kotia Core): a coin carries the time of its transaction (the kernel of a stake
 //! needs it); outputs of a coinstake mature as a coinbase's; an empty output (value 0, no script: the first output of
@@ -54,6 +57,7 @@ pub struct Index {
     pos: Table,
     ids: Table,
     undo: Table,
+    amounts: Table,
 }
 
 pub fn outpoint(txid: &[u8; 32], vout: u32) -> OutPoint {
@@ -200,8 +204,17 @@ impl Index {
         let pos = env.create_table(&mut w, "pos").map_err(e)?;
         let ids = env.create_table(&mut w, "ids").map_err(e)?;
         let undo = env.create_table(&mut w, "undo").map_err(e)?;
+        let amounts = env.create_table(&mut w, "amounts").map_err(e)?;
+        // the amount log from block 0 (user 2026-12-13): an index made before it has none and needs a rebuild
+        if meta.get(&w, b"amounts").map_err(e)?.is_none() {
+            let indexed = meta.get(&w, b"indexed").map_err(e)?.and_then(|v| v.try_into().ok()).map(u32::from_be_bytes).unwrap_or(0);
+            if indexed > 0 {
+                return Err(format!("the index holds blocks up to {indexed} without the amount log; it needs a rebuild (move {} aside)", path.display()));
+            }
+            meta.put(&mut w, b"amounts", &[1]).map_err(e)?;
+        }
         w.commit().map_err(|x| x.to_string())?;
-        Ok(Index { env, meta, out, addr, pos, ids, undo })
+        Ok(Index { env, meta, out, addr, pos, ids, undo, amounts })
     }
 
     pub fn indexed(&self) -> u32 {
@@ -325,6 +338,9 @@ impl Index {
         }
         self.ids.put(w, &height.to_be_bytes(), &b.id.0).map_err(|e| e.to_string())?;
         self.undo.put(w, &height.to_be_bytes(), &undo.encode()).map_err(|e| e.to_string())?;
+        // the amounts the block spent, for ever (Core's rev files, only the amounts)
+        let log = chaind_core::coreenc::put_amounts(spent.iter().flatten().map(|c| c.coin.value));
+        self.amounts.put(w, &height.to_be_bytes(), &log).map_err(|e| e.to_string())?;
         if height > UNDO_KEEP {
             let old = (height - UNDO_KEEP).to_be_bytes();
             let _ = self.ids.delete(w, &old);
@@ -379,18 +395,22 @@ impl Index {
         let rec = self.undo.get(w, &key[..]).map_err(|e| e.to_string())?.ok_or_else(|| format!("no undo record for block {height} (a reorg deeper than {UNDO_KEEP}: index again)"))?;
         let u = Undo::decode(&rec).ok_or("undo record unreadable")?;
         self.count_utxos(w, u.spent.len(), u.made.len())?;
-        for (op, owner, value) in u.made.iter().rev() {
-            self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
-            self.addr.delete(w, &addr_key(&owner, &addr_val(op, *value, height))).map_err(|e| e.to_string())?;
-        }
+        // the spent coins back first, then the block's own away: a coin the block made and spent again is in both
+        // lists and must end up gone (as Core's DisconnectBlock; the other way round it came back as a coin that
+        // does not exist, tBTC reorgs 2026-12-13)
         for (op, raw) in u.spent.iter().rev() {
             let r = Rec::decode(raw).ok_or("undo: out record unreadable")?;
             self.out.put(w, &op[..], &raw[..]).map_err(|e| e.to_string())?;
             self.addr.put(w, &addr_key(&r.owner, &addr_val(op, r.value, r.height)), &[]).map_err(|e| e.to_string())?;
         }
+        for (op, owner, value) in u.made.iter().rev() {
+            self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
+            self.addr.delete(w, &addr_key(&owner, &addr_val(op, *value, height))).map_err(|e| e.to_string())?;
+        }
         self.ids.delete(w, &key[..]).map_err(|e| e.to_string())?;
         self.undo.delete(w, &key[..]).map_err(|e| e.to_string())?;
         self.pos.delete(w, &key[..]).map_err(|e| e.to_string())?;
+        self.amounts.delete(w, &key[..]).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -467,6 +487,8 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
     let mut last_say = Instant::now();
     let mut state: Option<PosState> = None;
     say(&format!("starts at block {}", idx.indexed()));
+    // what is on disk counts from the start (else a chain catching up showed 0 until its first write)
+    view.set_indexed(idx.indexed());
     while !view.stopping() {
         // a reorg: the blocks we hold above the fork are of the old branch
         let mut indexed = idx.indexed();
@@ -668,6 +690,31 @@ mod tests {
         assert_eq!(i.coin(&cb.txid, 0).unwrap().value, 50);
         assert!(i.coin(&pay.txid, 0).is_none());
         assert_eq!(i.pos_at(2), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn undo_drops_a_coin_the_block_made_and_spent_again() {
+        // tBTC reorgs 2026-12-13 (same code here): such a coin came back after the block was taken back
+        let (i, d) = open_tmp("undo-chain");
+        let cb = tx(1, &[(Hash256::ZERO, 0xffff_ffff)], &[(50, p2pkh(1))]);
+        apply(&i, &cb, 1);
+        let pay = tx(2, &[(cb.txid, 0)], &[(50, p2pkh(2))]);
+        let on = tx(3, &[(pay.txid, 0)], &[(50, p2pkh(3))]);
+        let mut u = Undo::default();
+        let mut w = i.env.write_txn().unwrap();
+        i.apply_tx(&mut w, &pay, 2, &mut u).unwrap();
+        i.apply_tx(&mut w, &on, 2, &mut u).unwrap();
+        i.undo.put(&mut w, &2u32.to_be_bytes()[..], &u.encode()).unwrap();
+        w.commit().unwrap();
+        let mut w = i.env.write_txn().unwrap();
+        i.unapply_block(&mut w, 2).unwrap();
+        w.commit().unwrap();
+        assert_eq!(i.utxo_count(), 1);
+        assert!(i.coin(&pay.txid, 0).is_none(), "the coin made and spent in block 2 came back");
+        assert!(i.utxos_of(&owner_of(&p2pkh(2)).unwrap()).is_empty(), "its address entry came back");
+        assert!(i.utxos_of(&owner_of(&p2pkh(3)).unwrap()).is_empty());
+        assert_eq!(i.coin(&cb.txid, 0).unwrap().value, 50);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

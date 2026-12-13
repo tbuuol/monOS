@@ -89,7 +89,7 @@ impl<'a, 't> Ctx<'a, 't> {
     if self.h < self.cfg.start {
       return Ok(());
     }
-    for p in PLUGINS {
+    for p in PLUGINS.into_iter().filter(|&p| self.cfg.has(p)) {
       let rows = &self.out[slot(p)].rows;
       // BRC-20 (Bitcoin): OPI trims every trailing '|' of the block string (brc20-spec X10, H1)
       let block = if p == Plugin::Ltc20 && self.cfg.chain == crate::Chain::Bitcoin { rows_hash_trimmed(rows) } else { rows_hash(rows) };
@@ -511,9 +511,15 @@ impl<'b> Block_<'b> {
             body: info.body,
             parent,
           };
-          maps::created(ctx, &ev)?;
-          ltc20::created(ctx, &ev)?;
-          names::created(ctx, &ev)?;
+          if self.cfg.has(Plugin::Litemaps) {
+            maps::created(ctx, &ev)?;
+          }
+          if self.cfg.has(Plugin::Ltc20) {
+            ltc20::created(ctx, &ev)?;
+          }
+          if self.cfg.has(Plugin::Names) {
+            names::created(ctx, &ev)?;
+          }
         }
         MoveKind::Moved => {
           let l = landings[i].clone().unwrap();
@@ -531,9 +537,15 @@ impl<'b> Block_<'b> {
             let after = Insc { owner: l.owner.as_deref().map(hex), loc: l.loc, ..before.clone() };
             ctx.track(&after)?;
             let ev = Moved { before, after, destination: l.destination, fee: false, sent_as_fee: m.pos == 0, txid, using: ids.get(&m.seq).cloned() };
-            maps::moved(ctx, &ev)?;
-            ltc20::moved(ctx, &ev)?;
-            names::moved(ctx, &ev)?;
+            if self.cfg.has(Plugin::Litemaps) {
+              maps::moved(ctx, &ev)?;
+            }
+            if self.cfg.has(Plugin::Ltc20) {
+              ltc20::moved(ctx, &ev)?;
+            }
+            if self.cfg.has(Plugin::Names) {
+              names::moved(ctx, &ev)?;
+            }
           }
         }
         MoveKind::Fee => {
@@ -547,7 +559,9 @@ impl<'b> Block_<'b> {
               txid: self.txid(m.pos)?,
               using: ids.get(&m.seq).cloned(),
             };
-            ltc20::moved(ctx, &ev)?;
+            if self.cfg.has(Plugin::Ltc20) {
+              ltc20::moved(ctx, &ev)?;
+            }
           }
         }
       }
