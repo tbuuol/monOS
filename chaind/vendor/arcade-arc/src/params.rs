@@ -135,7 +135,8 @@ pub const BLOB_TEMPORARY: u64 = 90 * 24 * 3600;
 /// [`rules_v5`]. Version 6 (Martin 2026-11-19): see [`rules_v6`]. Version 7 (OP_SIZE): see [`rules_v7`]. Version 8 (work stamps): see
 /// [`rules_v8`]. Version 9 (ord packs): see [`rules_v9`]. Version 10 (arc roots: canonical roots for merge-mined blocks,
 /// orphan listings replaced, docs/ARC-ROOTS.md; and the dunes family listed, [`RULES_DUNES`]): see [`rules_v10`].
-pub const RULES_KNOWN: u32 = 10;
+/// Version 11 (an audit pick of a superseded replica goes with it): see [`rules_v11`].
+pub const RULES_KNOWN: u32 = 11;
 
 /// The testnet height rules version 6 starts at (CONSENSUS: set in the release that ships it, ahead of the tip; this is
 /// a placeholder until then). [`TESTNET`]'s schedule reads it.
@@ -164,6 +165,11 @@ pub const RULES_V9_HEIGHT: u64 = 13_000;
 /// the chain past it either. Not next to an epoch's end. [`TESTNET`]'s schedule reads it; nothing else names the
 /// number. Mainnet's schedule is left as it is: no version 10.
 pub const RULES_V10_HEIGHT: u64 = 15_000;
+
+/// The testnet height rules version 11 ([`rules_v11`]) starts at (CONSENSUS, Martin 2026-12-12: set ahead of the tip
+/// in the release that ships it). An arcade that doesn't know version 11 (before v0.1.227) stops at this block. Not
+/// next to an epoch's end. [`TESTNET`]'s schedule reads it; nothing else names the number. Mainnet: no version 11.
+pub const RULES_V11_HEIGHT: u64 = 16_700;
 
 /// Whether rules version 4 applies to the block at `height` (testnet only so far; the height is set in the release
 /// that ships it, about a day ahead): Shibacoin, Bellscoin, Luckycoin and Junkcoin listed and the
@@ -226,6 +232,15 @@ pub fn rules_v9(net: &Net, height: u64) -> bool {
 /// the dunes family from it too ([`dunes_listed`]). The testnet: from [`RULES_V10_HEIGHT`]. Mainnet: not scheduled.
 pub fn rules_v10(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= 10
+}
+
+/// Whether rules version 11 applies to the block at `height`: when a listing is superseded by its canonical form
+/// (rules version 10), the audit picks of the replicas that go with it go too (crate::registry), instead of staying
+/// to be missed and costing their owner the whole period at its turn (the_wizard, testnet block 15,796). Replicas
+/// removed by a fraud proof or an unanswered reveal demand keep their picks. The testnet: from [`RULES_V11_HEIGHT`].
+/// Mainnet: not scheduled.
+pub fn rules_v11(net: &Net, height: u64) -> bool {
+    net.rules_at(height) >= 11
 }
 
 /// Audit periods a listing must go without a registered replica (other than its poster's) before another entry for
@@ -389,8 +404,9 @@ pub const TESTNET: Net = Net {
     // `(8, height)` here would start it (§14.27, [`rules_v8`]). An entry with no real height would be told to the mesh,
     // and older arcades would read it as an update to make.
     // Version 9 (ord packs in the catalog) from [`RULES_V9_HEIGHT`]: the schedule goes from 7 straight to 9. Version 10
-    // (arc roots and the dunes family) from [`RULES_V10_HEIGHT`].
-    rules: &[(3, 0), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT), (9, RULES_V9_HEIGHT), (10, RULES_V10_HEIGHT)],
+    // (arc roots and the dunes family) from [`RULES_V10_HEIGHT`]. Version 11 (a superseded replica's audit picks go
+    // with it) from [`RULES_V11_HEIGHT`].
+    rules: &[(3, 0), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT), (9, RULES_V9_HEIGHT), (10, RULES_V10_HEIGHT), (11, RULES_V11_HEIGHT)],
     audit_period: AUDIT_PERIOD_BLOCKS,
     blob_window: BLOB_WINDOW,
     blob_temporary: BLOB_TEMPORARY,
@@ -453,7 +469,7 @@ mod tests {
         assert!(rules_v8(&v8_9, 2_000) && rules_v8(&v8_9, 3_000) && !rules_v9(&v8_9, 2_999));
         // The testnet's own schedule: 9 from its constant, straight after 7, and never 8 (work stamps are not
         // scheduled there); the versions before keep their heights.
-        assert_eq!(TESTNET.rules, &[(3, 0), (4, 1_000), (5, 2_150), (6, 2_725), (7, 4_247), (9, 13_000), (10, 15_000)]);
+        assert_eq!(TESTNET.rules, &[(3, 0), (4, 1_000), (5, 2_150), (6, 2_725), (7, 4_247), (9, 13_000), (10, 15_000), (11, RULES_V11_HEIGHT)]);
         assert_eq!(RULES_V9_HEIGHT, 13_000);
         assert!(RULES_V7_HEIGHT < RULES_V9_HEIGHT && !(80..100).contains(&(RULES_V9_HEIGHT % 100)));
         assert_eq!((TESTNET.rules_at(RULES_V9_HEIGHT - 1), TESTNET.rules_at(RULES_V9_HEIGHT), TESTNET.rules_at(RULES_V10_HEIGHT - 1)), (7, 9, 9));
@@ -461,11 +477,17 @@ mod tests {
         // Version 10 (arc roots, the dunes family) from its constant, straight after 9; not next to an epoch's end.
         assert_eq!(RULES_V10_HEIGHT, 15_000);
         assert!(RULES_V9_HEIGHT < RULES_V10_HEIGHT && !(80..100).contains(&(RULES_V10_HEIGHT % 100)));
-        assert_eq!((TESTNET.rules_at(RULES_V10_HEIGHT - 1), TESTNET.rules_at(RULES_V10_HEIGHT), TESTNET.rules_at(RULES_V10_HEIGHT + 1), TESTNET.rules_at(u64::MAX)), (9, 10, 10, 10));
+        assert_eq!((TESTNET.rules_at(RULES_V10_HEIGHT - 1), TESTNET.rules_at(RULES_V10_HEIGHT), TESTNET.rules_at(RULES_V10_HEIGHT + 1), TESTNET.rules_at(RULES_V11_HEIGHT - 1)), (9, 10, 10, 10));
+        // Version 11 (a superseded replica's picks go with it) from its constant, straight after 10; not next to an
+        // epoch's end; never on mainnet.
+        assert!(RULES_V10_HEIGHT < RULES_V11_HEIGHT && !(80..100).contains(&(RULES_V11_HEIGHT % 100)));
+        assert_eq!((TESTNET.rules_at(RULES_V11_HEIGHT), TESTNET.rules_at(u64::MAX)), (11, 11));
+        assert!(!rules_v11(&TESTNET, RULES_V11_HEIGHT - 1) && rules_v11(&TESTNET, RULES_V11_HEIGHT) && rules_v10(&TESTNET, RULES_V11_HEIGHT));
+        assert!([0, RULES_V11_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX].iter().all(|h| !rules_v11(&MAINNET, *h)));
         assert!(!rules_v10(&TESTNET, RULES_V10_HEIGHT - 1) && rules_v10(&TESTNET, RULES_V10_HEIGHT) && rules_v10(&TESTNET, u64::MAX));
         assert!(!dunes_listed(&TESTNET, RULES_V10_HEIGHT - 1) && dunes_listed(&TESTNET, RULES_V10_HEIGHT) && dunes_listed(&TESTNET, u64::MAX));
         assert!(rules_v9(&TESTNET, RULES_V10_HEIGHT) && rules_v9(&TESTNET, RULES_V10_HEIGHT - 1));
-        assert!((0..2_000_000u64).step_by(7).chain([RULES_V9_HEIGHT - 1, RULES_V9_HEIGHT, RULES_V9_HEIGHT + 1, RULES_V10_HEIGHT - 1, RULES_V10_HEIGHT, RULES_V10_HEIGHT + 1, MAINNET_V8_HEIGHT, u64::MAX]).all(|h| !rules_v8(&TESTNET, h)));
+        assert!((0..2_000_000u64).step_by(7).chain([RULES_V9_HEIGHT - 1, RULES_V9_HEIGHT, RULES_V9_HEIGHT + 1, RULES_V10_HEIGHT - 1, RULES_V10_HEIGHT, RULES_V10_HEIGHT + 1, RULES_V11_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX]).all(|h| !rules_v8(&TESTNET, h)));
         for (v, from) in [(3u32, 0u64), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT)] {
             assert_eq!(TESTNET.rules_at(from), v);
             assert!(from == 0 || TESTNET.rules_at(from - 1) == v - 1);
