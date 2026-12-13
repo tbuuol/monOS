@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "The ARCADE chain: sealing, audits and consensus rules (docs/ARCADECHAIN.md)"
-# Vendored unchanged from arcade-v1 (MIT) crates/arcade-arc, commit 674c32a1 (2026-12-10, rules version 10),
+# Vendored unchanged from arcade-v1 (MIT) crates/arcade-arc, commit ea89d20a (2026-12-13, rules version 11),
 # fetched with git clone from the Arcade Git repository @strawberry/arcade-v1. Local deviations: this manifest, and
 # src/store.rs chain_params() without the ChainParams fields slip44_coin_type, min_chain_work, init_checkpoint
 # (our vendored arcade-chain does not have them).

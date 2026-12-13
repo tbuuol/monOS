@@ -666,6 +666,20 @@ impl Registry {
         Some(a.picks.iter().all(|p| p.passed))
     }
 
+    /// Rules version 11: the audit picks of `gone` (replicas, with their owners) leave their owners' audits, so they
+    /// are neither answered nor missed. An owner left with no pick has its period's pay wait ([`Registry::audits_passed`]).
+    fn drop_picks(&mut self, gone: &[(Hash, Key)], ops: &mut Vec<Op>) {
+        let owners: BTreeSet<Key> = gone.iter().map(|g| g.1).collect();
+        for k in owners {
+            let Some(a) = self.audits.get(&k) else { continue };
+            let picks: Vec<Pick> = a.picks.iter().filter(|p| !gone.iter().any(|g| g.0 == p.replica)).cloned().collect();
+            if picks.len() != a.picks.len() {
+                let a = Audits { picks, ..a.clone() };
+                self.put(Op::Audits(k, Some(a)), ops);
+            }
+        }
+    }
+
     /// An epoch's settlement of `pot` (docs/ARCADECHAIN.md §14.18): shared by weight in whole
     /// units (floors), the units left over going one each to the largest remainders (ties: the
     /// earlier earner, genesis holders by address first, then owners by key). Each share is
@@ -1096,8 +1110,15 @@ impl Registry {
         // Listings another entry of their heights superseded (rules version 10): their replicas go, as a removed
         // segment's do.
         for seg in cu.superseded() {
-            let gone: Vec<Hash> = self.replicas.iter().filter(|(_, r)| r.segment == seg).map(|(id, _)| *id).collect();
-            for id in gone {
+            let gone: Vec<(Hash, Key)> = self.replicas.iter().filter(|(_, r)| r.segment == seg).map(|(id, r)| (*id, r.owner)).collect();
+            // From rules version 11: a pick of a replica that goes this way goes with it. Its owner did nothing wrong
+            // and the chain takes no answer for a replica it no longer has (pick_of), so the pick would otherwise lose
+            // the owner its whole period at its turn (audits_passed; the_wizard, testnet block 15,796). With no pick left
+            // the period's pay waits for one an audit covers, as with no replica at the draw.
+            if params::rules_v11(&self.net, height) {
+                self.drop_picks(&gone, &mut ops);
+            }
+            for (id, _) in gone {
                 self.put(Op::Replica(id, None), &mut ops);
             }
             // Open challenges and reveal demands on it close, as at their expiry but with nothing taken out (it isn't
@@ -3230,5 +3251,40 @@ mod tests {
         r.undo(u);
         assert_eq!(r.demands_on(&seg0).len(), 1);
         assert!(r.catalog.get(&seg0).is_some());
+    }
+
+    /// Rules version 11 (the_wizard, testnet block 15,796): a pick of a replica that went with a superseded listing
+    /// leaves its owner's audits, so the turn doesn't count it as missed: with no other pick the pay waits, with others
+    /// they decide. Taken back, the pick is there again. Other owners' picks and other replicas' picks stay.
+    #[test]
+    fn from_rules_version_11_a_superseded_replicas_pick_goes_with_it() {
+        let (mut r, rid) = registered();
+        let k2 = key(2).1;
+        let other = [9u8; 32];
+        let pick = |replica: Hash, passed: bool| Pick { replica, at: 20, commit: None, passed };
+        // The pick alone: before, the turn reads it as not passed (the whole period goes back to the pot).
+        r.audits.insert(k2, Audits { from: 19, picks: vec![pick(rid, false)] });
+        assert_eq!(r.audits_passed(&k2), Some(false));
+        let before = r.clone();
+        let mut ops = Vec::new();
+        r.drop_picks(&[(rid, k2)], &mut ops);
+        assert_eq!(r.audits_passed(&k2), None, "no pick left: the pay waits");
+        r.take_back(ops);
+        assert_eq!(format!("{:?}", r.audits), format!("{:?}", before.audits));
+        // With another pick that passed: that one decides.
+        r.audits.insert(k2, Audits { from: 19, picks: vec![pick(rid, false), pick(other, true)] });
+        let mut ops = Vec::new();
+        r.drop_picks(&[(rid, k2)], &mut ops);
+        assert_eq!(r.audits_passed(&k2), Some(true));
+        assert_eq!(r.audits[&k2].picks, vec![pick(other, true)]);
+        // Another owner's audits, and a replica not gone, are left as they are.
+        let k3 = key(3).1;
+        r.audits.insert(k3, Audits { from: 19, picks: vec![pick(other, false)] });
+        let mut ops = Vec::new();
+        r.drop_picks(&[(rid, k2)], &mut ops);
+        assert!(ops.is_empty() && r.audits_passed(&k3) == Some(false));
+        // The schedule: only from version 11.
+        const NET11: Net = Net { rules: &[(3, 0), (10, 2), (11, 5)], ..TESTNET };
+        assert!(!params::rules_v11(&NET10, u64::MAX) && !params::rules_v11(&NET11, 4) && params::rules_v11(&NET11, 5));
     }
 }
