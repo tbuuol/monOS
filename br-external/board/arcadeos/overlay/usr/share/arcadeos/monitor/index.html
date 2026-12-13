@@ -379,6 +379,9 @@ h1 em { font-style:normal; color:var(--pri); }
 .sector.ix { position:relative; }
 .sector.ix::after { content:""; position:absolute; left:0; bottom:0; height:2px; width:var(--ix, 0%); background:var(--acc); box-shadow:0 0 6px var(--acc); pointer-events:none; }
 .sector.ix.ixb::after { animation:ixp 1.8s ease-in-out infinite; }
+/* Index im RAM vor der Platte (Neuaufbau sammelt Bloecke, 2026-12-13): der Strich reicht bis zum RAM-Stand, hell bis zum
+   Plattenstand (--ixd: dessen Anteil am Strich), blasser dahinter */
+.sector.ix.ixr::after { background:linear-gradient(90deg, var(--acc) var(--ixd, 100%), color-mix(in srgb, var(--acc) 35%, transparent) var(--ixd, 100%)); }
 /* eigene Indizes (txindex, Omni, Ord; 2026-12-11): je aufholendem Index ein duenner Strich ueber dem Index-Strich */
 .sector:has(.ixs) { padding-bottom:calc(.42em + 8px); }
 .sector .ixs { position:absolute; left:0; right:0; bottom:3px; display:flex; flex-direction:column-reverse; gap:1px; pointer-events:none; }
@@ -1053,14 +1056,17 @@ function buildChains(d) {
       tip = `Header ${s.headers} · blocks ${s.blocks} · network ${s.net == null ? 'unknown' : s.net}`;
     } else if (s.stage === 'live' || s.stage === 'synchron') {
       const ip = clamp(+s.ipct || 0, 0, 100), bp = clamp(+s.bpct || 0, 0, 100);
-      cls = 'sync ix' + (s.stage === 'live' ? ' ixb' : '');
-      attrs = ` style="--fill:${bp}%;--ix:${ip}%"`;
+      // was der Index im RAM haelt, noch nicht geschrieben (Neuaufbau): nur solange es vor der Platte liegt
+      const rp = s.rpct == null ? ip : clamp(+s.rpct, ip, 100), inRam = s.stage === 'live' && +s.ram > +s.indexed;
+      cls = 'sync ix' + (s.stage === 'live' ? ' ixb' : '') + (inRam ? ' ixr' : '');
+      attrs = inRam ? ` style="--fill:${bp}%;--ix:${rp}%;--ixd:${rp > 0 ? (100 * ip / rp).toFixed(2) : 100}%"` : ` style="--fill:${bp}%;--ix:${ip}%"`;
       stt = s.stage === 'synchron' ? 'synced' : s.stage;
-      sub = s.stage === 'live' ? `Index ${ip.toFixed(1)} %` : `Block ${s.blocks}`;
-      tip = `blocks ${s.blocks} · index ${s.indexed} · network ${s.net}`;
+      const ixLine = inRam ? `Index ${ip.toFixed(1)} % · RAM ${rp.toFixed(1)} %` : `Index ${ip.toFixed(1)} %`;
+      sub = s.stage === 'live' ? ixLine : `Block ${s.blocks}`;
+      tip = `blocks ${s.blocks} · index ${s.indexed}` + (inRam ? ` on disk · ${s.ram} in memory` : '') + ` · network ${s.net}`;
       if (ixBehind.length) {
         // ein Index holt auf: alle mit Stand in der Zeile, je aufholendem ein duenner Strich
-        sub = (s.stage === 'live' ? `Index ${ip.toFixed(1)} % · ` : '') + ixs.map(x => x.done ? `${ixName(x)} ✓` : `${ixName(x)} ${(+x.pct || 0).toFixed(1)} %`).join(' · ');
+        sub = (s.stage === 'live' ? `${ixLine} · ` : '') + ixs.map(x => x.done ? `${ixName(x)} ✓` : `${ixName(x)} ${(+x.pct || 0).toFixed(1)} %`).join(' · ');
         bars = `<span class="ixs">${ixBehind.map(x => `<i style="--p:${clamp(+x.pct || 0, 0, 100)}%"></i>`).join('')}</span>`;
       } else if (ixs.length && s.stage === 'synchron') {
         sub = `Block ${s.blocks} · ${ixs.map(ixName).join(' ')} ✓`;  // Entwurf: kuerzer, passt in die schmale Spalte

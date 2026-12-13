@@ -250,14 +250,17 @@ local function chain_state(name, up, now)
 		if ok and type(d) == "table" and type(d.chaind) == "table" then
 			local x = d.chaind
 			local headers, blocks, idx = tonumber(x.headers) or 0, tonumber(x.blocks_on_disk) or 0, tonumber(x.indexed) or 0
+			-- what the index holds in memory, not written yet (a rebuild collects many blocks first; chaind since
+			-- 2026-12-13, plan monitor-ram-index): never below the disk; an older chaind without it: the disk
+			local ram = math.max(tonumber(x.indexed_ram) or idx, idx)
 			-- the network's height only when chaind knows it (it needs several peers' word); never our own headers in its
 			-- place, or the tile would show 100 % while the headers are still coming
 			local known = x.network_height ~= json.null and tonumber(x.network_height) or nil
 			local net = known and math.max(known, headers) or nil
 			v = { stage = tostring(x.stage or "?"), phase = x.init_phase ~= json.null and x.init_phase or nil,
-				headers = headers, net = net, blocks = blocks, indexed = idx,
+				headers = headers, net = net, blocks = blocks, indexed = idx, ram = ram,
 				hpct = net and net > 0 and round(100 * headers / net, 1) or nil, bpct = round(math.max(net or 0, headers) > 0 and 100 * blocks / math.max(net or 0, headers) or 0, 1),
-				ipct = round(blocks > 0 and 100 * idx / blocks or 0, 1), slot = x.init_slot ~= json.null and x.init_slot or nil,
+				ipct = round(blocks > 0 and 100 * idx / blocks or 0, 1), rpct = round(blocks > 0 and 100 * ram / blocks or 0, 1), slot = x.init_slot ~= json.null and x.init_slot or nil,
 				mem_mb = tonumber(x.memory_mb) }
 			-- the indexes of their own beside the coin index (txindex, Omni, Ord; chaind since 2026-12-11): height, the
 			-- blocks each stays behind on purpose (Ord: its confirmations), and why it stopped. Done = at blocks - lag, give or
