@@ -253,6 +253,11 @@ impl Batch<'_, '_> {
         self.s.prefix(self.w, pre)
     }
 
+    /// Wie `Store::prefix_rev` (von hinten, hoechstens `max`)
+    pub fn prefix_rev(&self, pre: &[u8], max: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        self.s.prefix_rev(self.w, pre, max)
+    }
+
     pub fn visit(
         &self,
         lower: &[u8],
@@ -327,12 +332,16 @@ impl Store {
     /// Die Eintraege mit dieser Vorsilbe von hinten (die letzten zuerst), hoechstens `max`
     pub fn prefix_rev(&self, r: &RoTxn, pre: &[u8], max: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let mut out = Vec::new();
+        if max == 0 {
+            return Ok(out);
+        }
+        // nach dem max-ten Eintrag sofort aufhoeren: das Weiterlesen koennte ueber viele Loeschmarken laufen
         for x in self.kv.rev_prefix_iter(r, pre).map_err(e)? {
+            let (k, v) = x.map_err(e)?;
+            out.push((k, v));
             if out.len() >= max {
                 break;
             }
-            let (k, v) = x.map_err(e)?;
-            out.push((k, v));
         }
         Ok(out)
     }
@@ -350,3 +359,41 @@ impl Store {
     }
 }
 
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    // home_inscriptions.pop_first() von hinten: gleiches Ergebnis wie von vorn, auch mit Loeschmarken davor
+    #[test]
+    fn newest_from_behind_matches_first_from_front() {
+        let dir = std::env::temp_dir().join(format!("chaind-ord-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = chaind_core::kv::Env::open(&dir).unwrap();
+        let mut w = env.write_txn().unwrap();
+        let s = Store::open(&env, &mut w).unwrap();
+        let home = |n: u32| [&b"M"[..], &n.to_be_bytes()].concat();
+        assert!(s.prefix_rev(&w, b"M", 0).unwrap().is_empty());
+        for n in 0..101u32 {
+            s.put_raw(&mut w, &home(n), b"x").unwrap();
+        }
+        s.put_raw(&mut w, b"N", b"y").unwrap();
+        w.commit().unwrap();
+        // wie im Updater: je eine neue dazu (101), die kleinste weg; die Loeschmarken liegen vorn
+        for n in 101..400u32 {
+            let mut w = env.write_txn().unwrap();
+            let rev = s.prefix_rev(&w, b"M", 101).unwrap();
+            let front = s.prefix(&w, b"M").unwrap();
+            assert_eq!(rev.len(), 101);
+            assert_eq!(rev.last().unwrap().0, front[0].0);
+            assert_eq!(rev[0].0, home(n - 1));
+            s.delete_raw(&mut w, &front[0].0).unwrap();
+            s.put_raw(&mut w, &home(n), b"x").unwrap();
+            assert_eq!(s.prefix_rev(&w, b"M", 100).unwrap().len(), 100);
+            assert_eq!(s.count(&w, b"M").unwrap(), 101);
+            w.commit().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
