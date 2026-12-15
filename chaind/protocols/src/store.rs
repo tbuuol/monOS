@@ -290,6 +290,12 @@ pub fn key_ignored(seq: u32) -> Vec<u8> {
   k(&[b"X", &be32(seq)])
 }
 
+/// Way B (2026-12-15): the protocols' own occupancy, the inscriptions on an output (Ord's UTXO-entry format), as
+/// ord-metaprotocols keeps it; gone when the output is spent
+pub fn key_occupied(txid: &[u8; 32], vout: u32) -> Vec<u8> {
+  k(&[b"O", txid, &be32(vout)])
+}
+
 /// Per-plugin keys
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plugin {

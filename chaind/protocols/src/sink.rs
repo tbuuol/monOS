@@ -1,9 +1,17 @@
 //! The BlockSink: after the Ordinals sink in the same write transaction, with the same lag; its own done height and
-//! its own catch-up from the movement log (fresh table, reset, or a sink attached to an indexed chain).
+//! its own catch-up (fresh table, reset, or a sink attached to an indexed chain).
+//!
+//! Way B (user 2026-12-15): the moves of a block are worked out here (chaind_ord::index::flow, as ord-metaprotocols),
+//! from the block, the amounts of the coins it spends and an occupancy of every inscription kept in this table
+//! (`O`, an output's entry goes when it is spent). Ord keeps no movement log any more (it was 145 GB on ltcmain);
+//! with Ord's log switched on (tests, the cross-check) every block is compared with it.
 
 use crate::engine::{log_of, process_block, Extra};
 use crate::prog::{evm_height, BlockInfo, Prog};
-use crate::store::{Db, DONE, R};
+use crate::store::{key_occupied, Db, DONE, R};
+
+/// Marks a table that keeps its own occupancy (way B); a table without it is from before
+const OCCUPANCY: &[u8] = b"occupancy-v1";
 use crate::Config;
 use arcade_chain::Block;
 use chaind_core::mempool::Coin;
@@ -28,12 +36,47 @@ pub struct ProtocolsSink {
   prog: OnceLock<Arc<dyn Prog>>,
   /// a dormant sink does nothing (tests: attach a fresh sink to an indexed chain)
   active: AtomicBool,
+  /// the coins a block spends (amounts), when the caller does not hand them in: the coin index's amount log
+  spent: OnceLock<SpentOf>,
+}
+
+/// The coins block `h` spends, per transaction (`[i]` = the inputs of tx i; the coinbase's empty)
+pub type SpentOf = Box<dyn Fn(&Block, u32) -> R<Vec<Vec<Coin>>> + Send + Sync>;
+
+/// The occupancy in the protocols' table (flow.rs reads and writes it in the block's write transaction)
+struct Occ<'a, 'b, 't> {
+  db: &'a Db,
+  w: &'a mut RwTxn<'b>,
+  _t: std::marker::PhantomData<&'t ()>,
+}
+
+impl chaind_ord::index::flow::Occupancy for Occ<'_, '_, '_> {
+  fn take(&mut self, o: &chaind_ord::index::entry::OutPoint) -> R<Vec<u8>> {
+    let k = key_occupied(&o.txid, o.vout);
+    match self.db.get(self.w, &k)? {
+      Some(v) => {
+        self.db.del(self.w, &k)?;
+        Ok(v)
+      }
+      None => Ok(Vec::new()),
+    }
+  }
+
+  fn put(&mut self, o: &chaind_ord::index::entry::OutPoint, entry: &[u8]) -> R<()> {
+    self.db.put(self.w, &key_occupied(&o.txid, o.vout), entry)
+  }
 }
 
 impl ProtocolsSink {
   /// Register it AFTER `ord` (its movement log of a block must be written first)
   pub fn new(cfg: Config, ord: Arc<OrdSink>) -> ProtocolsSink {
-    ProtocolsSink { cfg, ord, table: "protocols", db: OnceLock::new(), prog: OnceLock::new(), active: AtomicBool::new(true) }
+    ProtocolsSink { cfg, ord, table: "protocols", db: OnceLock::new(), prog: OnceLock::new(), active: AtomicBool::new(true), spent: OnceLock::new() }
+  }
+
+  /// Where the amounts of the spent coins come from when a block is processed without them (the catch-up, ordrun's
+  /// protocol thread): the coin index's amount log. Once, before the first block.
+  pub fn set_spent(&self, f: SpentOf) {
+    let _ = self.spent.set(f);
   }
 
   /// Ord in parts (user 2026-12-13): only plugin `p`, in a table of its own (`protocols-<plugin>`), with its own done
@@ -109,6 +152,7 @@ impl ProtocolsSink {
     }
     let (_, db) = self.db()?;
     db.clear(w)?;
+    db.put(w, OCCUPANCY, &[1])?;
     Ok(true)
   }
 
@@ -189,6 +233,7 @@ impl ProtocolsSink {
     let (env, db) = self.db()?;
     let mut w = env.write_txn().map_err(|e| e.to_string())?;
     db.clear(&mut w)?;
+    db.put(&mut w, OCCUPANCY, &[1])?;
     w.commit().map_err(|e| e.to_string())
   }
 
@@ -201,26 +246,79 @@ impl ProtocolsSink {
     self.ord.done(r)
   }
 
-  /// One block from the movement log; the raw block is only read when the log has entries
-  fn process(&self, w: &mut RwTxn, h: u32, block: Option<&Block>, blocks: Option<&dyn BlockSource>) -> R<()> {
-    crate::with_chain(self.cfg.chain, || self.process_(w, h, block, blocks))
+  /// One block: its moves (flow.rs, with this table's occupancy), then the protocols. `spent`: the coins the block
+  /// spends, if the caller has them (the index pass); else from `set_spent`
+  fn process(&self, w: &mut RwTxn, h: u32, block: Option<&Block>, blocks: Option<&dyn BlockSource>, spent: Option<&[Vec<Coin>]>) -> R<()> {
+    crate::with_chain(self.cfg.chain, || self.process_(w, h, block, blocks, spent))
   }
 
-  fn process_(&self, w: &mut RwTxn, h: u32, block: Option<&Block>, blocks: Option<&dyn BlockSource>) -> R<()> {
+  /// The moves of block `h` (way B): from Ord's first inscription height on; with Ord's log switched on, compared
+  fn moves(&self, w: &mut RwTxn, h: u32, b: &Block, spent: Option<&[Vec<Coin>]>) -> R<Vec<chaind_ord::index::entry::Move>> {
+    let heights = self.ord.heights();
+    if h < heights.first_inscription || (h == 0 && b.txs.len() <= 1) {
+      return Ok(Vec::new());
+    }
+    let (_, db) = self.db()?;
+    let (_, ord) = self.ord.db()?;
+    let owned;
+    let spent = match spent {
+      Some(s) if s.len() == b.txs.len() => s,
+      _ => {
+        let f = self.spent.get().ok_or_else(|| format!("protocols: block {h}: no amounts of the spent coins"))?;
+        owned = f(b, h)?;
+        &owned[..]
+      }
+    };
+    let moves = {
+      let r: &RwTxn = w;
+      let seq_of = |id: &chaind_ord::inscriptions::InscriptionId| -> R<Option<u32>> {
+        let v = ord.get(r, &chaind_ord::index::entry::key::id(id))?;
+        v.map(|v| v.as_slice().try_into().map(u32::from_be_bytes).map_err(|_| "protocols: sequence number unreadable".to_string())).transpose()
+      };
+      // the ids are looked up before the occupancy changes: collect them first, Ord's table does not change here
+      let mut ids = std::collections::HashMap::new();
+      for tx in b.txs.iter().skip(1) {
+        let witnesses: Vec<&[Vec<u8>]> = tx.inputs.iter().map(|i| i.witness.as_slice()).collect();
+        let n = chaind_ord::inscriptions::ParsedEnvelope::from_witnesses(&witnesses).len() as u32;
+        for index in 0..n {
+          let id = chaind_ord::inscriptions::InscriptionId { txid: tx.txid.0, index };
+          if let Some(seq) = seq_of(&id)? {
+            ids.insert(id, seq);
+          }
+        }
+      }
+      let lookup = move |id: &chaind_ord::inscriptions::InscriptionId| -> R<Option<u32>> { Ok(ids.get(id).copied()) };
+      let mut occ = Occ { db, w: &mut *w, _t: std::marker::PhantomData };
+      chaind_ord::index::flow::block_moves(b, h, heights, spent, &lookup, &mut occ)?
+    };
+    if self.ord.move_log() {
+      let logged = log_of(ord, w, h)?;
+      if !chaind_ord::index::flow::same_moves(&logged, &moves) {
+        return Err(format!("protocols: block {h}: the moves worked out differ from Ord's log: Ord {logged:?}, worked out {moves:?}"));
+      }
+    }
+    Ok(moves)
+  }
+
+  fn process_(&self, w: &mut RwTxn, h: u32, block: Option<&Block>, blocks: Option<&dyn BlockSource>, spent: Option<&[Vec<Coin>]>) -> R<()> {
     let (_, db) = self.db()?;
     let (_, ord) = self.ord.db()?;
     if h >= self.cfg.start {
-      let moves = log_of(ord, w, h)?;
       let prog = self.prog.get().map(|p| p.as_ref());
       let owned;
-      // the raw block when the log has entries, and for the EVM every block (its time and hash; not block 0)
-      let block = match (block, moves.is_empty() && (prog.is_none() || h == 0)) {
-        (_, true) => None,
-        (Some(b), false) => Some(b),
-        (None, false) => {
+      // every block from the first inscription on (its spends move inscriptions), and for the EVM every block
+      let needed = h >= self.ord.heights().first_inscription || (prog.is_some() && h > 0);
+      let block = match (block, needed) {
+        (_, false) => None,
+        (Some(b), true) => Some(b),
+        (None, true) => {
           owned = blocks.and_then(|s| s.block(h)).ok_or_else(|| format!("protocols: block {h} not readable"))?;
           Some(&owned)
         }
+      };
+      let moves = match block {
+        Some(b) => self.moves(w, h, b, spent)?,
+        None => Vec::new(),
       };
       let info = match prog {
         Some(_) => Some(self.info(h, block)?),
@@ -246,20 +344,31 @@ impl BlockSink for ProtocolsSink {
 
   fn open(&self, env: &Env, w: &mut RwTxn) -> R<()> {
     let db = Db::open(env, w, self.table)?;
+    // way B (2026-12-15): a table from before has blocks but no occupancy of its own; it cannot go on from there
+    match (db.get(w, DONE)?.is_some(), db.has(w, OCCUPANCY)?) {
+      (false, _) => db.put(w, OCCUPANCY, &[1])?,
+      (true, true) => {}
+      (true, false) => {
+        return Err(format!(
+          "{}: the table is from before the protocols kept their own occupancy (2026-12-15); reset it (and delete brc20prog with BRC2.0) to rebuild",
+          self.table
+        ))
+      }
+    }
     let _ = self.db.set((env.clone(), db));
     Ok(())
   }
 
-  fn connect(&self, w: &mut RwTxn, block: &Block, height: u32, _spent: &[Vec<Coin>]) -> R<()> {
+  fn connect(&self, w: &mut RwTxn, block: &Block, height: u32, spent: &[Vec<Coin>]) -> R<()> {
     if !self.active.load(Ordering::SeqCst) {
       return Ok(());
     }
     match self.stored_done(w)? {
       Some(d) if height <= d => Ok(()),
-      Some(d) if height == d + 1 => self.process(w, height, Some(block), None),
+      Some(d) if height == d + 1 => self.process(w, height, Some(block), None, Some(spent)),
       // fresh: blocks below the start need nothing
       None if height < self.cfg.start => self.set_done(w, height),
-      None if height == self.cfg.start => self.process(w, height, Some(block), None),
+      None if height == self.cfg.start => self.process(w, height, Some(block), None, Some(spent)),
       // a gap (fresh table after a reset, a sink attached late): the catch-up (pending_work) processes it from the
       // movement log before the index takes new blocks
       _ => Ok(()),
@@ -302,7 +411,7 @@ impl BlockSink for ProtocolsSink {
     self.prog_rewind(stored)?;
     let end = target.min(next.saturating_add(self.chunk() - 1));
     for h in next..=end {
-      self.process(w, h, None, Some(blocks))?;
+      self.process(w, h, None, Some(blocks), None)?;
     }
     Ok(end < target)
   }

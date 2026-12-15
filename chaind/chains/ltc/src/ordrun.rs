@@ -8,7 +8,9 @@
 //!   of its own
 //! - runes (always): from the first rune height; script and height of a spent coin through the txindex (commitment)
 //! - sats (switch `ord_sats=on`): the sat index from block 0; it gives the new inscriptions their sat numbers
-//! - protocols (switch `ord_protocols=ltc20,names,litemaps`): each its own table, from the movement log
+//! - protocols (switch `ord_protocols=ltc20,names,litemaps`): each its own table; they work out the inscriptions'
+//!   moves themselves (way B, user 2026-12-15: chaind_ord::index::flow with an occupancy of their own and the coin
+//!   index's amount log), Ord keeps no movement log
 //!
 //! Inscriptions and runes are mandatory (the admin pays fees only with coins that carry neither): they have the RAM
 //! layer up to the tip, and Ord answers as far as both are. No undo (user 2026-12-06): a reorg deeper than LAG stops a
@@ -125,7 +127,7 @@ pub fn open(view: &ChainView, parts: &OrdParts) -> Result<(), String> {
         p.open(&env, &mut w)?;
         // BRC2.0: a fresh EVM (brc20prog deleted) next to a filled table: the table replays with it
         if p.prog_fresh_check(&mut w)? {
-            chaind_core::log::log(&view.chain, "protocols: the EVM is new, the table is cleared and replays from Ord's movement log");
+            chaind_core::log::log(&view.chain, "protocols: the EVM is new, the table is cleared and replays from Ord's first inscription");
         }
     }
     w.commit().map_err(|e| e.to_string())
@@ -195,6 +197,9 @@ pub fn spawn(view: &ChainView, parts: &Arc<OrdParts>, idx: &Arc<Index>, tx: &Arc
         handles.push(std::thread::Builder::new().name(thread).spawn(move || run(v, p, part, i, t)).map_err(|e| e.to_string())?);
     }
     for n in 0..parts.protos.len() {
+        // way B (2026-12-15): the protocols work out the moves themselves, with the amounts of the coin index's log
+        let i = idx.clone();
+        parts.protos[n].set_spent(Box::new(move |b: &Block, h: u32| spent_of(&i, b, h)));
         let (v, p) = (view.clone(), parts.clone());
         let thread = format!("{}-proto{n}", view.chain);
         handles.push(std::thread::Builder::new().name(thread).spawn(move || run_protocol(v, p, n)).map_err(|e| e.to_string())?);
@@ -453,7 +458,7 @@ fn build_layer(view: &ChainView, parts: &OrdParts, part: Part, me: &OrdSink, idx
     Ok(Some(n))
 }
 
-/// The thread of one protocol: it follows the inscriptions' movement log on disk, a chunk per write
+/// The thread of one protocol: it follows Ord on disk, a chunk per write
 fn run_protocol(view: ChainView, parts: Arc<OrdParts>, n: usize) {
     let Some(p) = parts.protos.get(n).cloned() else { return };
     give_way();

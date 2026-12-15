@@ -217,6 +217,9 @@ pub struct Context {
   split: (Vec<Arc<OrdSink>>, chaind_core::kv::Env),
   runes_on: bool,
   sats_on: bool,
+  /// Weg B (2026-12-15): die Belegung, mit der flow.rs (die Protokolle) jedem Test hinterherrechnet; jeder Block muss
+  /// dieselben Bewegungen ergeben wie Ords Protokoll `V`
+  flow_occ: RefCell<HashMap<Vec<u8>, Vec<u8>>>,
   /// eine Reorg unter den Schatten-Stand: kein Vergleich (Ord hat keinen Rueckweg)
   tainted: std::cell::Cell<bool>,
 }
@@ -255,9 +258,10 @@ impl Context {
       Some(network) => OrdSink::with_runes(heights, network),
       None => OrdSink::new(heights),
     };
+    // das Bewegungs-Protokoll nur in den Tests (moves.rs, Gegenprobe von flow.rs); im Betrieb aus
     let ord = match sats {
-      true => ord.with_sats().with_lag(lag),
-      false => ord.with_lag(lag),
+      true => ord.with_sats().with_lag(lag).with_move_log(),
+      false => ord.with_lag(lag).with_move_log(),
     };
     let ord = Arc::new(ord);
     let shadow = {
@@ -265,7 +269,7 @@ impl Context {
         Some(network) => OrdSink::with_runes(heights, network),
         None => OrdSink::new(heights),
       };
-      let o = Arc::new(if sats { o.with_sats() } else { o });
+      let o = Arc::new(if sats { o.with_sats() } else { o }.with_move_log());
       std::fs::create_dir_all(dir.join("shadow")).unwrap();
       let env = chaind_core::kv::Env::open(&dir.join("shadow")).unwrap();
       let mut w = env.write_txn().unwrap();
@@ -281,7 +285,7 @@ impl Context {
       if sats {
         parts.push(Part::Sats);
       }
-      let sinks: Vec<Arc<OrdSink>> = parts.iter().map(|&p| Arc::new(OrdSink::part(heights, p, runes, false).with_lag(0))).collect();
+      let sinks: Vec<Arc<OrdSink>> = parts.iter().map(|&p| Arc::new(OrdSink::part(heights, p, runes, false).with_lag(0).with_move_log())).collect();
       std::fs::create_dir_all(dir.join("split")).unwrap();
       let env = chaind_core::kv::Env::open(&dir.join("split")).unwrap();
       let mut w = env.write_txn().unwrap();
@@ -330,6 +334,7 @@ impl Context {
       split,
       runes_on: runes.is_some(),
       sats_on: sats,
+      flow_occ: RefCell::new(HashMap::new()),
       tainted: std::cell::Cell::new(false),
     }
   }
@@ -373,8 +378,42 @@ impl Context {
         r.unwrap_or_else(|e| panic!("Teile ({:?}), Block {h}: {e}", s.part_of()));
         w.commit().unwrap();
       }
+      self.flow_check(&b, h);
       self.shadow_done.set(h);
     }
+  }
+
+  /// Weg B (2026-12-15): flow.rs rechnet die Bewegungen von Block `h` aus Block, Betrags-Log, Ords Id-Tabelle und
+  /// seiner eigenen Belegung; sie muessen gleich dem Protokoll `V` des Inschriften-Teils sein
+  fn flow_check(&self, b: &Block, h: u32) {
+    let (sinks, senv) = &self.split;
+    let Some(s) = sinks.iter().find(|s| s.part_of() == Some(Part::Inscriptions)) else { return };
+    if h < s.heights().first_inscription {
+      return;
+    }
+    let (_, st) = s.db().unwrap();
+    let r = senv.read_txn().unwrap();
+    let amounts = self.i.amounts(h).unwrap().unwrap_or_else(|| panic!("flow: Betrags-Log von Block {h} fehlt"));
+    let spent = chaind_ltc::ordrun::spent_from_amounts(b, &amounts, h).unwrap();
+    let seq_of = |id: &InscriptionId| -> Result<Option<u32>, String> {
+      Ok(st.get(&r, &super::entry::key::id(id))?.map(|v| u32::from_be_bytes(v[..4].try_into().unwrap())))
+    };
+    struct Occ<'a>(std::cell::RefMut<'a, HashMap<Vec<u8>, Vec<u8>>>);
+    impl super::flow::Occupancy for Occ<'_> {
+      fn take(&mut self, o: &OutPoint) -> Result<Vec<u8>, String> {
+        Ok(self.0.remove(&o.store().to_vec()).unwrap_or_default())
+      }
+      fn put(&mut self, o: &OutPoint, entry: &[u8]) -> Result<(), String> {
+        self.0.insert(o.store().to_vec(), entry.to_vec());
+        Ok(())
+      }
+    }
+    let mut occ = Occ(self.flow_occ.borrow_mut());
+    let got = super::flow::block_moves(b, h, s.heights(), &spent, &seq_of, &mut occ).unwrap_or_else(|e| panic!("flow, Block {h}: {e}"));
+    let mut pre = vec![b'V'];
+    pre.extend_from_slice(&h.to_be_bytes());
+    let want: Vec<super::entry::Move> = st.prefix(&r, &pre).unwrap().into_iter().map(|(_, v)| super::entry::Move::load(&v).unwrap()).collect();
+    assert!(super::flow::same_moves(&want, &got), "flow, Block {h}: Ord {want:?}\n flow {got:?}");
   }
 
   /// Ord in Teilen gegen den Ord-Index. Ohne Sat-Index: Inschriften und Runen Eintrag fuer Eintrag. Mit Sat-Index:
@@ -3937,7 +3976,7 @@ impl Context {
       Some(network) => OrdSink::with_runes(self.ord.heights, network),
       None => OrdSink::new(self.ord.heights),
     };
-    let o = Arc::new(if self.ord.sats { o.with_sats() } else { o });
+    let o = Arc::new(if self.ord.sats { o.with_sats() } else { o }.with_move_log());
     o.set_blocks(Box::new(OwnStoreBlocks(self.store.clone())));
     let d = self.dir.join(name);
     std::fs::create_dir_all(&d).unwrap();

@@ -170,6 +170,8 @@ pub struct InscriptionUpdater<'a, 'b, 't> {
   /// Die Tx, die gerade laeuft (Position im Block), und die Bewegungen dieses Blocks bisher (Bewegungs-Protokoll)
   pub tx_pos: u32,
   pub moves: u32,
+  /// `V` schreiben (Store::move_log: nur Tests und Gegenprobe)
+  pub log_moves: bool,
 }
 
 impl InscriptionUpdater<'_, '_, '_> {
@@ -424,6 +426,9 @@ impl InscriptionUpdater<'_, '_, '_> {
 
   /// Eine Bewegung ins Bewegungs-Protokoll (Schluessel: Block + laufende Nummer, also in ord-Reihenfolge)
   fn log_move(&mut self, m: Move) -> R<()> {
+    if !self.log_moves {
+      return Ok(());
+    }
     self.b.put(&key::moved(self.height, self.moves), &m.store())?;
     self.moves += 1;
     Ok(())
@@ -912,6 +917,7 @@ fn index_utxo_entries(
     special: BTreeMap::new(),
     tx_pos: 0,
     moves: 0,
+    log_moves: store.move_log(),
   };
 
   // Updater::sat_ranges_since_flush (Statistik SatRanges)

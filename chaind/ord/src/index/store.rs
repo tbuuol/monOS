@@ -98,6 +98,9 @@ pub struct Store {
     /// Beim Aufholen: die Sat-Listen (`R`) im Speicher (chaind_core::cache). Nur `Batch` (der Index-Faden) sieht sie;
     /// Abfragen lesen, was auf der Platte steht.
     sats: Mutex<Option<Bufs>>,
+    /// Das Bewegungs-Protokoll `V` schreiben (nur Tests und die Gegenprobe; seit 2026-12-15 rechnen die Protokolle
+    /// die Bewegungen selbst, index/flow.rs)
+    move_log: bool,
 }
 
 fn sat_key(key: &[u8]) -> Option<BufKey> {
@@ -120,7 +123,17 @@ impl Store {
     /// Eine weitere Tabelle in derselben Umgebung (ord-metaprotocols: `ordmeta`)
     pub fn open_named(env: &Env, w: &mut RwTxn, kv: &str) -> Result<Store, String> {
         let kv = env.create_table(w, kv).map_err(e)?;
-        Ok(Store { kv, split: None, sats: Mutex::new(None) })
+        Ok(Store { kv, split: None, sats: Mutex::new(None), move_log: false })
+    }
+
+    /// Mit Bewegungs-Protokoll `V` (Tests, Gegenprobe)
+    pub fn with_move_log(mut self, on: bool) -> Store {
+        self.move_log = on;
+        self
+    }
+
+    pub fn move_log(&self) -> bool {
+        self.move_log
     }
 
     /// Ord in Teilen: die Tabellen `ord-i`, `ord-r`, `ord-s` (alle angelegt) und der Teil dieses `Store`
@@ -130,7 +143,7 @@ impl Store {
             runes: env.create_table(w, "ord-r").map_err(e)?,
             sats: env.create_table(w, "ord-s").map_err(e)?,
         };
-        Ok(Store { kv: Self::home(&t, part), split: Some((t, part)), sats: Mutex::new(None) })
+        Ok(Store { kv: Self::home(&t, part), split: Some((t, part)), sats: Mutex::new(None), move_log: false })
     }
 
     fn home(t: &Tables, part: Part) -> Table {
@@ -159,7 +172,7 @@ impl Store {
 
     /// Die Tabelle eines anderen Teils (Lesen aus fremden Teilen, z. B. LostSats des Sat-Index fuer den Status)
     pub fn of(&self, part: Part) -> Option<Store> {
-        self.split.map(|(t, _)| Store { kv: Self::home(&t, part), split: Some((t, part)), sats: Mutex::new(None) })
+        self.split.map(|(t, _)| Store { kv: Self::home(&t, part), split: Some((t, part)), sats: Mutex::new(None), move_log: self.move_log })
     }
 
     /// Nur lesend an eine bestehende Tabelle haengen (Vergleichswerkzeug): legt nichts an
@@ -169,7 +182,7 @@ impl Store {
 
     pub fn open_ro_named(env: &Env, name: &str) -> Result<Store, String> {
         let kv = env.open_table(name).ok_or_else(|| format!("{name}: Tabelle fehlt"))?;
-        Ok(Store { kv, split: None, sats: Mutex::new(None) })
+        Ok(Store { kv, split: None, sats: Mutex::new(None), move_log: false })
     }
 
     pub fn buffer_begin(&self) {

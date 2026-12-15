@@ -194,7 +194,7 @@ impl Context {
     let tag = format!("proto{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-protocols-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee, coin: chaind_ord::sat::Coin::Litecoin }));
+    let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee, coin: chaind_ord::sat::Coin::Litecoin }).with_move_log());
     let cfg = if bitcoin { btc_config() } else { config(jubilee) };
     let proto = Arc::new(ProtocolsSink::new(cfg, ord.clone()));
     let fake = bitcoin.then(|| Arc::new(Fake::default()));
@@ -207,6 +207,16 @@ impl Context {
       sinks.push(l.clone());
     }
     let i = Arc::new(Index::open_with(&dir, sinks).unwrap());
+    // a sink that catches up on its own (late, or after a reset): the amounts of the spent coins from the coin
+    // index's log (as ordrun)
+    for l in std::iter::once(&proto).chain(late.as_ref()) {
+      let weak = Arc::downgrade(&i);
+      l.set_spent(Box::new(move |b: &Block, h: u32| {
+        let i = weak.upgrade().ok_or("index gone")?;
+        let amounts = i.amounts(h)?.ok_or_else(|| format!("no amount log of block {h}"))?;
+        chaind_ltc::ordrun::spent_from_amounts(b, &amounts, h)
+      }));
+    }
     let store = Arc::new(ChainStore::open(&dir.join("blocks")).unwrap());
     ord.set_blocks(Box::new(OwnStoreBlocks(store.clone())));
     let progress = Arc::new(Progress::default());
@@ -404,8 +414,9 @@ impl Context {
     assert_eq!((got.count as usize, got.block), (rows.len(), chaind_protocols::hash::rows_hash(rows)), "rows of {p:?} at {h}: expected {rows:?}");
   }
 
+  /// The table's content (without the occupancy marker a table carries from its creation on)
   pub fn dump(&self, sink: &ProtocolsSink) -> Vec<(Vec<u8>, Vec<u8>)> {
-    sink.read(|r, db| db.dump(r)).unwrap()
+    sink.read(|r, db| db.dump(r)).unwrap().into_iter().filter(|(k, _)| k.as_slice() != b"occupancy-v1").collect()
   }
 }
 
@@ -503,7 +514,7 @@ impl Context {
   }
 
   fn own_with(&self, name: &str, fake: Option<Arc<Fake>>) -> Own {
-    let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee: 1_000_000, coin: chaind_ord::sat::Coin::Litecoin }));
+    let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee: 1_000_000, coin: chaind_ord::sat::Coin::Litecoin }).with_move_log());
     ord.set_blocks(Box::new(OwnStoreBlocks(self.store.clone())));
     let cfg = if fake.is_some() { btc_config() } else { config(1_000_000) };
     let proto = Arc::new(ProtocolsSink::new(cfg, ord.clone()));
@@ -535,7 +546,30 @@ impl Context {
         let id = self.store.id_at(h).unwrap().0;
         let b = Block::parse_with(&self.store.block(h).unwrap(), &test_params().format).unwrap();
         o.ord.connect_own(w, &b, h, id, &lookup).unwrap();
-        o.proto.connect(w, &b, h, &[]).unwrap();
+        // the amounts of the spent coins (as ordrun gives them from the coin index's log)
+        let spent: Vec<Vec<chaind_core::mempool::Coin>> = b
+          .txs
+          .iter()
+          .enumerate()
+          .map(|(i, tx)| {
+            if i == 0 {
+              return Vec::new();
+            }
+            tx.inputs
+              .iter()
+              .map(|input| {
+                let value = blocks
+                  .iter()
+                  .flat_map(|txs| txs.iter())
+                  .find(|t| t.txid == input.prevout.txid)
+                  .and_then(|t| t.outputs.get(input.prevout.vout as usize))
+                  .map_or(0, |o| o.value);
+                chaind_core::mempool::Coin { value, height: 0, coinbase: false, pegout: false, script: Vec::new() }
+              })
+              .collect()
+          })
+          .collect();
+        o.proto.connect(w, &b, h, &spent).unwrap();
         id
       })
       .collect()

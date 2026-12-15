@@ -75,3 +75,24 @@ fn a_reset_replays_to_the_same_state() {
   assert_eq!(hashes(&c, &c.proto), h);
   assert_eq!(ord_tables(&c), ord_before, "ord's tables untouched");
 }
+
+/// Way B (2026-12-15): a table from before the protocols kept their own occupancy (blocks done, no marker) is not
+/// taken on; a fresh table gets the marker
+#[test]
+fn a_table_from_before_the_own_occupancy_is_refused() {
+  let c = Context::funded(8);
+  scenario(&c);
+  let o = c.own("old");
+  c.own_commit(&o, 1, c.height());
+  // as a table written before 2026-12-15: blocks done, no marker
+  {
+    let mut w = o.env.write_txn().unwrap();
+    let (_, db) = o.proto.db().unwrap();
+    db.del(&mut w, b"occupancy-v1").unwrap();
+    w.commit().unwrap();
+  }
+  let again = chaind_protocols::sink::ProtocolsSink::new(o.proto.config().clone(), o.ord.clone());
+  let mut w = o.env.write_txn().unwrap();
+  let e = chaind_core::sink::BlockSink::open(&again, &o.env, &mut w).unwrap_err();
+  assert!(e.contains("from before the protocols kept their own occupancy"), "{e}");
+}

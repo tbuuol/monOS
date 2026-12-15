@@ -2,6 +2,7 @@
 //! als BlockSink in derselben LMDB-Umgebung und Schreib-Transaktion wie der Index (wie chaind-omni).
 
 pub mod entry;
+pub mod flow;
 pub mod lot;
 pub mod query;
 pub mod rune_entry;
@@ -72,12 +73,15 @@ pub struct OrdSink {
   layer: Mutex<Option<Arc<OrdLayer>>>,
   /// Ord in Teilen (Nutzer 2026-12-13): der Teil dieses Sinks (None: Ord in einem Stueck, Tabelle `ord`)
   part: Option<Part>,
+  /// Das Bewegungs-Protokoll `V` schreiben: nur Tests und die Gegenprobe (2026-12-15: die Protokolle rechnen die
+  /// Bewegungen selbst, flow.rs; dauerhaft waren es auf ltcmain 145 GB)
+  move_log: bool,
 }
 
 impl OrdSink {
   /// Nur Inscriptions (ord ohne --index-runes)
   pub fn new(heights: Heights) -> OrdSink {
-    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default(), layer: Mutex::default(), part: None }
+    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default(), layer: Mutex::default(), part: None, move_log: false }
   }
 
   /// Ord in Teilen (Nutzer 2026-12-13): ein Teil mit eigenem Faden und eigener Schreibspur in einer gemeinsamen
@@ -94,6 +98,7 @@ impl OrdSink {
       txids: Mutex::default(),
       layer: Mutex::default(),
       part: Some(part),
+      move_log: false,
     }
   }
 
@@ -112,7 +117,7 @@ impl OrdSink {
 
   /// Inscriptions und Runen (ord --index-runes)
   pub fn with_runes(heights: Heights, network: Network) -> OrdSink {
-    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default(), layer: Mutex::default(), part: None }
+    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default(), layer: Mutex::default(), part: None, move_log: false }
   }
 
   pub fn has_rune_index(&self) -> bool {
@@ -123,6 +128,16 @@ impl OrdSink {
   pub fn with_sats(mut self) -> OrdSink {
     self.sats = true;
     self
+  }
+
+  /// Mit Bewegungs-Protokoll `V` (Tests, Gegenprobe der Protokolle gegen flow.rs)
+  pub fn with_move_log(mut self) -> OrdSink {
+    self.move_log = true;
+    self
+  }
+
+  pub fn move_log(&self) -> bool {
+    self.move_log
   }
 
   /// Erst Bloecke mit so vielen Bestaetigungen eintragen (ohne Rueckweg)
@@ -290,7 +305,7 @@ impl BlockSink for OrdSink {
   fn open(&self, env: &Env, w: &mut RwTxn) -> Result<(), String> {
     if let Some(part) = self.part {
       // Ord in Teilen: jeder Teil seine Tabelle; was ein Teil beim Anlegen braucht, legt er selbst an
-      let s = Store::open_part(env, w, part)?;
+      let s = Store::open_part(env, w, part)?.with_move_log(self.move_log);
       let fresh = s.is_empty(w)?;
       if fresh && part == Part::Sats {
         s.put_raw(w, &entry::key::statistic(entry::Statistic::IndexSats), &1u64.to_be_bytes())?;
@@ -303,7 +318,7 @@ impl BlockSink for OrdSink {
       let _ = self.db.set((env.clone(), s));
       return Ok(());
     }
-    let s = Store::open(env, w)?;
+    let s = Store::open(env, w)?.with_move_log(self.move_log);
     // ord: index_sats wird beim Anlegen festgelegt (Statistik IndexSats) und laesst sich spaeter nicht aendern
     let fresh = s.is_empty(w)?;
     let index_sats_key = entry::key::statistic(entry::Statistic::IndexSats);
