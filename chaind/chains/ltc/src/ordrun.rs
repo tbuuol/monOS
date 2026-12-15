@@ -484,7 +484,9 @@ fn run_protocol(view: ChainView, parts: Arc<OrdParts>, n: usize) {
             Ok(more) => {
                 view.index_error(label, None);
                 if let Ok(Some(d)) = env.read_txn().map_err(|e| e.to_string()).and_then(|r| p.stored_done(&r)) {
-                    view.index_at(label, d, 0);
+                    // they follow Ord on disk, which stays LAG blocks behind the tip (its RAM layer): the monitor
+                    // counts them done at blocks - LAG (2026-12-15: tBTC showed 100 % without done)
+                    view.index_at(label, d, chaind_ord::index::LAG);
                     if more && last_say.elapsed() > Duration::from_secs(60) {
                         say(&format!("block {d}: last step {:.1} s", t0.elapsed().as_secs_f32()));
                         last_say = Instant::now();
