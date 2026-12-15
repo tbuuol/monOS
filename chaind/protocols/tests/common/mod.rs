@@ -122,6 +122,7 @@ pub struct Builder_ {
   bitcoin: bool,
   jubilee: u32,
   late: bool,
+  late_start0: bool,
 }
 
 impl Builder_ {
@@ -137,6 +138,13 @@ impl Builder_ {
     self
   }
 
+  /// The late sink starts at block 0 (as Bitcoin testnet4), where chaind has no raw block (only the genesis header)
+  pub fn late_start0(mut self) -> Self {
+    self.late = true;
+    self.late_start0 = true;
+    self
+  }
+
   /// BRC-20 / SNS / .bitmap on Bitcoin with a stand-in EVM (Fake)
   pub fn bitcoin(mut self) -> Self {
     self.bitcoin = true;
@@ -144,7 +152,7 @@ impl Builder_ {
   }
 
   pub fn build(self) -> Context {
-    Context::start(self.jubilee, self.late, self.bitcoin)
+    Context::start(self.jubilee, self.late, self.bitcoin, self.late_start0)
   }
 }
 
@@ -182,14 +190,14 @@ pub fn config(jubilee: u32) -> Config {
 
 impl Context {
   pub fn builder() -> Builder_ {
-    Builder_ { jubilee: 1_000_000, late: false, bitcoin: false }
+    Builder_ { jubilee: 1_000_000, late: false, bitcoin: false, late_start0: false }
   }
 
   pub fn new() -> Context {
     Context::builder().build()
   }
 
-  fn start(jubilee: u32, late: bool, bitcoin: bool) -> Context {
+  fn start(jubilee: u32, late: bool, bitcoin: bool, late_start0: bool) -> Context {
     static N: AtomicU32 = AtomicU32::new(0);
     let tag = format!("proto{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-protocols-{tag}-{}", std::process::id()));
@@ -202,7 +210,8 @@ impl Context {
       proto.set_prog(f.clone());
     }
     let mut sinks: Vec<Arc<dyn BlockSink>> = vec![ord.clone(), proto.clone()];
-    let late = late.then(|| Arc::new(ProtocolsSink::new(config(jubilee), ord.clone()).with_table("protocols_late").dormant()));
+    let late_cfg = Config { start: if late_start0 { 0 } else { 1 }, ..config(jubilee) };
+    let late = late.then(|| Arc::new(ProtocolsSink::new(late_cfg, ord.clone()).with_table("protocols_late").dormant()));
     if let Some(l) = &late {
       sinks.push(l.clone());
     }

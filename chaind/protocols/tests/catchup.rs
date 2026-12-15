@@ -96,3 +96,34 @@ fn a_table_from_before_the_own_occupancy_is_refused() {
   let e = chaind_core::sink::BlockSink::open(&again, &o.env, &mut w).unwrap_err();
   assert!(e.contains("from before the protocols kept their own occupancy"), "{e}");
 }
+
+/// 2026-12-15 (tBTC, start 0): chaind has no raw block 0, only the genesis header; a sink starting at 0 must not wait
+/// for it. Its data is the same as a sink's starting at 1, and so is every block's event hash and count; it has one
+/// empty block more (block 0) at the start of each plugin's cumulative hash, so the cumulative values differ
+#[test]
+fn a_sink_starting_at_block_0_does_not_need_the_genesis_block() {
+  let c = Context::builder().late_start0().build();
+  c.mine_n(8);
+  scenario(&c);
+  assert!(c.store.block(0).is_none(), "the test chain has no raw block 0, as chaind");
+  let late = c.late.clone().unwrap();
+  late.activate();
+  c.wait_caught_up(&late);
+  // a plugin's block hash: plugin byte, `h`, height; value: block hash (32), cumulative (32), count (4)
+  let is_hash = |k: &[u8]| k.len() == 6 && k[1] == b'h';
+  let height = |k: &[u8]| u32::from_be_bytes(k[2..6].try_into().unwrap());
+  let (a, b) = (c.dump(&c.proto), c.dump(&late));
+  let data = |d: &Vec<(Vec<u8>, Vec<u8>)>| d.iter().filter(|x| !is_hash(&x.0)).cloned().collect::<Vec<_>>();
+  assert!(data(&a).len() > 30);
+  assert_eq!(data(&a), data(&b));
+  let blocks = |d: &Vec<(Vec<u8>, Vec<u8>)>, from: u32| {
+    d.iter().filter(|x| is_hash(&x.0) && height(&x.0) >= from).map(|x| (x.0.clone(), x.1[..32].to_vec(), x.1[64..].to_vec())).collect::<Vec<_>>()
+  };
+  assert!(!blocks(&a, 1).is_empty());
+  assert_eq!(blocks(&a, 1), blocks(&b, 1));
+  // block 0: an empty block for each plugin
+  let empty = blocks(&a, 1)[0].1.clone();
+  let zero: Vec<_> = b.iter().filter(|x| is_hash(&x.0) && height(&x.0) == 0).collect();
+  assert_eq!(zero.len(), 3);
+  assert!(zero.iter().all(|x| x.1[..32] == empty[..] && x.1[64..] == [0, 0, 0, 0]));
+}

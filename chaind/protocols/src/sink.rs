@@ -255,7 +255,7 @@ impl ProtocolsSink {
   /// The moves of block `h` (way B): from Ord's first inscription height on; with Ord's log switched on, compared
   fn moves(&self, w: &mut RwTxn, h: u32, b: &Block, spent: Option<&[Vec<Coin>]>) -> R<Vec<chaind_ord::index::entry::Move>> {
     let heights = self.ord.heights();
-    if h < heights.first_inscription || (h == 0 && b.txs.len() <= 1) {
+    if h == 0 || h < heights.first_inscription {
       return Ok(Vec::new());
     }
     let (_, db) = self.db()?;
@@ -306,8 +306,10 @@ impl ProtocolsSink {
     if h >= self.cfg.start {
       let prog = self.prog.get().map(|p| p.as_ref());
       let owned;
-      // every block from the first inscription on (its spends move inscriptions), and for the EVM every block
-      let needed = h >= self.ord.heights().first_inscription || (prog.is_some() && h > 0);
+      // every block from the first inscription on (its spends move inscriptions), and for the EVM every block; never
+      // block 0: chaind keeps only the genesis header (sync.rs), its coinbase is unspendable and holds nothing
+      // (2026-12-15: tBTC, start 0, stood at "block 0 not readable")
+      let needed = h > 0 && (h >= self.ord.heights().first_inscription || prog.is_some());
       let block = match (block, needed) {
         (_, false) => None,
         (Some(b), true) => Some(b),
