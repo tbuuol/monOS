@@ -510,19 +510,32 @@ pub struct Own {
   pub ord: Arc<OrdSink>,
   pub proto: Arc<ProtocolsSink>,
   pub env: chaind_core::kv::Env,
+  /// Ord in parts (2026-12-13, ordrun now): Ord alone, the protocols follow it on their own, with a RAM layer of their
+  /// own over Ord's (2026-12-15)
+  pub split: bool,
 }
 
 impl Context {
   pub fn own(&self, name: &str) -> Own {
-    self.own_with(name, None)
+    self.own_with(name, None, false)
   }
 
   /// As `own`, on Bitcoin with a stand-in EVM
   pub fn own_btc(&self, name: &str, fake: Arc<Fake>) -> Own {
-    self.own_with(name, Some(fake))
+    self.own_with(name, Some(fake), false)
   }
 
-  fn own_with(&self, name: &str, fake: Option<Arc<Fake>>) -> Own {
+  /// As `own`, in parts: the protocols on their own with their own RAM layer
+  pub fn own_split(&self, name: &str) -> Own {
+    self.own_with(name, None, true)
+  }
+
+  /// As `own_btc`, in parts
+  pub fn own_btc_split(&self, name: &str, fake: Arc<Fake>) -> Own {
+    self.own_with(name, Some(fake), true)
+  }
+
+  fn own_with(&self, name: &str, fake: Option<Arc<Fake>>, split: bool) -> Own {
     let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee: 1_000_000, coin: chaind_ord::sat::Coin::Litecoin }).with_move_log());
     ord.set_blocks(Box::new(OwnStoreBlocks(self.store.clone())));
     let cfg = if fake.is_some() { btc_config() } else { config(1_000_000) };
@@ -537,13 +550,24 @@ impl Context {
     ord.open(&env, &mut w).unwrap();
     proto.open(&env, &mut w).unwrap();
     w.commit().unwrap();
-    Own { ord, proto, env }
+    if split {
+      // as ordrun: the amounts of the spent coins from the coin index's log
+      let weak = Arc::downgrade(&self.i);
+      proto.set_spent(Box::new(move |b: &Block, h: u32| {
+        let i = weak.upgrade().ok_or("index gone")?;
+        let amounts = i.amounts(h)?.ok_or_else(|| format!("no amount log of block {h}"))?;
+        chaind_ltc::ordrun::spent_from_amounts(b, &amounts, h)
+      }));
+    }
+    Own { ord, proto, env, split }
   }
 
-  /// Blocks from..=to into `w`: Ord, then its protocols (as ordrun does)
+  /// Blocks from..=to into `w`: Ord, then its protocols (as ordrun did before the parts; in parts Ord alone)
   fn own_blocks(&self, o: &Own, w: &mut chaind_core::kv::RwTxn, from: u32, to: u32) -> Vec<[u8; 32]> {
     // as ordrun: the EVM back to the table first
-    o.proto.prog_to_table(w).unwrap();
+    if !o.split {
+      o.proto.prog_to_table(w).unwrap();
+    }
     let blocks = self.blocks.borrow();
     let lookup = |txid: &Txid, vout: u32| -> Result<Option<(Vec<u8>, u32)>, String> {
       Ok(blocks.iter().enumerate().find_map(|(h, txs)| {
@@ -578,23 +602,46 @@ impl Context {
               .collect()
           })
           .collect();
-        o.proto.connect(w, &b, h, &spent).unwrap();
+        if !o.split {
+          o.proto.connect(w, &b, h, &spent).unwrap();
+        }
         id
       })
       .collect()
   }
 
-  /// On disk
+  /// On disk (in parts: Ord, then the protocols' catch-up up to Ord's disk, as ordrun's protocol thread)
   pub fn own_commit(&self, o: &Own, from: u32, to: u32) {
     let mut w = o.env.write_txn().unwrap();
     self.own_blocks(o, &mut w, from, to);
+    if o.split {
+      w.commit().unwrap();
+      w = o.env.write_txn().unwrap();
+      while o.proto.pending_work(&mut w, &OwnStoreBlocks(self.store.clone()), 0).unwrap() {}
+    }
     o.proto.prog_commit().unwrap();
     w.commit().unwrap();
   }
 
-  /// In RAM above the disk (from - 1)
+  /// In RAM above the disk (from - 1); in parts: Ord's layer, then the protocols' own over it (ordrun), both read
+  /// together
   pub fn own_layer(&self, o: &Own, from: u32, to: u32) {
-    let mut w = o.env.write_txn().unwrap();
+    let mut w = if o.split { o.env.write_txn_lane(1).unwrap() } else { o.env.write_txn().unwrap() };
+    let ids = self.own_blocks(o, &mut w, from, to);
+    let layer = w.into_layer().unwrap();
+    if o.split {
+      o.ord.set_layer(Some(chaind_ord::index::OrdLayer { layer: layer.clone(), settled: from - 1, top: to, ids: ids.clone() }));
+      let (top, own) = o.proto.build_layer(4, &layer, &OwnStoreBlocks(self.store.clone())).unwrap().expect("a layer of the protocols");
+      assert_eq!(top, to, "the protocols' layer reaches Ord's top");
+      o.ord.set_layer(Some(chaind_ord::index::OrdLayer { layer: layer.merge(&own), settled: from - 1, top: to, ids }));
+      return;
+    }
+    o.ord.set_layer(Some(chaind_ord::index::OrdLayer { layer, settled: from - 1, top: to, ids }));
+  }
+
+  /// In parts: Ord's layer alone (the protocols' not built yet)
+  pub fn own_ord_layer_only(&self, o: &Own, from: u32, to: u32) {
+    let mut w = o.env.write_txn_lane(1).unwrap();
     let ids = self.own_blocks(o, &mut w, from, to);
     o.ord.set_layer(Some(chaind_ord::index::OrdLayer { layer: w.into_layer().unwrap(), settled: from - 1, top: to, ids }));
   }

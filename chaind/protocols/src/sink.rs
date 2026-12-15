@@ -79,15 +79,12 @@ impl ProtocolsSink {
     let _ = self.spent.set(f);
   }
 
-  /// Ord in parts (user 2026-12-13): only plugin `p`, in a table of its own (`protocols-<plugin>`), with its own done
-  /// height and catch-up, so each protocol is switched on by itself and builds by itself
+  /// Ord in parts (user 2026-12-13): only plugin `p`, in a table of its own (`protocols-<name>`, the chain's name of
+  /// it: Plugin::table), with its own done height and catch-up, so each protocol is switched on by itself and builds
+  /// by itself
   pub fn with_plugin(mut self, p: crate::store::Plugin) -> ProtocolsSink {
     self.cfg.only = Some(p);
-    self.table = match p {
-      crate::store::Plugin::Litemaps => "protocols-litemaps",
-      crate::store::Plugin::Ltc20 => "protocols-ltc20",
-      crate::store::Plugin::Names => "protocols-names",
-    };
+    self.table = p.table(self.cfg.chain);
     self
   }
 
@@ -226,6 +223,23 @@ impl ProtocolsSink {
   /// The tip the queries answer for: the last processed block, if it is at or above the start height
   pub fn tip(&self) -> R<Option<u32>> {
     self.read(|r, _| Ok(self.stored_done(r)?.filter(|&d| d >= self.cfg.start)))
+  }
+
+  /// The protocols' RAM layer (user 2026-12-15: up to the tip, as Ord): over Ord's RAM layer `base`, the blocks above
+  /// this table's disk up to Ord's top, entered with the same code as on disk (pending_work, reading Ord through the
+  /// base) into a writer on `lane` that is never committed. Only this table's changes go into it. With BRC2.0 the EVM
+  /// runs these blocks too, never committed (the next disk step or layer takes it back to the table first). Returns
+  /// the top it reached and the layer; None: nothing to do (dormant, not opened).
+  pub fn build_layer(&self, lane: usize, base: &chaind_core::kv::Layer, blocks: &dyn BlockSource) -> R<Option<(u32, chaind_core::kv::Layer)>> {
+    if !self.active.load(Ordering::SeqCst) {
+      return Ok(None);
+    }
+    let (env, db) = self.db()?;
+    let mut w = env.write_txn_lane_over(lane, base).map_err(|e| e.to_string())?;
+    while self.pending_work(&mut w, blocks, 0)? {}
+    let Some(top) = self.stored_done(&w)? else { return Ok(None) };
+    let layer = w.into_layer_only(&[db.table()]).map_err(|e| e.to_string())?;
+    Ok(Some((top, layer)))
   }
 
   /// Drop the whole table (not ord's); the next catch-up replays from the start height

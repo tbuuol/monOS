@@ -44,6 +44,11 @@ impl Db {
     Ok(Db { kv: env.create_table(w, name).map_err(e)? })
   }
 
+  /// Its table in the database (for a RAM layer of it alone)
+  pub fn table(&self) -> chaind_core::kv::Table {
+    self.kv
+  }
+
   /// A key longer than that (a query with a long text) cannot be stored, so it is not there
   pub fn get(&self, r: &RoTxn, k: &[u8]) -> R<Option<Vec<u8>>> {
     if k.len() > MAX_KEY {
@@ -325,6 +330,29 @@ impl Plugin {
       (_, Plugin::Litemaps) => "litemaps",
       (_, Plugin::Ltc20) => "ltc20",
       (_, Plugin::Names) => "ltc_names",
+    }
+  }
+
+  /// Its table (`protocols-<name>`, the name it is switched on with in chain.conf's ord_protocols): on Bitcoin
+  /// brc20 / sns / bitmap, on Litecoin ltc20 / names / litemaps (user 2026-12-15: the names of the chain, not only in
+  /// the display)
+  pub fn table(self, chain: crate::Chain) -> &'static str {
+    match (chain, self) {
+      (crate::Chain::Bitcoin, Plugin::Ltc20) => "protocols-brc20",
+      (crate::Chain::Bitcoin, Plugin::Names) => "protocols-sns",
+      (crate::Chain::Bitcoin, Plugin::Litemaps) => "protocols-bitmap",
+      (_, Plugin::Ltc20) => "protocols-ltc20",
+      (_, Plugin::Names) => "protocols-names",
+      (_, Plugin::Litemaps) => "protocols-litemaps",
+    }
+  }
+
+  /// Tables of a chain from before its own names (Bitcoin until 2026-12-15 had Litecoin's): dropped at the start, the
+  /// protocols build again under their names
+  pub fn old_tables(chain: crate::Chain) -> &'static [&'static str] {
+    match chain {
+      crate::Chain::Bitcoin => &["protocols-ltc20", "protocols-names", "protocols-litemaps"],
+      _ => &[],
     }
   }
 

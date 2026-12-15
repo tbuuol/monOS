@@ -78,7 +78,8 @@ impl ChainModule for Ltc {
 
 /// Ord in parts (user 2026-12-13: "pflicht wird nurnoch das was wirklich notwendig ist ... den rest soll man dann
 /// einzeln zuschalten können"): values, inscriptions and runes always; in chain.conf `ord_sats=on` for the sat index
-/// and `ord_protocols=ltc20,names,litemaps` (on Bitcoin also brc20, sns, bitmap) for the protocols, each by itself
+/// and `ord_protocols=ltc20,names,litemaps` (on Bitcoin brc20, sns, bitmap) for the protocols, each by itself, in a
+/// table of the name it is switched on with on this chain (Plugin::table)
 fn ord_parts(view: &ChainView, conf: &ChainConf, heights: chaind_ord::index::Heights, network: chaind_ord::runes::Network, cfg: chaind_protocols::Config) -> Arc<ordrun::OrdParts> {
     use chaind_protocols::store::Plugin;
     let sats = matches!(conf.get("ord_sats").map(str::to_ascii_lowercase).as_deref(), Some("on" | "1" | "yes" | "true"));

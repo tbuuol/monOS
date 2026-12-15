@@ -8,9 +8,10 @@
 //!   of its own
 //! - runes (always): from the first rune height; script and height of a spent coin through the txindex (commitment)
 //! - sats (switch `ord_sats=on`): the sat index from block 0; it gives the new inscriptions their sat numbers
-//! - protocols (switch `ord_protocols=ltc20,names,litemaps`): each its own table; they work out the inscriptions'
-//!   moves themselves (way B, user 2026-12-15: chaind_ord::index::flow with an occupancy of their own and the coin
-//!   index's amount log), Ord keeps no movement log
+//! - protocols (switch `ord_protocols=ltc20,names,litemaps`, on Bitcoin `brc20,sns,bitmap`): each its own table,
+//!   named as it is switched on (`protocols-<name>`); they work out the inscriptions' moves themselves (way B, user
+//!   2026-12-15: chaind_ord::index::flow with an occupancy of their own and the coin index's amount log), Ord keeps no
+//!   movement log; they follow Ord on disk and have a RAM layer of their own over Ord's, up to the tip (2026-12-15)
 //!
 //! Inscriptions and runes are mandatory (the admin pays fees only with coins that carry neither): they have the RAM
 //! layer up to the tip, and Ord answers as far as both are. No undo (user 2026-12-06): a reorg deeper than LAG stops a
@@ -57,8 +58,32 @@ pub struct OrdParts {
     pub query: Arc<OrdSink>,
     /// the protocols switched on, one sink each
     pub protos: Vec<Arc<ProtocolsSink>>,
-    /// the RAM layers of inscriptions and runes; the query sink gets both together
-    layers: Mutex<(Option<Arc<OrdLayer>>, Option<Arc<OrdLayer>>)>,
+    /// the RAM layers of inscriptions, runes and the protocols; the query sink gets all together
+    layers: Mutex<Layers>,
+}
+
+/// The RAM layers above the disk
+#[derive(Default)]
+struct Layers {
+    insc: Option<Arc<OrdLayer>>,
+    runes: Option<Arc<OrdLayer>>,
+    /// inscriptions and runes together: what the protocols' layers are built over
+    ord: Option<Arc<OrdLayer>>,
+    /// one per protocol (user 2026-12-15: the protocols up to the tip too): `settled` its disk, `top`, `ids` its
+    /// blocks settled+1 ..= top
+    protos: Vec<Option<Arc<OrdLayer>>>,
+}
+
+impl Layers {
+    /// A protocol's layer still fits Ord's: as high at most, and its blocks above Ord's disk are the ones of Ord's
+    /// layer (a reorg inside the layer, or no layer of Ord: it goes)
+    fn fits(ord: Option<&OrdLayer>, p: &OrdLayer) -> bool {
+        let Some(o) = ord else { return false };
+        p.top <= o.top
+            && (p.settled + 1..=p.top).all(|h| {
+                h <= o.settled || o.ids.get((h - o.settled - 1) as usize).is_some_and(|id| p.ids.get((h - p.settled - 1) as usize) == Some(id))
+            })
+    }
 }
 
 impl OrdParts {
@@ -89,27 +114,63 @@ impl OrdParts {
         }
     }
 
-    /// A new RAM layer of inscriptions (`insc`) or runes: the query sink reads both together
+    /// A new RAM layer of inscriptions (`insc`) or runes: the query sink reads both together (and the protocols'
+    /// layers that still fit them)
     fn set_layer(&self, part: Part, l: Option<Arc<OrdLayer>>) {
         let mut g = self.layers.lock().unwrap_or_else(|e| e.into_inner());
         match part {
-            Part::Inscriptions => g.0 = l,
-            _ => g.1 = l,
+            Part::Inscriptions => g.insc = l,
+            _ => g.runes = l,
         }
-        let merged = match (&g.0, &g.1) {
+        g.ord = match (&g.insc, &g.runes) {
             (None, None) => None,
             // the references (height, position) are the inscriptions': their blocks count
-            (Some(i), Some(r)) => Some(OrdLayer { layer: i.layer.merge(&r.layer), settled: i.settled, top: i.top, ids: i.ids.clone() }),
-            (Some(x), None) | (None, Some(x)) => Some(OrdLayer { layer: x.layer.clone(), settled: x.settled, top: x.top, ids: x.ids.clone() }),
+            (Some(i), Some(r)) => Some(Arc::new(OrdLayer { layer: i.layer.merge(&r.layer), settled: i.settled, top: i.top, ids: i.ids.clone() })),
+            (Some(x), None) | (None, Some(x)) => Some(Arc::new(OrdLayer { layer: x.layer.clone(), settled: x.settled, top: x.top, ids: x.ids.clone() })),
         };
+        self.publish(&mut g);
+    }
+
+    /// A new RAM layer of protocol `n` (None: none, its queries read the disk)
+    fn set_proto_layer(&self, n: usize, l: Option<Arc<OrdLayer>>) {
+        let mut g = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+        if g.protos.len() <= n {
+            g.protos.resize(n + 1, None);
+        }
+        g.protos[n] = l;
+        self.publish(&mut g);
+    }
+
+    /// The query sink's layer: Ord's, with every protocol layer that still fits it (the others go)
+    fn publish(&self, g: &mut Layers) {
+        let ord = g.ord.clone();
+        for p in g.protos.iter_mut() {
+            if p.as_ref().is_some_and(|l| !Layers::fits(ord.as_deref(), l)) {
+                *p = None;
+            }
+        }
+        let merged = ord.map(|o| {
+            let layer = g.protos.iter().flatten().fold(o.layer.clone(), |acc, p| acc.merge(&p.layer));
+            OrdLayer { layer, settled: o.settled, top: o.top, ids: o.ids.clone() }
+        });
         self.query.set_layer(merged);
+    }
+
+    /// Ord's layer (inscriptions and runes), for a protocol's layer to be built over
+    fn ord_layer(&self) -> Option<Arc<OrdLayer>> {
+        self.layers.lock().unwrap_or_else(|e| e.into_inner()).ord.clone()
+    }
+
+    fn proto_layer_top(&self, n: usize) -> Option<u32> {
+        let g = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+        g.protos.get(n).and_then(|l| l.as_ref().map(|l| l.top))
     }
 
     fn layer_top(&self, part: Part) -> Option<u32> {
         let g = self.layers.lock().unwrap_or_else(|e| e.into_inner());
         match part {
-            Part::Inscriptions => g.0.as_ref().map(|l| l.top),
-            _ => g.1.as_ref().map(|l| l.top),
+            Part::Inscriptions => g.insc.as_ref().map(|l| l.top),
+            _ => g.runes.as_ref().map(|l| l.top),
         }
     }
 }
@@ -119,6 +180,16 @@ pub fn open(view: &ChainView, parts: &OrdParts) -> Result<(), String> {
     let path = view.dir.join("ord-parts.rocks");
     std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let env = Env::open(&path).map_err(|e| e.to_string())?;
+    // the protocols' tables of a chain from before its own names (Bitcoin: Litecoin's until 2026-12-15): dropped, they
+    // build again under their names (user 2026-12-15: "wenn dafür die Tabellen neu aufgebaut werden müssen dann ist es
+    // eben so")
+    if let Some(chain) = parts.protos.first().map(|p| p.config().chain) {
+        for old in chaind_protocols::store::Plugin::old_tables(chain) {
+            if env.drop_table(old).map_err(|e| e.to_string())? {
+                chaind_core::log::log(&view.chain, &format!("protocols: table {old} (from before this chain's own names) dropped; it builds again under its name"));
+            }
+        }
+    }
     let mut w = env.write_txn().map_err(|e| e.to_string())?;
     for s in parts.sinks() {
         s.open(&env, &mut w)?;
@@ -458,7 +529,8 @@ fn build_layer(view: &ChainView, parts: &OrdParts, part: Part, me: &OrdSink, idx
     Ok(Some(n))
 }
 
-/// The thread of one protocol: it follows Ord on disk, a chunk per write
+/// The thread of one protocol: it follows Ord on disk, a chunk per write; caught up with Ord's disk, the blocks above
+/// it up to Ord's top go into its RAM layer (user 2026-12-15), built again when its disk or Ord's layer changed
 fn run_protocol(view: ChainView, parts: Arc<OrdParts>, n: usize) {
     let Some(p) = parts.protos.get(n).cloned() else { return };
     give_way();
@@ -467,41 +539,144 @@ fn run_protocol(view: ChainView, parts: Arc<OrdParts>, n: usize) {
     let blocks = ViewBlocks(&view);
     let Ok((env, _)) = p.db().map(|(e, d)| (e.clone(), d)) else { return };
     say("starts");
+    let lane = PROTO_LANE + n;
     let mut last_say = Instant::now();
+    // for which (its disk, Ord's layer: top, id of top) the RAM layer was built last
+    let mut layer_of = None::<(u32, u32, Option<[u8; 32]>)>;
+    let report = |d: u32| {
+        // with its RAM layer (above the disk up to the tip), as Ord's inscriptions and runes and as the queries answer
+        let shown = parts.proto_layer_top(n).map_or(d, |t| t.max(d));
+        view.index_at(label, shown, 0);
+    };
     while !view.stopping() {
         let t0 = Instant::now();
         let step = || -> Result<bool, String> {
-            let mut w = env.write_txn_lane(PROTO_LANE + n).map_err(|e| e.to_string())?;
+            let mut w = env.write_txn_lane(lane).map_err(|e| e.to_string())?;
             let more = p.pending_work(&mut w, &blocks, 0)?;
             if w.bytes() > 0 {
+                // the disk may go only as far as the RAM layer reaches (each of its keys holds the value of its top)
+                if let (Some(t), Some(d)) = (parts.proto_layer_top(n), p.stored_done(&w)?) {
+                    if d > t {
+                        parts.set_proto_layer(n, None);
+                    }
+                }
                 // BRC2.0: the EVM's state before the table's (a crash in between: it is ahead, taken back at start)
                 p.prog_commit()?;
             }
             w.commit().map_err(|e| e.to_string())?;
             Ok(more)
         };
-        match step() {
-            Ok(more) => {
+        let d = match step().and_then(|more| Ok((more, env.read_txn().map_err(|e| e.to_string()).and_then(|r| p.stored_done(&r))?))) {
+            Ok((more, d)) => {
                 view.index_error(label, None);
-                if let Ok(Some(d)) = env.read_txn().map_err(|e| e.to_string()).and_then(|r| p.stored_done(&r)) {
-                    // they follow Ord on disk, which stays LAG blocks behind the tip (its RAM layer): the monitor
-                    // counts them done at blocks - LAG (2026-12-15: tBTC showed 100 % without done)
-                    view.index_at(label, d, chaind_ord::index::LAG);
+                if let Some(d) = d {
                     if more && last_say.elapsed() > Duration::from_secs(60) {
                         say(&format!("block {d}: last step {:.1} s", t0.elapsed().as_secs_f32()));
                         last_say = Instant::now();
                     }
                 }
-                if !more {
-                    view.wait_for_blocks(Duration::from_secs(2));
+                if more {
+                    if let Some(d) = d {
+                        report(d);
+                    }
+                    continue;
                 }
+                d
             }
             Err(e) => {
                 view.index_error(label, Some(e.clone()));
                 say(&format!("{e}; again in a minute"));
                 view.wait_for_blocks(Duration::from_secs(60));
+                continue;
             }
+        };
+        // caught up with Ord's disk: the RAM layer over Ord's
+        if let Some(d) = d {
+            let base = parts.ord_layer();
+            let want = base.as_ref().map(|b| (d, b.top, b.ids.last().copied()));
+            if want != layer_of || (base.as_ref().is_some_and(|b| b.top > d) && parts.proto_layer_top(n).is_none()) {
+                match base.filter(|b| b.top > d) {
+                    None => {
+                        parts.set_proto_layer(n, None);
+                        layer_of = want;
+                    }
+                    Some(b) => {
+                        let t0 = Instant::now();
+                        match p.build_layer(lane, &b.layer, &blocks) {
+                            Ok(Some((top, layer))) => {
+                                let ids: Vec<[u8; 32]> = (d + 1..=top).filter_map(|h| view.id_at(h).map(|x| x.0)).collect();
+                                // the chain may have moved while it was built: only a layer of Ord's blocks (fits)
+                                parts.set_proto_layer(n, Some(Arc::new(OrdLayer { layer, settled: d, top, ids })));
+                                layer_of = want;
+                                if t0.elapsed() > Duration::from_secs(2) {
+                                    say(&format!("RAM layer: blocks {}..={top} in {:.2} s", d + 1, t0.elapsed().as_secs_f32()));
+                                }
+                            }
+                            Ok(None) => {
+                                parts.set_proto_layer(n, None);
+                                layer_of = want;
+                            }
+                            Err(e) => {
+                                // without a layer the queries answer from the disk (Ord's disk), as before
+                                parts.set_proto_layer(n, None);
+                                layer_of = None;
+                                view.index_error(label, Some(format!("RAM layer above block {d}: {e}")));
+                                say(&format!("RAM layer above block {d}: {e}; again in a minute"));
+                                view.wait_for_blocks(Duration::from_secs(60));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            report(d);
         }
+        view.wait_for_blocks(Duration::from_secs(2));
     }
     say("stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer(settled: u32, top: u32, ids: &[u8]) -> OrdLayer {
+        OrdLayer { layer: Default::default(), settled, top, ids: ids.iter().map(|&b| [b; 32]).collect() }
+    }
+
+    /// A protocol's RAM layer stays only on Ord's blocks (2026-12-15): not above Ord's top, not after a reorg inside
+    /// Ord's layer, not without one
+    #[test]
+    fn a_protocol_layer_fits_only_ords_blocks() {
+        // Ord: disk 10, layer 11..=13 (ids 1, 2, 3)
+        let ord = layer(10, 13, &[1, 2, 3]);
+        assert!(Layers::fits(Some(&ord), &layer(10, 13, &[1, 2, 3])));
+        assert!(Layers::fits(Some(&ord), &layer(10, 12, &[1, 2])), "one block behind Ord's top");
+        // Ord's disk moved on (11 settled): the block below its layer counts as Ord's
+        assert!(Layers::fits(Some(&layer(11, 14, &[2, 3, 4])), &layer(10, 13, &[1, 2, 3])));
+        assert!(!Layers::fits(Some(&ord), &layer(10, 13, &[1, 2, 9])), "a reorg inside the layer");
+        assert!(!Layers::fits(Some(&layer(10, 12, &[1, 2])), &layer(10, 13, &[1, 2, 3])), "above Ord's top");
+        assert!(!Layers::fits(None, &layer(10, 11, &[1])), "Ord without a layer");
+    }
+
+    /// Each protocol's table carries the name of this chain (user 2026-12-15); Bitcoin's old Litecoin-named ones are
+    /// dropped, Litecoin keeps its own
+    #[test]
+    fn the_protocol_tables_carry_the_chains_names() {
+        use chaind_protocols::store::Plugin;
+        use chaind_protocols::Chain;
+        let names = |c: Chain| [Plugin::Ltc20, Plugin::Names, Plugin::Litemaps].map(|p| p.table(c));
+        assert_eq!(names(Chain::Bitcoin), ["protocols-brc20", "protocols-sns", "protocols-bitmap"]);
+        assert_eq!(names(Chain::Litecoin), ["protocols-ltc20", "protocols-names", "protocols-litemaps"]);
+        assert_eq!(Plugin::old_tables(Chain::Bitcoin), names(Chain::Litecoin));
+        assert!(Plugin::old_tables(Chain::Litecoin).is_empty());
+        let mut seen = std::collections::HashSet::new();
+        for c in [Chain::Bitcoin, Chain::Litecoin] {
+            for p in [Plugin::Ltc20, Plugin::Names, Plugin::Litemaps] {
+                assert!(!Plugin::old_tables(c).contains(&p.table(c)), "a table of its own name is never dropped");
+                seen.insert(p.table(c));
+            }
+        }
+        assert_eq!(seen.len(), 6);
+    }
 }

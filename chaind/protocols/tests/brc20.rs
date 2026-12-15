@@ -285,6 +285,37 @@ fn b6_sns_and_bitmap() {
   assert!(c.rpc("bitmap_claim", json!({"key": "5"})).is_ok());
 }
 
+/// As b7, in parts (user 2026-12-15): the protocols' own RAM layer runs the EVM for the last block; built again it
+/// takes the EVM back to the table first; the disk step after it does the same and commits
+#[test]
+fn b7_in_parts_own_ram_layer_and_evm() {
+  let c = Context::funded_btc(10);
+  let fake = std::sync::Arc::new(Fake::default());
+  let o = c.own_btc_split("own-split", fake.clone());
+  minted(&c);
+  let tr = c.inscribe(T, r#"{"p":"brc-20","op":"transfer","tick":"ordi","amt":"200"}"#, &S(1));
+  c.mine();
+  c.spend(&tr, 0, &[(SUBSIDY, module())]);
+  let top = c.mine();
+  c.own_commit(&o, 1, top - 1);
+  let deposits = |f: &Fake| f.calls().iter().filter(|x| x.starts_with("deposit;")).count();
+  assert_eq!(deposits(&fake), 0);
+  let balance = |c: &Context| c.rpc_on(&o.proto, "brc20_get_current_balance_of_wallet", json!({"ticker": "ordi", "pkscript": MODULE_SCRIPT})).unwrap()["overall_balance"].clone();
+  c.own_layer(&o, top, top);
+  assert_eq!(balance(&c), e18(200), "visible from one confirmation, through the protocols' layer");
+  assert_eq!(deposits(&fake), 1);
+  use chaind_protocols::prog::Prog;
+  assert_eq!(fake.latest().unwrap(), chaind_protocols::prog::evm_height(top));
+  c.own_layer(&o, top, top);
+  assert_eq!(deposits(&fake), 2, "built again: back to the disk's block, the block once more");
+  assert_eq!(fake.latest().unwrap(), chaind_protocols::prog::evm_height(top));
+  // the disk step: the EVM back to the table, the block once more, committed
+  o.ord.set_layer(None);
+  c.own_commit(&o, top, top);
+  assert_eq!(deposits(&fake), 3);
+  assert_eq!(balance(&c), e18(200));
+}
+
 /// Ord up to the tip on Bitcoin: the last block only in the RAM layer, the EVM run for it and taken back when the
 /// layer is built again (ordrun: prog_to_table before blocks above the disk)
 #[test]

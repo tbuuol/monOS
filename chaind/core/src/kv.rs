@@ -190,6 +190,20 @@ impl Env {
         self.open_table(name).ok_or_else(|| Error(format!("table {name} cannot be opened")))
     }
 
+    /// Remove a table with everything in it; only one nobody has opened (a name given up: the protocols' tables of
+    /// Bitcoin before its own names, 2026-12-15). False: there is none.
+    pub fn drop_table(&self, name: &str) -> Result<bool> {
+        if self.0.tables.read().unwrap().iter().any(|t| t.0 == name) {
+            return Err(Error(format!("table {name} is open, it cannot be dropped")));
+        }
+        if self.0.db.cf_handle(name).is_none() {
+            return Ok(false);
+        }
+        self.0.db.drop_cf(name)?;
+        self.0.all.write().unwrap().remove(name);
+        Ok(true)
+    }
+
     /// The names of all tables, sorted
     pub fn tables(&self) -> Vec<String> {
         self.0.all.read().unwrap().iter().filter(|n| *n != "default").cloned().collect()
@@ -213,7 +227,7 @@ impl Env {
     pub fn write_txn(&self) -> Result<RwTxn<'_>> {
         // a writer that panicked has written nothing: the lock guards no data
         let lock = self.0.writer.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(RwTxn { r: RoTxn { env: &self.0, opts: ReadOptions::default(), snap: None, changes: Arc::default(), held: Vec::new() }, tail: WriteBatch::default(), bytes: 0, _lock: lock })
+        Ok(RwTxn { r: RoTxn { env: &self.0, opts: ReadOptions::default(), snap: None, changes: Arc::default(), held: Vec::new() }, tail: WriteBatch::default(), bytes: 0, over: false, _lock: lock })
     }
 
     /// A writer on its own lane: waits only for another writer of the same lane, so writers of different lanes run side
@@ -222,7 +236,16 @@ impl Env {
     pub fn write_txn_lane(&self, lane: usize) -> Result<RwTxn<'_>> {
         let m = self.0.lanes.get(lane).ok_or_else(|| Error(format!("writer lane {lane} of {LANES}")))?;
         let lock = m.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(RwTxn { r: RoTxn { env: &self.0, opts: ReadOptions::default(), snap: None, changes: Arc::default(), held: Vec::new() }, tail: WriteBatch::default(), bytes: 0, _lock: lock })
+        Ok(RwTxn { r: RoTxn { env: &self.0, opts: ReadOptions::default(), snap: None, changes: Arc::default(), held: Vec::new() }, tail: WriteBatch::default(), bytes: 0, over: false, _lock: lock })
+    }
+
+    /// A writer on its own lane whose reads see `base` over the disk (another lane's layer: the protocols' RAM layer
+    /// over Ord's, 2026-12-15). It never commits (base is not its own); `into_layer_only` gives its own tables.
+    pub fn write_txn_lane_over(&self, lane: usize, base: &Layer) -> Result<RwTxn<'_>> {
+        let mut w = self.write_txn_lane(lane)?;
+        w.r.changes = base.0.clone();
+        w.over = true;
+        Ok(w)
     }
 
     /// Merge each table into one sorted run (after a build: least space, fastest reads)
@@ -331,6 +354,8 @@ pub struct RwTxn<'t> {
     /// already in its final form (`append`): not seen by reads, goes out with the commit
     tail: WriteBatch,
     bytes: u64,
+    /// begun over another layer (`write_txn_lane_over`): never committed
+    over: bool,
     _lock: MutexGuard<'t, ()>,
 }
 
@@ -400,8 +425,20 @@ impl RwTxn<'_> {
         Ok(Layer(std::mem::take(&mut self.r.changes)))
     }
 
+    /// Only the changes of `keep` as a `Layer` (a writer over another layer: its own tables, not the base's)
+    pub fn into_layer_only(mut self, keep: &[Table]) -> Result<Layer> {
+        if !self.tail.is_empty() {
+            return Err(Error("a layer cannot hold appended entries (a buffer was flushed into it)".into()));
+        }
+        let all = std::mem::take(&mut self.r.changes);
+        Ok(Layer(Arc::new((0..all.len()).map(|i| if keep.iter().any(|t| t.0 == i) { all[i].clone() } else { Changes::default() }).collect())))
+    }
+
     /// Everything on disk, in all tables, or nothing
     pub fn commit(mut self) -> Result<()> {
+        if self.over {
+            return Err(Error("a writer over another layer is never committed".into()));
+        }
         let mut batch = std::mem::take(&mut self.tail);
         let env = self.r.env;
         let changes = Arc::try_unwrap(std::mem::take(&mut self.r.changes)).unwrap_or_else(|a| (*a).clone());
@@ -962,6 +999,67 @@ mod tests {
         let t = env.create_table(&mut w, "t").unwrap();
         w.append(t, [(b"k".to_vec(), Some(Box::from(&b"v"[..])))].into_iter()).unwrap();
         assert!(w.into_layer().is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_writer_over_a_layer_reads_it_and_keeps_only_its_own_tables() {
+        let d = tmp("over");
+        let env = Env::open(&d).unwrap();
+        let mut w = env.write_txn().unwrap();
+        let (a, b) = (env.create_table(&mut w, "a").unwrap(), env.create_table(&mut w, "b").unwrap());
+        a.put(&mut w, b"k", b"disk").unwrap();
+        b.put(&mut w, b"k", b"disk").unwrap();
+        w.commit().unwrap();
+        // the base: lane 1 changes a in RAM
+        let mut w = env.write_txn_lane(1).unwrap();
+        a.put(&mut w, b"k", b"ram").unwrap();
+        let base = w.into_layer().unwrap();
+        // lane 2 over it: reads a from the base, writes b
+        let mut w = env.write_txn_lane_over(2, &base).unwrap();
+        assert_eq!(a.get(&w, b"k").unwrap().as_deref(), Some(&b"ram"[..]));
+        b.put(&mut w, b"k", b"own").unwrap();
+        assert_eq!(b.get(&w, b"k").unwrap().as_deref(), Some(&b"own"[..]));
+        let own = w.into_layer_only(&[b]).unwrap();
+        // its layer holds b only; with the base over the disk both
+        let r = env.read_txn_with(&own).unwrap();
+        assert_eq!(a.get(&r, b"k").unwrap().as_deref(), Some(&b"disk"[..]));
+        assert_eq!(b.get(&r, b"k").unwrap().as_deref(), Some(&b"own"[..]));
+        let both = base.merge(&own);
+        let r = env.read_txn_with(&both).unwrap();
+        assert_eq!(a.get(&r, b"k").unwrap().as_deref(), Some(&b"ram"[..]));
+        assert_eq!(b.get(&r, b"k").unwrap().as_deref(), Some(&b"own"[..]));
+        // never committed: the base is not its own
+        let mut w = env.write_txn_lane_over(2, &base).unwrap();
+        b.put(&mut w, b"k", b"x").unwrap();
+        assert!(w.commit().is_err());
+        let r = env.read_txn().unwrap();
+        assert_eq!(a.get(&r, b"k").unwrap().as_deref(), Some(&b"disk"[..]));
+        assert_eq!(b.get(&r, b"k").unwrap().as_deref(), Some(&b"disk"[..]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_table_nobody_opened_is_dropped() {
+        let d = tmp("drop");
+        {
+            let env = Env::open(&d).unwrap();
+            let mut w = env.write_txn().unwrap();
+            let t = env.create_table(&mut w, "old").unwrap();
+            t.put(&mut w, b"k", b"v").unwrap();
+            w.commit().unwrap();
+            // open in this Env: refused
+            assert!(env.drop_table("old").is_err());
+        }
+        let env = Env::open(&d).unwrap();
+        assert_eq!(env.tables(), vec!["old".to_string()]);
+        assert!(env.drop_table("old").unwrap());
+        assert!(!env.drop_table("old").unwrap());
+        assert!(env.tables().is_empty());
+        drop(env);
+        let env = Env::open(&d).unwrap();
+        assert!(env.tables().is_empty() && env.open_table("old").is_none());
+        drop(env);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
