@@ -1,12 +1,13 @@
 //! Oeffentlicher Teil: Konten fuer Nutzer der Arcade (arcade.<domain>), auf einem eigenen Port, den Caddy aus dem
 //! Internet erreicht (127.0.0.1:8091). Wie in den Arcades (dogecoin-arcade accounts.py, wallet_js.js, signin.js):
 //!   * Ein Konto ist ein oeffentlicher Ed25519-Anmeldeschluessel (aus den 12 Woertern, 24946'/1'/0'). Anmelden heisst:
-//!     eine Zufallszahl der Box damit signieren. Kein Passwort auf der Box.
-//!   * Das Wallet (die 12 Woerter, im Browser mit dem Passwort verschluesselt, Arcade-Format) liegt hier unter dem
-//!     @name, damit "@name + Passwort" reicht. Die Box kann es nicht oeffnen.
-//!   * Kennt die Box einen @name nicht, fragt sie die bekannten Arcades (GET /signin/<name>?here=1) und nimmt das
-//!     Wallet nur, wenn laut Chain genau diese Adresse den @name haelt.
-//!   * Startguthaben (Faucet) aus dem Wallet des Knotens, einmal je Konto, mit Grenzen je Tag und Adresse.
+//!     eine Zufallszahl der Box damit signieren UND mit dem Schluessel der ARCADE-Adresse (signmessage). Kein Passwort
+//!     auf der Box.
+//!   * Keine Nutzerdatenbank (Plan 2026-12-16): die 12 Woerter bleiben im Browser (versiegelt mit einem lokalen
+//!     Passwort im Tab); die Box haelt Sitzung, Adresse, wartenden Namens-Claim, Verlauf dieser Sitzung und die
+//!     App-Zustimmungen nur im RAM. Der @name kommt aus der ARCADE-Chain, ohne Namen heisst man @guest<Nummer>
+//!     (aus der Adresse abgeleitet). accounts.json (die 9 alten Konten mit ihren Vaults) bleibt als Sicherung liegen
+//!     und wird nur noch gelesen (alte Sende-Notizen fuer den Verlauf). Kein /signin/<name>, kein Faucet.
 //!   * @name beanspruchen: Box baut unsigniert, Browser signiert, Box sendet nur genau diese Transaktion.
 
 use std::collections::HashMap;
@@ -18,18 +19,15 @@ use serde_json::{json, Value};
 
 use super::*;
 
-const ACCOUNT_ROUNDS_MIN: u64 = 600_000; // accounts.py MIN_SEAL_ROUNDS
 const SESSION_DAYS: u64 = 30;
 
 pub struct Pub {
-    accounts: Mutex<Value>, // { pubkey: {tag, address, coinpub, blob, made, source, pending} }
-    sessions: Mutex<HashMap<String, (String, u64)>>, // sha256(token) -> (pubkey, Ablauf)
+    accounts: Mutex<Value>, // nur RAM: { pubkey: {address, coinpub, tag (wartender Claim), pending, history} }
+    old: Value,             // accounts.json, nur gelesen (die 9 alten Konten)
+    sessions: Mutex<HashMap<String, (String, u64)>>, // nur RAM: sha256(token) -> (pubkey, Ablauf)
     hits: Mutex<HashMap<String, Vec<u64>>>,
-    elsewhere: Mutex<HashMap<String, (u64, Value)>>,
     notes: Mutex<HashMap<String, Value>>, // Angebot -> Angaben fuer den Verlauf (an @name, Inschrift)
     host: String,
-    peers: Vec<String>,
-    sessions_path: std::path::PathBuf,
 }
 
 fn conf(app: &App, key: &str, default: &str) -> String {
@@ -39,43 +37,17 @@ fn conf(app: &App, key: &str, default: &str) -> String {
 
 impl Pub {
     pub fn new(app: &App) -> Pub {
-        let mut accounts = std::fs::read_to_string(app.cfg.state.join("accounts.json"))
+        let old = std::fs::read_to_string(app.cfg.state.join("accounts.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({}));
-        let dropped = drop_sent_copies(&mut accounts);
-        // Konten fuehren die Adresse in ARCADE-Form (home.rs; derselbe Schluessel): aeltere Formen (Kotia, Pepecoin
-        // Testnet) werden beim Start umgeschrieben (Sicherung von accounts.json beim Umstellen, Plan Schritt 9)
-        let moved = home_addresses(&mut accounts);
-        let p = Pub {
-            accounts: Mutex::new(accounts),
-            sessions: Mutex::new(load_sessions(&app.cfg.state.join("sessions.json"))),
+        Pub {
+            accounts: Mutex::new(json!({})),
+            old,
+            sessions: Default::default(),
             hits: Default::default(),
-            elsewhere: Default::default(),
             notes: Default::default(),
             host: conf(app, "PUBLIC_HOST", "arcade.liteworlds.quest"),
-            peers: conf(app, "ARCADE_PEERS", "https://pepecoinarcade.com,https://app.dogecoinarcade.com")
-                .split(',')
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-                .filter(|s| s.starts_with("https://"))
-                .collect(),
-            sessions_path: app.cfg.state.join("sessions.json"),
-        };
-        if dropped > 0 {
-            p.save(app);
-            crate::log(&format!("Konten: {dropped} alte Kopie(n) gesendeter Nachrichten geloescht (die Box speichert keine mehr)"));
-        }
-        if moved > 0 {
-            p.save(app);
-            crate::log(&format!("Konten: {moved} Adresse(n) in die Form der Heimat {} umgeschrieben", crate::home::home().name));
-        }
-        p
-    }
-    fn save(&self, app: &App) {
-        let p = app.cfg.state.join("accounts.json");
-        let tmp = p.with_extension("new");
-        if std::fs::write(&tmp, serde_json::to_string(&*self.accounts.lock().unwrap()).unwrap()).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
         }
     }
     /// Hoechstens `n` Anfragen je `secs` Sekunden fuer diesen Schluessel
@@ -93,10 +65,6 @@ impl Pub {
         }
         true
     }
-    fn by_tag(&self, tag: &str) -> Option<(String, Value)> {
-        let a = self.accounts.lock().unwrap();
-        a.as_object()?.iter().find(|(_, v)| v["tag"] == tag).map(|(k, v)| (k.clone(), v.clone()))
-    }
     fn session(&self, cookie: &str) -> Option<String> {
         let tok = cookie.split(';').find_map(|c| c.trim().strip_prefix("arcade="))?;
         let h = hex::encode(sha256(tok.as_bytes()));
@@ -110,29 +78,13 @@ impl Pub {
         let mut s = self.sessions.lock().unwrap();
         s.retain(|_, (_, exp)| *exp > now());
         s.insert(hex::encode(sha256(tok.as_bytes())), (pubkey.to_string(), now() + SESSION_DAYS * 86400));
-        self.save_sessions(&s);
         tok
     }
     fn end_session(&self, cookie: &str) {
         let Some(tok) = cookie.split(';').find_map(|c| c.trim().strip_prefix("arcade=")) else { return };
         let mut s = self.sessions.lock().unwrap();
-        if s.remove(&hex::encode(sha256(tok.as_bytes()))).is_some() {
-            self.save_sessions(&s);
-        }
+        s.remove(&hex::encode(sha256(tok.as_bytes())));
     }
-    /// Nur sha256(Token) -> (Konto, Ablauf): wer die Datei liest, kann sich damit nicht anmelden
-    fn save_sessions(&self, s: &HashMap<String, (String, u64)>) {
-        let tmp = self.sessions_path.with_extension("new");
-        if std::fs::write(&tmp, serde_json::to_string(s).unwrap()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.sessions_path);
-        }
-    }
-}
-
-fn load_sessions(path: &std::path::Path) -> HashMap<String, (String, u64)> {
-    let mut s: HashMap<String, (String, u64)> = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    s.retain(|_, (_, exp)| *exp > now());
-    s
 }
 
 struct Req<'a> {
@@ -164,15 +116,6 @@ fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Ein Wallet im Arcade-Format, sonst nichts (accounts.check_sealed + Form)
-fn blob_ok(b: &Value) -> bool {
-    b["kdf"] == "PBKDF2-SHA512"
-        && b["iterations"].as_u64().map(|r| (ACCOUNT_ROUNDS_MIN..=10_000_000).contains(&r)).unwrap_or(false)
-        && b["salt"].as_str().map(|s| is_hex(s, 32)).unwrap_or(false)
-        && b["nonce"].as_str().map(|s| is_hex(s, 24)).unwrap_or(false)
-        && b["sealed"].as_str().map(|s| s.len() >= 64 && s.len() <= 2048 && s.len() % 2 == 0 && s.bytes().all(|c| c.is_ascii_hexdigit())).unwrap_or(false)
-}
-
 fn login_message(p: &Pub, nonce: &str) -> String {
     format!("arcadeos-login\n{}\n{nonce}", p.host)
 }
@@ -181,182 +124,54 @@ fn take_nonce(app: &App, nonce: &str) -> bool {
     app.nonces.lock().unwrap().remove(nonce).is_some()
 }
 
-/// Wallet von einer bekannten Arcade (wie dogecoin-arcade _vault_elsewhere), 10 min gemerkt
-fn elsewhere(app: &App, p: &Pub, tag: &str) -> Option<Value> {
-    if let Some((t, v)) = p.elsewhere.lock().unwrap().get(tag) {
-        if now() - t < 600 {
-            return Some(v.clone());
-        }
-    }
-    let holder = crate::names::holder(app, tag).map(|h| h.address);
-    for peer in &p.peers {
-        let out = std::process::Command::new("/usr/bin/curl")
-            .args(["-fsS", "-m", "8", "--max-filesize", "65536", "-H", "Accept: application/json"])
-            .arg(format!("{peer}/signin/{tag}?here=1"))
-            .output();
-        let Ok(out) = out else { continue };
-        if !out.status.success() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else { continue };
-        let (Some(pk), Some(addr)) = (v["pubkey"].as_str(), v["address"].as_str()) else { continue };
-        if v["tag"] != tag || !is_hex(pk, 64) || !blob_ok(&v["blob"]) {
-            continue;
-        }
-        // Haelt laut Chain jemand den Namen, dann nur dessen Wallet
-        if holder.as_deref().map(|h| !crate::home::same_key(h, addr)).unwrap_or(false) {
-            continue;
-        }
-        let w = json!({"tag": tag, "pubkey": pk, "address": addr, "blob": v["blob"], "from": peer});
-        p.elsewhere.lock().unwrap().insert(tag.to_string(), (now(), w.clone()));
-        return Some(w);
-    }
-    None
-}
-
-fn signin(app: &App, p: &Pub, r: &Req, tag: &str) -> Out {
-    let Ok(tag) = validate_tag(tag) else { return bad(404, "no account with this name") };
-    if !p.limit(&format!("signin:{}", r.ip), 20, 300) {
+/// Anmelden: Ed25519-Signatur (Konto) und signmessage der ARCADE-Adresse ueber dieselbe frische Zufallszahl. Die Box
+/// speichert nichts: Sitzung, Adresse und die mitgegebenen App-Zustimmungen liegen nur im RAM.
+fn login(app: &App, p: &Pub, r: &Req) -> Out {
+    if !p.limit(&format!("login:{}", r.ip), 30, 300) {
         return bad(429, "too many sign-ins from here, please wait a moment");
     }
-    if !p.limit(&format!("signin-tag:{tag}"), 30, 3600) {
-        return bad(429, "this account was looked up too often this hour");
-    }
-    if let Some((pk, a)) = p.by_tag(&tag) {
-        return ok(json!({"tag": tag, "pubkey": pk, "address": a["address"], "blob": a["blob"]}));
-    }
-    if r.query.contains("here=1") {
-        return bad(404, "no account with this name here");
-    }
-    match elsewhere(app, p, &tag) {
-        Some(w) => ok(w),
-        None => bad(404, "No account with this name found (neither here nor at the known arcades)."),
-    }
-}
-
-fn signup(app: &App, p: &Pub, r: &Req) -> Out {
-    if !p.limit(&format!("signup:{}", r.ip), 5, 3600) {
-        return bad(429, "too many new accounts from here, please try again later");
-    }
     let b = r.body;
-    let (Some(tag), Some(pk), Some(addr), Some(coinpub), Some(nonce), Some(sig)) = (
-        b["tag"].as_str(), b["pubkey"].as_str(), b["address"].as_str(), b["coinpub"].as_str(), b["nonce"].as_str(), b["sig"].as_str(),
+    let (Some(pk), Some(addr), Some(coinpub), Some(nonce), Some(sig), Some(coinsig)) = (
+        b["pubkey"].as_str(), b["address"].as_str(), b["coinpub"].as_str(), b["nonce"].as_str(), b["sig"].as_str(), b["coinsig"].as_str(),
     ) else {
         return bad(400, "details missing");
     };
-    let tag = match validate_tag(tag) {
-        Ok(t) => t,
-        Err(e) => return bad(400, e),
-    };
-    if !is_hex(pk, 64) || !blob_ok(&b["blob"]) {
-        return bad(400, "account or wallet not in the expected format");
+    if !is_hex(pk, 64) {
+        return bad(400, "account key not in the expected format");
     }
     let Ok(cp) = hex::decode(coinpub) else { return bad(400, "coinpub") };
     if cp.len() != 33 || crate::home::key_hash(addr) != Some(hash160(&cp)) {
         return bad(400, "address does not match the key");
     }
     // das Konto fuehrt die Adresse der Heimat-Chain (derselbe Schluessel, home.rs)
-    let addr = &crate::home::address(&hash160(&cp));
-    if !take_nonce(app, nonce) || !ed_verify(pk, &login_message(p, nonce), sig) {
-        return bad(400, "sign-in signature does not match (reload the page)");
-    }
-    if crate::names::holder(app, &tag).is_some() {
-        return bad(409, format!("@{tag} is already taken"));
-    }
-    if p.by_tag(&tag).is_some() || p.accounts.lock().unwrap().get(pk).is_some() {
-        return bad(409, "This account or name already exists here - please sign in.");
-    }
-    p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": addr, "coinpub": coinpub, "blob": b["blob"],
-        "made": now(), "source": "here", "pending": null});
-    p.save(app);
-    log(&format!("neues Konto @{tag} ({addr})"));
-    let tok = p.new_session(pk);
-    (200, json!({"ok": true}), Some(tok))
-}
-
-fn login(app: &App, p: &Pub, r: &Req) -> Out {
-    if !p.limit(&format!("login:{}", r.ip), 30, 300) {
-        return bad(429, "too many sign-ins from here, please wait a moment");
-    }
-    let b = r.body;
-    let (Some(pk), Some(nonce), Some(sig)) = (b["pubkey"].as_str(), b["nonce"].as_str(), b["sig"].as_str()) else {
-        return bad(400, "details missing");
-    };
-    if !is_hex(pk, 64) || !take_nonce(app, nonce) || !ed_verify(pk, &login_message(p, nonce), sig) {
-        return bad(400, "sign-in signature does not match (reload the page)");
-    }
-    let known = p.accounts.lock().unwrap().get(pk).is_some();
-    if !known {
-        // Konto einer anderen Arcade: nur mit dem Wallet, das wir vorher selbst (signin) von dort geholt haben
-        let tag = b["tag"].as_str().and_then(|t| validate_tag(t).ok()).unwrap_or_default();
-        let w = p.elsewhere.lock().unwrap().get(&tag).map(|x| x.1.clone());
-        let Some(w) = w.filter(|w| w["pubkey"] == pk) else { return bad(404, "This account is not known here.") };
-        let addr = w["address"].as_str().unwrap_or("").to_string();
-        let holder = crate::names::holder(app, &tag).map(|h| h.address);
-        if holder.as_deref().map(|h| !crate::home::same_key(h, &addr)).unwrap_or(false) || p.by_tag(&tag).is_some() {
-            return bad(409, "According to the chain, this name belongs to someone else.");
-        }
-        p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": crate::home::norm(&addr), "coinpub": null, "blob": w["blob"],
-            "made": now(), "source": w["from"], "pending": null});
-        p.save(app);
-        log(&format!("Konto @{tag} von {} uebernommen", w["from"].as_str().unwrap_or("?")));
-    }
-    let tok = p.new_session(pk);
-    (200, json!({"ok": true}), Some(tok))
-}
-
-/// Passwort vergessen: mit den 12 Woertern ein neues verschluesseltes Wallet setzen.
-/// Beweis: Login-Signatur (Ed25519) und Coin-Signatur (signmessage) ueber dieselbe Nachricht.
-/// Kennt die Box den Namen nicht, reicht es, dass die Adresse ihn laut Chain haelt.
-fn recover(app: &App, p: &Pub, r: &Req) -> Out {
-    if !p.limit(&format!("recover:{}", r.ip), 10, 3600) {
-        return bad(429, "too many attempts from here, please try again later");
-    }
-    let b = r.body;
-    let (Some(tag), Some(pk), Some(addr), Some(coinpub), Some(nonce), Some(sig), Some(coinsig)) = (
-        b["tag"].as_str(), b["pubkey"].as_str(), b["address"].as_str(), b["coinpub"].as_str(),
-        b["nonce"].as_str(), b["sig"].as_str(), b["coinsig"].as_str(),
-    ) else {
-        return bad(400, "details missing");
-    };
-    let Ok(tag) = validate_tag(tag) else { return bad(404, "no account with this name") };
-    if !is_hex(pk, 64) || !blob_ok(&b["blob"]) {
-        return bad(400, "account or wallet not in the expected format");
-    }
-    let Ok(cp) = hex::decode(coinpub) else { return bad(400, "coinpub") };
-    if cp.len() != 33 || crate::home::key_hash(addr) != Some(hash160(&cp)) {
-        return bad(400, "address does not match the key");
-    }
-    let addr = &crate::home::address(&hash160(&cp));
+    let addr = crate::home::address(&hash160(&cp));
     let m = login_message(p, nonce);
-    if !take_nonce(app, nonce) || !ed_verify(pk, &m, sig) || !verify_message(coinsig, &m, addr) {
-        return bad(400, "signature does not match (reload the page)");
+    if !take_nonce(app, nonce) || !ed_verify(pk, &m, sig) || !verify_message(coinsig, &m, &addr) {
+        return bad(400, "sign-in signature does not match (reload the page)");
     }
-    let holder = crate::names::holder(app, &tag).map(|h| h.address);
-    match p.by_tag(&tag) {
-        Some((known, a)) => {
-            if known != pk || !a["address"].as_str().is_some_and(|x| crate::home::same_key(x, addr)) {
-                return bad(403, "These 12 words do not belong to @".to_string() + &tag);
+    {
+        let mut a = p.accounts.lock().unwrap();
+        let known = a.get(pk).filter(|x| x["address"] == addr.as_str()).cloned();
+        a[pk] = match known {
+            // schon in einem anderen Tab angemeldet: Claim und Verlauf dieser Sitzung bleiben
+            Some(x) => x,
+            None => {
+                // alte Sende-Notizen eines der 9 alten Konten (accounts.json, nur gelesen)
+                let hist = p.old.get(pk).filter(|o| o["address"].as_str().is_some_and(|x| crate::home::same_key(x, &addr)))
+                    .and_then(|o| o["history"].as_array().cloned()).unwrap_or_default();
+                json!({"address": addr, "coinpub": coinpub, "tag": null, "pending": null, "history": hist})
             }
-            let mut acc = p.accounts.lock().unwrap();
-            acc[pk]["blob"] = b["blob"].clone();
-            acc[pk]["coinpub"] = json!(coinpub);
-        }
-        None => {
-            if !holder.as_deref().is_some_and(|h| crate::home::same_key(h, addr)) {
-                return bad(404, format!("According to the chain, @{tag} does not belong to these 12 words."));
-            }
-            if p.accounts.lock().unwrap().get(pk).is_some() {
-                return bad(409, "This account exists here under a different name.");
-            }
-            p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": addr, "coinpub": coinpub, "blob": b["blob"],
-                "made": now(), "source": "words", "pending": null});
-        }
+        };
     }
-    p.save(app);
-    log(&format!("Konto @{tag}: neues Passwort mit den 12 Woertern"));
+    crate::viewer::set_all(pk, &b["grants"]);
     let tok = p.new_session(pk);
     (200, json!({"ok": true}), Some(tok))
+}
+
+/// Anzeige-Name ohne eingeschriebenen @name: guest + 6 Ziffern aus der Adresse (immer gleich, nichts gespeichert)
+fn guest_name(addr: &str) -> String {
+    let h = sha256(addr.as_bytes());
+    format!("guest{:06}", u32::from_be_bytes([h[0], h[1], h[2], h[3]]) % 1_000_000)
 }
 
 fn me(app: &App, p: &Pub, pk: &str) -> Out {
@@ -370,8 +185,11 @@ fn me(app: &App, p: &Pub, pk: &str) -> Out {
         ),
         Err(_) => (0, 0),
     };
-    ok(json!({"pubkey": pk, "tag": a["tag"], "held": held, "address": addr, "confirmed": conf, "unconfirmed": unconf,
-        "pending": if held.is_some() { Value::Null } else { a["pending"].clone() }, "source": a["source"],
+    let pending = if held.is_some() { Value::Null } else { a["pending"].clone() };
+    let tag = held.clone().map(Value::from).unwrap_or_else(|| a["tag"].clone());
+    let guest = if held.is_none() && tag.is_null() { json!(guest_name(&addr)) } else { Value::Null };
+    ok(json!({"pubkey": pk, "tag": tag, "held": held, "guest": guest, "address": addr, "confirmed": conf, "unconfirmed": unconf,
+        "pending": pending,
         "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": crate::names::ready(app), "home": crate::home::describe()}))
 }
 
@@ -408,13 +226,11 @@ fn send_public(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     }
     match res {
         Ok((txid, tag)) if tag.starts_with('#') => {
-            p.save(app);
             ok(json!({"txid": txid, "kind": tag}))
         }
         Ok((txid, tag)) => {
             p.accounts.lock().unwrap()[pk]["pending"] = json!({"tag": tag, "txid": txid, "at": now()});
             p.accounts.lock().unwrap()[pk]["tag"] = json!(tag);
-            p.save(app);
             ok(json!({"txid": txid, "tag": tag}))
         }
         Err((c, e)) => bad(c, e),
@@ -519,31 +335,6 @@ fn history(app: &App, p: &Pub, pk: &str) -> Out {
         "note": "Incoming coins show while they are unspent; sent coins only if they went out through this arcade."}))
 }
 
-/// Passwort aendern: der Browser oeffnet das Wallet mit dem alten Passwort, versiegelt es neu und beweist mit der
-/// Login-Signatur (Ed25519, frische Zufallszahl), dass er die 12 Woerter hat. Die Box sieht keins der Passwoerter.
-fn password(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
-    if !p.limit(&format!("password:{pk}"), 10, 3600) {
-        return bad(429, "too many attempts, please try again later");
-    }
-    let b = r.body;
-    let (Some(nonce), Some(sig)) = (b["nonce"].as_str(), b["sig"].as_str()) else { return bad(400, "details missing") };
-    if !blob_ok(&b["blob"]) {
-        return bad(400, "wallet not in the expected format");
-    }
-    if !take_nonce(app, nonce) || !ed_verify(pk, &login_message(p, nonce), sig) {
-        return bad(400, "signature does not match (reload the page)");
-    }
-    let tag = {
-        let mut a = p.accounts.lock().unwrap();
-        a[pk]["blob"] = b["blob"].clone();
-        a[pk]["tag"].as_str().unwrap_or("").to_string()
-    };
-    p.elsewhere.lock().unwrap().remove(&tag);
-    p.save(app);
-    log(&format!("Konto @{tag}: Passwort geaendert"));
-    ok(json!({"ok": true}))
-}
-
 // ------------------------------------------------------------------ Messenger
 /// Alle versiegelten Nachrichten (Typ 1) ab `from` + Schluessel-Verzeichnis; der Browser probiert selbst, was ihm gehoert
 fn messages(app: &App, r: &Req) -> Out {
@@ -634,7 +425,6 @@ fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     let Some(cp) = coinpub_of(p, pk, b, &addr) else { return bad(400, "the account's public key is missing") };
     if p.accounts.lock().unwrap()[pk]["coinpub"].is_null() {
         p.accounts.lock().unwrap()[pk]["coinpub"] = json!(hex::encode(&cp));
-        p.save(app);
     }
     match crate::arcpay::fund_with(app, &addr, &msgs::anydata_bytes(&payload), Some(&cp), "#Message") {
         Ok(v) => ok(v),
@@ -642,56 +432,10 @@ fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     }
 }
 
-/// Gespeicherte Konto-Adressen in die Form der Heimat (derselbe Schluessel); Anzahl der geaenderten
-fn home_addresses(accounts: &mut Value) -> usize {
-    let mut n = 0;
-    if let Some(m) = accounts.as_object_mut() {
-        for a in m.values_mut() {
-            let Some(old) = a["address"].as_str().map(String::from) else { continue };
-            let new = crate::home::norm(&old);
-            if new != old {
-                a["address"] = json!(new);
-                n += 1;
-            }
-        }
-    }
-    n
-}
-
-/// Die Box speichert keine Kopien gesendeter Nachrichten (User 2026-12-01): Gesendetes zeigt die eigene Kopie in der
-/// Chain (an den eigenen Schluessel, wie arcade-v1). Was frueher unter "sent" lag (/api/sent, entfernt), geht beim Start.
-fn drop_sent_copies(accounts: &mut Value) -> usize {
-    let mut n = 0;
-    if let Some(m) = accounts.as_object_mut() {
-        for a in m.values_mut() {
-            if let Some(o) = a.as_object_mut() {
-                if let Some(s) = o.remove("sent") {
-                    n += s.as_array().map(|v| v.len()).unwrap_or(1);
-                }
-            }
-        }
-    }
-    n
-}
-
-#[cfg(test)]
-mod sent_tests {
-    use super::*;
-
-    #[test]
-    fn old_sent_copies_go_and_nothing_else() {
-        let mut a = json!({"k1": {"tag": "a", "sent": [{"txid": "x"}, {"txid": "y"}], "history": [1]}, "k2": {"tag": "b"}});
-        assert_eq!(drop_sent_copies(&mut a), 2);
-        assert_eq!(a, json!({"k1": {"tag": "a", "history": [1]}, "k2": {"tag": "b"}}));
-        assert_eq!(drop_sent_copies(&mut a), 0);
-    }
-}
-
 fn route(app: &App, p: &Pub, r: &Req) -> Out {
-    if let Some(tag) = r.path.strip_prefix("/signin/") {
-        if r.method == "GET" {
-            return signin(app, p, r, tag);
-        }
+    // kein Wallet mehr unter dem @name (Plan 2026-12-16): anmelden nur mit den 12 Woertern
+    if r.path.starts_with("/signin/") {
+        return bad(404, "Sign in with your 12 words - this arcade keeps no wallets.");
     }
     let me_pk = p.session(&r.cookie).filter(|pk| p.accounts.lock().unwrap().get(pk).is_some());
     match (r.method, r.path) {
@@ -716,9 +460,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             let mine = me_pk.as_ref().and_then(|pk| p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().map(String::from));
             ok(name_check_for(app, &q.replace("%40", "@"), mine.as_deref()))
         }
-        ("POST", "/api/signup") => signup(app, p, r),
         ("POST", "/api/login") => login(app, p, r),
-        ("POST", "/api/recover") => recover(app, p, r),
         // Web Push (swaps.rs): der Service Worker quittiert eine Zustellung (ohne Anmeldung; nur die zufaellige id zaehlt)
         ("POST", "/api/push/ack") => {
             if !p.limit(&format!("pushack:{}", r.ip), 600, 3600) {
@@ -933,7 +675,6 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 ("POST", "/api/send") => send_public(app, p, &pk, r.body),
                 ("POST", "/api/pay") => pay(app, p, &pk, r.body),
                 ("GET", "/api/history") => history(app, p, &pk),
-                ("POST", "/api/password") => password(app, p, r, &pk),
                 ("GET", "/api/msgs") => messages(app, r),
                 ("GET", "/api/key") => {
                     let to = r.query.split('&').find_map(|q| q.strip_prefix("to=")).map(|v| v.replace("%40", "@")).unwrap_or_default();
@@ -978,7 +719,7 @@ pub fn serve(app: Arc<App>, listen: String) {
             return;
         }
     };
-    log(&format!("oeffentlich auf {listen} (Host {}, Arcades {:?})", p.host, p.peers));
+    log(&format!("oeffentlich auf {listen} (Host {}, keine Nutzerdatenbank)", p.host));
     for mut req in server.incoming_requests() {
         let mut body = String::new();
         // Ord: a file up to ~397,000 bytes (base64) and its reveal (hex) fit in 1 MiB (ord.rs); everything else 160 KiB
@@ -1003,7 +744,7 @@ pub fn serve(app: Arc<App>, listen: String) {
             let c = if tok.is_empty() {
                 "Set-Cookie: arcade=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0".to_string()
             } else {
-                format!("Set-Cookie: arcade={tok}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}", SESSION_DAYS * 86400)
+                format!("Set-Cookie: arcade={tok}; Path=/; HttpOnly; Secure; SameSite=Strict")
             };
             resp = resp.with_header(c.parse::<tiny_http::Header>().unwrap());
         }
@@ -1020,4 +761,17 @@ pub fn account_of(cookie: &str) -> Option<(String, String)> {
     let pk = p.session(cookie)?;
     let addr = p.accounts.lock().unwrap().get(&pk)?["address"].as_str()?.to_string();
     Some((pk, addr))
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn guest_number_comes_from_the_address() {
+        let a = guest_name("AXk2WqfVp1xR8u3n5vHcLm7tYbZr9dE4sQ");
+        assert!(a.starts_with("guest") && a.len() == 11 && a[5..].bytes().all(|c| c.is_ascii_digit()));
+        assert_eq!(a, guest_name("AXk2WqfVp1xR8u3n5vHcLm7tYbZr9dE4sQ"));
+        assert_ne!(a, guest_name("AXk2WqfVp1xR8u3n5vHcLm7tYbZr9dE4sR"));
+    }
 }

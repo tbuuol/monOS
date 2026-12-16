@@ -31,7 +31,7 @@
 //!     [OP_RETURN "omni" (0), 1-aus-2/3-Multisig (Schluessel des Absenders ZUERST, dann die verschleierten Pakete;
 //!     je OmniGetDustThreshold), Referenz, Wechselgeld]. Gleich danach baut die Box aus der txid die Rueckholung (eine
 //!     2. Transaktion: alle Multisig-Ausgaenge zurueck an den Absender, tBTC 0.2 sat/vB, tLTC 1 lit/vB); die txid bleibt
-//!     als Notiz (omni-reclaim.json), bis zurueckgeholt ist (Knopf "Reclaim", kein automatisches Neusenden).
+//!     als Notiz im Browser (Plan 2026-12-16, die Box speichert nichts), bis zurueckgeholt ist (Knopf "Reclaim", kein automatisches Neusenden).
 //!   * Staub: OmniGetDustThreshold = GetDustThreshold(minRelayTxFee 1000 sat/kB) x 30 bei OmniLite (P2PKH 5460, P2SH
 //!     5400, 1-aus-2 6840, 1-aus-3 7860), x 3 bei Omni Core (tBTC: 546, 540, 684, 786).
 //!   * Multisig-Ausgaenge stehen in keinem Adress-Index (getaddresscoins): die Muenzauswahl nimmt sie nie.
@@ -1418,128 +1418,46 @@ fn api_on(app: &App, account: &str, method: &str, op: &str, body: &Value) -> Res
         ("POST", "q") => query(&node, body).map_err(|e| (400, e)),
         ("POST", "offer") => {
             let (spec, draft, decoded) = build(&node, body).map_err(|e| (400, e))?;
-            if spec.layout == Layout::ClassB {
-                reclaim_room(account).map_err(|e| (400, e))?;
-            }
             let tx = tx_json(&draft, &spec);
             let id = crate::wallets::store_offer(app, site().net, &tx, account);
             Ok(json!({"offer": id, "tx": tx, "fn": spec.function, "from": spec.from, "kind": tx["kind"], "unit": site().unit, "testnet": true,
                 "decoded": decoded, "payload": hex::encode(&spec.payload), "lines": spec.lines.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
                 "min_fee": spec.min_fee, "min_rate": crate::wallets::min_rate(site().net)}))
         }
-        // senden (dieselbe Pruefung wie /api/chainsend: genau das Angebot), dazu die Notizen der Class-B-Rueckholung
+        // senden (dieselbe Pruefung wie /api/chainsend: genau das Angebot). Die Notiz der Class-B-Rueckholung fuehrt der
+        // Browser (Plan 2026-12-16): die Antwort sagt ihm, was er sich merken soll
         ("POST", "send") => {
             let tx = body["offer"].as_str().and_then(|id| app.offers.lock().unwrap().get(id).map(|o| o.1.clone())).unwrap_or(Value::Null);
-            if tx["classb"].is_object() {
-                reclaim_room(account).map_err(|e| (400, e))?;
-            }
             match crate::wallets::pay_send(app, account, body) {
-                Ok(r) => {
-                    notes_after_send(account, &tx, r["txid"].as_str().unwrap_or(""));
+                Ok(mut r) => {
+                    let txid = r["txid"].as_str().unwrap_or("").to_ascii_lowercase();
+                    if let (Some(c), false) = (tx["classb"].as_object(), txid.is_empty()) {
+                        r["reclaim_note"] = json!({"chain": site().net, "txid": txid, "address": c["address"], "pubkey": c["pubkey"], "fn": tx["omni"]});
+                    }
+                    if let Some(done) = tx["reclaim"].as_str() {
+                        r["reclaimed"] = json!(done);
+                    }
                     Ok(r)
                 }
                 Err(e) if e.contains("missingorspent") && tx["reclaim"].is_string() => {
-                    reclaim_forget(account, site().net, tx["reclaim"].as_str().unwrap_or(""));
-                    Err((400, "These multisig outputs are already spent – nothing left to reclaim.".into()))
+                    Err((410, "These multisig outputs are already spent – nothing left to reclaim.".into()))
                 }
                 Err(e) => Err((400, e)),
             }
         }
-        // die offenen Rueckholungen des Kontos auf dieser Kette
-        ("POST", "reclaims") => Ok(json!({"chain": site().net, "unit": site().unit, "open": reclaims_of(account, site().net)})),
-        // das Angebot einer Rueckholung (nur fuer eine gemerkte eigene Class-B-txid)
+        // das Angebot einer Rueckholung fuer eine Class-B-txid aus der Notiz des Browsers (Absender-Adresse und
+        // oeffentlicher Schluessel stehen ohnehin in der Transaktion; reclaim() prueft die Multisig-Ausgaben selbst)
         ("POST", "reclaim") => {
             let txid = body["txid"].as_str().unwrap_or("").to_ascii_lowercase();
-            let note = reclaims_of(account, site().net).into_iter().find(|n| n["txid"] == txid.as_str())
-                .ok_or((400, "No open reclaim for this transaction.".to_string()))?;
-            let pubkey = hex::decode(note["pubkey"].as_str().unwrap_or("")).unwrap_or_default();
-            let tx = reclaim(&node, &txid, note["address"].as_str().unwrap_or(""), &pubkey).map_err(|e| (400, e))?;
+            if txid.len() != 64 || !txid.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err((400, "No transaction ID.".into()));
+            }
+            let pubkey = hex::decode(body["pubkey"].as_str().unwrap_or("")).unwrap_or_default();
+            let tx = reclaim(&node, &txid, body["address"].as_str().unwrap_or(""), &pubkey).map_err(|e| (400, e))?;
             let id = crate::wallets::store_offer(app, site().net, &tx, account);
             Ok(json!({"offer": id, "tx": tx, "unit": site().unit, "rate": site().reclaim_rate}))
         }
         _ => Err((404, "unknown".into())),
-    }
-}
-
-// ------------------------------------------------------------------ Notizen der Class-B-Rueckholung
-// Nur die txid eigener Class-B-Transaktionen (User 2026-12-16), dazu Absender-Adresse und ihr oeffentlicher Schluessel
-// (beides steht ohnehin in der Transaktion), bis die Rueckholung gesendet ist. Hoechstens RECLAIMS_PER_ACCOUNT offene je
-// Konto, RECLAIMS_MAX insgesamt. Datei: <state>/omni-reclaim.json {Konto: [Notiz]}. Kein automatisches Neusenden: der
-// Knopf "Reclaim" baut auf Wunsch neu.
-
-const RECLAIMS_PER_ACCOUNT: usize = 20;
-const RECLAIMS_MAX: usize = 5000;
-
-fn reclaim_notes() -> &'static std::sync::Mutex<Option<serde_json::Map<String, Value>>> {
-    static N: std::sync::OnceLock<std::sync::Mutex<Option<serde_json::Map<String, Value>>>> = std::sync::OnceLock::new();
-    N.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-/// Arbeitet auf den Notizen (beim ersten Mal geladen, nach einer Aenderung zurueckgeschrieben; in Tests nie auf Platte)
-fn with_reclaims<R>(change: bool, f: impl FnOnce(&mut serde_json::Map<String, Value>) -> R) -> R {
-    let disk = crate::appnets::state_ready();
-    let path = crate::appnets::state_path("omni-reclaim.json");
-    let mut g = reclaim_notes().lock().unwrap();
-    if g.is_none() {
-        let m = if disk { std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v.as_object().cloned()) } else { None };
-        *g = Some(m.unwrap_or_default());
-    }
-    let m = g.as_mut().unwrap();
-    let r = f(m);
-    if change && disk {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, Value::Object(m.clone()).to_string()).is_ok() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
-    r
-}
-
-fn reclaims_of(account: &str, chain: &str) -> Vec<Value> {
-    with_reclaims(false, |m| m.get(account).and_then(|l| l.as_array()).map(|l| l.iter().filter(|x| x["chain"] == chain).cloned().collect()).unwrap_or_default())
-}
-
-/// Platz fuer eine weitere Class-B-Transaktion dieses Kontos?
-fn reclaim_room(account: &str) -> Result<(), String> {
-    with_reclaims(false, |m| {
-        if m.get(account).and_then(|l| l.as_array()).map_or(0, |l| l.len()) >= RECLAIMS_PER_ACCOUNT {
-            return Err(format!("You have {RECLAIMS_PER_ACCOUNT} Class B transactions whose multisig outputs are not reclaimed yet – reclaim them first (Tools → Reclaim multisig outputs)."));
-        }
-        if m.values().filter_map(|l| l.as_array()).map(|l| l.len()).sum::<usize>() >= RECLAIMS_MAX {
-            return Err("The box holds too many open reclaims right now – please try again later.".into());
-        }
-        Ok(())
-    })
-}
-
-fn reclaim_forget(account: &str, chain: &str, txid: &str) {
-    with_reclaims(true, |m| {
-        if let Some(l) = m.get_mut(account).and_then(|l| l.as_array_mut()) {
-            l.retain(|x| !(x["chain"] == chain && x["txid"] == txid));
-        }
-        m.retain(|_, l| l.as_array().is_some_and(|l| !l.is_empty()));
-    });
-}
-
-/// Nach dem Senden: eine Class-B-Transaktion merken, eine gesendete Rueckholung vergessen
-fn notes_after_send(account: &str, tx: &Value, txid: &str) {
-    let chain = tx["chain"].as_str().unwrap_or("");
-    if let Some(done) = tx["reclaim"].as_str() {
-        reclaim_forget(account, chain, done);
-    }
-    if let (Some(c), false) = (tx["classb"].as_object(), txid.is_empty()) {
-        let note = json!({"chain": chain, "txid": txid.to_ascii_lowercase(), "address": c["address"], "pubkey": c["pubkey"], "fn": tx["omni"],
-            "created": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)});
-        with_reclaims(true, |m| {
-            let l = m.entry(account.to_string()).or_insert(json!([]));
-            if let Some(l) = l.as_array_mut() {
-                if l.len() < RECLAIMS_PER_ACCOUNT && !l.iter().any(|x| x["txid"] == note["txid"]) {
-                    l.push(note);
-                }
-            }
-        });
     }
 }
 
@@ -2294,28 +2212,6 @@ mod tests {
         assert!(reclaim(&m, &txid, &p2pkh(3).0, &pk).is_err());
         // tBTC: 0.2 sat/vByte
         with_site("btctest", || assert_eq!(super::site().reclaim_rate, 200));
-    }
-
-    /// Notizen: eine gesendete Class B wird gemerkt, ihre gesendete Rueckholung vergisst sie
-    #[test]
-    fn reclaim_notes_follow_the_sends() {
-        let acct = "nPROBEreclaimnotes";
-        let tx = json!({"chain": "ltctest", "omni": "anydata", "classb": {"address": "QAddr", "pubkey": "02ab"}});
-        notes_after_send(acct, &tx, &"AB".repeat(32));
-        let open = reclaims_of(acct, "ltctest");
-        assert_eq!(open.len(), 1);
-        assert_eq!(open[0]["txid"], json!("ab".repeat(32)));
-        assert!(reclaims_of(acct, "btctest").is_empty());
-        notes_after_send(acct, &json!({"chain": "ltctest", "reclaim": "ab".repeat(32)}), &"cd".repeat(32));
-        assert!(reclaims_of(acct, "ltctest").is_empty());
-        for i in 0..RECLAIMS_PER_ACCOUNT {
-            notes_after_send(acct, &tx, &format!("{i:064x}"));
-        }
-        assert!(reclaim_room(acct).is_err());
-        for i in 0..RECLAIMS_PER_ACCOUNT {
-            reclaim_forget(acct, "ltctest", &format!("{i:064x}"));
-        }
-        assert!(reclaim_room(acct).is_ok());
     }
 
     #[test]
