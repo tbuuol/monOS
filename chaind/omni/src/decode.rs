@@ -230,6 +230,9 @@ pub fn class(net: &OmniNet, tx: &Tx, height: u32) -> Option<Class> {
 }
 
 pub(crate) fn class_at(net: &OmniNet, tx: &Tx, height: u32, nd: i64) -> Option<Class> {
+    if net.marker_rules {
+        return marker_class(net, tx, height, nd);
+    }
     let (mut exodus, mut multisig, mut opreturn, mut money) = (false, false, false, false);
     // die Kauf-Adresse zaehlt nur, wo sie nicht Exodus ist (moneyman); sonst ist sie schon "exodus"
     let sale = net.moneyman.is_some().then(|| crate::base58::decode_check(net.sale_address(height))).flatten();
@@ -262,6 +265,39 @@ pub(crate) fn class_at(net: &OmniNet, tx: &Tx, height: u32, nd: i64) -> Option<C
         Some(Class::A)
     } else {
         None
+    }
+}
+
+/// Testnet-Regel (OmniNet::marker_rules, Nutzer 2026-12-16): ohne Exodus. Marke = ein zulaessiger OP_RETURN, dessen erster
+/// Push mit "omni" beginnt. Nutzlast vorhanden (alle Marken-OP_RETURN zusammen, wie Class C) -> C; leer und eine
+/// Multisig-Ausgabe -> B; leer ohne Multisig -> A (= DEx-Zahlung, Class-A-Datenpakete gibt es hier nicht).
+fn marker_class(net: &OmniNet, tx: &Tx, height: u32, nd: i64) -> Option<Class> {
+    let (mut marker, mut multisig) = (false, false);
+    for o in &tx.outputs {
+        let Some(k) = kind(&o.script_pubkey) else { continue };
+        if !net.output_allowed(&k, height, nd) {
+            continue;
+        }
+        match k {
+            Kind::Multisig => multisig = true,
+            Kind::NullData => {
+                if let Some(p) = script_pushes(&o.script_pubkey, false) {
+                    if p.first().is_some_and(|f| f.len() >= 4 && f[..4] == MARKER[..]) {
+                        marker = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !marker {
+        None
+    } else if !class_c_payload_at(net, tx, height, nd).is_empty() {
+        Some(Class::C)
+    } else if multisig {
+        Some(Class::B)
+    } else {
+        Some(Class::A)
     }
 }
 
@@ -354,7 +390,12 @@ pub fn parse_at(net: &OmniNet, tx: &Tx, spent: &[(Vec<u8>, u64)], height: u32, n
             net.address(&k)?
         }
     };
-    let exodus = net.exodus;
+    // Testnet-Regel: eine leere Marke ohne Multisig ist eine DEx-Zahlung (Class-A-Datenpakete gibt es dort nicht)
+    if net.marker_rules && class == Class::A {
+        return Some(Parsed::DexPayment { sender, fee });
+    }
+    // Testnet-Regel: Exodus ist eine gewoehnliche Adresse (kein Ausschluss); "" passt auf keine Adresse
+    let exodus = if net.marker_rules { "" } else { net.exodus };
     // Kandidaten fuer die Referenz: P2PKH/P2SH-Ausgaenge (zulaessig), nicht an Exodus, in Reihenfolge
     let mut cand: Vec<(String, [u8; 20], u64)> = Vec::new();
     for o in &tx.outputs {

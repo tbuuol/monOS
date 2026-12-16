@@ -322,7 +322,8 @@ impl Ctx<'_, '_, '_> {
         let mut purchases = Vec::new();
         for (n, o) in tx.outputs.iter().enumerate() {
             let Some(dest) = crate::decode::destination(self.net, &o.script_pubkey) else { continue };
-            if dest == self.net.exodus {
+            // Testnet-Regel (marker_rules): Exodus ist dort eine gewoehnliche Adresse
+            if dest == self.net.exodus && !self.net.marker_rules {
                 continue;
             }
             if let Some(p) = self.payment(n, &dest, buyer, o.value as i64)? {

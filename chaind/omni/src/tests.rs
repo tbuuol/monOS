@@ -3,7 +3,7 @@
 
 use crate::base58;
 use crate::decode::{class, obfuscation_hashes, parse, Class, Parsed};
-use crate::params::{OmniNet, OMNILITE_LTC, OMNI_BTCTEST4};
+use crate::params::{OmniNet, OMNILITE_LTC, OMNILITE_LTCTEST, OMNI_BTC, OMNI_BTCREGTEST, OMNI_BTCTEST4};
 use crate::payload::{interpret, Body};
 use arcade_chain::Tx;
 
@@ -198,7 +198,8 @@ fn class_b_outputs(sender: &str, payload: &[u8], redeem: [u8; 33]) -> Vec<Vec<u8
 
 #[test]
 fn class_b_payload_comes_back_and_the_sender_is_the_biggest_sum() {
-    let net = &OMNI_BTCTEST4;
+    // Omni-Core-Regel mit Exodus-Marke: Regtest (testnet4 hat seit 2026-12-16 die Marken-Regel, Test unten)
+    let net = &OMNI_BTCREGTEST;
     let (a, b, r) = ([5u8; 20], [6u8; 20], [7u8; 20]);
     let sender = addr(net, b);
     let payload = hex("00000000000000010000000005f5e1000000003200000000000000000000000000000000000000");
@@ -225,7 +226,7 @@ fn class_b_payload_comes_back_and_the_sender_is_the_biggest_sum() {
     let seg: Vec<u8> = vec![0x00, 20].into_iter().chain([9u8; 20]).collect();
     assert!(parse(net, &t, &[spent[0].clone(), spent[1].clone(), (seg, 10)], 170_000).is_none());
     // vor dem Start von Omni testnet4: nichts
-    assert!(parse(net, &t, &spent, 163_999).is_none());
+    assert!(parse(net, &t, &spent, 100).is_none(), "vor dem Start (101): nichts");
 }
 
 #[test]
@@ -236,4 +237,74 @@ fn coinbase_and_plain_transactions_are_not_omni() {
     data.extend(hex("00000000000000010000000005f5e100"));
     let t = tx(1, &[(0, opreturn(&[&data]))]);
     assert!(parse(LTC, &t, &[], H).is_none(), "no spent coins (coinbase)");
+}
+
+// ------------------------------------------------------------------ Testnet-Regel ohne Exodus (Nutzer 2026-12-16)
+
+/// tLTC und tBTC: Marke = OP_RETURN "omni"; Nutzlast -> C, leer + Multisig -> B, leer ohne Multisig -> DEx-Zahlung.
+/// Exodus zaehlt nicht mehr (weder als Marke noch als Ausschluss).
+#[test]
+fn testnets_mark_with_omni_only_and_the_shape_says_the_class() {
+    for (net, h) in [(&OMNILITE_LTCTEST, 3_000_000u32), (&OMNI_BTCTEST4, 170_000)] {
+        assert!(net.marker_rules);
+        let (a, r) = ([5u8; 20], [7u8; 20]);
+        let sender = addr(net, a);
+        let spent = vec![(p2pkh(a), 100_000)];
+        let payload = hex("00000000000000010000000005f5e1000000003200000000000000000000000000000000000000");
+        // Class B: leeres "omni", Multisig mit dem Absender-Schluessel zuerst, Empfaenger, Wechselgeld
+        let mut outs: Vec<(u64, Vec<u8>)> = vec![(0, opreturn(&[b"omni"]))];
+        for s in class_b_outputs(&sender, &payload, [3u8; 33]) {
+            outs.push((7860, s));
+        }
+        outs.push((5460, p2pkh(r)));
+        outs.push((50_000, p2pkh(a)));
+        let t = tx(1, &outs);
+        assert_eq!(class(net, &t, h), Some(Class::B), "{}", net.name);
+        let Some(Parsed::Omni(f)) = parse(net, &t, &spent, h) else { panic!("{}", net.name) };
+        assert_eq!((f.class, f.sender.clone(), f.reference.clone()), (Class::B, sender.clone(), addr(net, r)));
+        assert_eq!(&f.payload[..payload.len()], &payload[..]);
+        // dieselbe Transaktion ohne die Marke: kein Omni mehr (frueher reichte Exodus, jetzt zaehlt nur "omni")
+        let bare = tx(1, &outs[1..]);
+        assert_eq!(class(net, &bare, h), None, "{}", net.name);
+        // Exodus statt Marke (die alte Form): kein Omni
+        let mut old = vec![(5460, exodus(net))];
+        old.extend(outs[1..].iter().cloned());
+        assert_eq!(class(net, &tx(1, &old), h), None, "{}: Exodus ist keine Marke mehr", net.name);
+        // Class C: Nutzlast im OP_RETURN
+        let mut data = b"omni".to_vec();
+        data.extend(hex("00000000000000010000000005f5e100"));
+        let c = tx(1, &[(0, opreturn(&[&data])), (5460, p2pkh(r)), (50_000, p2pkh(a))]);
+        assert_eq!(class(net, &c, h), Some(Class::C));
+        // DEx-Zahlung: leeres "omni", keine Multisig
+        let pay = tx(1, &[(0, opreturn(&[b"omni"])), (1_000_000, p2pkh(r)), (50_000, p2pkh(a))]);
+        assert_eq!(class(net, &pay, h), Some(Class::A));
+        assert_eq!(parse(net, &pay, &spent, h), Some(Parsed::DexPayment { sender: sender.clone(), fee: 100_000u64.wrapping_sub(1_050_000) }));
+        // eine Zahlung an Exodus zaehlt auf dem Testnet wie jede andere Adresse: Exodus ist auch kein Empfaenger-Ausschluss
+        // (tLTC: Exodus ist P2SH, tBTC: P2PKH)
+        let (v, eh) = net.exodus_hash();
+        let ex_script = if v == net.p2pkh { p2pkh(eh) } else { p2sh(eh) };
+        let to_exodus = tx(1, &[(0, opreturn(&[&data])), (5460, ex_script), (50_000, p2pkh(a))]);
+        let Some(Parsed::Omni(f)) = parse(net, &to_exodus, &spent, h) else { panic!() };
+        assert_eq!(f.reference, net.exodus, "{}", net.name);
+        // Native SegWit als Absender bleibt ungueltig (Omni nimmt nur P2PKH/P2SH)
+        let seg: Vec<u8> = vec![0x00, 20].into_iter().chain([9u8; 20]).collect();
+        assert!(parse(net, &t, &[(seg, 100_000)], h).is_none());
+    }
+}
+
+/// Die Mainnets (und die Regtests als Pruefstand gegen das echte OmniLite/Omni Core) behalten die Exodus-Regel
+#[test]
+fn mainnets_keep_the_exodus_rules() {
+    for net in [&OMNILITE_LTC, &OMNI_BTC] {
+        assert!(!net.marker_rules);
+        let a = [5u8; 20];
+        // leeres "omni" ohne Nutzlast: auf den Mainnets Class C (mit leerer, unlesbarer Nutzlast), nie eine DEx-Zahlung
+        let t = tx(1, &[(0, opreturn(&[b"omni"])), (1_000_000, p2pkh([7u8; 20]))]);
+        assert_eq!(class(net, &t, 3_000_000), Some(Class::C), "{}", net.name);
+        // Exodus allein: Class A (die DEx-Zahlung der Mainnets)
+        let t = tx(1, &[(5460, exodus(net)), (1_000_000, p2pkh([7u8; 20]))]);
+        assert_eq!(class(net, &t, 3_000_000), Some(Class::A), "{}", net.name);
+        assert!(matches!(parse(net, &t, &[(p2pkh(a), 2_000_000)], 3_000_000), Some(Parsed::DexPayment { .. })));
+    }
+    assert!(!OMNI_BTCREGTEST.marker_rules && !crate::params::OMNILITE_LTCREGTEST.marker_rules);
 }

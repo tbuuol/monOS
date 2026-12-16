@@ -35,6 +35,11 @@ pub struct OmniNet {
     pub nulldata_block: u32,
     /// ein Testnetz
     pub test: bool,
+    /// Testnet-Regel (Nutzer 2026-12-16, tLTC + tBTC ab Block 0): kein Exodus mehr. Die einzige Marke ist ein OP_RETURN,
+    /// dessen erster Push mit "omni" beginnt; die Form der Transaktion sagt den Rest: Nutzlast im OP_RETURN = Class C,
+    /// leeres "omni" + Multisig-Ausgaben = Class B, leeres "omni" ohne Multisig = DEx-Zahlung (statt Class A). Plan
+    /// /state/log/classb-plan-2026-12-16.md. Die Mainnets (und die Regtests als Pruefstand) bleiben byte-genau OmniLite/Omni Core.
+    pub marker_rules: bool,
     /// Omni Core: ab diesem Block geht der Exodus-Kauf an diese Adresse statt an Exodus (moneyman, Regtest/Testnet)
     pub moneyman: Option<(&'static str, u32)>,
     /// Der Exodus-Verkauf (TXExodusFundraiser): BTC an die Kauf-Adresse ergibt OMNI + TOMNI
@@ -78,7 +83,7 @@ impl Eq for ExodusSale {}
 /// OmniLite auf Litecoin-Mainnet
 pub const OMNILITE_LTC: OmniNet = OmniNet {
     name: "omnilite", chain: "ltc", rules: Rules::OmniLite, start: 2_010_500, exodus: "LTceXoduS2cetpWJSe47M25i5oKjEccN1h",
-    p2pkh: 48, p2sh: 50, p2sh_payload: 5, scripthash_block: 2_010_500, nulldata_block: 2_010_500, test: false,
+    p2pkh: 48, p2sh: 50, p2sh_payload: 5, scripthash_block: 2_010_500, nulldata_block: 2_010_500, test: false, marker_rules: false,
     // OmniLite hat keinen Exodus-Verkauf und kein Dev-OMNI (omni-omnilite-spec.md D13)
     moneyman: None, sale: None, dev_omni: false,
     min_activation: 8192, max_activation: 49152, freeze_wait: 4096,
@@ -93,7 +98,7 @@ const OMNILITE_AUTH: &[&str] = &["MJDAXHQMxdRfKS2b3hECsSCf4iyx1G8CCT"];
 /// 2026-12-02)
 pub const OMNILITE_LTCTEST: OmniNet = OmniNet {
     name: "omnilite-testnet", chain: "ltctest", rules: Rules::OmniLite, start: 101, exodus: "QeVAq4mudsSSvyM6mBkd7cUuPsgBBrLq83",
-    p2pkh: 111, p2sh: 58, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true,
+    p2pkh: 111, p2sh: 58, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true, marker_rules: true,
     moneyman: None, sale: None, dev_omni: false,
     min_activation: 0, max_activation: 9_999_999, freeze_wait: 0,
     activation_senders: &[], deactivation_senders: &[], alert_senders: &[],
@@ -103,7 +108,7 @@ pub const OMNILITE_LTCTEST: OmniNet = OmniNet {
 /// Hinweise: jeder (wie btcregtest, allowsender=any; Nutzer 2026-12-02)
 pub const OMNILITE_LTCREGTEST: OmniNet = OmniNet {
     name: "omnilite-regtest", chain: "ltcregtest", rules: Rules::OmniLite, start: 101, exodus: "QMSH3Dp8raecReSw7hBbbCCfDpUGXQUz1m",
-    p2pkh: 111, p2sh: 58, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true,
+    p2pkh: 111, p2sh: 58, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true, marker_rules: false,
     moneyman: None, sale: None, dev_omni: false,
     min_activation: 5, max_activation: 10, freeze_wait: 10,
     activation_senders: &["any"], deactivation_senders: &["any"], alert_senders: &["any"],
@@ -112,7 +117,7 @@ pub const OMNILITE_LTCREGTEST: OmniNet = OmniNet {
 /// Omni Core auf Bitcoin-Mainnet (laeuft erst mit einer eigenen BTC-Mainnet-Kette)
 pub const OMNI_BTC: OmniNet = OmniNet {
     name: "omni", chain: "btc", rules: Rules::OmniCore, start: 249_498, exodus: "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
-    p2pkh: 0, p2sh: 5, p2sh_payload: 5, scripthash_block: 322_000, nulldata_block: 395_000, test: false,
+    p2pkh: 0, p2sh: 5, p2sh_payload: 5, scripthash_block: 322_000, nulldata_block: 395_000, test: false, marker_rules: false,
     moneyman: None,
     sale: Some(ExodusSale { last: 255_365, reward: 100, bonus_per_week: 0.10, deadline: 1_377_993_600 }),
     dev_omni: true,
@@ -124,7 +129,7 @@ pub const OMNI_BTC: OmniNet = OmniNet {
 /// msAELzWWnMGAAJ5PKuoYwTjyBZt4rmD7pT; Regeln wie Omni Core auf testnet3 (alles von Anfang an)
 pub const OMNI_BTCTEST4: OmniNet = OmniNet {
     name: "omni-testnet4", chain: "btctest", rules: Rules::OmniCore, start: 164_000, exodus: "msAELzWWnMGAAJ5PKuoYwTjyBZt4rmD7pT",
-    p2pkh: 111, p2sh: 196, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true,
+    p2pkh: 111, p2sh: 196, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true, marker_rules: true,
     // TOMNI aus Test-BTC und der Schluessel zu msAELz...: erst bei testnet4 live (Plan, Schritt 3) entschieden
     moneyman: None, sale: None, dev_omni: false,
     // Aktivierungen: bis Schritt 3 wie Omni Core ohne -omni...allowsender (die eingebauten Mainnet-Adressen, die hier
@@ -137,7 +142,7 @@ pub const OMNI_BTCTEST4: OmniNet = OmniNet {
 /// Werte wie Omni Core, damit ein echtes Omni Core auf Regtest daneben verglichen werden kann.
 pub const OMNI_BTCREGTEST: OmniNet = OmniNet {
     name: "omni-regtest", chain: "btcregtest", rules: Rules::OmniCore, start: 101, exodus: "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv",
-    p2pkh: 111, p2sh: 196, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true,
+    p2pkh: 111, p2sh: 196, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true, marker_rules: false,
     moneyman: Some(("moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP", 101)),
     sale: Some(ExodusSale { last: i32::MAX as u32, reward: 100, bonus_per_week: 0.0, deadline: 1_377_993_600 }),
     dev_omni: true,
