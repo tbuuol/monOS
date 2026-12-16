@@ -581,16 +581,18 @@ async function submit(box, addr, act, b, minRate) {
     for (let n = 0; n < 5; n++) {
       offer = await X.api('/api/omni/offer', { ...req, fee, chain: NET });
       signed = W.signInputs(offer.tx, keys);
-      const want = Math.ceil(signed.vsize * rate) + 1;
+      // Core misst die Gebuehr an max(vByte, Sigop-Kosten x 20 / 4): nackte Multisig-Ausgaenge (Class B) zaehlen je 400 vByte
+      const want = Math.ceil(Math.max(signed.vsize, offer.tx.sigop_vsize || 0) * rate) + 1;
       if (offer.tx.fee >= want) break;
       fee = want;
     }
     X.msg(box, '', 'muted');
     const d = offer.decoded || {};
+    const eff = Math.max(signed.vsize, offer.tx.sigop_vsize || 0);
     const spent = offer.tx.inputs.reduce((a, i) => a + i.amount, 0) - offer.tx.outputs.filter((o) => offer.tx.inputs.some((i) => i.script === o.script)).reduce((a, o) => a + o.value, 0);
     const lines = [['Function', `${title} (type ${d.type_int ?? '?'})`], ...offer.lines, ['From', `${offer.from} (${W.TYPE_NAMES[offer.kind] || offer.kind})`],
-      ['Dry run', d.valid ? `valid – ${d.type || ''}` : 'not checked'], ['Size', `${signed.vsize} vByte`],
-      ['Fee', `${(offer.tx.fee / 1e8).toFixed(8)} tLTC (${(offer.tx.fee / signed.vsize).toFixed(2)} sat/vByte${offer.min_fee ? `, offer minimum ${(offer.min_fee / 1e8).toFixed(8)}` : ''})`],
+      ['Dry run', d.valid ? `valid – ${d.type || ''}` : 'not checked'], ['Size', `${signed.vsize} vByte${eff > signed.vsize ? ` – counted as ${eff} vByte for the fee (each multisig output counts 400: signature operations)` : ''}`],
+      ['Fee', `${(offer.tx.fee / 1e8).toFixed(8)} tLTC (${(offer.tx.fee / eff).toFixed(2)} sat/vByte${offer.min_fee ? `, offer minimum ${(offer.min_fee / 1e8).toFixed(8)}` : ''})`],
       ['tLTC leaving your addresses', `${(Math.max(0, spent) / 1e8).toFixed(8)} tLTC (fee + reference output${offer.tx.classb ? ' + multisig outputs' : ''})`],
       ...(offer.tx.classb ? [['Multisig outputs', `${multisigSum(offer.tx)} tLTC – reclaimed right after sending (a second transaction, ${NET === 'btctest' ? '0.2' : '1'} sat/vByte)`]] : [])];
     if (!await X.confirmCard(box, `${title}?`, lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }

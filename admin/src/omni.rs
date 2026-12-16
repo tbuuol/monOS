@@ -835,9 +835,21 @@ pub fn tx_json(d: &Draft, spec: &Spec) -> Value {
     json!({"version": 2, "locktime": 0,
         "inputs": d.inputs.iter().map(|c| json!({"txid": c.txid, "vout": c.vout, "script": hex::encode(&c.script), "amount": c.sats, "kind": c.kind, "address": c.address})).collect::<Vec<_>>(),
         "outputs": d.outputs.iter().map(|(v, s)| json!({"value": v, "script": hex::encode(s)})).collect::<Vec<_>>(),
-        "fee": d.fee, "chain": site().net, "kind": kind_of(&spec.from_script).unwrap_or("legacy"), "omni": spec.function,
+        "fee": d.fee, "chain": site().net, "kind": kind_of(&spec.from_script).unwrap_or("legacy"), "omni": spec.function, "sigop_vsize": sigop_vsize(d.inputs.iter().map(|c| c.kind), &d.outputs),
         // Class B: nach dem Senden wird die txid als Notiz gemerkt (Rueckholung)
         "classb": if spec.layout == Layout::ClassB { json!({"address": spec.from, "pubkey": hex::encode(&spec.pubkey)}) } else { Value::Null }})
+}
+
+/// Die Groesse, mit der Core die Gebuehr misst, soweit sie aus den Signatur-Operationen kommt (GetVirtualTransactionSize,
+/// -bytespersigop 20): Sigop-Kosten x 20 / 4. Ausgaenge zaehlen ungenau (nacktes CHECKMULTISIG = 20, P2PKH = 1), je
+/// x 4; Eingaenge: Nested/Native 1 (Witness), Legacy und Multisig 0. Der Browser nimmt max(echte vByte, diese).
+/// Ohne das gilt eine Class B mit zwei Multisig-Ausgaengen im Netz als 800 vByte (User 2026-12-16: abgelehnt).
+pub fn sigop_vsize(inputs: impl Iterator<Item = &'static str>, outputs: &[(u64, Vec<u8>)]) -> u64 {
+    let legacy: u64 = outputs.iter().map(|(_, s)| {
+        if s.len() > 2 && (0x51..=0x60).contains(&s[0]) && s.last() == Some(&0xae) { 20 } else if kind_of(s) == Some("legacy") { 1 } else { 0 }
+    }).sum();
+    let witness = inputs.filter(|k| matches!(*k, "nested" | "native")).count() as u64;
+    (4 * legacy + witness) * 20 / 4
 }
 
 /// Die Rueckholung einer Class-B-Transaktion (User 2026-12-16): alle ihre 1-aus-n-Multisig-Ausgaenge, deren ERSTER
@@ -869,7 +881,7 @@ pub fn reclaim(node: &dyn Node, txid: &str, address: &str, pubkey: &[u8]) -> Res
         return Err("This transaction has no multisig outputs with your key.".into());
     }
     // Version 4 + Zaehler 1 + 1 + Locktime 4; je Eingang 32 + 4 + 1 + (OP_0 + 1 + 73) + 4
-    let vsize = 10 + 116 * inputs.len() as u64 + txout_size(&script);
+    let vsize = (10 + 116 * inputs.len() as u64 + txout_size(&script)).max(sigop_vsize(std::iter::empty(), &[(0, script.clone())]));
     let fee = (vsize * site().reclaim_rate).div_ceil(1000);
     if total < fee + omni_dust(&script) {
         return Err(format!("The multisig outputs hold {} {u} – too little to reclaim after the fee.", format_money(total as i64), u = site().unit));
@@ -2239,6 +2251,9 @@ mod tests {
         assert_eq!(d.outputs.len(), k + 2);
         // das Angebot nennt Absender und Schluessel (fuer die Notiz)
         assert_eq!(tx_json(&d, &spec)["classb"]["pubkey"], json!(hex::encode(&pkc)));
+        // Core misst die Gebuehr an den Sigops: 2 Multisig x 20 + Referenz + Wechselgeld (P2PKH je 1) = 42 x 4 x 20 / 4
+        assert_eq!(ms.len(), 2);
+        assert_eq!(tx_json(&d, &spec)["sigop_vsize"], json!(840));
         // tBTC: Staub wie Omni Core (x 3)
         with_site("btctest", || {
             assert_eq!(omni_dust(&ms[0].1), ms[0].0 / 10);
