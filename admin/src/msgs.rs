@@ -83,7 +83,7 @@ fn sender_on(tx: &Tx, v: &Ver) -> Option<String> {
 }
 
 /// Pubkeys eines Multisig-Outputs (OP_m <pk>... OP_n OP_CHECKMULTISIG)
-fn multisig_keys(spk: &[u8]) -> Option<Vec<&[u8]>> {
+pub(crate) fn multisig_keys(spk: &[u8]) -> Option<Vec<&[u8]>> {
     if spk.len() < 37 || !(0x51..=0x53).contains(&spk[0]) || *spk.last()? != 0xae {
         return None;
     }
@@ -100,7 +100,7 @@ fn multisig_keys(spk: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 /// encoding.py prepare_obfuscated_hashes: SHA256(Adresse), dann SHA256(HEX GROSS des vorigen)
-fn obfuscation(seed: &str, count: usize) -> Vec<[u8; 32]> {
+pub(crate) fn obfuscation(seed: &str, count: usize) -> Vec<[u8; 32]> {
     let mut out = Vec::with_capacity(count);
     let mut input = seed.as_bytes().to_vec();
     for _ in 0..count {
@@ -111,7 +111,7 @@ fn obfuscation(seed: &str, count: usize) -> Vec<[u8; 32]> {
     out
 }
 
-fn decode_class_b(from: &str, outs: &[(u64, &[u8])]) -> Option<Vec<u8>> {
+pub(crate) fn decode_class_b(from: &str, outs: &[(u64, &[u8])]) -> Option<Vec<u8>> {
     let mut packets: Vec<&[u8]> = Vec::new();
     for (_, spk) in outs {
         if let Some(keys) = multisig_keys(spk) {
@@ -317,7 +317,7 @@ pub fn run(app: Arc<App>) {
 // ------------------------------------------------------------------ Senden: Class B / Class C bauen
 
 /// Gueltiger komprimierter Punkt aus 31 verschleierten Bytes (encoding.py _make_fake_pubkey)
-fn fake_pubkey(obf: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn fake_pubkey(obf: &[u8]) -> Option<Vec<u8>> {
     let mut r = [0u8; 1];
     getrandom::getrandom(&mut r).ok();
     for off in 0..=255u8 {

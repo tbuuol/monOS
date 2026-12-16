@@ -23,10 +23,18 @@
 //!   * CreateFundedTransaction (omni_funded_send/_sendall): ALLE Muenzen des Absenders zuerst, dann Muenzen der
 //!     Gebuehren-Adresse, bis es reicht; Ausgaenge [Wechselgeld an die Gebuehren-Adresse (zuerst), OP_RETURN, Referenz
 //!     (nur wenn Empfaenger != Gebuehren-Adresse)]. So hat es omnilite-standalone/src/nodewallet.cpp nachgebaut.
-//!   * omni_senddexpay: [Exodus (OmniGetDustThreshold), Verkaeufer (Betrag), Wechselgeld an den Kaeufer]. Auf tLTC ist
-//!     Exodus eine P2SH-Adresse, Class A (und damit DEx-Zahlungen) sieht OmniLite dort NIE - der Trockenlauf lehnt ab.
-//!   * Nutzlast > Class-C-Grenze: OmniLite nimmt dann Class B (Multisig), die auf tLTC nie gesehen wird -> hier abgelehnt.
-//!   * Staub: OmniGetDustThreshold = GetDustThreshold(minRelayTxFee 1000 sat/kB) x 30 (P2PKH 5460, P2SH 5400).
+//! Testnet-Regel (User 2026-12-16, chaind marker_rules, tLTC + tBTC ab Block 0): KEINE Exodus-Adresse mehr. Ein
+//! OP_RETURN, dessen erster Push mit "omni" beginnt, markiert; die Form sagt die Klasse (Nutzlast -> C, leer + Multisig
+//! -> B, leer ohne Multisig -> DEx-Zahlung). Plan /state/log/classb-plan-2026-12-16.md.
+//!   * omni_senddexpay: [OP_RETURN "omni" (leer, 0), Verkaeufer (Betrag), Wechselgeld an den Kaeufer].
+//!   * Nutzlast > Class-C-Grenze: Class B wie OmniCore_Encode_ClassB, nur mit dem leeren Marker statt Exodus:
+//!     [OP_RETURN "omni" (0), 1-aus-2/3-Multisig (Schluessel des Absenders ZUERST, dann die verschleierten Pakete;
+//!     je OmniGetDustThreshold), Referenz, Wechselgeld]. Gleich danach baut die Box aus der txid die Rueckholung (eine
+//!     2. Transaktion: alle Multisig-Ausgaenge zurueck an den Absender, tBTC 0.2 sat/vB, tLTC 1 lit/vB); die txid bleibt
+//!     als Notiz (omni-reclaim.json), bis zurueckgeholt ist (Knopf "Reclaim", kein automatisches Neusenden).
+//!   * Staub: OmniGetDustThreshold = GetDustThreshold(minRelayTxFee 1000 sat/kB) x 30 bei OmniLite (P2PKH 5460, P2SH
+//!     5400, 1-aus-2 6840, 1-aus-3 7860), x 3 bei Omni Core (tBTC: 546, 540, 684, 786).
+//!   * Multisig-Ausgaenge stehen in keinem Adress-Index (getaddresscoins): die Muenzauswahl nimmt sie nie.
 //!   * Gebuehr: wie /api/chainpay (der Browser baut mit 0, signiert, misst vByte und baut mit vByte x Satz + 1 neu);
 //!     omni_senddexaccept: mindestens die "minimumfee" des Angebots (WalletTxBuilder min_fee).
 
@@ -41,22 +49,23 @@ pub struct Site {
     pub coin: &'static str,
     /// the Omni implementation whose rules chaind follows there (in messages)
     pub engine: &'static str,
-    /// Exodus address (chaind omni/src/params.rs)
-    pub exodus: &'static str,
     /// FEATURE_FREEDEX active (RequirePrimaryToken off)
     pub freedex: bool,
-    /// Class B possible (Exodus P2PKH); the page builds Class C only either way
-    pub exodus_p2pkh: bool,
+    /// OmniGetDustThreshold: GetDustThreshold(1000 sat/kB) x this (OmniLite 30, Omni Core 3)
+    pub dust_factor: u64,
+    /// fee rate of the Class B reclaim in sat per 1000 vByte (user 2026-12-16: tBTC 0.2 sat/vB, tLTC 1 lit/vB)
+    pub reclaim_rate: u64,
     pub hrp: &'static str,
     pub params: &'static ChainParams,
 }
 
-/// OmniLite on Litecoin testnet (Exodus P2SH: Class C only; FREEDEX_FEATURE_BLOCK = 0)
-pub const LTCTEST: Site = Site { net: "ltctest", unit: "tLTC", coin: "LTC", engine: "OmniLite", exodus: "QeVAq4mudsSSvyM6mBkd7cUuPsgBBrLq83",
-    freedex: true, exodus_p2pkh: false, hrp: "tltc1", params: &LITECOIN_TEST };
-/// Our open Omni on Bitcoin testnet4 (chaind OMNI_BTCTEST4: Omni Core rules, from block 164,000; FreeDex at 999,999)
-pub const BTCTEST: Site = Site { net: "btctest", unit: "tBTC", coin: "BTC", engine: "Omni Core", exodus: "msAELzWWnMGAAJ5PKuoYwTjyBZt4rmD7pT",
-    freedex: false, exodus_p2pkh: true, hrp: "tb1", params: &BITCOIN_TEST4 };
+/// OmniLite on Litecoin testnet (FREEDEX_FEATURE_BLOCK = 0; testnet marker rule, no Exodus)
+pub const LTCTEST: Site = Site { net: "ltctest", unit: "tLTC", coin: "LTC", engine: "OmniLite",
+    freedex: true, dust_factor: 30, reclaim_rate: 1000, hrp: "tltc1", params: &LITECOIN_TEST };
+/// Our open Omni on Bitcoin testnet4 (chaind OMNI_BTCTEST4: Omni Core rules, from block 164,000; FreeDex at 999,999;
+/// testnet marker rule, no Exodus)
+pub const BTCTEST: Site = Site { net: "btctest", unit: "tBTC", coin: "BTC", engine: "Omni Core",
+    freedex: false, dust_factor: 3, reclaim_rate: 200, hrp: "tb1", params: &BITCOIN_TEST4 };
 pub const SITES: &[&Site] = &[&LTCTEST, &BTCTEST];
 
 thread_local! {
@@ -541,14 +550,65 @@ fn is_witness_program(s: &[u8]) -> bool {
     (4..=42).contains(&s.len()) && (s[0] == 0 || (0x51..=0x60).contains(&s[0])) && s[1] as usize + 2 == s.len()
 }
 
-/// OmniGetDustThreshold (omnicore/script.cpp): GetDustThreshold(txout, minRelayTxFee = 1000 sat/kB) x 30
+/// OmniGetDustThreshold (omnicore/script.cpp): GetDustThreshold(txout, minRelayTxFee = 1000 sat/kB) x 30 (OmniLite) or
+/// x 3 (Omni Core)
 pub fn omni_dust(script: &[u8]) -> u64 {
     if script.first() == Some(&0x6a) {
         return 0;
     }
     let size = txout_size(script) + if is_witness_program(script) { 32 + 4 + 1 + 107 / 4 + 4 } else { 32 + 4 + 1 + 107 + 4 };
     // CFeeRate(1000).GetFee(size) = size
-    size * 30
+    size * site().dust_factor
+}
+
+/// Der Marker der Testnet-Regel: OP_RETURN "omni" ohne Nutzlast (DEx-Zahlung, Class B)
+pub fn marker_script() -> Vec<u8> {
+    class_c_script(&[])
+}
+
+/// OmniCore_Encode_ClassB: Pakete [Folgenummer, 30 Bytes], verschleiert mit der SHA256-Kette der Absender-Adresse, je
+/// ein gueltiger Schein-Schluessel; je hoechstens zwei in einem 1-aus-n-Multisig mit dem Schluessel des Absenders zuerst
+pub fn class_b_scripts(from: &str, pubkey: &[u8], payload: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let n = payload.len().div_ceil(30);
+    if n == 0 || n > MAX_PACKETS {
+        return Err(format!("The payload is {} bytes – Class B carries at most {} bytes. Not built – shorten the texts.", payload.len(), MAX_PACKETS * 30));
+    }
+    let hashes = crate::msgs::obfuscation(from, n);
+    let mut fakes = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut plain = vec![(i + 1) as u8];
+        plain.extend_from_slice(&payload[i * 30..((i + 1) * 30).min(payload.len())]);
+        plain.resize(31, 0);
+        let obf: Vec<u8> = plain.iter().zip(&hashes[i][..31]).map(|(a, b)| a ^ b).collect();
+        fakes.push(crate::msgs::fake_pubkey(&obf).ok_or("Error with the encoding of the transaction")?);
+    }
+    Ok(fakes
+        .chunks(2)
+        .map(|pair| {
+            let mut s = vec![0x51, 33];
+            s.extend_from_slice(pubkey);
+            for k in pair {
+                s.push(33);
+                s.extend_from_slice(k);
+            }
+            s.extend([0x51 + pair.len() as u8, 0xae]);
+            s
+        })
+        .collect())
+}
+
+/// Hoechstens so viele Pakete (OmniLite: die Folgenummer ist ein Byte)
+const MAX_PACKETS: usize = 255;
+
+/// Gehoert der (komprimierte) Schluessel zu dieser Absender-Adresse (P2PKH oder P2SH-P2WPKH)?
+fn key_of_address(pubkey: &[u8], script: &[u8]) -> bool {
+    if pubkey.len() != 33 || k256::PublicKey::from_sec1_bytes(pubkey).is_err() {
+        return false;
+    }
+    let h = crate::hash160(pubkey);
+    let legacy = [&[0x76, 0xa9, 0x14][..], &h, &[0x88, 0xac]].concat();
+    let nested = [&[0xa9, 0x14][..], &crate::hash160(&[&[0x00, 0x14][..], &h].concat()), &[0x87]].concat();
+    script == legacy.as_slice() || script == nested.as_slice()
 }
 
 /// CScript() << OP_RETURN << ("omni" + Nutzlast)  (OmniCore_Encode_ClassC)
@@ -612,6 +672,8 @@ pub enum Layout {
     Funded { fee_address: String, fee_script: Vec<u8> },
     /// omni_senddexpay: an den Verkaeufer (Skript), Betrag in sat
     DexPay { seller_script: Vec<u8>, amount: u64 },
+    /// WalletTxBuilder mit Class B (Nutzlast zu gross fuer Class C), Schluessel des Absenders in Spec.pubkey
+    ClassB,
 }
 
 #[derive(Clone, Debug)]
@@ -632,6 +694,8 @@ pub struct Spec {
     pub type_int: u64,
     /// fuer die Bestaetigungskarte
     pub lines: Vec<(String, String)>,
+    /// Class B: der komprimierte Schluessel der Absender-Adresse (vom Browser, hier gegen die Adresse geprueft)
+    pub pubkey: Vec<u8>,
 }
 
 /// Eine fertige (unsignierte) Transaktion
@@ -650,18 +714,25 @@ fn funds_error(address: &str, have: u64, need: u64) -> String {
 pub fn assemble(spec: &Spec, sender_coins: &[Coin], fee_coins: &[Coin], fee: u64) -> Result<Draft, String> {
     let fee = fee.max(spec.min_fee);
     match &spec.layout {
-        Layout::Builder | Layout::DexPay { .. } => {
+        Layout::Builder | Layout::DexPay { .. } | Layout::ClassB => {
             let mut outputs: Vec<(u64, Vec<u8>)> = Vec::new();
             if let Layout::DexPay { seller_script, amount } = &spec.layout {
-                let exodus = hex::decode(crate::wallets::script_to(chain(), site().exodus)?).unwrap_or_default();
-                outputs.push((omni_dust(&exodus), exodus));
+                // Testnet-Regel: der leere Marker statt Exodus
+                outputs.push((0, marker_script()));
                 outputs.push((*amount, seller_script.clone()));
             } else {
-                let class_c = class_c_script(&spec.payload);
-                if class_c.len() - 2 - usize::from(class_c[1] == 0x4c) > MAX_DATACARRIER {
-                    return Err("Error with the encoding of the transaction".into());
+                if spec.layout == Layout::ClassB {
+                    outputs.push((0, marker_script()));
+                    for s in class_b_scripts(&spec.from, &spec.pubkey, &spec.payload)? {
+                        outputs.push((omni_dust(&s), s));
+                    }
+                } else {
+                    let class_c = class_c_script(&spec.payload);
+                    if class_c.len() - 2 - usize::from(class_c[1] == 0x4c) > MAX_DATACARRIER {
+                        return Err("Error with the encoding of the transaction".into());
+                    }
+                    outputs.push((0, class_c));
                 }
-                outputs.push((0, class_c));
                 if let Some((_, s)) = &spec.receiver {
                     outputs.push((if spec.reference_amount > 0 { spec.reference_amount } else { omni_dust(s) }, s.clone()));
                 }
@@ -764,7 +835,47 @@ pub fn tx_json(d: &Draft, spec: &Spec) -> Value {
     json!({"version": 2, "locktime": 0,
         "inputs": d.inputs.iter().map(|c| json!({"txid": c.txid, "vout": c.vout, "script": hex::encode(&c.script), "amount": c.sats, "kind": c.kind, "address": c.address})).collect::<Vec<_>>(),
         "outputs": d.outputs.iter().map(|(v, s)| json!({"value": v, "script": hex::encode(s)})).collect::<Vec<_>>(),
-        "fee": d.fee, "chain": site().net, "kind": kind_of(&spec.from_script).unwrap_or("legacy"), "omni": spec.function})
+        "fee": d.fee, "chain": site().net, "kind": kind_of(&spec.from_script).unwrap_or("legacy"), "omni": spec.function,
+        // Class B: nach dem Senden wird die txid als Notiz gemerkt (Rueckholung)
+        "classb": if spec.layout == Layout::ClassB { json!({"address": spec.from, "pubkey": hex::encode(&spec.pubkey)}) } else { Value::Null }})
+}
+
+/// Die Rueckholung einer Class-B-Transaktion (User 2026-12-16): alle ihre 1-aus-n-Multisig-Ausgaenge, deren ERSTER
+/// Schluessel `pubkey` ist, in einer Transaktion an `address` zurueck; Gebuehr site().reclaim_rate je 1000 vByte (die
+/// Groesse mit 73-Byte-Signaturen geschaetzt, also hoechstens ein wenig mehr). Unbestaetigt geht auch (chaind nimmt Kinder
+/// unbestaetigter Eltern). Schon ausgegeben merkt erst sendrawtransaction (bad-txns-inputs-missingorspent).
+pub fn reclaim(node: &dyn Node, txid: &str, address: &str, pubkey: &[u8]) -> Result<Value, String> {
+    let (address, script) = parse_address(address)?;
+    let owner = kind_of(&script).filter(|k| matches!(*k, "legacy" | "nested")).ok_or("Only a legacy or P2SH sender has multisig outputs to reclaim.")?;
+    if !key_of_address(pubkey, &script) {
+        return Err("The key does not belong to this address – not built.".into());
+    }
+    let r = node.call("getrawtransaction", json!([txid]))?;
+    let raw = hex::decode(r["hex"].as_str().ok_or("no transaction from the node")?).map_err(|_| "transaction not hex")?;
+    let t = arcade_chain::Tx::parse_with(&raw, &chain().format).map_err(|_| "transaction unreadable")?;
+    if !t.txid.to_hex().eq_ignore_ascii_case(txid) {
+        return Err("the node sent another transaction".into());
+    }
+    let mut inputs = Vec::new();
+    let mut total = 0u64;
+    for (vout, o) in t.outputs.iter().enumerate() {
+        let s = &o.script_pubkey;
+        if crate::msgs::multisig_keys(s).is_some_and(|k| k.first() == Some(&pubkey)) && s[0] == 0x51 {
+            total += o.value;
+            inputs.push(json!({"txid": txid.to_ascii_lowercase(), "vout": vout, "script": hex::encode(s), "amount": o.value, "kind": "multisig", "owner": owner, "address": address}));
+        }
+    }
+    if inputs.is_empty() {
+        return Err("This transaction has no multisig outputs with your key.".into());
+    }
+    // Version 4 + Zaehler 1 + 1 + Locktime 4; je Eingang 32 + 4 + 1 + (OP_0 + 1 + 73) + 4
+    let vsize = 10 + 116 * inputs.len() as u64 + txout_size(&script);
+    let fee = (vsize * site().reclaim_rate).div_ceil(1000);
+    if total < fee + omni_dust(&script) {
+        return Err(format!("The multisig outputs hold {} {u} – too little to reclaim after the fee.", format_money(total as i64), u = site().unit));
+    }
+    Ok(json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": [{"value": total - fee, "script": hex::encode(&script)}],
+        "fee": fee, "chain": site().net, "kind": owner, "reclaim": txid.to_ascii_lowercase(), "total": total}))
 }
 
 /// omni_dryrun: gueltig, vom Absender, an den genannten Empfaenger, vom erwarteten Typ - sonst kein Angebot
@@ -773,8 +884,7 @@ fn dry_run(node: &dyn Node, spec: &Spec, raw: &[u8]) -> Result<Value, String> {
     let (engine, unit) = (site().engine, site().unit);
     let r = match node.call("omni_dryrun", json!([hex::encode(raw)])) {
         Ok(r) => r,
-        Err(e) if dex => return Err(format!("{engine} would not see this transaction as a DEx payment ({e}) – the {unit} would be lost. Not built.{}", if site().exodus_p2pkh { "" } else { " \
-On Litecoin testnet OmniLite never sees DEx payments: its Exodus address is a P2SH address, and a payment needs a P2PKH Exodus output (Class A)." })),
+        Err(e) if dex => return Err(format!("{engine} would not see this transaction as a DEx payment ({e}) – the {unit} would be lost. Not built.")),
         Err(e) => return Err(format!("Dry run: {e}")),
     };
     if r["valid"] != true {
@@ -839,7 +949,7 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
     let f = b["fn"].as_str().unwrap_or("").to_string();
     let type_int = FUNCTIONS.iter().find(|x| x.0 == f).map(|x| x.1).ok_or_else(|| format!("unknown function {f}"))?;
     let mut spec = Spec { function: f.clone(), from: String::new(), from_script: Vec::new(), payload: Vec::new(), layout: Layout::Builder,
-        receiver: None, reference_amount: 0, min_fee: 0, expect_reference: None, type_int, lines: Vec::new() };
+        receiver: None, reference_amount: 0, min_fee: 0, expect_reference: None, type_int, lines: Vec::new(), pubkey: Vec::new() };
     let set_from = |spec: &mut Spec, s: &str| -> Result<(), String> {
         let (a, sc) = sender(s)?;
         spec.from = a;
@@ -1187,8 +1297,17 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
         _ => return Err(format!("unknown function {f}")),
     }
     if matches!(spec.layout, Layout::Builder) && spec.payload.len() + 1 + 2 + OMNI_MARKER.len() > MAX_DATACARRIER {
-        return Err(format!("The payload is {} bytes – too large for Class C (at most {}). {} would send it as Class B (multisig){}. Not built – shorten the texts.", spec.payload.len(), MAX_DATACARRIER - 3 - OMNI_MARKER.len(), site().engine,
-        if site().exodus_p2pkh { ", which this page does not build" } else { ", which Omni never sees on Litecoin testnet (its Exodus address is P2SH)" }));
+        // zu gross fuer Class C: Class B (User 2026-12-16), der Schluessel des Absenders kommt vom Browser
+        let pubkey = hex::decode(b["pubkey"].as_str().unwrap_or("")).unwrap_or_default();
+        if !key_of_address(&pubkey, &spec.from_script) {
+            return Err(format!("The payload is {} bytes – too large for Class C (at most {}), so it goes as Class B (multisig). That needs the public key of {} – not built.", spec.payload.len(), MAX_DATACARRIER - 3 - OMNI_MARKER.len(), spec.from));
+        }
+        if spec.payload.len().div_ceil(30) > MAX_PACKETS {
+            return Err(format!("The payload is {} bytes – Class B carries at most {} bytes. Not built – shorten the texts.", spec.payload.len(), MAX_PACKETS * 30));
+        }
+        spec.pubkey = pubkey;
+        spec.layout = Layout::ClassB;
+        spec.lines.push(("Encoding".into(), "Class B (multisig) – the box reclaims the multisig outputs right after sending".into()));
     }
     Ok(spec)
 }
@@ -1212,7 +1331,7 @@ pub fn build(node: &dyn Node, b: &Value) -> Result<(Spec, Draft, Value), String>
 
 fn info(node: &dyn Node) -> Value {
     json!({"chain": site().net, "unit": site().unit, "engine": site().engine, "info": node.call("omni_getinfo", json!([])).unwrap_or_else(|e| json!({"error": e})),
-        "functions": FUNCTIONS.iter().map(|f| f.0).collect::<Vec<_>>(), "exodus": site().exodus})
+        "functions": FUNCTIONS.iter().map(|f| f.0).collect::<Vec<_>>()})
 }
 
 /// Token der genannten Adressen (hoechstens 4): je Property Guthaben, reserviert, eingefroren, eigene unbestaetigte
@@ -1287,13 +1406,128 @@ fn api_on(app: &App, account: &str, method: &str, op: &str, body: &Value) -> Res
         ("POST", "q") => query(&node, body).map_err(|e| (400, e)),
         ("POST", "offer") => {
             let (spec, draft, decoded) = build(&node, body).map_err(|e| (400, e))?;
+            if spec.layout == Layout::ClassB {
+                reclaim_room(account).map_err(|e| (400, e))?;
+            }
             let tx = tx_json(&draft, &spec);
             let id = crate::wallets::store_offer(app, site().net, &tx, account);
             Ok(json!({"offer": id, "tx": tx, "fn": spec.function, "from": spec.from, "kind": tx["kind"], "unit": site().unit, "testnet": true,
                 "decoded": decoded, "payload": hex::encode(&spec.payload), "lines": spec.lines.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
                 "min_fee": spec.min_fee, "min_rate": crate::wallets::min_rate(site().net)}))
         }
+        // senden (dieselbe Pruefung wie /api/chainsend: genau das Angebot), dazu die Notizen der Class-B-Rueckholung
+        ("POST", "send") => {
+            let tx = body["offer"].as_str().and_then(|id| app.offers.lock().unwrap().get(id).map(|o| o.1.clone())).unwrap_or(Value::Null);
+            if tx["classb"].is_object() {
+                reclaim_room(account).map_err(|e| (400, e))?;
+            }
+            match crate::wallets::pay_send(app, account, body) {
+                Ok(r) => {
+                    notes_after_send(account, &tx, r["txid"].as_str().unwrap_or(""));
+                    Ok(r)
+                }
+                Err(e) if e.contains("missingorspent") && tx["reclaim"].is_string() => {
+                    reclaim_forget(account, site().net, tx["reclaim"].as_str().unwrap_or(""));
+                    Err((400, "These multisig outputs are already spent – nothing left to reclaim.".into()))
+                }
+                Err(e) => Err((400, e)),
+            }
+        }
+        // die offenen Rueckholungen des Kontos auf dieser Kette
+        ("POST", "reclaims") => Ok(json!({"chain": site().net, "unit": site().unit, "open": reclaims_of(account, site().net)})),
+        // das Angebot einer Rueckholung (nur fuer eine gemerkte eigene Class-B-txid)
+        ("POST", "reclaim") => {
+            let txid = body["txid"].as_str().unwrap_or("").to_ascii_lowercase();
+            let note = reclaims_of(account, site().net).into_iter().find(|n| n["txid"] == txid.as_str())
+                .ok_or((400, "No open reclaim for this transaction.".to_string()))?;
+            let pubkey = hex::decode(note["pubkey"].as_str().unwrap_or("")).unwrap_or_default();
+            let tx = reclaim(&node, &txid, note["address"].as_str().unwrap_or(""), &pubkey).map_err(|e| (400, e))?;
+            let id = crate::wallets::store_offer(app, site().net, &tx, account);
+            Ok(json!({"offer": id, "tx": tx, "unit": site().unit, "rate": site().reclaim_rate}))
+        }
         _ => Err((404, "unknown".into())),
+    }
+}
+
+// ------------------------------------------------------------------ Notizen der Class-B-Rueckholung
+// Nur die txid eigener Class-B-Transaktionen (User 2026-12-16), dazu Absender-Adresse und ihr oeffentlicher Schluessel
+// (beides steht ohnehin in der Transaktion), bis die Rueckholung gesendet ist. Hoechstens RECLAIMS_PER_ACCOUNT offene je
+// Konto, RECLAIMS_MAX insgesamt. Datei: <state>/omni-reclaim.json {Konto: [Notiz]}. Kein automatisches Neusenden: der
+// Knopf "Reclaim" baut auf Wunsch neu.
+
+const RECLAIMS_PER_ACCOUNT: usize = 20;
+const RECLAIMS_MAX: usize = 5000;
+
+fn reclaim_notes() -> &'static std::sync::Mutex<Option<serde_json::Map<String, Value>>> {
+    static N: std::sync::OnceLock<std::sync::Mutex<Option<serde_json::Map<String, Value>>>> = std::sync::OnceLock::new();
+    N.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Arbeitet auf den Notizen (beim ersten Mal geladen, nach einer Aenderung zurueckgeschrieben; in Tests nie auf Platte)
+fn with_reclaims<R>(change: bool, f: impl FnOnce(&mut serde_json::Map<String, Value>) -> R) -> R {
+    let disk = crate::appnets::state_ready();
+    let path = crate::appnets::state_path("omni-reclaim.json");
+    let mut g = reclaim_notes().lock().unwrap();
+    if g.is_none() {
+        let m = if disk { std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v.as_object().cloned()) } else { None };
+        *g = Some(m.unwrap_or_default());
+    }
+    let m = g.as_mut().unwrap();
+    let r = f(m);
+    if change && disk {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, Value::Object(m.clone()).to_string()).is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    r
+}
+
+fn reclaims_of(account: &str, chain: &str) -> Vec<Value> {
+    with_reclaims(false, |m| m.get(account).and_then(|l| l.as_array()).map(|l| l.iter().filter(|x| x["chain"] == chain).cloned().collect()).unwrap_or_default())
+}
+
+/// Platz fuer eine weitere Class-B-Transaktion dieses Kontos?
+fn reclaim_room(account: &str) -> Result<(), String> {
+    with_reclaims(false, |m| {
+        if m.get(account).and_then(|l| l.as_array()).map_or(0, |l| l.len()) >= RECLAIMS_PER_ACCOUNT {
+            return Err(format!("You have {RECLAIMS_PER_ACCOUNT} Class B transactions whose multisig outputs are not reclaimed yet – reclaim them first (Tools → Reclaim multisig outputs)."));
+        }
+        if m.values().filter_map(|l| l.as_array()).map(|l| l.len()).sum::<usize>() >= RECLAIMS_MAX {
+            return Err("The box holds too many open reclaims right now – please try again later.".into());
+        }
+        Ok(())
+    })
+}
+
+fn reclaim_forget(account: &str, chain: &str, txid: &str) {
+    with_reclaims(true, |m| {
+        if let Some(l) = m.get_mut(account).and_then(|l| l.as_array_mut()) {
+            l.retain(|x| !(x["chain"] == chain && x["txid"] == txid));
+        }
+        m.retain(|_, l| l.as_array().is_some_and(|l| !l.is_empty()));
+    });
+}
+
+/// Nach dem Senden: eine Class-B-Transaktion merken, eine gesendete Rueckholung vergessen
+fn notes_after_send(account: &str, tx: &Value, txid: &str) {
+    let chain = tx["chain"].as_str().unwrap_or("");
+    if let Some(done) = tx["reclaim"].as_str() {
+        reclaim_forget(account, chain, done);
+    }
+    if let (Some(c), false) = (tx["classb"].as_object(), txid.is_empty()) {
+        let note = json!({"chain": chain, "txid": txid.to_ascii_lowercase(), "address": c["address"], "pubkey": c["pubkey"], "fn": tx["omni"],
+            "created": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)});
+        with_reclaims(true, |m| {
+            let l = m.entry(account.to_string()).or_insert(json!([]));
+            if let Some(l) = l.as_array_mut() {
+                if l.len() < RECLAIMS_PER_ACCOUNT && !l.iter().any(|x| x["txid"] == note["txid"]) {
+                    l.push(note);
+                }
+            }
+        });
     }
 }
 
@@ -1351,7 +1585,7 @@ mod tests {
                 let raw = hex::decode(params[0].as_str().unwrap()).unwrap();
                 return (self.dryrun)(&raw);
             }
-            if let Some(m) = method.strip_prefix("omni_createpayload_") {
+            if let Some(m) = method.strip_prefix("omni_createpayload_").filter(|_| !self.answers.contains_key(method)) {
                 // eine erkennbare Nutzlast: der Name der Methode
                 return Ok(json!(hex::encode(m.as_bytes())));
             }
@@ -1367,7 +1601,7 @@ mod tests {
     }
 
     /// Ein Omni-Leser nach den Regeln von chaind/omni/src/decode.rs (Class C): Absender = Adresse des ersten Eingangs
-    /// (P2PKH/P2SH); Referenz-Kandidaten = P2PKH/P2SH-Ausgaenge (nicht Exodus) in Reihenfolge; einer -> dieser; sonst die
+    /// (P2PKH/P2SH); Referenz-Kandidaten = P2PKH/P2SH-Ausgaenge (Testnet-Regel: kein Exodus) in Reihenfolge; einer -> dieser; sonst die
     /// erste Ausgabe an den Absender uebersprungen und der LETZTE der uebrigen; Nutzlast = alle OP_RETURN mit "omni"
     fn decode(tx: &arcade_chain::Tx, first_input_script: &[u8]) -> Option<(String, String, Vec<u8>)> {
         let addr = |s: &[u8]| -> Option<String> {
@@ -1394,7 +1628,7 @@ mod tests {
             return None;
         }
         let sender = addr(first_input_script)?;
-        let cand: Vec<String> = tx.outputs.iter().filter_map(|o| addr(&o.script_pubkey)).filter(|a| a != site().exodus).collect();
+        let cand: Vec<String> = tx.outputs.iter().filter_map(|o| addr(&o.script_pubkey)).collect();
         let mut reference = String::new();
         if cand.len() == 1 {
             reference = cand[0].clone();
@@ -1509,8 +1743,8 @@ mod tests {
         let s = class_c_script(&[7u8; 76]);
         assert_eq!(&s[..3], &[0x6a, 0x4c, 80]);
         assert_eq!(s.len(), 83);
-        // Exodus auf tLTC ist P2SH
-        assert_eq!(kind_of(&hex::decode(crate::wallets::script_to(chain(), site().exodus).unwrap()).unwrap()), Some("nested"));
+        // der leere Marker der Testnet-Regel (DEx-Zahlung, Class B)
+        assert_eq!(hex::encode(marker_script()), "6a046f6d6e69");
     }
 
     #[test]
@@ -1922,12 +2156,12 @@ mod tests {
         let mut bo = b.clone();
         bo["override"] = json!(true);
         build(&m, &bo).unwrap();
-        // pay: [Exodus 5400 (P2SH), Verkaeufer, Wechselgeld an den Kaeufer]; der Trockenlauf sieht nichts -> abgelehnt
+        // pay: [Marker "omni" leer, Verkaeufer, Wechselgeld an den Kaeufer] (Testnet-Regel, kein Exodus); der Trockenlauf bucht
         let m = mk(json!([offer]));
         let b = json!({"fn": "dexpay", "fromaddress": buyer.0, "toaddress": seller.0, "propertyid": 2147483651u32, "amount": "0.05", "fee": 500});
-        let err = build(&m, &b).unwrap_err();
-        assert!(err.contains("never sees DEx payments"), "{err}");
-        // der Kaeufer haelt zu wenig fuer 0.05 tLTC + Exodus + Gebuehr
+        let (_, d, _) = build(&m, &b).unwrap();
+        assert_eq!(d.outputs, vec![(0, marker_script()), (5_000_000, seller.1.clone()), (9_000_000 - 5_000_000 - 500, buyer.1.clone())]);
+        // der Kaeufer haelt zu wenig fuer 0.05 tLTC + Gebuehr
         let poor = mk(json!([offer])).coins(&buyer.0, &[2_000_000]);
         assert!(build(&poor, &b).unwrap_err().starts_with("Insufficient funds"));
         // ueberzahlen / bei unteilbaren unterzahlen
@@ -1952,11 +2186,121 @@ mod tests {
         let b = json!({"fn": "dexpay", "fromaddress": buyer.0, "toaddress": seller.0, "propertyid": 5, "amount": "0.03", "fee": 700});
         let spec = plan(&m, &b).unwrap();
         let d = assemble(&spec, &spendable(&m, &buyer.0, &buyer.1).unwrap(), &[], 700).unwrap();
-        let exodus = hex::decode(crate::wallets::script_to(chain(), site().exodus).unwrap()).unwrap();
-        assert_eq!(d.outputs, vec![(5_400, exodus), (3_000_000, seller.1.clone()), (5_000_000 - 5_400 - 3_000_000 - 700, buyer.1.clone())]);
+        // Testnet-Regel: der leere Marker statt Exodus (kein Staub mehr dafuer)
+        assert_eq!(d.outputs, vec![(0, marker_script()), (3_000_000, seller.1.clone()), (5_000_000 - 3_000_000 - 700, buyer.1.clone())]);
         assert_eq!(d.inputs.len(), 1);
-        // als Omni nicht lesbar (kein OP_RETURN mit "omni")
-        assert!(decode(&parse(&d), &buyer.1).is_none());
+        // keine Nutzlast hinter dem Marker
+        assert_eq!(decode(&parse(&d), &buyer.1).map(|x| x.2), Some(vec![]));
+    }
+
+    /// Class B (User 2026-12-16): Nutzlast > Class-C-Grenze -> [Marker, Multisig (Absender-Schluessel zuerst), Referenz,
+    /// Wechselgeld]; die Pakete lesen sich wie bei OmniLite zurueck; ohne passenden Schluessel kein Angebot
+    #[test]
+    fn class_b_above_the_class_c_limit() {
+        let sk = k256::SecretKey::from_slice(&[0x11; 32]).unwrap();
+        let pk = sk.public_key().to_sec1_bytes().to_vec();
+        let pk = k256::PublicKey::from_sec1_bytes(&pk).unwrap();
+        let pkc = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&pk, true).as_bytes().to_vec();
+        let h = crate::hash160(&pkc);
+        let from = (b58check(111, &h), [&[0x76, 0xa9, 0x14][..], &h, &[0x88, 0xac]].concat());
+        let to = p2pkh(41);
+        let m = mock_with(&[(&from, &[2_000_000])]);
+        let long = "x".repeat(100);
+        let m = m.on("omni_createpayload_anydata", json!(hex::encode(long.as_bytes())));
+        let b = json!({"fn": "anydata", "fromaddress": from.0, "data": "00", "toaddress": to.0, "fee": 1000});
+        // ohne Schluessel: abgelehnt
+        assert!(plan(&m, &b).unwrap_err().contains("needs the public key"));
+        // ein fremder Schluessel: abgelehnt
+        let mut bw = b.clone();
+        bw["pubkey"] = json!(hex::encode([&[0x02][..], &[0x79; 32]].concat()));
+        assert!(plan(&m, &bw).is_err());
+        let mut bk = b.clone();
+        bk["pubkey"] = json!(hex::encode(&pkc));
+        let spec = plan(&m, &bk).unwrap();
+        assert_eq!(spec.layout, Layout::ClassB);
+        let d = assemble(&spec, &spendable(&m, &from.0, &from.1).unwrap(), &[], 1000).unwrap();
+        assert_eq!(d.outputs[0], (0, marker_script()));
+        let ms: Vec<&(u64, Vec<u8>)> = d.outputs.iter().filter(|o| crate::msgs::multisig_keys(&o.1).is_some()).collect();
+        let n = spec.payload.len().div_ceil(30);
+        assert_eq!(ms.len(), n.div_ceil(2));
+        for (v, s) in &ms {
+            assert_eq!(&s[2..35], pkc.as_slice(), "the sender's key first");
+            assert_eq!(*v, omni_dust(s));
+            assert!(*v == 6_840 || *v == 7_860);
+        }
+        let outs: Vec<(u64, &[u8])> = d.outputs.iter().map(|o| (o.0, o.1.as_slice())).collect();
+        let back = crate::msgs::decode_class_b(&from.0, &outs).unwrap();
+        assert_eq!(&back[..spec.payload.len()], spec.payload.as_slice());
+        assert!(back[spec.payload.len()..].iter().all(|b| *b == 0));
+        // Referenz nach den Multisig-Ausgaengen, Wechselgeld zuletzt
+        let k = 1 + ms.len();
+        assert_eq!(d.outputs[k], (5_460, to.1.clone()));
+        assert_eq!(d.outputs[k + 1].1, from.1);
+        assert_eq!(d.outputs.len(), k + 2);
+        // das Angebot nennt Absender und Schluessel (fuer die Notiz)
+        assert_eq!(tx_json(&d, &spec)["classb"]["pubkey"], json!(hex::encode(&pkc)));
+        // tBTC: Staub wie Omni Core (x 3)
+        with_site("btctest", || {
+            assert_eq!(omni_dust(&ms[0].1), ms[0].0 / 10);
+        });
+    }
+
+    /// Die Rueckholung: alle 1-aus-n-Multisig mit dem eigenen Schluessel zuerst, eine Ausgabe an den Absender
+    #[test]
+    fn reclaim_takes_every_multisig_with_our_key() {
+        let sk = k256::SecretKey::from_slice(&[0x22; 32]).unwrap();
+        let pk = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&sk.public_key(), true).as_bytes().to_vec();
+        let h = crate::hash160(&pk);
+        // als Nested-SegWit-Absender
+        let sh = crate::hash160(&[&[0x00, 0x14][..], &h].concat());
+        let (addr, script) = (b58check(58, &sh), [&[0xa9, 0x14][..], &sh, &[0x87]].concat());
+        let ms = class_b_scripts(&addr, &pk, &[5u8; 100]).unwrap();
+        let other = class_b_scripts(&addr, &[&[0x02][..], &[0x79; 32]].concat(), &[5u8; 20]).unwrap();
+        let mut outs = vec![(0u64, marker_script())];
+        outs.extend(ms.iter().map(|s| (omni_dust(s), s.clone())));
+        outs.push((omni_dust(&other[0]), other[0].clone()));
+        outs.push((50_000, script.clone()));
+        let d = Draft { inputs: vec![Coin { txid: "aa".repeat(32), vout: 0, sats: 100_000, script: script.clone(), address: addr.clone(), kind: "nested" }], outputs: outs, fee: 0 };
+        let raw = unsigned_raw(&d);
+        let t = arcade_chain::Tx::parse_with(&raw, &chain().format).unwrap();
+        let txid = t.txid.to_hex();
+        let m = Mock::new().on("getrawtransaction", json!({"hex": hex::encode(&raw), "height": null}));
+        let r = reclaim(&m, &txid, &addr, &pk).unwrap();
+        let ins = r["inputs"].as_array().unwrap();
+        assert_eq!(ins.len(), ms.len(), "only the outputs with our key");
+        assert!(ins.iter().enumerate().all(|(i, x)| x["vout"] == json!(i + 1) && x["kind"] == "multisig" && x["owner"] == "nested" && x["address"] == addr.as_str()));
+        let total: u64 = ms.iter().map(|s| omni_dust(s)).sum();
+        let fee = (10 + 116 * ms.len() as u64 + txout_size(&script)).div_ceil(1);
+        assert_eq!(r["fee"], json!(fee), "tLTC: 1 lit/vByte");
+        assert_eq!(r["outputs"], json!([{"value": total - fee, "script": hex::encode(&script)}]));
+        assert_eq!(r["reclaim"], json!(txid));
+        // fremder Schluessel / falsche Adresse: nichts
+        assert!(reclaim(&m, &txid, &addr, &[&[0x02][..], &[0x79; 32]].concat()).is_err());
+        assert!(reclaim(&m, &txid, &p2pkh(3).0, &pk).is_err());
+        // tBTC: 0.2 sat/vByte
+        with_site("btctest", || assert_eq!(super::site().reclaim_rate, 200));
+    }
+
+    /// Notizen: eine gesendete Class B wird gemerkt, ihre gesendete Rueckholung vergisst sie
+    #[test]
+    fn reclaim_notes_follow_the_sends() {
+        let acct = "nPROBEreclaimnotes";
+        let tx = json!({"chain": "ltctest", "omni": "anydata", "classb": {"address": "QAddr", "pubkey": "02ab"}});
+        notes_after_send(acct, &tx, &"AB".repeat(32));
+        let open = reclaims_of(acct, "ltctest");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0]["txid"], json!("ab".repeat(32)));
+        assert!(reclaims_of(acct, "btctest").is_empty());
+        notes_after_send(acct, &json!({"chain": "ltctest", "reclaim": "ab".repeat(32)}), &"cd".repeat(32));
+        assert!(reclaims_of(acct, "ltctest").is_empty());
+        for i in 0..RECLAIMS_PER_ACCOUNT {
+            notes_after_send(acct, &tx, &format!("{i:064x}"));
+        }
+        assert!(reclaim_room(acct).is_err());
+        for i in 0..RECLAIMS_PER_ACCOUNT {
+            reclaim_forget(acct, "ltctest", &format!("{i:064x}"));
+        }
+        assert!(reclaim_room(acct).is_ok());
     }
 
     #[test]
@@ -2034,7 +2378,7 @@ mod site_tests {
     fn btctest_site() {
         assert_eq!(site().net, "ltctest");
         let (a, s) = with_site("btctest", || {
-            assert_eq!((site().unit, site().exodus, site().freedex), ("tBTC", "msAELzWWnMGAAJ5PKuoYwTjyBZt4rmD7pT", false));
+            assert_eq!((site().unit, site().freedex, site().dust_factor, site().reclaim_rate), ("tBTC", false, 3, 200));
             parse_address(" tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx ").unwrap()
         })
         .unwrap();
