@@ -24,6 +24,22 @@ pub const DEFAULT_MIN_FEE_PER_KB: u64 = 100_000;
 pub const MAX_TX_WEIGHT: usize = 400_000;
 /// Why a transaction is refused whose coin is not there: unknown (yet) or spent.
 pub const MISSING: &str = "bad-txns-inputs-missingorspent";
+/// Core's DEFAULT_BYTES_PER_SIGOP (policy.h): weight per unit of signature-operation cost for the fee
+pub const BYTES_PER_SIGOP: u64 = 20;
+
+/// GetTransactionSigOpCost: legacy (every scriptSig and output, inexact) x 4, P2SH redeem scripts x 4, witness scripts
+pub fn sigop_cost(tx: &Tx, spent: &[Coin]) -> u64 {
+    use arcade_chain::sigops;
+    let mut cost = 4 * sigops::legacy_sig_ops(tx) as u64;
+    for (inp, c) in tx.inputs.iter().zip(spent) {
+        if sigops::is_p2sh(&c.script) {
+            cost += 4 * sigops::p2sh_sig_op_count(&inp.script_sig) as u64;
+        }
+        cost += sigops::witness_sig_op_count(&inp.script_sig, &c.script, &inp.witness, true) as u64;
+    }
+    cost
+}
+
 /// Transactions set aside at most, and for how long (Core: DEFAULT_MAX_ORPHAN_TRANSACTIONS, ORPHAN_TX_EXPIRE_TIME).
 pub const MAX_WAITING: usize = 100;
 pub const WAIT_FOR: std::time::Duration = std::time::Duration::from_secs(20 * 60);
@@ -196,7 +212,11 @@ impl Mempool {
         let fee = (vin - vout) as u64;
         // per 1000 vbytes, as Core counts them: a SegWit transaction's witness weighs a quarter (BIP141); until 2026-12-01
         // the raw size was taken, so a SegWit payment at the coin's minimum rate was refused
-        let vsize = (tx.encode_legacy().len() * 3 + raw.len()).div_ceil(4) as u64;
+        let weight = (tx.encode_legacy().len() * 3 + raw.len()) as u64;
+        // ... and with the signature operations as Core (GetVirtualTransactionSize, -bytespersigop 20): a transaction
+        // counts at least sigop cost x 20 weight. A bare CHECKMULTISIG output counts 20 sigops (= 400 vbytes): an Omni
+        // Class B transaction at the plain size was taken here but refused by the network (user 2026-12-16)
+        let vsize = weight.max(sigop_cost(&tx, &spent) * BYTES_PER_SIGOP).div_ceil(4);
         let need = self.min_fee_per_kb * vsize / 1000;
         if fee < need {
             return Err(format!("min relay fee not met: {fee} < {need} (66: insufficient priority)"));
@@ -361,6 +381,22 @@ mod tests {
         let t = Tx::parse(&raw).unwrap();
         mp.block_connected(&[t]);
         assert!(!mp.txs.contains_key(&id));
+    }
+
+    /// The fee counts the signature operations as Core does: two bare 1-of-3 multisig outputs (Omni Class B) count
+    /// 2 x 20 sigops = 800 vbytes, whatever the size
+    #[test]
+    fn bare_multisig_outputs_count_their_sigops_for_the_fee() {
+        let (_, coins, p) = setup();
+        let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), 1000);
+        let ms: Vec<u8> = [&[0x51u8][..], &[33], &[2; 33], &[33], &[3; 33], &[33], &[2; 33], &[0x53, 0xae]].concat();
+        let size = tx(&[(Hash256([1; 32]), 0)], &[(7_860, ms.clone()), (7_860, ms.clone()), (0, vec![0x51])]).len() as u64;
+        assert!(size < 300);
+        // the plain size paid: refused, it needs 800
+        let low = tx(&[(Hash256([1; 32]), 0)], &[(7_860, ms.clone()), (7_860, ms.clone()), (10_000_000 - 15_720 - size, vec![0x51])]);
+        assert_eq!(mp.accept(p, &low, &coins).unwrap_err(), format!("min relay fee not met: {size} < 800 (66: insufficient priority)"));
+        let ok = tx(&[(Hash256([1; 32]), 0)], &[(7_860, ms.clone()), (7_860, ms), (10_000_000 - 15_720 - 800, vec![0x51])]);
+        assert!(mp.accept(p, &ok, &coins).is_ok());
     }
 
     /// Size is weight (Core MAX_STANDARD_TX_WEIGHT): a 150 kB witness (an inscription's reveal) is taken, the same
