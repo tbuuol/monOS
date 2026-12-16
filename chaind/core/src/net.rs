@@ -134,7 +134,14 @@ pub struct Conn {
     /// the peer wants transactions announced (its version's relay flag), and this is no block-relay-only connection
     pub relay_txs: bool,
     pub since: Instant,
+    /// a kept peer (chain.conf keep_peer=, user 2026-12-16): we never close it; no idle, pong or write timeout, a
+    /// wrong message is skipped. Only the peer itself, or TCP finding it gone (keepalive), ends the connection.
+    pub keep: bool,
     w: Mutex<TcpStream>,
+    /// a second handle to the socket, for close(): it must not wait for a writer that holds `w`
+    sh: TcpStream,
+    /// the thread reading this connection (it answers the peer): for a kept peer only it may wait to write
+    reader: Mutex<Option<std::thread::ThreadId>>,
     magic: [u8; 4],
     closed: AtomicBool,
     /// the peer sent something wrong: it rests (peers.rs)
@@ -161,7 +168,18 @@ impl Conn {
             return false;
         }
         let m = encode_message(self.magic, cmd, payload);
-        let ok = self.w.lock().unwrap().write_all(&m).is_ok();
+        // a kept peer has no write timeout: its own reader waits for it; any other thread (pings, announcements to
+        // all) skips it while it is busy, so no other connection waits on it
+        let mut w = if self.keep && *self.reader.lock().unwrap() != Some(std::thread::current().id()) {
+            match self.w.try_lock() {
+                Ok(w) => w,
+                Err(_) => return false,
+            }
+        } else {
+            self.w.lock().unwrap()
+        };
+        let ok = w.write_all(&m).is_ok();
+        drop(w);
         if ok {
             self.bytes_out.fetch_add(m.len() as u64, Ordering::Relaxed);
         } else {
@@ -173,7 +191,7 @@ impl Conn {
     /// Close the connection (its reader ends and takes it out of the table).
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = self.w.lock().unwrap().shutdown(Shutdown::Both);
+        let _ = self.sh.shutdown(Shutdown::Both);
     }
 
     pub fn is_closed(&self) -> bool {
@@ -544,7 +562,7 @@ impl Net {
         lease.connected();
         chain.note_peer_height(pv.start_height);
         let us = if kind == Kind::Full { self.our_address(&vraw) } else { None };
-        let c = self.adopt(s, sa, kind, pv, relay_flag(&vraw), Some(lease))?;
+        let c = self.adopt(s, sa, kind, pv, relay_flag(&vraw), Some(lease), false)?;
         self.not_pending(&sa); // in the table now
         // after the handshake (Core): more addresses, our own address, the peer's mempool
         if kind == Kind::Full {
@@ -573,16 +591,17 @@ impl Net {
 
     /// An incoming peer after listen.rs's handshake: an equal peer from now on. Runs in the caller's thread until the
     /// connection ends.
-    pub fn run_inbound(self: &Arc<Self>, s: TcpStream, addr: SocketAddr, pv: PeerVersion, vraw: &[u8]) -> Result<(), String> {
-        let c = self.adopt(s, addr, Kind::Inbound, pv, relay_flag(vraw), None)?;
+    pub fn run_inbound(self: &Arc<Self>, s: TcpStream, addr: SocketAddr, pv: PeerVersion, vraw: &[u8], keep: bool) -> Result<(), String> {
+        let c = self.adopt(s, addr, Kind::Inbound, pv, relay_flag(vraw), None, keep)?;
         let r = s_reader(&c)?;
         self.read_loop(&c, r);
         Ok(())
     }
 
-    fn adopt(&self, s: TcpStream, addr: SocketAddr, kind: Kind, pv: PeerVersion, relay: bool, lease: Option<Lease>) -> Result<Arc<Conn>, String> {
-        s.set_write_timeout(Some(WRITE)).ok();
-        s.set_read_timeout(Some(SILENT)).ok();
+    fn adopt(&self, s: TcpStream, addr: SocketAddr, kind: Kind, pv: PeerVersion, relay: bool, lease: Option<Lease>, keep: bool) -> Result<Arc<Conn>, String> {
+        s.set_write_timeout(if keep { None } else { Some(WRITE) }).ok();
+        s.set_read_timeout(if keep { None } else { Some(SILENT) }).ok();
+        let sh = s.try_clone().map_err(|e| e.to_string())?;
         let now = Instant::now();
         let c = Arc::new(Conn {
             id: self.next_id.fetch_add(1, Ordering::SeqCst),
@@ -591,7 +610,10 @@ impl Net {
             relay_txs: relay && kind != Kind::BlockOnly,
             version: pv,
             since: now,
+            keep,
             w: Mutex::new(s),
+            sh,
+            reader: Mutex::new(None),
             magic: self.magic,
             closed: AtomicBool::new(false),
             bad: AtomicBool::new(false),
@@ -619,6 +641,7 @@ impl Net {
 
     /// Read the peer's messages until the connection ends; then it leaves the table and its lease tells the book how it ended.
     fn read_loop(&self, c: &Arc<Conn>, mut r: TcpStream) {
+        *c.reader.lock().unwrap() = Some(std::thread::current().id());
         let end = loop {
             if self.stopping() || c.is_closed() {
                 break String::new();
@@ -627,7 +650,13 @@ impl Net {
                 Ok((cmd, p)) => {
                     *c.last_recv.lock().unwrap() = Instant::now();
                     c.bytes_in.fetch_add(24 + p.len() as u64, Ordering::Relaxed);
-                    if let Err(e) = self.on_message(c, &cmd, &p) {
+                    let res = self.on_message(c, &cmd, &p);
+                    if let (Err(e), true) = (&res, c.keep) {
+                        // a kept peer is not closed for it: the message is skipped
+                        self.log(&format!("kept peer {} ({}): {e}, message skipped", c.addr, c.kind.name()));
+                        continue;
+                    }
+                    if let Err(e) = res {
                         c.bad.store(true, Ordering::SeqCst);
                         break e;
                     }
@@ -895,14 +924,15 @@ impl Net {
                     self.log(&format!("peer {} ({}): {} new block(s) not given in {} s, to the downloaders", c.addr, c.kind.name(), late.len(), RELAY_BLOCK_WAIT.as_secs()));
                     chain.requeue(late);
                 }
-                if now.duration_since(*c.last_recv.lock().unwrap()) >= SILENT {
+                // a kept peer is never closed for silence or a missing pong (it is still pinged)
+                if !c.keep && now.duration_since(*c.last_recv.lock().unwrap()) >= SILENT {
                     self.log(&format!("peer {} ({}) silent for {} min: closed", c.addr, c.kind.name(), SILENT.as_secs() / 60));
                     c.close();
                     continue;
                 }
                 let pending = *c.ping.lock().unwrap();
                 if let Some((_, t)) = pending {
-                    if t.elapsed() >= SILENT {
+                    if !c.keep && t.elapsed() >= SILENT {
                         self.log(&format!("peer {} ({}) gave no pong in {} min: closed", c.addr, c.kind.name(), SILENT.as_secs() / 60));
                         c.close();
                     }
@@ -1345,7 +1375,7 @@ mod tests {
         let (c, mp, d) = chain("relay", &format!("peers={a}\noutbound=1\nblock_relay=0\n"));
         let hs = c.net.spawn();
         let port = 41000 + (std::process::id() % 20000) as u16;
-        let lh = crate::listen::start(c.clone(), &format!("127.0.0.1:{port}")).unwrap();
+        let lh = crate::listen::start(c.clone(), &format!("127.0.0.1:{port}"), Vec::new()).unwrap();
         // the outbound peer
         let mut out = accept_within(&l, Duration::from_secs(5)).unwrap();
         shake(&mut out, true);
@@ -1378,6 +1408,62 @@ mod tests {
         c.progress.stop.store(true, Ordering::SeqCst);
         c.net.shutdown();
         for h in hs.into_iter().chain(lh) {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// keep_peer (user 2026-12-16): the kept IP is taken past the limits (here PER_IP = 4 from 127.0.0.1) and a wrong
+    /// message does not close it; another peer is closed for the same message.
+    #[test]
+    fn a_kept_peer_has_its_own_place_and_is_never_closed_by_us() {
+        let open = |port: u16| {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s.write_all(&encode_message(P.magic, "version", &their_version(true, CORE_SERVICES))).unwrap();
+            wait_for(&mut s, "verack");
+            s.write_all(&encode_message(P.magic, "verack", &[])).unwrap();
+            s
+        };
+        // headers that do not parse (5 announced, none there): a wrong message that closes an ordinary peer
+        let bad_headers = vec![5u8];
+        let ping = |s: &mut TcpStream, n: u64| {
+            s.write_all(&encode_message(P.magic, "ping", &n.to_le_bytes())).unwrap();
+            wait_for(s, "pong") == n.to_le_bytes()
+        };
+
+        // kept: 6 connections from one address (PER_IP 4) all taken, and a wrong message only skipped
+        let (c, _mp, d) = chain("keep", "");
+        let port = 41000 + (std::process::id() % 20000) as u16 + 7;
+        let lh = crate::listen::start(c.clone(), &format!("127.0.0.1:{port}"), crate::listen::parse_keep("127.0.0.1").unwrap()).unwrap();
+        let mut ss: Vec<TcpStream> = (0..6).map(|_| open(port)).collect();
+        assert!(until(Duration::from_secs(5), || c.net.counts().2 == 6));
+        ss[0].write_all(&encode_message(P.magic, "headers", &bad_headers)).unwrap();
+        assert!(ping(&mut ss[0], 41), "the kept peer still answers after a wrong message");
+        assert_eq!(c.net.counts().2, 6);
+        c.progress.stop.store(true, Ordering::SeqCst);
+        c.net.shutdown();
+        for h in lh {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+
+        // not kept: the 5th from the same address is turned away, and the same wrong message closes it
+        let (c, _mp, d) = chain("nokeep", "");
+        let port = port + 1;
+        let lh = crate::listen::start(c.clone(), &format!("127.0.0.1:{port}"), Vec::new()).unwrap();
+        let mut ss: Vec<TcpStream> = (0..4).map(|_| open(port)).collect();
+        assert!(until(Duration::from_secs(5), || c.net.counts().2 == 4));
+        let mut fifth = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        fifth.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = fifth.write_all(&encode_message(P.magic, "version", &their_version(true, CORE_SERVICES)));
+        let mut b = [0u8; 1];
+        assert!(matches!(fifth.read(&mut b), Ok(0) | Err(_)), "the 5th is turned away");
+        ss[0].write_all(&encode_message(P.magic, "headers", &bad_headers)).unwrap();
+        assert!(until(Duration::from_secs(5), || c.net.counts().2 == 3), "an ordinary peer is closed for it");
+        c.progress.stop.store(true, Ordering::SeqCst);
+        c.net.shutdown();
+        for h in lh {
             h.join().unwrap();
         }
         let _ = std::fs::remove_dir_all(&d);
@@ -1479,7 +1565,7 @@ mod tests {
         c.net.set_txs(mp.clone(), coins.clone());
         let hs = c.net.spawn();
         let port = 21000 + (std::process::id() % 20000) as u16;
-        let lh = crate::listen::start(c.clone(), &format!("127.0.0.1:{port}")).unwrap();
+        let lh = crate::listen::start(c.clone(), &format!("127.0.0.1:{port}"), Vec::new()).unwrap();
         let mut out = accept_within(&l, Duration::from_secs(5)).unwrap();
         shake(&mut out, true);
         let mut inb = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();

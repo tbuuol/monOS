@@ -56,6 +56,7 @@ const SKIP_MAX: usize = 4 * 1024 * 1024;
 struct In {
     id: u64,
     ip: IpAddr,
+    keep: bool,
 }
 
 #[derive(Default)]
@@ -65,11 +66,24 @@ pub struct Listen {
     /// connections taken / turned away (for the log)
     taken: AtomicU64,
     refused: AtomicU64,
+    /// kept peers (chain.conf keep_peer=<ip[,ip]>, user 2026-12-16: "fester Platz für die eine IP, und den nie
+    /// trennen"): always taken, outside MAX_IN and PER_IP, and never closed by us (net.rs Conn::keep)
+    keep: Vec<IpAddr>,
+}
+
+/// The kept peers of a chain.conf value "ip[,ip]" (keep_peer=); an entry that is no IP is an error.
+pub fn parse_keep(v: &str) -> Result<Vec<IpAddr>, String> {
+    v.split(',').map(str::trim).filter(|s| !s.is_empty())
+        .map(|s| s.parse::<IpAddr>().map(canonical).map_err(|_| format!("keep_peer={s}: not an IP address")))
+        .collect()
 }
 
 /// Start listening on `binds` for `chain`: an accepting thread per address. The handles end when the chain stops.
-pub fn start(chain: Arc<Chain>, binds: &str) -> Result<Vec<JoinHandle<()>>, String> {
-    let l = Arc::new(Listen::default());
+pub fn start(chain: Arc<Chain>, binds: &str, keep: Vec<IpAddr>) -> Result<Vec<JoinHandle<()>>, String> {
+    for ip in &keep {
+        log(&chain.name, &format!("kept peer {ip}: own place beside the {MAX_IN} incoming ones, never closed by us"));
+    }
+    let l = Arc::new(Listen { keep, ..Listen::default() });
     let mut hs = Vec::new();
     for b in binds.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let a: SocketAddr = b.parse().map_err(|_| format!("listen={b}: not an address with port"))?;
@@ -104,9 +118,11 @@ fn accept(c: Arc<Chain>, l: Arc<Listen>, listener: TcpListener) {
         };
         let _ = s.set_nonblocking(false);
         let ip = canonical(addr.ip());
-        {
+        let keep = l.keep.contains(&ip);
+        if !keep {
+            // the limits count only the others: a kept peer has its own place
             let ps = l.peers.lock().unwrap();
-            if ps.len() >= MAX_IN || ps.iter().filter(|p| p.ip == ip).count() >= PER_IP {
+            if ps.iter().filter(|p| !p.keep).count() >= MAX_IN || ps.iter().filter(|p| p.ip == ip).count() >= PER_IP {
                 l.refused.fetch_add(1, Ordering::Relaxed);
                 continue; // dropped: closes it
             }
@@ -114,8 +130,12 @@ fn accept(c: Arc<Chain>, l: Arc<Listen>, listener: TcpListener) {
         let (c, l) = (c.clone(), l.clone());
         std::thread::spawn(move || {
             let id = l.next.fetch_add(1, Ordering::Relaxed);
-            let _ = serve(&c, &l, s, addr, ip, id);
+            let r = serve(&c, &l, s, addr, ip, id, keep);
             l.peers.lock().unwrap().retain(|p| p.id != id);
+            if keep {
+                let why = match r { Ok(()) => "connection ended".to_string(), Err(e) => e };
+                log(&c.name, &format!("kept peer {addr}: {why}"));
+            }
         });
     }
     // the chain stops: its connections close (also the incoming ones, whose threads then end at once)
@@ -375,7 +395,7 @@ pub(crate) fn answer(c: &Chain, cmd: &str, p: &[u8], tip: u32) -> Result<Vec<(&'
     Ok(msgs)
 }
 
-fn serve(c: &Arc<Chain>, l: &Listen, mut s: TcpStream, addr: SocketAddr, ip: IpAddr, id: u64) -> Result<(), String> {
+fn serve(c: &Arc<Chain>, l: &Listen, mut s: TcpStream, addr: SocketAddr, ip: IpAddr, id: u64, keep: bool) -> Result<(), String> {
     let magic = c.params.magic;
     s.set_read_timeout(Some(HANDSHAKE)).ok();
     s.set_write_timeout(Some(WRITE)).ok();
@@ -393,15 +413,32 @@ fn serve(c: &Arc<Chain>, l: &Listen, mut s: TcpStream, addr: SocketAddr, ip: IpA
     let w = Arc::new(Mutex::new(s.try_clone().map_err(|e| e.to_string())?));
     send(&w, magic, "version", &version(c, addr, c.net.takes_txs()))?;
     send(&w, magic, "verack", &[])?;
-    l.peers.lock().unwrap().push(In { id, ip });
+    l.peers.lock().unwrap().push(In { id, ip, keep });
     let n = l.taken.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 20 || n % 100 == 0 {
+    if keep || n <= 20 || n % 100 == 0 {
         log(&c.name, &format!("incoming peer {addr} ({}, height {}); {} connected, {} so far, {} turned away",
             pv.user_agent.chars().filter(|ch| !ch.is_control()).take(40).collect::<String>(), pv.start_height,
             l.peers.lock().unwrap().len(), n, l.refused.load(Ordering::Relaxed)));
     }
+    if keep {
+        // a PC that is gone without a word (power off, cable) is noticed by TCP within ~2 min; nothing else ends it
+        keepalive(&s);
+    }
     // from now on an equal peer of the chain (net.rs): it reads, answers and relays until the connection ends
-    c.net.run_inbound(s, addr, pv, &p)
+    c.net.run_inbound(s, addr, pv, &p, keep)
+}
+
+/// TCP keepalive on a kept peer's socket: probes after 60 s without traffic, every 10 s, 6 unanswered = gone.
+fn keepalive(s: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let fd = s.as_raw_fd();
+    let set = |level: libc::c_int, opt: libc::c_int, v: libc::c_int| unsafe {
+        libc::setsockopt(fd, level, opt, &v as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 6);
 }
 
 #[cfg(test)]
@@ -454,7 +491,7 @@ mod tests {
         let progress = Arc::new(Progress::default());
         let chain = Chain::open("t", p, &d, &ChainConf::default(), Arc::new(Pool::new(16 << 20)), Arc::new(InitSlot::new()), progress.clone()).unwrap();
         let port = 40000 + (std::process::id() % 20000) as u16;
-        let hs = start(chain.clone(), &format!("127.0.0.1:{port}")).unwrap();
+        let hs = start(chain.clone(), &format!("127.0.0.1:{port}"), Vec::new()).unwrap();
         let mut peer = arcade_chain::p2p::Peer::connect_with(p, &format!("127.0.0.1:{port}"), Duration::from_secs(5), false).unwrap();
         assert_eq!(peer.version.services & NODE_NETWORK, NODE_NETWORK);
         // the listener speaks with this node's nonce: a connection to it from the same process is "this node itself"

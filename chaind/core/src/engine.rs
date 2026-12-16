@@ -96,7 +96,12 @@ impl Engine {
             if let (true, Some(port)) = (takes_txs, binds.split(',').next().and_then(|b| b.trim().rsplit(':').next()).and_then(|p| p.parse::<u16>().ok())) {
                 chain.net.advertise_port(port);
             }
-            match crate::listen::start(chain.clone(), binds) {
+            // keep_peer=<ip[,ip]>: incoming peers with a place of their own that we never close (user 2026-12-16)
+            let keep = match crate::listen::parse_keep(conf.get("keep_peer").unwrap_or("")) {
+                Ok(k) => k,
+                Err(why) => return fail(self, r, why),
+            };
+            match crate::listen::start(chain.clone(), binds, keep) {
                 Ok(hs) => r.handles.extend(hs),
                 Err(why) => return fail(self, r, why),
             }
