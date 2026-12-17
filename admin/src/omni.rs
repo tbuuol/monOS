@@ -62,10 +62,10 @@ pub struct Site {
 /// OmniLite on Litecoin testnet (FREEDEX_FEATURE_BLOCK = 0; testnet marker rule, no Exodus)
 pub const LTCTEST: Site = Site { net: "ltctest", unit: "tLTC", coin: "LTC", engine: "OmniLite",
     freedex: true, dust_factor: 30, reclaim_rate: 1000, hrp: "tltc1", params: &LITECOIN_TEST };
-/// Our open Omni on Bitcoin testnet4 (chaind OMNI_BTCTEST4: Omni Core rules, from block 164,000; FreeDex at 999,999;
+/// Our open Omni on Bitcoin testnet4 (chaind OMNI_BTCTEST4: Omni Core rules, from block 164,000; FreeDex from block 0 like tLTC (user 2026-12-17);
 /// testnet marker rule, no Exodus)
 pub const BTCTEST: Site = Site { net: "btctest", unit: "tBTC", coin: "BTC", engine: "Omni Core",
-    freedex: false, dust_factor: 3, reclaim_rate: 200, hrp: "tb1", params: &BITCOIN_TEST4 };
+    freedex: true, dust_factor: 3, reclaim_rate: 200, hrp: "tb1", params: &BITCOIN_TEST4 };
 pub const SITES: &[&Site] = &[&LTCTEST, &BTCTEST];
 
 thread_local! {
@@ -2305,7 +2305,7 @@ mod site_tests {
     fn btctest_site() {
         assert_eq!(site().net, "ltctest");
         let (a, s) = with_site("btctest", || {
-            assert_eq!((site().unit, site().freedex, site().dust_factor, site().reclaim_rate), ("tBTC", false, 3, 200));
+            assert_eq!((site().unit, site().freedex, site().dust_factor, site().reclaim_rate), ("tBTC", true, 3, 200));
             parse_address(" tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx ").unwrap()
         })
         .unwrap();
