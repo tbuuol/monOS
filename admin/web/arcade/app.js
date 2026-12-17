@@ -8,7 +8,7 @@
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
 import * as C from './crypto.js?v=15';
 import * as W from './wallet.js?v=12';
-import * as O from './omni.js?v=10';
+import * as O from './omni.js?v=13';
 import * as S from './swap.js?v=3';
 import * as D from './ord.js?v=6';
 import { qrSvg } from './qr.js?v=1';

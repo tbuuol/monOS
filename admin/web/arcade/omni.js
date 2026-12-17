@@ -236,6 +236,32 @@ async function drawDetail(body, addr, id, quiet = false) {
 }
 
 // ------------------------------------------------------------------ Verlauf
+/** Was eine Zeile im Verlauf zeigt (User 2026-12-17): Menge mit Vorzeichen nur, wo sich das Guthaben dieser Adresse
+ *  aendert; Angebot und Reservierung bewegen nichts; Anlegen bringt Token; an sich selbst heisst "yourself". */
+export function histLine(t, addr) {
+  const out = t.sendingaddress === addr;
+  const buys = Array.isArray(t.purchases) ? t.purchases : null;
+  const ref = t.referenceaddress || buys?.[0]?.referenceaddress || '';
+  const to = (r) => (r === addr ? 'to yourself' : `to ${r}`);
+  const ty = t.type_int, amt = t.amount;
+  if (buys) {
+    return { what: buys.map((p) => `${out ? '+' : '−'}${p.amountbought} #${p.propertyid}`).join(' '), cls: out ? 'pos' : 'neg', who: out ? `paid to ${ref}` : `from ${t.sendingaddress}` };
+  }
+  if (ty === 22) return { what: out ? `reserves ${amt}` : `reserved ${amt}`, cls: '', who: out ? `from seller ${ref}` : `reserved by ${t.sendingaddress}` };
+  if (ty === 20) {
+    const want = t.litecoindesired ?? t.bitcoindesired;
+    return { what: t.action === 'cancel' ? 'offer cancelled' : `offers ${amt}${want !== undefined ? ` for ${want} tLTC` : ''}`, cls: '', who: t.action === 'update' ? 'offer updated' : '' };
+  }
+  if ([50, 51, 54].includes(ty)) return { what: amt !== undefined && Number(amt) > 0 ? `+${amt}` : '', cls: 'pos', who: 'created' };
+  if (ty === 55) {
+    if (ref === addr) return { what: `+${amt}`, cls: 'pos', who: out ? 'granted to yourself' : `granted by ${t.sendingaddress}` };
+    return { what: `grants ${amt}`, cls: '', who: to(ref) };
+  }
+  if (amt === undefined) return { what: '', cls: '', who: out ? (ref ? to(ref) : '') : `from ${t.sendingaddress}` };
+  if (out && ref === addr) return { what: String(amt), cls: '', who: 'to yourself' };
+  return { what: `${out ? '−' : '+'}${amt}`, cls: out ? 'neg' : 'pos', who: out ? (ref ? to(ref) : '') : `from ${t.sendingaddress}` };
+}
+
 async function drawHistory(body, addr) {
   if (!addr) return;
   let list;
@@ -247,14 +273,9 @@ async function drawHistory(body, addr) {
     const unconf = !t.confirmations;
     const state = unconf ? '<span class="tag wait">unconfirmed</span>' : t.valid === false ? `<span class="tag warnt">invalid</span>` : '<span class="tag ok">valid</span>';
     const link = X.txLink(NET, t.txid);
-    // DEx (User 2026-12-17): eine Reservierung (22) bewegt keine Token; ein Kauf zeigt die gekauften Mengen
-    const buys = Array.isArray(t.purchases) ? t.purchases : null;
-    const what = t.type_int === 22 ? `reserves ${t.amount}` : buys ? buys.map((p) => `${out ? '+' : '−'}${p.amountbought} #${p.propertyid}`).join(' ') : t.amount !== undefined ? `${out ? '−' : '+'}${t.amount}` : '';
-    const cls = t.type_int === 22 ? '' : (buys ? !out : out) ? 'neg' : 'pos';
-    const ref = t.referenceaddress || buys?.[0]?.referenceaddress;
-    const who = out ? (ref ? `${t.type_int === 22 ? 'from seller' : buys ? 'paid to' : 'to'} ${ref}` : '') : `from ${t.sendingaddress}`;
+    const { what, cls, who } = histLine(t, addr);
     return `${link ? `<a class="li" href="${e(link)}" target="_blank" rel="noopener noreferrer">` : '<div class="li">'}<div><b>${e(t.type || `type ${t.type_int}`)}</b> ${state}
-      <div class="muted small">${t.propertyid !== undefined ? `<span class="mono">#${e(t.propertyid)}</span> · ` : ''}${unconf ? 'waiting for a block' : `Block ${e(Number(t.block).toLocaleString('en-US'))}`} · <span class="mono brk">${e(who)}</span></div>
+      <div class="muted small">${t.propertyid !== undefined ? `<span class="mono">#${e(t.propertyid)}</span> · ` : ''}${unconf ? 'waiting for a block' : `Block ${e(Number(t.block).toLocaleString('en-US'))}`}${who ? ` · <span class="mono brk">${e(who)}</span>` : ''}</div>
       ${t.valid === false && t.invalidreason ? `<div class="msg err small">${e(t.invalidreason)}</div>` : ''}<div class="muted small mono">${e(String(t.txid).slice(0, 20))}…</div></div>
       <div class="amt ${cls}">${e(what)}</div>${link ? '</a>' : '</div>'}`;
   }).join('')}</div>`;
