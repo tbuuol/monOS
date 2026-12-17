@@ -757,6 +757,8 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
     // the rules a block is checked against when it is connected (a replay would check the others too)
     let rules = consensus::enforced_only(view.params);
     let mut last_say = Instant::now();
+    // a reorg's transactions back into the mempool (Core's MaybeUpdateMempoolForReorg)
+    let mut rp = chaind_core::reorgpool::ReorgPool::new();
     say(&format!("starts at block {}", idx.indexed()));
     // what is on disk counts from the start (else a chain catching up showed 0 until its first write)
     view.set_indexed(idx.indexed());
@@ -784,8 +786,10 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
             }
             indexed = fork;
             view.set_indexed(indexed);
-            // what the mempool took was checked against the old branch
-            view.mempool.lock().unwrap().clear();
+            // what the mempool took was checked against the old branch: it waits with the old blocks' transactions
+            // for the new tip and is checked again there
+            let n = rp.taken_back(fork, &|off, len| view.store.block_at(off, len), view.params, false, &mut view.mempool.lock().unwrap());
+            say(&format!("mempool: {n} transactions of the blocks taken back wait for the new tip"));
         }
         // Init (headers, then blocks) comes first: the index waits for the flag Live
         if !view.is_live() {
@@ -812,6 +816,11 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
         }
         let stored = view.stored();
         if indexed >= stored {
+            // at the new tip after a reorg: what waits goes through the mempool's checks again (not announced)
+            if rp.waiting() && indexed >= view.htip() {
+                let (ok, of) = rp.readd(view.params, &Coins(idx.clone()), &mut view.mempool.lock().unwrap());
+                say(&format!("mempool: after the reorg {ok} of {of} transactions taken again"));
+            }
             view.set_busy(false);
             view.set_indexed(indexed);
             view.wait_for_blocks(Duration::from_secs(2));
@@ -930,6 +939,10 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                     let mut mp = view.mempool.lock().unwrap();
                     for b in &confirmed {
                         mp.block_connected(&b.txs);
+                    }
+                    // where they lie, for a reorg (the confirmed ones are the last of the batch)
+                    for x in h + 1 - confirmed.len() as u32..=h {
+                        rp.took(x, view.store.block_pos(x));
                     }
                 }
                 if last_say.elapsed() > Duration::from_secs(30) {

@@ -30,6 +30,7 @@ pub mod net;
 pub mod peers;
 pub mod module;
 pub mod ram;
+pub mod reorgpool;
 pub mod rpc;
 pub mod sink;
 pub mod slot;

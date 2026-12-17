@@ -169,6 +169,22 @@ impl ChainStore {
         Some(v)
     }
 
+    /// Where the block at `height` lies in blocks.dat (offset, length). blocks.dat only grows: a block a reorg replaced
+    /// stays readable at its old place (block_at), though its height now points to the new one.
+    pub fn block_pos(&self, height: u32) -> Option<(u64, u32)> {
+        let mut p = [0u8; 12];
+        self.blkpos.read_exact_at(&mut p, height as u64 * 12).ok()?;
+        let n = u32::from_le_bytes(p[8..].try_into().unwrap());
+        (n > 0).then(|| (u64::from_le_bytes(p[..8].try_into().unwrap()), n))
+    }
+
+    /// The raw block at a place `block_pos` gave
+    pub fn block_at(&self, off: u64, len: u32) -> Option<Vec<u8>> {
+        let mut v = vec![0u8; len as usize];
+        self.blocks.read_exact_at(&mut v, off).ok()?;
+        Some(v)
+    }
+
     /// A raw block from byte `off` to its end (the txindex: one transaction, as Core seeks to it in the block file)
     pub fn block_from(&self, height: u32, off: u32) -> Option<Vec<u8>> {
         let mut p = [0u8; 12];
