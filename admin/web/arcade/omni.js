@@ -318,7 +318,10 @@ const KIND_HELP = {
   crowd: 'Crowdsale: others send you a desired property (e.g. TOMNI or another token) and automatically get new tokens of this property in return, until the deadline.',
 };
 const DEXF = (o) => [F('amountforsale', 'Amount for sale', 'amt', { def: o?.amountavailable }), F('amountdesired', 'tLTC desired (for the whole amount)', 'amt', { def: o?.litecoindesired }),
-  F('paymentwindow', 'Payment window (blocks, 1–255)', 'int', { def: o?.timelimit ?? '20' }), F('minacceptfee', 'Minimum accept fee (tLTC)', 'amt', { def: o?.minimumfee ?? '0.0001' })];
+  F('paymentwindow', 'Payment window (blocks, 1–255)', 'int', { def: o?.timelimit ?? '20' }), F('minacceptfee', 'Minimum accept fee (tLTC)', 'amt', { def: o?.minimumfee ?? '', help: `Buyers pay at least this as network fee for their reservation (to miners, not to you). Default: what a reservation (about ${ACCEPT_VB} vByte) costs at the chain's minimum rate.` })];
+// Mindestgebuehr eines Accepts nach vByte (User 2026-12-17): ein Accept von Legacy misst 254-255 vByte (tLTC, tBTC)
+const ACCEPT_VB = 255;
+export const acceptMinFee = (rate) => sat8(BigInt(Math.ceil(ACCEPT_VB * rate)));
 const DEXPAY_NOTE = 'A tLTC payment to the seller within the payment window, marked with an empty “omni” OP_RETURN so the Omni layer books it.';
 const ranges = (info) => info.ranges.map((r) => `#${r.tokenstart}–#${r.tokenend}`).join(', ');
 const offerLabel = (o) => `${(st.info?.id === Number(o.propertyid) ? st.info.p.name : (st.plist || []).find((x) => Number(x.propertyid) === Number(o.propertyid))?.name) || 'Property'} #${o.propertyid} · ${o.amountavailable} for ${o.litecoindesired} tLTC · ${String(o.seller).slice(0, 10)}…`;
@@ -551,10 +554,12 @@ async function drawForm(host, addr, act) {
     if (!fe || !box.isConnected) return;
     min = h.min || 1;
     if (!fe.value) fe.value = String(min);
+    const mf = box.querySelector('#of-minacceptfee');
+    if (mf && !mf.value) mf.value = acceptMinFee(min);
     const sug = h.suggest;
     box.querySelector('#ofeehint').textContent = `At least ${String(min)} sat/vByte.${h.note ? ` ${h.note}` : ''}${sug && sug > min ? ` Suggested: ${String(sug)} sat/vByte.` : ''}`;
     if (sug && sug > min) { const u = box.querySelector('#ofeeuse'); u.classList.remove('hidden'); u.onclick = () => { fe.value = String(sug); }; }
-  }).catch(() => { const h = box.querySelector('#ofeehint'); if (h) h.textContent = 'No fee level – the minimum fee of the chain applies.'; });
+  }).catch(() => { const h = box.querySelector('#ofeehint'); if (h) h.textContent = 'No fee level – the minimum fee of the chain applies.'; const mf = box.querySelector('#of-minacceptfee'); if (mf && !mf.value) mf.value = acceptMinFee(min); });
   box.querySelectorAll('button[data-b]').forEach((b) => { b.onclick = () => submit(box, addr, act, act.btns[Number(b.dataset.b)], () => min); });
 }
 
