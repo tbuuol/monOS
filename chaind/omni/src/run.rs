@@ -75,12 +75,19 @@ pub fn run(view: ChainView, omni: Arc<OmniSink>, list: Arc<OmniList>, idx: Arc<d
         let Ok(env) = omni.env() else { return };
         let (done, id) = omni.done();
         view.index_at("omni", done, 0);
-        // a reorg: the block it holds last is not the best chain's any more; one block back with its own undo
+        // a reorg: the block it holds last is not the best chain's any more; one block back with its own undo, and the
+        // block below keeps the id Omni took it with: is that not the best chain's either, the next round takes it back
+        // too (until 2026-12-17 the best chain's id was written there: a reorg 2 or more deep left the old block below
+        // in the state and skipped the new one, tBTC 166854). Blocks taken before that have no own id: the chain's.
         if done > 0 && id.is_some() && view.id_at(done).map(|x| x.0) != id {
             let step = || -> Result<(), String> {
                 let mut w = env.write_txn().map_err(|e| e.to_string())?;
                 omni.disconnect(&mut w, done)?;
-                omni.set_done(&mut w, done - 1, view.id_at(done - 1).map(|x| x.0))?;
+                let below = match omni.own_id(&mut w, done - 1)? {
+                    Some(own) => Some(own),
+                    None => view.id_at(done - 1).map(|x| x.0),
+                };
+                omni.set_done(&mut w, done - 1, below)?;
                 w.commit().map_err(|e| e.to_string())
             };
             match step() {

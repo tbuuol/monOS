@@ -1119,10 +1119,16 @@ impl OmniSink {
         let (_, store) = self.db()?;
         if height > UNDO_KEEP {
             store.forget_block(w, height - UNDO_KEEP)?;
+            store.delete_raw(w, &k_own_id(height - UNDO_KEEP))?;
         }
         // ein Neu-Einlesen muss fertig sein, bevor der Indexlauf einen neuen Block bringt (pending_work)
         if matches!(inputs, Inputs::Live(_) | Inputs::Listed(_)) && (store.get(w, b"!r")?.is_some() || store.get(w, b"!p")?.is_some()) {
             return Err("omni: ein Neu-Einlesen steht aus, der Index haette warten muessen".into());
+        }
+        // die eigene Kennung dieses Blocks: eine Reorg nimmt zurueck, bis sie wieder die der Kette ist (run.rs; tBTC
+        // 2026-12-17: mit der Kennung der neuen Kette blieb bei 2 tiefen Reorgs der alte Block stehen)
+        if let Ok(id) = arcade_chain::Hash256::from_hex(&block_hash) {
+            store.put_raw(w, &k_own_id(height), &id.0)?;
         }
         let mut b = store.batch(w, height);
         let g = globals_from(b.get(b"g")?);
@@ -1432,6 +1438,12 @@ impl OmniSink {
         (h, v.get(4..36).and_then(|x| x.try_into().ok()))
     }
 
+    /// Die Kennung, mit der der Omni-Index den Block an `height` eingetragen hat (die letzten UNDO_KEEP Bloecke; vor
+    /// 2026-12-17 eingetragene haben keine)
+    pub fn own_id(&self, w: &mut RwTxn, height: u32) -> R<Option<[u8; 32]>> {
+        Ok(self.db()?.1.get(w, &k_own_id(height))?.and_then(|v| v.as_slice().try_into().ok()))
+    }
+
     pub fn set_done(&self, w: &mut RwTxn, height: u32, id: Option<[u8; 32]>) -> R<()> {
         let mut v = height.to_be_bytes().to_vec();
         if let Some(id) = id {
@@ -1445,7 +1457,7 @@ impl OmniSink {
     pub fn reparse_listed(&self, w: &mut RwTxn, done: u32, listed: &dyn Fn(u32) -> R<Listed>) -> R<bool> {
         let (_, store) = self.db()?;
         if store.get(w, b"!r")?.is_some() {
-            store.clear_except(w, &[&b"T"[..], b"!v", b"!d"])?;
+            store.clear_except(w, &[&b"T"[..], b"!v", b"!d", b"!i"])?;
             store.put_raw(w, b"!p", &self.net.start.max(1).to_be_bytes())?;
         }
         let Some(next) = store.get(w, b"!p")? else { return Ok(false) };
@@ -1762,7 +1774,7 @@ impl chaind_core::sink::BlockSink for OmniSink {
     fn pending_work(&self, w: &mut RwTxn, blocks: &dyn BlockSource, indexed: u32) -> R<bool> {
         let (_, store) = self.db()?;
         if store.get(w, b"!r")?.is_some() {
-            store.clear_except(w, &[&b"T"[..], b"I", b"!v"])?;
+            store.clear_except(w, &[&b"T"[..], b"I", b"!v", b"!i"])?;
             store.put_raw(w, b"!p", &self.net.start.max(1).to_be_bytes())?;
         }
         let Some(next) = store.get(w, b"!p")? else { return Ok(false) };
@@ -1795,6 +1807,7 @@ impl chaind_core::sink::BlockSink for OmniSink {
             }
         }
         store.undo_block(w, height)?;
+        store.delete_raw(w, &k_own_id(height))?;
         // Omni Core laedt bei einer Reorg das MetaDEx-Buch aus dem Stand am Abzweig: nur Properties mit offenen Orders
         // haben dann einen Eintrag (E ohne Rueckweg, neu aus `m`)
         for (k, _) in store.prefix(w, b"E")? {
@@ -1813,4 +1826,11 @@ impl chaind_core::sink::BlockSink for OmniSink {
         }
         Ok(())
     }
+}
+
+/// `!i` + Hoehe: die Kennung des Blocks, wie der Omni-Index ihn eingetragen hat
+fn k_own_id(height: u32) -> Vec<u8> {
+    let mut k = b"!i".to_vec();
+    k.extend_from_slice(&height.to_be_bytes());
+    k
 }
