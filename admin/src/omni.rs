@@ -904,6 +904,13 @@ fn dry_run(node: &dyn Node, spec: &Spec, raw: &[u8]) -> Result<Value, String> {
         let code = r["code"].as_i64().map(|c| format!(" (code {c})")).unwrap_or_default();
         return Err(if dex { format!("{engine} would not book this DEx payment: {why}{code} – not built.") } else { format!("{engine} would mark this transaction invalid: {why}{code} – not built.") });
     }
+    // DEx-Zahlung (User 2026-12-17): der Trockenlauf von chaind nennt die Kaeufe; einer muss genau diese Zahlung sein
+    if let Layout::DexPay { amount, .. } = &spec.layout {
+        let buys = r["purchases"].as_array().is_some_and(|l| l.iter().any(|x| units(&x["amountpaid"]) == *amount as i64));
+        if !buys {
+            return Err(format!("{engine} would not book this payment as a purchase – the {unit} would be lost. Not built."));
+        }
+    }
     if r["sendingaddress"].as_str().is_some_and(|s| s != spec.from) {
         return Err(format!("{engine} would see {} as the sender, not {} – not built.", r["sendingaddress"].as_str().unwrap_or(""), spec.from));
     }
@@ -1582,6 +1589,11 @@ mod tests {
             let first = tx.inputs.first().ok_or("no input")?;
             let script = spent.get(&first.prevout.txid.to_hex()).cloned().ok_or("input unknown")?;
             let (s, r, p) = decode(&tx, &script).ok_or("Not a Master Protocol transaction")?;
+            // DEx-Zahlung (leerer Marker): wie chaind die Kaeufe, hier die Zahlung an die Referenz (Ausgang 1)
+            if p.is_empty() {
+                let v = tx.outputs.get(1).map_or(0, |o| o.value);
+                return Ok(json!({"valid": true, "type": "DEx Purchase", "sendingaddress": s, "purchases": [{"referenceaddress": r, "amountpaid": format!("{}.{:08}", v / 100_000_000, v % 100_000_000)}]}));
+            }
             Ok(json!({"valid": true, "sendingaddress": s, "referenceaddress": r, "payloadhex": hex::encode(p)}))
         })
     }
@@ -2091,6 +2103,10 @@ mod tests {
         let b = json!({"fn": "dexpay", "fromaddress": buyer.0, "toaddress": seller.0, "propertyid": 2147483651u32, "amount": "0.05", "fee": 500});
         let (_, d, _) = build(&m, &b).unwrap();
         assert_eq!(d.outputs, vec![(0, marker_script()), (5_000_000, seller.1.clone()), (9_000_000 - 5_000_000 - 500, buyer.1.clone())]);
+        // der Trockenlauf bucht keinen Kauf (kein passendes Accept, z.B. abgelaufen): nicht gebaut (User 2026-12-17)
+        let mut nobuy = mk(json!([offer]));
+        nobuy.dryrun = Box::new(|_| Ok(json!({"valid": true, "type": "DEx Purchase", "purchases": []})));
+        assert!(build(&nobuy, &b).unwrap_err().contains("would not book this payment as a purchase"));
         // der Kaeufer haelt zu wenig fuer 0.05 tLTC + Gebuehr
         let poor = mk(json!([offer])).coins(&buyer.0, &[2_000_000]);
         assert!(build(&poor, &b).unwrap_err().starts_with("Insufficient funds"));
