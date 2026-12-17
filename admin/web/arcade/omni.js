@@ -118,20 +118,28 @@ export function tokensRefresh(el) {
 async function drawList(body, addr) {
   if (!addr) return;
   if (st.detail) return drawDetail(body, addr, st.detail);
-  let r;
-  try { r = await X.api('/api/omni/wallet', { addresses: [addr], chain: NET }); } catch (err) { body.innerHTML = `<p class="msg wait">${e(err.message)}</p>`; return; }
+  let r, sells;
+  try { [r, sells] = await Promise.all([X.api('/api/omni/wallet', { addresses: [addr], chain: NET }), q('omni_getactivedexsells').catch(() => [])]); } catch (err) { body.innerHTML = `<p class="msg wait">${e(err.message)}</p>`; return; }
   if (!body.isConnected || st.detail) return;
+  // offene Reservierungen dieses Kaeufers oben, mit Frist und "Pay …" (User 2026-12-17: sonst bleiben sie unbemerkt liegen)
+  const open = (Array.isArray(sells) ? sells : []).flatMap((o) => (o.accepts || []).filter((x) => x.buyer === addr).map((x) => ({ ...x, seller: o.seller, propertyid: Number(o.propertyid) })));
+  const resv = open.length ? `<div class="list">${open.map((x) => `<div class="li"><div><b>Reserved for you: ${e(x.amount)}</b> <span class="muted small mono">#${e(x.propertyid)}</span>
+      <div class="small">Pay <b>${e(x.amounttopay)} tLTC</b> to <span class="mono brk">${e(x.seller)}</span> within <b>${e(x.blocksleft)} blocks</b> – otherwise the reservation lapses.</div></div>
+      <button type="button" class="alt sm oresv" data-id="${e(x.propertyid)}" data-s="${e(x.seller)}">Pay …</button></div>`).join('')}</div>` : '';
+  const hookResv = () => body.querySelectorAll('.oresv').forEach((b) => { b.onclick = () => { resetToken(); st.detail = Number(b.dataset.id); st.act = 'dexpay'; st.pre = { seller: b.dataset.s }; st.sig = ''; drawDetail(body, addr, st.detail); actionsPane(actEl()); }; });
   const me = r.addresses[0] || {};
   const toks = me.tokens || [];
   const pend = (me.pending || []).length;
   if (!toks.length) {
-    body.innerHTML = `<div class="empty"><p>No tokens on this address yet.</p><p class="muted">Receive tokens at this address (Coins tab, right: Receive), or create your own token with “Create token” on the right.${pend ? ` ${pend} unconfirmed Omni transaction(s) of this address are waiting for a block.` : ''}</p></div>`;
+    body.innerHTML = `${resv}<div class="empty"><p>No tokens on this address yet.</p><p class="muted">Receive tokens at this address (Coins tab, right: Receive), or create your own token with “Create token” on the right.${pend ? ` ${pend} unconfirmed Omni transaction(s) of this address are waiting for a block.` : ''}</p></div>`;
+    hookResv();
     return;
   }
-  body.innerHTML = `<div class="list log">${toks.map((t) => `<div class="li olink" role="button" tabindex="0" data-id="${e(t.propertyid)}"><div><b>${e(t.name || 'Property')}</b> <span class="muted small mono">#${e(t.propertyid)}</span>
+  body.innerHTML = `${resv}<div class="list log">${toks.map((t) => `<div class="li olink" role="button" tabindex="0" data-id="${e(t.propertyid)}"><div><b>${e(t.name || 'Property')}</b> <span class="muted small mono">#${e(t.propertyid)}</span>
       <div class="muted small">${num(t.reserved) ? `reserved ${e(t.reserved)} · ` : ''}${num(t.frozen) ? `frozen ${e(t.frozen)} · ` : ''}${num(t.pending_out) ? `<span class="tag wait">−${e(t.pending_out)} pending</span> · ` : ''}balance ${e(t.balance)}</div></div>
       <div class="amt pos">${e(t.available)}</div></div>`).join('')}</div>
     <p class="muted small">Available = balance minus your own unconfirmed sends (as OmniLite shows it). Click a token for its details and actions.</p>`;
+  hookResv();
   body.querySelectorAll('.olink').forEach((b) => {
     b.onclick = () => { resetToken(); st.detail = Number(b.dataset.id); drawDetail(body, addr, st.detail); actionsPane(actEl()); };
     b.onkeydown = (ev) => { if (ev.key === 'Enter') b.onclick(); };
@@ -239,12 +247,16 @@ async function drawHistory(body, addr) {
     const unconf = !t.confirmations;
     const state = unconf ? '<span class="tag wait">unconfirmed</span>' : t.valid === false ? `<span class="tag warnt">invalid</span>` : '<span class="tag ok">valid</span>';
     const link = X.txLink(NET, t.txid);
-    const what = t.amount !== undefined ? `${out ? '−' : '+'}${t.amount}` : '';
-    const who = out ? (t.referenceaddress ? `to ${t.referenceaddress}` : '') : `from ${t.sendingaddress}`;
+    // DEx (User 2026-12-17): eine Reservierung (22) bewegt keine Token; ein Kauf zeigt die gekauften Mengen
+    const buys = Array.isArray(t.purchases) ? t.purchases : null;
+    const what = t.type_int === 22 ? `reserves ${t.amount}` : buys ? buys.map((p) => `${out ? '+' : '−'}${p.amountbought} #${p.propertyid}`).join(' ') : t.amount !== undefined ? `${out ? '−' : '+'}${t.amount}` : '';
+    const cls = t.type_int === 22 ? '' : (buys ? !out : out) ? 'neg' : 'pos';
+    const ref = t.referenceaddress || buys?.[0]?.referenceaddress;
+    const who = out ? (ref ? `${t.type_int === 22 ? 'from seller' : buys ? 'paid to' : 'to'} ${ref}` : '') : `from ${t.sendingaddress}`;
     return `${link ? `<a class="li" href="${e(link)}" target="_blank" rel="noopener noreferrer">` : '<div class="li">'}<div><b>${e(t.type || `type ${t.type_int}`)}</b> ${state}
       <div class="muted small">${t.propertyid !== undefined ? `<span class="mono">#${e(t.propertyid)}</span> · ` : ''}${unconf ? 'waiting for a block' : `Block ${e(Number(t.block).toLocaleString('en-US'))}`} · <span class="mono brk">${e(who)}</span></div>
       ${t.valid === false && t.invalidreason ? `<div class="msg err small">${e(t.invalidreason)}</div>` : ''}<div class="muted small mono">${e(String(t.txid).slice(0, 20))}…</div></div>
-      <div class="amt ${out ? 'neg' : 'pos'}">${e(what)}</div>${link ? '</a>' : '</div>'}`;
+      <div class="amt ${cls}">${e(what)}</div>${link ? '</a>' : '</div>'}`;
   }).join('')}</div>`;
 }
 
@@ -568,11 +580,7 @@ async function submit(box, addr, act, b, minRate) {
     if (!await X.unlock(box, 'To sign, I need your password (it signs the transaction):')) return;
     X.msg(box, 'Checking like OmniLite and building the transaction …', 'wait');
     // die Schluessel aller tLTC-Adressen dieses Kontos (Absender, Gebuehren-Adresse): nur hier im Browser
-    const c = X.cp(), acct = X.acct(), keys = {};
-    for (const t of W.typesOf(c)) {
-      const k = W.keyFor(acct.words, c, t);
-      keys[W.addressOf(c, t, k)] = { key: k, type: t };
-    }
+    const keys = myKeys();
     if (!keys[addr]) throw new Error('This address does not match your words – nothing sent.');
     // der oeffentliche Schluessel der Absender-Adresse: nur fuer Class B (er steht zuerst in jedem Multisig-Ausgang)
     const req = { ...params, fn, fromaddress: addr, pubkey: keys[addr].key.pub };
@@ -587,6 +595,8 @@ async function submit(box, addr, act, b, minRate) {
       fee = want;
     }
     X.msg(box, '', 'muted');
+    // Accept (User 2026-12-17): danach zahlt die Seite selbst, sobald die Reservierung im Block steht - hoechstens so viel
+    const auto = fn === 'dexaccept' ? await autoPayPlan(params) : null;
     const d = offer.decoded || {};
     const eff = Math.max(signed.vsize, offer.tx.sigop_vsize || 0);
     const spent = offer.tx.inputs.reduce((a, i) => a + i.amount, 0) - offer.tx.outputs.filter((o) => offer.tx.inputs.some((i) => i.script === o.script)).reduce((a, o) => a + o.value, 0);
@@ -594,7 +604,8 @@ async function submit(box, addr, act, b, minRate) {
       ['Dry run', d.valid ? `valid – ${d.type || ''}` : 'not checked'], ['Size', `${signed.vsize} vByte${eff > signed.vsize ? ` – counted as ${eff} vByte for the fee (each multisig output counts 400: signature operations)` : ''}`],
       ['Fee', `${(offer.tx.fee / 1e8).toFixed(8)} tLTC (${(offer.tx.fee / eff).toFixed(2)} sat/vByte${offer.min_fee ? `, offer minimum ${(offer.min_fee / 1e8).toFixed(8)}` : ''})`],
       ['tLTC leaving your addresses', `${(Math.max(0, spent) / 1e8).toFixed(8)} tLTC (fee + reference output${offer.tx.classb ? ' + multisig outputs' : ''})`],
-      ...(offer.tx.classb ? [['Multisig outputs', `${multisigSum(offer.tx)} tLTC – reclaimed right after sending (a second transaction, ${NET === 'btctest' ? '0.2' : '1'} sat/vByte)`]] : [])];
+      ...(offer.tx.classb ? [['Multisig outputs', `${multisigSum(offer.tx)} tLTC – reclaimed right after sending (a second transaction, ${NET === 'btctest' ? '0.2' : '1'} sat/vByte)`]] : []),
+      ...(auto ? [['Then automatically', `pays at most ${sat8(auto.max)} tLTC to ${auto.seller} as soon as the reservation is in a block (a second transaction, ${rate} sat/vByte, within ${auto.window} blocks). Keep this page open and unlocked – otherwise use “Pay …” in the token details.`]] : [])];
     if (!await X.confirmCard(box, `${title}?`, lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
     const r = await X.api('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: NET });
     res.innerHTML = `<p class="msg ok">Sent – waiting for the next block. ${txa(r.txid)}</p>`;
@@ -608,9 +619,106 @@ async function submit(box, addr, act, b, minRate) {
         res.insertAdjacentHTML('beforeend', `<p class="msg err">Reclaiming the multisig outputs did not go through: ${e(err.message)} The box keeps the transaction ID – Tools → Reclaim multisig outputs.</p>`);
       }
     }
+    if (auto) autoPay(r.txid, addr, auto, rate, res);
   } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btns.forEach((x) => { x.disabled = false; }); }
 }
 
+
+/** Die Schluessel aller Adressen dieses Kontos auf der Kette (nur hier im Browser, nur entsperrt) */
+function myKeys() {
+  const c = X.cp(), acct = X.acct(), keys = {};
+  if (!acct) throw new Error('The page is locked.');
+  for (const t of W.typesOf(c)) {
+    const k = W.keyFor(acct.words, c, t);
+    keys[W.addressOf(c, t, k)] = { key: k, type: t };
+  }
+  return keys;
+}
+
+// ------------------------------------------------------------------ DEx: automatisch zahlen (User 2026-12-17)
+/** Betrag als ganze Einheiten (BigInt): teilbar mit 8 Stellen, sonst ganze Zahl */
+export function units8(s, div = true) {
+  const [i, f = ''] = String(s).trim().split('.');
+  if (!/^\d+$/.test(i) || !/^\d*$/.test(f) || f.length > (div ? 8 : 0)) throw new Error(`Not an amount: ${s}`);
+  return div ? BigInt(i) * 100000000n + BigInt((f + '00000000').slice(0, 8)) : BigInt(i);
+}
+const sat8 = (n) => { const v = BigInt(n); return `${v / 100000000n}.${String(v % 100000000n).padStart(8, '0')}`; };
+
+/** Hoechstbetrag fuer die Zahlung aus dem Angebot, wie es jetzt steht: Menge x gewuenscht / angeboten, aufgerundet */
+export function payCap(offer, amount, div) {
+  const avail = units8(offer.amountavailable, div), want = units8(offer.litecoindesired, true);
+  let acc = units8(amount, div);
+  if (acc > avail) acc = avail;
+  if (!(avail > 0n) || !(acc > 0n)) throw new Error('This offer has nothing left to accept.');
+  return (acc * want + avail - 1n) / avail;
+}
+
+async function autoPayPlan(params) {
+  const [list, p] = await Promise.all([q('omni_getactivedexsells'), q('omni_getproperty', [Number(params.propertyid)])]);
+  const o = (Array.isArray(list) ? list : []).find((x) => x.seller === params.toaddress && Number(x.propertyid) === Number(params.propertyid));
+  if (!o) throw new Error('The offer is gone – nothing sent.');
+  return { seller: o.seller, propertyid: Number(o.propertyid), max: payCap(o, params.amount, !!p.divisible), window: Number(o.timelimit) };
+}
+
+/** Prueft die Zahlung der Box: der Trockenlauf kauft beim genannten Verkaeufer genau den offenen Betrag, und von unseren
+ *  Adressen geht nicht mehr weg als dieser Betrag plus die Gebuehr zum gewaehlten Satz (kein Ausgang an Fremde sonst). */
+export function checkDexPay(offer, signed, plan, toPay, rate) {
+  const d = offer.decoded || {};
+  if (d.valid !== true || !(d.purchases || []).some((x) => x.referenceaddress === plan.seller && units8(x.amountpaid) === toPay && Number(x.propertyid) === plan.propertyid)) {
+    throw new Error(`The dry run does not buy from ${plan.seller} for ${sat8(toPay)} tLTC${d.invalidreason ? ` (${d.invalidreason})` : ''} – nothing paid.`);
+  }
+  if (toPay > plan.max) throw new Error(`The seller now wants ${sat8(toPay)} tLTC, more than the ${sat8(plan.max)} you confirmed – nothing paid.`);
+  const tx = offer.tx;
+  const own = new Set(tx.inputs.map((i) => i.script));
+  const out = BigInt(tx.inputs.reduce((a, i) => a + i.amount, 0) - tx.outputs.filter((o) => own.has(o.script)).reduce((a, o) => a + o.value, 0));
+  const eff = Math.max(signed.vsize, tx.sigop_vsize || 0);
+  const feeCap = BigInt(Math.ceil(eff * rate) + 1);
+  if (BigInt(tx.fee) > feeCap || out > toPay + feeCap) throw new Error('The payment would take more from your addresses than the price and the fee – nothing paid.');
+}
+
+/** Nach dem Senden des Accepts: alle 30 s nachsehen; steht er gueltig im Block und ist die Reservierung offen, bauen,
+ *  pruefen, signieren, senden. Gesperrt/abgemeldet, Seite zu, Reservierung weg oder teurer: nichts gezahlt, gesagt. */
+async function autoPay(acceptTxid, addr, plan, rate, res) {
+  const line = document.createElement('p');
+  line.className = 'msg wait';
+  res.append(line);
+  const say = (text, cls = 'wait', html = '') => { line.className = `msg ${cls}`; line.innerHTML = `${e(text)}${html}`; if (cls !== 'wait') X.toast(text, cls === 'ok' ? undefined : 'err'); };
+  say(`Waiting for the reservation to be in a block – then the page pays at most ${sat8(plan.max)} tLTC to ${plan.seller}.`);
+  let errors = 0;
+  for (let n = 0; n < 480; n++) {
+    await new Promise((r) => setTimeout(r, 30000));
+    try {
+      const t = await q('omni_gettransaction', [acceptTxid]).catch(() => null);
+      if (!t || !t.confirmations) continue;
+      if (t.valid === false) return say(`The reservation is invalid (${t.invalidreason || 'no reason'}) – nothing paid.`, 'err');
+      const list = await q('omni_getactivedexsells');
+      const o = (Array.isArray(list) ? list : []).find((x) => x.seller === plan.seller && Number(x.propertyid) === plan.propertyid);
+      const acc = (o?.accepts || []).find((x) => x.buyer === addr);
+      if (!acc) return say('The reservation is no longer open (paid, lapsed or cancelled) – nothing paid.', 'err');
+      const toPay = units8(acc.amounttopay);
+      if (toPay > plan.max) return say(`The seller now wants ${sat8(toPay)} tLTC, more than the ${sat8(plan.max)} you confirmed – nothing paid. Use “Pay …” in the token details if you still want it.`, 'err');
+      if (!X.acct()) return say('The page was locked – nothing paid. Unlock and use “Pay …” in the token details.', 'err');
+      say(`Reservation in block ${t.block} – paying ${sat8(toPay)} tLTC …`);
+      const keys = myKeys();
+      const req = { fn: 'dexpay', fromaddress: addr, toaddress: plan.seller, propertyid: plan.propertyid, amount: acc.amounttopay, pubkey: keys[addr].key.pub, chain: NET };
+      let fee = 0, offer, signed;
+      for (let k = 0; k < 5; k++) {
+        offer = await X.api('/api/omni/offer', { ...req, fee });
+        signed = W.signInputs(offer.tx, keys);
+        const want = Math.ceil(Math.max(signed.vsize, offer.tx.sigop_vsize || 0) * rate) + 1;
+        if (offer.tx.fee >= want) break;
+        fee = want;
+      }
+      checkDexPay(offer, signed, plan, toPay, rate);
+      const r = await X.api('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: NET });
+      return say(`Paid automatically: ${sat8(toPay)} tLTC to ${plan.seller} – the tokens arrive with the next block. `, 'ok', txa(r.txid));
+    } catch (err) {
+      // Netz/Box kurz weg: weiter versuchen; was die Pruefung ablehnt, bleibt abgelehnt
+      if (/nothing paid|locked/.test(err.message) || ++errors >= 5) return say(`${err.message}${/nothing paid/.test(err.message) ? '' : ' – nothing paid. Use “Pay …” in the token details.'}`, 'err');
+    }
+  }
+  say('No block with the reservation for 4 hours – nothing paid.', 'err');
+}
 
 // ------------------------------------------------------------------ Class-B-Rueckholung (User 2026-12-16)
 const multisigSum = (tx) => (tx.outputs.filter((o) => /^51/.test(o.script) && /ae$/.test(o.script)).reduce((a, o) => a + o.value, 0) / 1e8).toFixed(8);
