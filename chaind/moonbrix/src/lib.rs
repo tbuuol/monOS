@@ -28,8 +28,6 @@ pub struct Net {
     pub params: &'static arcade_chain::params::ChainParams,
     /// the activation also points at the first one ("Mono was here", Kotia)
     pub mono_ref: bool,
-    /// the first block searched for the activation: none can stand before the protocol was written (2026-12-18)
-    pub floor: u32,
     /// seconds per block (target; Kotia as measured): how many blocks a swap offer may live (7 days)
     pub spacing: u32,
 }
@@ -40,13 +38,13 @@ pub const MONO_HEIGHT: u32 = 1_236_675;
 /// what its OP_RETURN starts with: 15 zero bytes, then this text
 pub const MONO_TEXT: &[u8] = b"Mono was here";
 
-pub static KOTIA: Net = Net { name: "Kotia", key: "kot", params: &arcade_chain::params::KOTIA_MAIN, mono_ref: true, floor: 1_561_000, spacing: 140 };
-pub static BITCOIN: Net = Net { name: "Bitcoin", key: "btc", params: &arcade_chain::params::BITCOIN_MAIN, mono_ref: false, floor: 950_000, spacing: 600 };
-pub static LITECOIN: Net = Net { name: "Litecoin", key: "ltc", params: &arcade_chain::params::LITECOIN_MAIN, mono_ref: false, floor: 3_232_000, spacing: 150 };
-pub static BITCOIN_TEST4: Net = Net { name: "Bitcoin Testnet4", key: "btctest", params: &arcade_chain::params::BITCOIN_TEST4, mono_ref: false, floor: 167_000, spacing: 600 };
-pub static LITECOIN_TEST4: Net = Net { name: "Litecoin Testnet4", key: "ltctest", params: &arcade_chain::params::LITECOIN_TEST, mono_ref: false, floor: 5_158_000, spacing: 150 };
+pub static KOTIA: Net = Net { name: "Kotia", key: "kot", params: &arcade_chain::params::KOTIA_MAIN, mono_ref: true, spacing: 140 };
+pub static BITCOIN: Net = Net { name: "Bitcoin", key: "btc", params: &arcade_chain::params::BITCOIN_MAIN, mono_ref: false, spacing: 600 };
+pub static LITECOIN: Net = Net { name: "Litecoin", key: "ltc", params: &arcade_chain::params::LITECOIN_MAIN, mono_ref: false, spacing: 150 };
+pub static BITCOIN_TEST4: Net = Net { name: "Bitcoin Testnet4", key: "btctest", params: &arcade_chain::params::BITCOIN_TEST4, mono_ref: false, spacing: 600 };
+pub static LITECOIN_TEST4: Net = Net { name: "Litecoin Testnet4", key: "ltctest", params: &arcade_chain::params::LITECOIN_TEST, mono_ref: false, spacing: 150 };
 /// Only for the private regtest of the tests (chaind's btcregtest is never a real network)
-pub static BITCOIN_REGTEST: Net = Net { name: "Bitcoin Regtest", key: "btcregtest", params: &arcade_chain::params::BITCOIN_REGTEST, mono_ref: false, floor: 0, spacing: 600 };
+pub static BITCOIN_REGTEST: Net = Net { name: "Bitcoin Regtest", key: "btcregtest", params: &arcade_chain::params::BITCOIN_REGTEST, mono_ref: false, spacing: 600 };
 
 /// The params of a coin key in a wallet proof (the chains of arcade_chain, and the regtest of the tests)
 pub fn coin_params(key: &str) -> Option<&'static arcade_chain::params::ChainParams> {

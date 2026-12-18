@@ -190,12 +190,8 @@ const PIECE_TIME: Duration = Duration::from_secs(10);
 /// One round: take a block back (reorg) or go on. Ok(true): it did something.
 pub fn step(s: &Store, net: &'static Net, c: &dyn Chain) -> Result<bool, String> {
     let r = s.env.read_txn().map_err(crate::store::e)?;
-    let (mut done, id) = s.done(&r)?;
+    let (done, id) = s.done(&r)?;
     drop(r);
-    // nothing before the floor: no activation can stand there
-    if done + 1 < net.floor {
-        done = net.floor - 1;
-    }
     if done > 0 && id.is_some() && c.id_at(done).map(|x| x.0) != id {
         let mut w = s.env.write_txn().map_err(crate::store::e)?;
         s.take_back(&mut w, done)?;
