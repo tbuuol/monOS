@@ -199,13 +199,15 @@ pub fn step(s: &Store, net: &'static Net, c: &dyn Chain) -> Result<bool, String>
         c.say(&format!("block {done} is not on the best chain: taken back"));
         return Ok(true);
     }
+    // the height every round, as Omni does (also when it is at the tip from the start: the monitor shows it)
+    c.status(done, None);
     let target = c.indexed();
     if done >= target {
         return Ok(false);
     }
     let t0 = Instant::now();
     let mut w = s.env.write_txn().map_err(crate::store::e)?;
-    let (mut h, mut n) = (done + 1, 0usize);
+    let mut h = done + 1;
     while h <= target && h <= done + PIECE && t0.elapsed() < PIECE_TIME && !c.stopping() {
         let raw = c.block(h).ok_or_else(|| format!("block {h} is not on disk"))?;
         let Some(bid) = c.id_at(h) else { break };
@@ -214,7 +216,7 @@ pub fn step(s: &Store, net: &'static Net, c: &dyn Chain) -> Result<bool, String>
             if b.id != bid {
                 break;
             }
-            n += connect(s, &mut w, net, c, h, b.header.time, &b.txs)?;
+            connect(s, &mut w, net, c, h, b.header.time, &b.txs)?;
         }
         s.set_done(&mut w, h, bid.0)?;
         h += 1;
@@ -223,9 +225,7 @@ pub fn step(s: &Store, net: &'static Net, c: &dyn Chain) -> Result<bool, String>
         return Ok(false);
     }
     w.commit().map_err(crate::store::e)?;
-    if n > 0 || h - 1 == target {
-        c.status(h - 1, None);
-    }
+    c.status(h - 1, None);
     Ok(true)
 }
 
