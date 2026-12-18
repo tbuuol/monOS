@@ -12,6 +12,7 @@
 
 pub mod cmd;
 pub mod extract;
+pub mod hook;
 pub mod rpc;
 pub mod rules;
 pub mod run;

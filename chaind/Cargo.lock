@@ -1655,6 +1655,7 @@ version = "0.2.0"
 dependencies = [
  "arcade-chain",
  "chaind-core",
+ "chaind-moonbrix",
  "heed",
  "k256",
  "serde_json",

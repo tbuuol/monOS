@@ -7,7 +7,6 @@
 //! disk, and it indexes only from stage Live on.
 
 mod index;
-mod mbrun;
 pub use index::{run, Index, BUFFER_MAX};
 mod owner;
 mod swapwatch;
@@ -73,7 +72,7 @@ impl ChainModule for Ltc {
         let parts = ord_net.map(|(heights, network, cfg)| ord_parts(&view, conf, heights, network, cfg));
         let sink = omni.map(|net| omni_for(net, &mut sinks));
         let swap = swapwatch_for(chain, &view, &mut sinks)?;
-        let mb = mbrun::net(&view, conf);
+        let mb = chaind_moonbrix::hook::wanted(&view, conf)?;
         start_index_with(view, sinks, sink, parts, swap, mb)
     }
 }
@@ -153,7 +152,7 @@ impl ChainModule for Btc {
         // Ord in parts (user 2026-12-13): as on Litecoin, sat index and protocols only when switched on in chain.conf
         let parts = (chain == "btctest").then(|| ord_parts(&view, conf, chaind_ord::index::BTC_TESTNET4, chaind_ord::runes::Network::Testnet4, chaind_protocols::BTC_TESTNET4));
         let swap = swapwatch_for(chain, &view, &mut sinks)?;
-        let mb = mbrun::net(&view, conf);
+        let mb = chaind_moonbrix::hook::wanted(&view, conf)?;
         start_index_with(view, sinks, sink, parts, swap, mb)
     }
 }
@@ -185,7 +184,7 @@ fn start_index_with(
     omni: Option<(Arc<OmniSink>, Arc<OmniList>)>,
     parts: Option<Arc<ordrun::OrdParts>>,
     swap: Option<Arc<SwapWatch>>,
-    mb: Option<&'static chaind_moonbrix::Net>,
+    mb: Option<(&'static chaind_moonbrix::Net, chaind_moonbrix::hook::Build)>,
 ) -> Result<ModuleRun, String> {
     // every database is opened before any thread starts: when one fails to open (2026-12-12: brc20prog at boot), no
     // thread of this attempt keeps running and holding the others, and the next attempt finds them free
@@ -211,7 +210,7 @@ fn start_index_with(
     }
     // MoonBrix (chain.conf moonbrix=on): its database first (the RPC reads it), its thread behind the txindex
     let mb = match mb {
-        Some(net) => Some((net, mbrun::open(&view)?)),
+        Some((net, build)) => Some(chaind_moonbrix::hook::open(&view, net, build)?),
         None => None,
     };
     // all open: now the threads
@@ -223,10 +222,9 @@ fn start_index_with(
     if let Some(p) = &parts {
         ordrun::spawn(&view, p, &idx, &tx, &mut handles)?;
     }
-    if let Some((net, store)) = &mb {
-        handles.push(mbrun::spawn(&view, net, store, &tx)?);
+    if let Some(m) = &mb {
+        handles.push(chaind_moonbrix::hook::spawn(&view, m, &tx)?);
     }
-    let mb = mb.map(|(_, s)| s);
     let ord = parts.as_ref().map(|p| p.query.clone());
     let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni, ord, protos, swap, mb, tx: Some(tx.clone()), started: SystemTime::now() });
     let idx_for_coins = idx.clone();
@@ -250,7 +248,7 @@ struct LtcRpc {
     /// on ltctest/btctest: the swapwatch sink (atomic swaps, plan step S3), see SWAP_METHODS
     swap: Option<Arc<SwapWatch>>,
     /// MoonBrix (chain.conf moonbrix=on): the mb_* methods (chaind_moonbrix::rpc)
-    mb: Option<Arc<chaind_moonbrix::store::Store>>,
+    mb: Option<Arc<chaind_moonbrix::hook::Mb>>,
     /// the transaction index: getrawtransaction without a height (None in tests that build no txindex)
     tx: Option<Arc<txindex::TxIndex>>,
     /// when the module started (ord_status: started)
@@ -306,7 +304,7 @@ impl ChainRpc for LtcRpc {
             }
             m if m.starts_with("mb_") => {
                 let mb = self.mb.as_ref()?;
-                chaind_moonbrix::rpc::call(mb, method, p).map(|r| r.map_err(|e| (-8, e)))
+                chaind_moonbrix::rpc::call_on(mb, method, p).map(|r| r.map_err(|e| (-8, e)))
             }
             m if m.starts_with("ord_") => {
                 let ord = self.ord.as_ref()?;
@@ -1020,7 +1018,7 @@ mod tests {
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: store.clone(), progress: progress.clone(), mem: pool, mempool: mempool.clone(), blocks_out: Default::default() };
         let swap = Arc::new(SwapWatch::new(&d).unwrap());
         let idx = Arc::new(index::Index::open_with(&d, vec![swap.clone() as Arc<dyn chaind_core::sink::BlockSink>]).unwrap());
-        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, protos: Vec::new(), swap: Some(swap.clone()), tx: None, started: SystemTime::now() };
+        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, protos: Vec::new(), swap: Some(swap.clone()), mb: None, tx: None, started: SystemTime::now() };
         assert!(SWAP_METHODS.iter().all(|m| rpc.shared().contains(m)));
 
         // a P2WSH (32-byte program) address is watched; a P2PKH one is not

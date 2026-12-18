@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 pub const METHODS: &[&str] = &[
     "mb_status", "mb_tld", "mb_tlds", "mb_ip", "mb_owner", "mb_files", "mb_inscription", "mb_property", "mb_balances", "mb_messages",
-    "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events",
+    "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events", "mb_outputs",
 ];
 
 type Out = Result<Value, String>;
@@ -186,4 +186,71 @@ pub fn call(st: &Store, method: &str, p: &[Value]) -> Option<Out> {
         return None;
     }
     Some(out())
+}
+
+/// The methods on a running chain: as `call`, `mb_status` with the build settings, and `mb_outputs`
+pub fn call_on(mb: &crate::hook::Mb, method: &str, p: &[Value]) -> Option<Out> {
+    match method {
+        "mb_status" => Some(call(&mb.store, method, p)?.map(|mut v| {
+            let b = &mb.build;
+            v["chain"] = json!(mb.net.name);
+            v["build"] = json!({"taproot": b.taproot, "opreturn_max": b.opreturn_max, "opreturn_count": b.opreturn_count, "tx_max": b.tx_max});
+            v
+        })),
+        "mb_outputs" => Some(outputs(&mb.build, p)),
+        _ => call(&mb.store, method, p),
+    }
+}
+
+/// Where a payload goes as this box builds it: OP_RETURN outputs when it fits the conf, else a Taproot envelope (where
+/// switched on). Parameters: payload (hex, "MB" included), optional x-only key (hex) for the envelope's leaf
+/// (`<key> OP_CHECKSIG`; without one the leaf is the test form anyone can spend).
+pub fn outputs(b: &crate::hook::Build, p: &[Value]) -> Out {
+    let payload = unhex(s(p, 0, "payload hex")?).ok_or("payload: hex")?;
+    if crate::cmd::Cmd::parse(&payload, true).is_err() && crate::cmd::Cmd::parse(&payload, false).is_err() {
+        return Err("payload is no MoonBrix command".into());
+    }
+    if payload.len() > b.tx_max {
+        return Err(format!("payload of {} bytes is more than moonbrix_tx_max ({}): split it into parts (command 14) and a metafile (15)", payload.len(), b.tx_max));
+    }
+    if let Some(scripts) = crate::extract::op_returns(&payload, b.opreturn_max, b.opreturn_count) {
+        return Ok(json!({"via": "opreturn", "scripts": scripts.iter().map(|x| hex(x)).collect::<Vec<_>>()}));
+    }
+    if !b.taproot {
+        return Err(format!("payload of {} bytes does not fit {} OP_RETURN of {} bytes and Taproot is off: split it into parts (14) and a metafile (15)", payload.len(), b.opreturn_count, b.opreturn_max));
+    }
+    let key: Option<[u8; 32]> = match p.get(1).and_then(Value::as_str) {
+        Some(k) => Some(unhex(k).and_then(|v| v.try_into().ok()).ok_or("key: 32 bytes hex (x-only)")?),
+        None => None,
+    };
+    Ok(json!({"via": "taproot", "leaf": hex(&crate::extract::envelope_script(key.as_ref(), &payload))}))
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hook::Build;
+
+    #[test]
+    fn outputs_follow_the_conf() {
+        let small = hex(&crate::cmd::Cmd::TldGive { tld: "moon".into() }.encode());
+        let big = hex(&crate::cmd::Cmd::Inscribe { mime: "text/plain".into(), name: "a".into(), data: vec![7; 500] }.encode());
+        let kot = Build { taproot: false, opreturn_max: 80, opreturn_count: 1, tx_max: 100_000 };
+        assert_eq!(outputs(&kot, &[json!(small)]).unwrap()["via"], "opreturn");
+        assert!(outputs(&kot, &[json!(big)]).unwrap_err().contains("Taproot is off"));
+        let more = Build { opreturn_count: 10, ..kot.clone() };
+        assert_eq!(outputs(&more, &[json!(big)]).unwrap()["scripts"].as_array().unwrap().len(), 7);
+        let tr = Build { taproot: true, ..kot.clone() };
+        assert_eq!(outputs(&tr, &[json!(big)]).unwrap()["via"], "taproot");
+        let tiny = Build { tx_max: 100, ..tr };
+        assert!(outputs(&tiny, &[json!(big)]).unwrap_err().contains("moonbrix_tx_max"));
+        assert!(outputs(&kot, &[json!("00ff")]).is_err());
+    }
 }

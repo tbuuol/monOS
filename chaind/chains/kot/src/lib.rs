@@ -71,9 +71,18 @@ impl ChainModule for Kot {
         // the transaction index (as Core's txindex=1, user 2026-12-11): its own database and thread behind the coin
         // index, as on Litecoin; staking and wallet never wait for it
         let tx = Arc::new(chaind_core::txindex::TxIndex::open(&view.dir)?);
+        // MoonBrix (plan 2026-12-18, S3; chain.conf moonbrix=on): its own database and thread behind the txindex,
+        // from block 0; its activation on Kotia points at "Mono was here" (block 1,236,675)
+        let mb = match chaind_moonbrix::hook::wanted(&view, conf)? {
+            Some((net, build)) => Some(chaind_moonbrix::hook::open(&view, net, build)?),
+            None => None,
+        };
+        if let Some(m) = &mb {
+            handles.push(chaind_moonbrix::hook::spawn(&view, m, &tx)?);
+        }
         let (tx_view, tx_idx, tx_t) = (view.clone(), idx.clone(), tx.clone());
         handles.push(std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || chaind_core::txindex::run(tx_view, tx_t, index::UNDO_KEEP, move || tx_idx.indexed())).map_err(|e| e.to_string())?);
-        let rpc = Arc::new(KotRpc { view: view.clone(), idx: idx.clone(), wallet, stake: stake_state, tx });
+        let rpc = Arc::new(KotRpc { view: view.clone(), idx: idx.clone(), wallet, stake: stake_state, tx, mb });
         let idx_for_coins = idx.clone();
         handles.push(std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?);
         Ok(ModuleRun { handles, rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
@@ -87,6 +96,8 @@ struct KotRpc {
     wallet: Option<Arc<wallet::Wallet>>,
     stake: Arc<std::sync::Mutex<stake::StakeState>>,
     tx: Arc<chaind_core::txindex::TxIndex>,
+    /// MoonBrix (chain.conf moonbrix=on): the mb_* methods
+    mb: Option<Arc<chaind_moonbrix::hook::Mb>>,
 }
 
 impl ChainRpc for KotRpc {
@@ -95,6 +106,7 @@ impl ChainRpc for KotRpc {
             "getaddresscoins" => Some(self.address_coins(p)),
             "getstakinginfo" => Some(Ok(stake::stakinginfo(&self.view, &self.idx, Some(&self.stake)))),
             "getrawtransaction" => Some(chaind_core::txindex::getrawtransaction(&self.view, Some(&self.tx), p)),
+            m if m.starts_with("mb_") => chaind_moonbrix::rpc::call_on(self.mb.as_ref()?, method, p).map(|r| r.map_err(|e| (-8, e))),
             _ => self.wallet.as_ref().and_then(|w| wallet::call(&self.view, &self.idx, w, method, p)),
         }
     }
