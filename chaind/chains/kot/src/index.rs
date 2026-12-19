@@ -274,6 +274,25 @@ impl Index {
         Rec::decode(&self.out.get(&r, &outpoint(&txid.0, vout)[..]).ok()??)?.coin()
     }
 
+    /// The time of the transaction that made a confirmed coin (Kotia's tx time; the staker checks a mempool
+    /// transaction is not older than its inputs, bad-txns-time-earlier-than-input).
+    pub fn coin_time(&self, txid: &Hash256, vout: u32) -> Option<u32> {
+        let r = self.env.read_txn().ok()?;
+        Some(Rec::decode(&self.out.get(&r, &outpoint(&txid.0, vout)[..]).ok()??)?.time)
+    }
+
+    /// Block `b` at `height` on top of `state`, checked as the index checks every block when it connects it (coins,
+    /// coin and block rules, scripts, Kotia's rules), in a write transaction that is never committed: nothing is
+    /// written. For the staker before a block with transactions leaves (user 2026-12-19).
+    pub fn try_block(&self, view: &ChainView, b: &Block, height: u32, state: &PosState) -> Result<(), String> {
+        let rules = consensus::enforced_only(view.params);
+        let mut st = state.clone();
+        let mut w = self.env.write_txn().map_err(|e| e.to_string())?;
+        let r = index_block(self, &mut w, view.params, &rules, b, height, &mut st, true, &|x| mtp(view, x));
+        drop(w);
+        r
+    }
+
     /// Every UTXO: (outpoint, value, height, tx time, coinbase/coinstake). For comparing with another node's set.
     pub fn each_utxo(&self, mut f: impl FnMut(&OutPoint, u64, u32, u32, bool)) -> Result<(), String> {
         let r = self.env.read_txn().map_err(|e| e.to_string())?;

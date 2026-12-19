@@ -1,8 +1,12 @@
 //! Kotia staking (plan stage D, 2026-11-30), taken over from chaind-old's stake.rs and stakeblock.rs. Every 16-second
 //! slot, each mature coin of ours is tried against the kernel, as Kotia Core's staker does. A hit is built the way
 //! Kotia Core's wallet builds it (CreateCoinStake / SignBlock): a coinbase with one empty output, a coinstake spending
-//! the kernel coin to [empty, P2PK of the coin's key with coin + 20 KOT], the block signed with that key. No other
-//! transactions.
+//! the kernel coin to [empty, P2PK of the coin's key with coin + 20 KOT + the fees], the block signed with that key.
+//! Since 2026-12-19 (user: "natuerlich soll er Transaktionen mitnehmen") the block carries the mempool's transactions
+//! as Kotia Core's CreateNewBlock/SignBlock does: in the order they came (a parent before its child), none with a time
+//! after the block's (bad-tx-time), none older than a coin it spends (bad-txns-time-earlier-than-input), up to
+//! MAX_TX_BYTES; their fees go to the coinstake (CreateCoinStake: nReward = nFees + subsidy). Before such a block
+//! leaves, the index checks it as it checks every block (Index::try_block, never written).
 //!
 //! Modes (the chain's conf `stake=`, default off):
 //! - off:   no staker.
@@ -25,7 +29,7 @@ use arcade_chain::encode::write_varint;
 use arcade_chain::hash::{merkle_root, sha256d};
 use arcade_chain::kotia_pos::{check_kernel, STAKE_SUBSIDY, STAKE_TIMESTAMP_MASK};
 use arcade_chain::params::ChainParams;
-use arcade_chain::{Block, Hash256, Header};
+use arcade_chain::{Block, Hash256, Header, Tx};
 use chaind_core::{ChainView, Stage};
 use k256::ecdsa::signature::hazmat::PrehashSigner;
 use k256::ecdsa::{Signature, SigningKey};
@@ -42,6 +46,9 @@ const MATURITY: u32 = crate::kotia::STAKE_MIN_DEPTH;
 /// up, and at once when a block is announced.
 // 42 s: User 2026-12-01 (Header-Abfrage alle <=10 s, also Puffer fuer einen Reconnect; schlimmster Fall ~2-3 Slots blind)
 const FRESH: Duration = Duration::from_secs(42);
+
+/// At most this many bytes of mempool transactions in a staked block (Kotia's limit is 1 MB; room for the rest)
+const MAX_TX_BYTES: usize = 500_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -177,7 +184,9 @@ fn coinstake(txid: &Hash256, vout: u32, script_sig: &[u8], out_script: &[u8], ou
 /// `key`: the coin's key and its public key as the coin's script has it; None builds an unsigned block (only P2PK
 /// coins then, whose key the script shows).
 #[allow(clippy::too_many_arguments)]
-pub fn build(p: &ChainParams, version: i32, prev: Hash256, height: u32, time: u32, bits: u32, txid: &Hash256, vout: u32, value: u64, coin_script: &[u8], key: Option<(&SigningKey, &[u8])>) -> Result<Built, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn build(p: &ChainParams, version: i32, prev: Hash256, height: u32, time: u32, bits: u32, txid: &Hash256, vout: u32, value: u64, coin_script: &[u8], key: Option<(&SigningKey, &[u8])>,
+             txs: &[Tx], fees: u64) -> Result<Built, String> {
     let pubkey: Vec<u8> = match (key, p2pk_key(coin_script)) {
         (Some((_, pk)), _) => pk.to_vec(),
         (None, Some(pk)) => pk.to_vec(),
@@ -187,7 +196,7 @@ pub fn build(p: &ChainParams, version: i32, prev: Hash256, height: u32, time: u3
         return Err("the key does not belong to the coin".into());
     }
     let out_script = p2pk(&pubkey);
-    let out_values = stake_outputs(value + STAKE_SUBSIDY);
+    let out_values = stake_outputs(value + STAKE_SUBSIDY + fees);
     let cb = coinbase(height, time);
     let blank = coinstake(txid, vout, &[], &out_script, &out_values, time);
     let mut script_sig = Vec::new();
@@ -208,11 +217,15 @@ pub fn build(p: &ChainParams, version: i32, prev: Hash256, height: u32, time: u3
         }
     }
     let cs = coinstake(txid, vout, &script_sig, &out_script, &out_values, time);
-    let header = Header { version, prev, merkle_root: merkle_root(&[sha256d(&cb), sha256d(&cs)]), time, bits, nonce: 0 };
+    let ids: Vec<Hash256> = [sha256d(&cb), sha256d(&cs)].into_iter().chain(txs.iter().map(|t| t.txid)).collect();
+    let header = Header { version, prev, merkle_root: merkle_root(&ids), time, bits, nonce: 0 };
     let mut raw = header.encode().to_vec();
-    raw.push(2);
+    write_varint(&mut raw, 2 + txs.len() as u64);
     raw.extend_from_slice(&cb);
     raw.extend_from_slice(&cs);
+    for t in txs {
+        raw.extend_from_slice(&t.raw);
+    }
     match key {
         Some((sk, _)) => {
             let id = p.block_id(&header);
@@ -249,7 +262,7 @@ pub fn blank_script_sig(cs: &arcade_chain::Tx) -> Option<Vec<u8>> {
 /// kernel hits; the block signature verifies with the key in the coinstake.
 #[allow(clippy::too_many_arguments)]
 pub fn verify(p: &'static ChainParams, raw: &[u8], prev: Hash256, height: u32, time: u32, bits: u32, modifier: Option<&Hash256>,
-              txid: &Hash256, vout: u32, value: u64, coin_script: &[u8], coin_time: u32, pubkey: &[u8]) -> Result<Hash256, String> {
+              txid: &Hash256, vout: u32, value: u64, coin_script: &[u8], coin_time: u32, pubkey: &[u8], txs: &[Tx], fees: u64) -> Result<Hash256, String> {
     use k256::ecdsa::signature::hazmat::PrehashVerifier;
     let header = Header::parse(raw.get(..80).ok_or("short")?.try_into().unwrap());
     let id = p.block_id(&header);
@@ -258,8 +271,14 @@ pub fn verify(p: &'static ChainParams, raw: &[u8], prev: Hash256, height: u32, t
     if blk.header.prev != prev || blk.header.time != time || blk.header.bits != bits || time & STAKE_TIMESTAMP_MASK != 0 {
         return Err("header (prev, time or bits) is not what was meant".into());
     }
-    if !blk.is_proof_of_stake() || blk.txs.len() != 2 {
-        return Err("not a staked block of two transactions".into());
+    if !blk.is_proof_of_stake() || blk.txs.len() != 2 + txs.len() {
+        return Err("not a staked block of coinbase, coinstake and the chosen transactions".into());
+    }
+    if blk.txs[2..].iter().zip(txs).any(|(a, b)| a.txid != b.txid || a.raw != b.raw) {
+        return Err("the block does not carry exactly the chosen transactions".into());
+    }
+    if blk.txs[2..].iter().any(|t| t.time.is_none_or(|tt| tt > time) || t.is_coinbase() || t.is_coinstake()) {
+        return Err("a transaction has a time after the block's or is a coinbase/coinstake".into());
     }
     let (cb, cs) = (&blk.txs[0], &blk.txs[1]);
     if cb.outputs.len() != 1 || cb.outputs[0].value != 0 || !cb.outputs[0].script_pubkey.is_empty() || cb.time != Some(time) {
@@ -269,11 +288,11 @@ pub fn verify(p: &'static ChainParams, raw: &[u8], prev: Hash256, height: u32, t
         return Err("coinstake does not spend exactly the kernel coin".into());
     }
     // the empty output, then coin + 20 KOT to the P2PK of the coin's key: in one output, or split as Kotia Core splits
-    let want = stake_outputs(value + STAKE_SUBSIDY);
+    let want = stake_outputs(value + STAKE_SUBSIDY + fees);
     let back: Vec<u64> = cs.outputs.iter().skip(1).map(|o| o.value).collect();
     if cs.outputs.first().is_none_or(|o| o.value != 0 || !o.script_pubkey.is_empty()) || back != want
         || cs.outputs.iter().skip(1).any(|o| o.script_pubkey != p2pk(pubkey)) {
-        return Err("coinstake does not pay coin + 20 KOT back to the coin's own key (split as Kotia Core from 1,000 KOT)".into());
+        return Err("coinstake does not pay coin + 20 KOT + fees back to the coin's own key (split as Kotia Core from 1,000 KOT)".into());
     }
     if coin_script != p2pk(pubkey).as_slice() && coin_script != p2pkh(pubkey).as_slice() {
         return Err("the coin is not this key's".into());
@@ -303,12 +322,12 @@ pub fn self_test(p: &'static ChainParams) -> Result<(), String> {
     // a small coin (one output back) and a big one (987.67 KOT: coin + 20 KOT is over 1,000, split in two)
     for (script, v) in [p2pk(&pk), p2pkh(&pk)].into_iter().flat_map(|s| [(s.clone(), 123_456_789u64), (s, 98_767_000_000)]) {
         let txid = sha256d(&script);
-        let built = build(p, 0x2000_0000, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, &txid, 3, v, &script, Some((&sk, &pk)))?;
-        verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v, &script, 0, &pk)?;
-        if verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v - 1, &script, 0, &pk).is_ok() {
+        let built = build(p, 0x2000_0000, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, &txid, 3, v, &script, Some((&sk, &pk)), &[], 0)?;
+        verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v, &script, 0, &pk, &[], 0)?;
+        if verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v - 1, &script, 0, &pk, &[], 0).is_ok() {
             return Err("check before sending passed a block paying 1 satoshi too much".into());
         }
-        if verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v, &script, 0, &other).is_ok() {
+        if verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v, &script, 0, &other, &[], 0).is_ok() {
             return Err("check before sending passed a block for another key".into());
         }
     }
@@ -366,6 +385,34 @@ impl Staker {
             w.extend(wl.scripts());
         }
         w
+    }
+
+    /// The mempool's transactions for a block at `time`, as Kotia Core takes them: in the order they came (a parent
+    /// before its child), without one whose time is after the block's (bad-tx-time) or before a coin it spends
+    /// (bad-txns-time-earlier-than-input), nor a child of one left out; up to MAX_TX_BYTES. With their fees.
+    fn pick(&self, time: u32) -> (Vec<Tx>, u64) {
+        let mp = self.view.mempool.lock().unwrap();
+        let (mut out, mut fees, mut bytes) = (Vec::new(), 0u64, 0usize);
+        let mut taken: HashMap<Hash256, u32> = HashMap::new();
+        for id in &mp.order {
+            let Some(t) = mp.txs.get(id) else { continue };
+            let Some(tt) = t.tx.time else { continue };
+            if tt > time || bytes + t.tx.raw.len() > MAX_TX_BYTES {
+                continue;
+            }
+            let inputs_ok = t.tx.inputs.iter().all(|i| {
+                let src = if mp.txs.contains_key(&i.prevout.txid) { taken.get(&i.prevout.txid).copied() } else { self.idx.coin_time(&i.prevout.txid, i.prevout.vout) };
+                src.is_some_and(|st| st <= tt)
+            });
+            if !inputs_ok {
+                continue;
+            }
+            taken.insert(*id, tt);
+            bytes += t.tx.raw.len();
+            fees += t.fee;
+            out.push(t.tx.clone());
+        }
+        (out, fees)
     }
 
     /// The staker thread: ends when the chain stops.
@@ -540,10 +587,38 @@ impl Staker {
                 n_hits += 1;
                 let key = if keyed { self.wallet.as_ref().and_then(|w| w.key_for_script(&c.script)) } else { None };
                 // a staked block never carries the Scrypt PoW bit, also on top of a proof-of-work block (bad-proof-type)
-                let built = build(p, tiph.version & !crate::kotia::SCRYPT_POW_VERSION_BIT, tipid, height, slot, bits, &txid, vout, c.value, &c.script, key);
-                let checked = match (&built, key) {
-                    (Ok(b), Some((_, pk))) => match verify(p, &b.raw, tipid, height, slot, bits, Some(&modifier), &txid, vout, c.value, &c.script, c.time, pk) {
-                        Ok(_) => true,
+                // the mempool's transactions (only when we can sign: a dry/unkeyed hit is built bare to compare)
+                let (txs, fees) = if key.is_some() { self.pick(slot) } else { (Vec::new(), 0) };
+                let make = |txs: &[Tx], fees: u64| build(p, tiph.version & !crate::kotia::SCRYPT_POW_VERSION_BIT, tipid, height, slot, bits, &txid, vout, c.value, &c.script, key, txs, fees);
+                let check = |b: &Built, txs: &[Tx], fees: u64| -> Result<(), String> {
+                    let Some((_, pk)) = key else { return Err("no key".into()) };
+                    verify(p, &b.raw, tipid, height, slot, bits, Some(&modifier), &txid, vout, c.value, &c.script, c.time, pk, txs, fees)?;
+                    if !txs.is_empty() {
+                        let blk = Block::parse_with(&b.raw, &p.format).map_err(|e| e.to_string())?;
+                        self.idx.try_block(&self.view, &blk, height, &state).map_err(|e| format!("with {} transactions the index refuses it: {e}", txs.len()))?;
+                    }
+                    Ok(())
+                };
+                let mut built = make(&txs, fees);
+                let mut checked = match (&built, key) {
+                    (Ok(b), Some(_)) => match check(b, &txs, fees) {
+                        Ok(()) => true,
+                        Err(e) if !txs.is_empty() => {
+                            // never lose the stake for a transaction: the block goes without them
+                            self.say(&format!("block {height}: {e}; built again without transactions"));
+                            built = make(&[], 0);
+                            match &built {
+                                Ok(b) => match check(b, &[], 0) {
+                                    Ok(()) => true,
+                                    Err(e) => {
+                                        n_refused += 1;
+                                        self.say(&format!("block {height}: our own check REFUSED it, not sent: {e}"));
+                                        false
+                                    }
+                                },
+                                Err(_) => false,
+                            }
+                        }
                         Err(e) => {
                             n_refused += 1;
                             self.say(&format!("block {height}: our own check REFUSED it, not sent: {e}"));
@@ -552,6 +627,11 @@ impl Staker {
                     },
                     _ => false,
                 };
+                let carried = built.as_ref().ok().and_then(|b| Block::parse_with(&b.raw, &p.format).ok()).map(|b| b.txs.len().saturating_sub(2)).unwrap_or(0);
+                if checked && carried > 0 {
+                    self.say(&format!("block {height}: carries {carried} transaction(s), fees {} KOT to the stake", fees as f64 / 1e8));
+                }
+                checked &= built.is_ok();
                 let what = match (&built, checked) {
                     (Err(e), _) => format!("not built: {e}"),
                     (Ok(_), true) => "built, signed, passed every check".to_string(),
@@ -636,6 +716,49 @@ mod tests {
         assert_eq!(stake_outputs(99_636_000_000 + STAKE_SUBSIDY), vec![50_818_000_000, 50_818_000_000]);
         assert_eq!(stake_outputs(STAKE_SPLIT_THRESHOLD - 1), vec![STAKE_SPLIT_THRESHOLD - 1]);
         assert_eq!(stake_outputs(STAKE_SPLIT_THRESHOLD).len(), 2);
+    }
+
+    /// A Kotia transaction (version 1 with its time) spending a made-up coin to OP_TRUE
+    fn some_tx(time: u32, n: u8) -> Tx {
+        let mut raw = Vec::new();
+        raw.extend(1i32.to_le_bytes());
+        raw.extend(time.to_le_bytes());
+        raw.push(1);
+        raw.extend([n; 32]);
+        raw.extend(0u32.to_le_bytes());
+        raw.push(0);
+        raw.extend(u32::MAX.to_le_bytes());
+        raw.push(1);
+        raw.extend(5_000u64.to_le_bytes());
+        raw.extend([1, 0x51]);
+        raw.extend(0u32.to_le_bytes());
+        Tx::parse_with(&raw, &KOTIA_MAIN.format).unwrap()
+    }
+
+    #[test]
+    fn a_block_carries_transactions_and_their_fees() {
+        let p = &KOTIA_MAIN;
+        let sk = SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+        let time = 1_800_000_000 & !STAKE_TIMESTAMP_MASK;
+        let (script, v) = (p2pk(&pk), 123_456_789u64);
+        let txid = sha256d(&script);
+        let txs = [some_tx(time - 100, 1), some_tx(time, 2)];
+        let fees = 3_000;
+        let b = build(p, 0x2000_0000, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, &txid, 3, v, &script, Some((&sk, &pk)), &txs, fees).unwrap();
+        let blk = Block::parse_with(&b.raw, &p.format).unwrap();
+        assert_eq!(blk.txs.len(), 4);
+        assert_eq!(blk.txs[2].txid, txs[0].txid);
+        assert_eq!(blk.txs[1].outputs[1].value, v + STAKE_SUBSIDY + fees, "the fees go to the stake");
+        let ok = |txs: &[Tx], fees| verify(p, &b.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v, &script, 0, &pk, txs, fees);
+        ok(&txs, fees).unwrap();
+        assert!(ok(&txs, fees - 1).is_err(), "fees one satoshi off");
+        assert!(ok(&txs[..1], fees).is_err(), "a transaction missing");
+        assert!(ok(&[], 0).is_err(), "built with transactions, checked without");
+        // a transaction from after the block's time is refused
+        let late = [some_tx(time + 1, 3)];
+        let b2 = build(p, 0x2000_0000, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, &txid, 3, v, &script, Some((&sk, &pk)), &late, 0).unwrap();
+        assert!(verify(p, &b2.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v, &script, 0, &pk, &late, 0).is_err());
     }
 
     #[test]

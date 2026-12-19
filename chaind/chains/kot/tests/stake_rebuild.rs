@@ -40,7 +40,7 @@ fn our_staker_builds_the_real_stake_blocks() {
         if arcade_chain::kotia_pos::check_kernel(&state.modifier, b.header.bits, time, &inp.txid, inp.vout, value, b.header.time) {
             kernel_ok += 1;
         }
-        match build(p, b.header.version, b.header.prev, h, b.header.time, b.header.bits, &inp.txid, inp.vout, value, &script, None) {
+        match build(p, b.header.version, b.header.prev, h, b.header.time, b.header.bits, &inp.txid, inp.vout, value, &script, None, &[], 0) {
             Ok(bl) => {
                 if bl.coinbase == b.txs[0].raw && Some(&bl.coinstake_blank) == blank_script_sig(&b.txs[1]).as_ref() && b.txs.len() == 2
                     && (bl.header.version, bl.header.prev, bl.header.time, bl.header.bits) == (b.header.version, b.header.prev, b.header.time, b.header.bits)
