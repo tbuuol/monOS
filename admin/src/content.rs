@@ -28,8 +28,8 @@ pub fn get(_app: &App, txid: &str) -> Result<(String, Vec<u8>), (u16, String)> {
     if txid.len() != 64 || !txid.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
         return Err((400, "not an inscription id".into()));
     }
-    // der Inhalt liegt schon geprueft als Datei (appnets.rs: ARCADE, Kotia und die anderen Chains)
-    crate::appnets::content(txid).map(|(i, b)| (i.ctype, b)).ok_or((404, "no such inscription".to_string()))
+    // INSC (tARC, tPEP) liegt schon geprueft als Datei (appnets.rs); sonst eine MoonBrix-Inschrift (Kotia, tLTC, tBTC)
+    crate::appnets::content(txid).map(|(i, b)| (i.ctype, b)).or_else(|| crate::mbx::inscription(txid)).ok_or((404, "no such inscription".to_string()))
 }
 
 /// Inhaltstypen, die als Seite oder Bild/Ton gezeigt werden duerfen, gekuerzt; alles andere als Download

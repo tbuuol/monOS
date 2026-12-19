@@ -2,11 +2,13 @@
 //!
 //! * Lesen: die mb_*-Methoden von chaind kotia (Freigabe-Port, ohne Cookie). Die Box rechnet nichts selbst nach.
 //! * Schreiben: der Browser kodiert den Befehl selbst (moonbrix.js, dieselben Bytes wie chaind-moonbrix cmd.rs) und
-//!   schickt nur die Nutzlast. Die Box fragt chaind `mb_outputs`, wohin sie gehoert (auf Kotia: OP_RETURN, 80 Bytes, 1
-//!   je Transaktion; passt sie nicht: der Grund), und baut die UNSIGNIERTE Kotia-Transaktion nur aus den Coins der
+//!   schickt nur die Nutzlast. Die Box fragt chaind `mb_outputs`, wohin sie gehoert (auf Kotia: OP_RETURN, bis 15.000
+//!   Bytes je Ausgabe, bis 6 je Transaktion; passt sie nicht: der Grund), und baut die UNSIGNIERTE Kotia-Transaktion nur aus den Coins der
 //!   Konto-Adresse: zuerst die OP_RETURN-Ausgaben, dann das Ziel (wenn der Befehl eins braucht), dann Zahlungen (z. B.
 //!   die TLD-Gebuehr), zuletzt das Wechselgeld. Der Browser prueft vor dem Signieren, dass das OP_RETURN genau seine
 //!   Bytes traegt; gesendet wird ueber /api/chainsend (wallets.rs pay_send: nur genau dieses Angebot).
+//! * tLTC / tBTC (Upload nach Wahl, Nutzer 2026-12-19): ord.rs mb_offer (/api/ord/mb), von der SegWit-Adresse; zu
+//!   grosse Befehle als Taproot-Umschlag (Commit + Reveal wie eine Inschrift).
 //! * Gebuehr wie bei jeder Zahlung (wallets.rs pay_offer): der Browser fragt zuerst mit fee 0, signiert, liest die
 //!   Groesse ab und fragt mit (vByte + 1) x Satz noch einmal.
 
@@ -20,7 +22,7 @@ pub const NET: &str = "kot";
 /// Die Lese-Methoden, die die Seite fragen darf (alle nur lesend; mb_outputs fragt nur die Box selbst)
 pub const READ: &[&str] = &[
     "mb_status", "mb_tld", "mb_tlds", "mb_ip", "mb_owner", "mb_files", "mb_inscription", "mb_property", "mb_balances", "mb_messages",
-    "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events",
+    "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events", "mb_apps",
 ];
 
 fn port() -> Result<&'static str, String> {
@@ -32,12 +34,38 @@ pub fn call(method: &str, params: Value) -> Result<Value, String> {
     crate::wallets::share_rpc(port()?, method, params)
 }
 
-/// Fuer die Seite: nur die Lese-Methoden
-pub fn read(method: &str, params: Value) -> Result<Value, String> {
+/// Die Ketten mit MoonBrix in dieser Reihenfolge (Apps: Kotia zuerst; Upload nur hierhin, Nutzer 2026-12-19 H1)
+pub const NETS: [&str; 3] = [NET, "ltctest", "btctest"];
+
+/// Eine mb_*-Methode von chaind auf `net` (eine der NETS, eigener Knoten)
+pub fn call_on(net: &str, method: &str, params: Value) -> Result<Value, String> {
+    if !NETS.contains(&net) {
+        return Err(format!("MoonBrix does not run on {net} here"));
+    }
+    let port = crate::wallets::own_port(net).ok_or_else(|| format!("the {net} node does not run here"))?;
+    crate::wallets::share_rpc(port, method, params)
+}
+
+/// Eine MoonBrix-Inschrift (auch grosse Dateien, chaind setzt sie zusammen) auf irgendeiner MoonBrix-Kette:
+/// (Inhaltstyp, Bytes)
+pub fn inscription(id: &str) -> Option<(String, Vec<u8>)> {
+    NETS.iter().find_map(|net| {
+        let v = call_on(net, "mb_inscription", json!([id])).ok()?;
+        Some((v["mime"].as_str()?.to_string(), hex::decode(v["content"].as_str()?).ok()?))
+    })
+}
+
+/// Alle Apps einer MoonBrix-Kette (Befehl 27, mb_apps); ohne Knoten leer
+pub fn apps(net: &str) -> Vec<Value> {
+    call_on(net, "mb_apps", json!([])).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
+}
+
+/// Fuer die Seite: nur die Lese-Methoden, auf Kotia oder (net) einer anderen MoonBrix-Kette
+pub fn read(net: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
     if !READ.contains(&method) {
         return Err("unknown MoonBrix method".into());
     }
-    call(method, params)
+    call_on(net.unwrap_or(NET), method, params)
 }
 
 /// Eine Nutzlast pruefen: "MB" + Befehl, hex

@@ -59,8 +59,33 @@ fn is_on(v: &Value, id: &str, default_on: bool) -> bool {
     v["apps"][id].as_bool().unwrap_or(default_on)
 }
 
-/// Woher der App-Store liest (Plan arcade-heimat Schritt 3): ARCADE, die Heimat, dann Kotia als normale App-Quelle
-const SOURCES: [&str; 2] = [crate::arc::NET, "kot"];
+/// Woher der App-Store INSC-Apps liest (Nutzer 2026-12-19): nur noch tARC und tPEP. Davor kommen die MoonBrix-Apps
+/// (Befehl 27) von Kotia, tLTC und tBTC (mbx::NETS, Kotia zuerst).
+const SOURCES: [&str; 2] = [crate::arc::NET, "test"];
+
+/// Die MoonBrix-Apps (Befehl 27) aller MoonBrix-Ketten: (Chain, App, Schalter app:mb:<Chain>:<tld>:<ip>:<name>). Der
+/// Schalter haengt an der IP und dem Namen: eine neue Version (gleicher Name) bleibt eingeschaltet, auch nach Weitergabe
+/// der IP (die App gehoert der IP, Nutzer 2026-12-19).
+fn moonbrix() -> Vec<(&'static str, Value, String)> {
+    let mut out = Vec::new();
+    for net in crate::mbx::NETS {
+        for a in crate::mbx::apps(net) {
+            let slug = crate::insc::app_key("", a["name"].as_str().unwrap_or("")).trim_start_matches("app:").trim_start_matches(':').to_string();
+            let id = format!("app:mb:{net}:{}:{}:{slug}", a["tld"].as_str().unwrap_or(""), a["ip"].as_str().unwrap_or(""));
+            out.push((net, a, id));
+        }
+    }
+    out
+}
+
+/// Ein Bild einer MoonBrix-App als Weg fuer die Seite (chaind hat beim Befehl geprueft, dass es ein Bild ist)
+fn mb_image(a: &Value, k: &str) -> Option<String> {
+    a[k].as_str().map(|id| format!("/content/{id}"))
+}
+
+fn has(a: &Value, right: &str) -> bool {
+    a["rights"].as_array().is_some_and(|r| r.iter().any(|x| x == right))
+}
 
 /// Alle eingeschriebenen Apps dieser Chains: (Chain, Karte, Schalter app:<Chain>:<Ersteller>:<name>, appnets.rs)
 fn inscribed() -> Vec<(&'static str, crate::insc::Card, String)> {
@@ -78,6 +103,15 @@ fn insc_any(txid: &str) -> Option<(String, String)> {
     crate::appnets::inscription(txid).map(|(_, i)| (i.ctype, i.creator))
 }
 
+fn chain_name_mb(net: &str) -> &'static str {
+    match net {
+        "kot" => "Kotia",
+        "ltctest" => "Litecoin Testnet",
+        "btctest" => "Bitcoin Testnet",
+        _ => "?",
+    }
+}
+
 fn chain_name(net: &str) -> &'static str {
     crate::appnets::name_of(net)
 }
@@ -85,6 +119,7 @@ fn chain_name(net: &str) -> &'static str {
 /// Alle Schalter, die es gibt: eigene Apps und je eingeschriebene App (Chain+Ersteller+Name) eine
 fn known_ids() -> Vec<String> {
     let mut v: Vec<String> = BUILTIN.iter().map(|b| b.id.to_string()).collect();
+    v.extend(moonbrix().into_iter().map(|(_, _, id)| id));
     v.extend(inscribed().into_iter().map(|(_, _, id)| id));
     v
 }
@@ -97,6 +132,13 @@ pub fn status(app: &App) -> Value {
         .map(|b| json!({"id": b.id, "name": b.name, "url": b.url, "about": b.about, "builtin": true, "on": is_on(&v, b.id, b.default_on)}))
         .collect();
     let names = crate::names::all_by_addr(app);
+    for (net, a, id) in moonbrix() {
+        let owner = a["owner"].as_str().unwrap_or("");
+        list.push(json!({"id": id, "name": a["name"], "about": a["about"], "version": a["version"], "genre": a["genre"], "players": a["players"],
+            "creator": owner, "tag": names.get(owner), "txid": a["txid"], "height": a["h"], "chain": net, "chain_name": chain_name_mb(net),
+            "ip": format!("{}.{}", a["ip"].as_str().unwrap_or(""), a["tld"].as_str().unwrap_or("")), "rights": a["rights"],
+            "wallet": has(&a, "wallet"), "media": has(&a, "media"), "multiplayer": has(&a, "multiplayer"), "builtin": false, "on": is_on(&v, &id, false)}));
+    }
     for (net, c, id) in inscribed() {
         let g = &c.game;
         // @name des Erstellers (names.rs, ARCADE; je Schluessel)
@@ -137,6 +179,16 @@ pub fn public_list(app: &App) -> Value {
     let mut list: Vec<Value> = BUILTIN.iter().filter(|b| !b.url.is_empty() && is_on(&v, b.id, b.default_on)).map(|b| json!({"id": b.id, "name": b.name, "url": b.url, "about": b.about, "cover": b.image, "icon": b.image})).collect();
     // eingeschriebene, die der Betreiber eingeschaltet hat: Karte und die Seite, die Spielen oeffnet (play, sonst die Karte)
     let names = crate::names::all_by_addr(app);
+    for (net, a, id) in moonbrix() {
+        if !is_on(&v, &id, false) {
+            continue;
+        }
+        let (Some(card), Some(page)) = (a["txid"].as_str(), a["play"].as_str()) else { continue };
+        let owner = a["owner"].as_str().unwrap_or("");
+        list.push(json!({"id": id, "name": a["name"], "about": a["about"], "card": card, "page": page, "url": format!("/app/?id={card}"),
+            "by": names.get(owner), "chain": net, "wallet": has(&a, "wallet"), "media": has(&a, "media"), "multiplayer": has(&a, "multiplayer"),
+            "rights": a["rights"], "version": a["version"], "cover": mb_image(&a, "cover"), "icon": mb_image(&a, "icon")}));
+    }
     for (net, c, id) in inscribed() {
         let g = &c.game;
         if !is_on(&v, &id, false) {

@@ -456,7 +456,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 // MoonBrix auf Kotia (mbx.rs, Plan S4): lesen ...
                 ("POST", "/api/mb") => {
                     let m = r.body["method"].as_str().unwrap_or("");
-                    match crate::mbx::read(m, r.body["params"].clone()) {
+                    match crate::mbx::read(r.body["net"].as_str(), m, r.body["params"].clone()) {
                         Ok(v) => ok(json!({"result": v})),
                         Err(e) => bad(400, e),
                     }

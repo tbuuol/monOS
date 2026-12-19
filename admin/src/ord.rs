@@ -338,9 +338,6 @@ fn fee_at(vbytes: u64, rate: f64) -> u64 {
 /// x: the account's BIP86 x-only key (hex, from the browser). Returns both transactions; the reveal's input is the
 /// commit's txid (SegWit: known before signing).
 pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_type: &str, body: &[u8], rate: f64) -> Result<Value, String> {
-    let address = segwit_address(n, address)?;
-    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
-    let mine = crate::wallets::script_to(p, &address)?;
     let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
     if content_type.is_empty() || content_type.len() > 255 || content_type.chars().any(|c| c.is_control()) {
         return Err("Content type missing or invalid".into());
@@ -348,13 +345,23 @@ pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_
     if body.is_empty() {
         return Err("Nothing to inscribe".into());
     }
-    let min = crate::wallets::min_rate(n.net);
-    if !(rate.is_finite() && rate >= min && rate <= 10_000.0) {
-        return Err(format!("The fee must be at least {min} sat/vByte."));
-    }
     let script = envelope(&xb, content_type, body);
-    let (spk, control) = commit_of(&xb, &script)?;
-    let rw = reveal_weight(&script, &control);
+    let mut v = envelope_offer(node, n, address, &xb, &script, json!({"kind": "inscription", "content_type": content_type, "size": body.len()}), rate)?;
+    v["inscription_id"] = json!(format!("{}i0", v["reveal_txid"].as_str().unwrap_or("")));
+    Ok(v)
+}
+
+/// Commit and reveal for any tapscript `script` whose leaf `<x> OP_CHECKSIG ...` the account's BIP86 key `xb` signs
+/// (an ord envelope, or a MoonBrix envelope: mbx.rs). Clean SegWit coins of `address` -> Taproot commit + change; the
+/// reveal spends the commit to `address` with POSTAGE. `note`: what the commit carries (Recover), "script" and "leaf"
+/// are added. A commit for exactly this script that waits already is finished (phase "reveal"), no new commit.
+pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], script: &[u8], note: Value, rate: f64) -> Result<Value, String> {
+    let address = segwit_address(n, address)?;
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let mine = crate::wallets::script_to(p, &address)?;
+    check_rate(n, rate)?;
+    let (spk, control) = commit_of(xb, script)?;
+    let rw = reveal_weight(script, &control);
     if rw > MAX_STANDARD_TX_WEIGHT {
         return Err(format!("Too large: the reveal would weigh {rw} WU, the limit is {MAX_STANDARD_TX_WEIGHT} WU (about {} bytes too many).", rw - MAX_STANDARD_TX_WEIGHT));
     }
@@ -370,7 +377,7 @@ pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_
         let reveal = json!({"version": 2, "locktime": 0, "inputs": [c], "outputs": [{"value": POSTAGE, "script": mine}], "fee": fee, "chain": n.net, "kind": "taproot-script"});
         sent_commits().lock().unwrap().remove(&spk_hex);
         return Ok(json!({"phase": "reveal", "reveal": reveal, "commit_txid": reveal["inputs"][0]["txid"], "reveal_weight": rw, "reveal_vsize": vsize(rw),
-            "postage": POSTAGE, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT, "inscription_id": format!("{}i0", txid_of(&reveal)?)}));
+            "postage": POSTAGE, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT, "reveal_txid": txid_of(&reveal)?}));
     }
     if let Some(t) = sent_commits().lock().unwrap().get(&spk_hex).cloned() {
         if node.call("getrawmempool", json!([]))?.as_array().is_some_and(|l| l.iter().any(|x| x.as_str() == Some(t.as_str()))) {
@@ -410,19 +417,83 @@ pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_
         let have: u64 = coins.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
         return Err(format!("Not enough free {} on {address}: about {} sat needed, {have} sat free (coins with inscriptions or runes are never spent for fees).", n.unit, commit_value + fee_at(vsize(42 + 272 + 172 + 124), rate)));
     }
+    let mut note = note;
+    note["script"] = json!(hex::encode(&spk));
+    note["leaf"] = json!(hex::encode(tap_leaf(script)));
     let mut outputs = vec![json!({"value": commit_value, "script": hex::encode(&spk)})];
     if change > 0 {
         outputs.push(json!({"value": change, "script": mine}));
     }
     let commit = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native",
-        "note": {"kind": "inscription", "script": hex::encode(&spk), "leaf": hex::encode(tap_leaf(&script)), "content_type": content_type, "size": body.len()}});
+        "note": note});
     let ctxid = txid_of(&commit)?;
     let reveal = json!({"version": 2, "locktime": 0,
         "inputs": [{"txid": ctxid, "vout": 0, "amount": commit_value, "script": hex::encode(&spk), "sequence": SEQ}],
         "outputs": [{"value": POSTAGE, "script": mine}], "fee": reveal_fee, "chain": n.net, "kind": "taproot-script"});
     Ok(json!({"phase": "commit", "commit": commit, "reveal": reveal, "commit_txid": ctxid, "reveal_weight": rw, "reveal_vsize": vsize(rw),
         "postage": POSTAGE, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT,
-        "inscription_id": format!("{}i0", txid_of(&reveal)?)}))
+        "reveal_txid": txid_of(&reveal)?}))
+}
+
+// ------------------------------------------------------------------ MoonBrix on tLTC / tBTC (user 2026-12-19, S4 H1)
+//
+// The browser encodes the command (moonbrix.js) and sends the payload ("MB" ...). chaind's mb_outputs says where it
+// goes on this chain: OP_RETURN outputs (it fits the chain.conf limits) or a Taproot envelope `<x> OP_CHECKSIG OP_FALSE
+// OP_IF "MB" ... OP_ENDIF` that the account's BIP86 key signs (commit + reveal as for an inscription). The sender is
+// the SegWit address that pays (for Taproot: the commit's input), as chaind reads it.
+
+/// Offer for one MoonBrix command from the SegWit address: {"via": "opreturn", "tx"} or {"via": "taproot", commit/reveal}
+pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8], target: Option<&str>, rate: f64) -> Result<Value, String> {
+    let address = segwit_address(n, address)?;
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let mine = crate::wallets::script_to(p, &address)?;
+    check_rate(n, rate)?;
+    if payload.get(..2) != Some(b"MB".as_slice()) {
+        return Err("not a MoonBrix command".into());
+    }
+    let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
+    let placed = node.call("mb_outputs", json!([hex::encode(payload), x]))?;
+    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let target = match target.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            let s = crate::wallets::script_to(p, t).map_err(|_| format!("{t} is no {} address", n.unit))?;
+            if s == mine {
+                return Err("The target is your own address.".into());
+            }
+            Some(s)
+        }
+        None => None,
+    };
+    if placed["via"] == "taproot" {
+        if target.is_some() {
+            return Err("This command is too large for an OP_RETURN here and a Taproot envelope has no target: shorten it.".into());
+        }
+        let leaf = hex::decode(placed["leaf"].as_str().unwrap_or("")).map_err(|_| "leaf")?;
+        // the leaf must be the one the account's key signs: <x> OP_CHECKSIG ...
+        if leaf.len() < 34 || leaf[0] != 0x20 || leaf[1..33] != xb || leaf[33] != 0xac {
+            return Err("chaind built a leaf without this account's key".into());
+        }
+        let mut v = envelope_offer(node, n, &address, &xb, &leaf, json!({"kind": "moonbrix", "size": payload.len()}), rate)?;
+        v["via"] = json!("taproot");
+        return Ok(v);
+    }
+    let scripts: Vec<String> = placed["scripts"].as_array().ok_or("mb_outputs: no scripts")?.iter().filter_map(|s| s.as_str().map(str::to_string)).collect();
+    let mut outputs: Vec<Value> = scripts.iter().map(|s| json!({"value": 0, "script": s})).collect();
+    let mut wu: u64 = scripts.iter().map(|s| out_wu(s.len() / 2)).sum();
+    let mut spend = 0;
+    if let Some(t) = target {
+        wu += out_wu(t.len() / 2);
+        spend = dust;
+        outputs.push(json!({"value": dust, "script": t}));
+    }
+    let coins = sorted_clean(node, &address)?;
+    let weight = |ins: usize, ch: bool| 42 + IN_WU * ins as u64 + wu + if ch { out_wu(22) } else { 0 };
+    let (inputs, fee, change) = fund(&coins, 0, 0, spend, rate, dust, &weight).ok_or_else(|| format!("Not enough free {} on {address} for the fee.", n.unit))?;
+    if change > 0 {
+        outputs.push(json!({"value": change, "script": mine}));
+    }
+    let tx = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"});
+    Ok(json!({"via": "opreturn", "tx": tx, "address": address, "unit": n.unit}))
 }
 
 // ------------------------------------------------------------------ Send an inscription
@@ -1365,6 +1436,21 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
             v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
             Ok(v)
         }
+        ("POST", "mb") => {
+            let payload = hex::decode(body["payload"].as_str().unwrap_or("").trim()).map_err(|_| (400, "payload: hex".to_string()))?;
+            let mut v = mb_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), &payload, body["target"].as_str(), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
+            if v["via"] == "opreturn" {
+                v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
+                return Ok(v);
+            }
+            if v["phase"] == "commit" {
+                open_commits(&node, n, pk).map_err(|e| (400, e))?;
+                note_room(pk).map_err(|e| (400, e))?;
+                v["commit_offer"] = json!(crate::wallets::store_offer(app, n.net, &v["commit"], pk));
+            }
+            v["reveal_offer"] = json!(crate::wallets::store_offer(app, n.net, &v["reveal"], pk));
+            Ok(v)
+        }
         ("POST", "inscribe") => {
             use base64::Engine;
             let data = base64::engine::general_purpose::STANDARD.decode(body["body"].as_str().unwrap_or("")).map_err(|_| (400, "content: base64 expected".to_string()))?;
@@ -1831,6 +1917,46 @@ mod tests {
         assert_eq!((v["outputs"].as_u64(), v["total"].as_u64(), v["carried"].as_u64()), (Some(2), Some(8000), Some(1)));
         assert!(taproot_status(&Fake(m.clone()), n, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx").is_err());
         assert!(taproot_status(&Fake(m), n, "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr").is_err());
+    }
+
+    #[test]
+    fn moonbrix_by_opreturn_or_taproot() {
+        let n = net("btctest").unwrap();
+        let a = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        let mine = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
+        let x = "187791b6f712a8ea41c8ecdd0ee77fab3e85263b37e1ec18a3651926b3a6cf27";
+        let mut m: HashMap<String, Value> = HashMap::new();
+        m.insert("getrawmempool".into(), json!([]));
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": []}));
+        m.insert(format!("ord_outputs_address [\"{a}\",\"cardinal\",null]"), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:1", "5e".repeat(32)), "value": 60_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+        let payload = b"MB\x03\x04moon";
+        // fits an OP_RETURN: one transaction, OP_RETURN first, change back
+        let mut o = m.clone();
+        o.insert("mb_outputs".into(), json!({"via": "opreturn", "scripts": ["6a094d4203046d6f6f6e"]}));
+        let v = mb_offer(&Fake(o.clone()), n, a, x, payload, None, 2.0).unwrap();
+        assert_eq!(v["via"], "opreturn");
+        assert_eq!(v["tx"]["outputs"][0], json!({"value": 0, "script": "6a094d4203046d6f6f6e"}));
+        assert_eq!(v["tx"]["outputs"][1]["script"], mine);
+        let t = mb_offer(&Fake(o.clone()), n, a, x, payload, Some("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"), 2.0).unwrap();
+        assert_eq!(t["tx"]["outputs"][1]["value"].as_u64(), Some(crate::wallets::fee_policy("btctest").1));
+        assert!(mb_offer(&Fake(o), n, a, x, b"XX", None, 2.0).is_err());
+        // too large: Taproot commit + reveal with the leaf chaind built for this key
+        let leaf = format!("20{x}ac0063024d42{}68", "0a".repeat(1));
+        let mut t = m.clone();
+        t.insert("mb_outputs".into(), json!({"via": "taproot", "leaf": leaf}));
+        let v = mb_offer(&Fake(t.clone()), n, a, x, payload, None, 2.0).unwrap();
+        assert_eq!((v["via"].as_str(), v["phase"].as_str()), (Some("taproot"), Some("commit")));
+        let (spk, _) = commit_of(&hex::decode(x).unwrap().try_into().unwrap(), &hex::decode(&leaf).unwrap()).unwrap();
+        assert_eq!(v["commit"]["outputs"][0]["script"], hex::encode(spk));
+        assert_eq!(v["commit"]["note"]["kind"], "moonbrix");
+        assert_eq!(v["reveal"]["outputs"][0], json!({"value": POSTAGE, "script": mine}));
+        // a leaf without this key is refused
+        let mut w = m.clone();
+        w.insert("mb_outputs".into(), json!({"via": "taproot", "leaf": "0063024d42010a6851"}));
+        assert!(mb_offer(&Fake(w), n, a, x, payload, None, 2.0).unwrap_err().contains("key"));
+        // Taproot has no target
+        assert!(mb_offer(&Fake(t), n, a, x, payload, Some("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"), 2.0).is_err());
     }
 
     #[test]

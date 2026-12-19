@@ -38,6 +38,8 @@ const OWN: &[(&str, &str, &str)] = &[
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Src {
+    /// ein eigener chaind-Knoten (seit 2026-12-19 keiner mehr: INSC nur noch auf tARC und tPEP)
+    #[allow(dead_code)]
     Own(&'static str),
     Borrowed,
     Arc,
@@ -51,24 +53,15 @@ pub struct Net {
     pub src: Src,
 }
 
-fn params_of(net: &str) -> Option<&'static ChainParams> {
-    if net == "btc" {
-        return Some(&arcade_chain::params::BITCOIN_MAIN);
-    }
-    crate::wallets::params(net)
-}
-
-/// Die Chains, die jetzt gelesen werden: alle eigenen Knoten, ARCADE Testnet vom eigenen Knoten (arcnode), dazu jede
-/// geliehene (Leihen an), die kein eigener Knoten ist. Pepecoin Testnet nicht: es bleibt leihbar (Wallet), seine Apps
-/// liest die Arcade nicht mehr (Heimat ARCADE, Plan arcade-heimat).
+/// Die Chains, deren INSC-Apps gelesen werden (Nutzer 2026-12-19, MoonBrix S4): nur noch ARCADE Testnet (eigener
+/// Knoten arcnode, bis S5) und Pepecoin Testnet (geliehen, wenn Leihen an). Apps auf Kotia, tLTC und tBTC kommen aus
+/// MoonBrix (Befehl 27, mbx.rs); das INSC-Format wird dort nicht mehr gelesen.
 pub fn nets() -> Vec<Net> {
-    let mut v: Vec<Net> = OWN.iter().filter_map(|(n, name, port)| Some(Net { net: n, name, params: params_of(n)?, src: Src::Own(port) })).collect();
-    v.push(Net { net: crate::arc::NET, name: "ARCADE Testnet", params: crate::arc::params(), src: Src::Arc });
+    let mut v = vec![Net { net: crate::arc::NET, name: "ARCADE Testnet", params: crate::arc::params(), src: Src::Arc }];
     for l in crate::borrow::lendable() {
-        if l.net == "test" || OWN.iter().any(|o| o.0 == l.net) || !crate::wallets::borrow_on(l.net) {
-            continue;
+        if l.net == "test" && crate::wallets::borrow_on(l.net) {
+            v.push(Net { net: l.net, name: l.name, params: l.params, src: Src::Borrowed });
         }
-        v.push(Net { net: l.net, name: l.name, params: l.params, src: Src::Borrowed });
     }
     v
 }
