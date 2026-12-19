@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 pub const METHODS: &[&str] = &[
     "mb_status", "mb_tld", "mb_tlds", "mb_ip", "mb_owner", "mb_files", "mb_inscription", "mb_property", "mb_balances", "mb_messages",
-    "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events", "mb_outputs",
+    "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events", "mb_apps", "mb_outputs",
 ];
 
 type Out = Result<Value, String>;
@@ -24,6 +24,12 @@ fn j(v: Option<Vec<u8>>) -> Value {
 
 fn scan(st: &Store, r: &RoTxn, pre: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
     st.t.prefix_iter(r, pre).map_err(e)?.collect::<Result<_, _>>().map_err(e)
+}
+
+/// The owner of the IP a record names ("tld", "ip" as text)
+fn ip_owner(st: &Store, r: &RoTxn, rec: &Value) -> Result<Value, String> {
+    let (Some(t), Some(ip)) = (rec["tld"].as_str(), rec["ip"].as_str().and_then(ip_parse)) else { return Ok(Value::Null) };
+    Ok(j(st.t.get(r, &key(b'I', &[t.as_bytes(), &ip])).map_err(e)?)["owner"].clone())
 }
 
 /// "1.2.3.4" or an IP name of the TLD
@@ -77,6 +83,13 @@ pub fn call(st: &Store, method: &str, p: &[Value]) -> Option<Out> {
                 if !v.is_null() {
                     v["tld"] = json!(t);
                     v["ip"] = json!(ip_text(ip));
+                    // what lives on the IP (user 2026-12-19: properties and apps belong to the IP)
+                    let mut pre = key(b'U', &[t.as_bytes(), &ip]);
+                    pre.push(0);
+                    v["properties"] = json!(scan(st, &r, &pre)?.into_iter().map(|(k, _)| String::from_utf8_lossy(&k[pre.len()..]).into_owned()).collect::<Vec<_>>());
+                    let mut pre = key(b'A', &[t.as_bytes(), &ip]);
+                    pre.push(0);
+                    v["apps"] = json!(scan(st, &r, &pre)?.into_iter().map(|(_, a)| j(Some(a))["name"].clone()).collect::<Vec<_>>());
                 }
                 Ok(v)
             }
@@ -146,7 +159,34 @@ pub fn call(st: &Store, method: &str, p: &[Value]) -> Option<Out> {
                 v["id"] = json!(id_hex(&id));
                 Ok(v)
             }
-            "mb_property" => Ok(j(st.t.get(&r, &key(b'R', &[s(p, 0, "ticker")?.to_ascii_uppercase().as_bytes()])).map_err(e)?)),
+            "mb_property" => {
+                let mut v = j(st.t.get(&r, &key(b'R', &[s(p, 0, "ticker")?.to_ascii_uppercase().as_bytes()])).map_err(e)?);
+                if !v.is_null() {
+                    // the owner is whoever owns the property's IP now (user 2026-12-19)
+                    v["owner"] = ip_owner(st, &r, &v)?;
+                }
+                Ok(v)
+            }
+            "mb_apps" => {
+                // all apps, or those of one IP: [tld, ip or name]
+                let pre = match p.first().and_then(Value::as_str) {
+                    None => vec![b'A'],
+                    Some(tld) => {
+                        let t = tld_name(tld).ok_or("not a TLD name")?;
+                        let Some(ip) = ip_of(st, &r, &t, s(p, 1, "ip or name")?)? else { return Ok(json!([])) };
+                        let mut k = key(b'A', &[t.as_bytes(), &ip]);
+                        k.push(0);
+                        k
+                    }
+                };
+                let mut out = Vec::new();
+                for (_, v) in scan(st, &r, &pre)? {
+                    let mut a = j(Some(v));
+                    a["owner"] = ip_owner(st, &r, &a)?;
+                    out.push(a);
+                }
+                Ok(json!(out))
+            }
             "mb_balances" => {
                 let a = s(p, 0, "address")?;
                 let mut out = Vec::new();

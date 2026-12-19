@@ -616,6 +616,41 @@ fn main() {
         let sw = rpc("mb_swaps", json!([]));
         check("Swap angenommen", sw[0]["state"] == "taken" && sw[0]["id"] == id_hex(&offer_id), &sw);
 
+        // 1271-1274: Apps (27) und Properties gehoeren der IP (Nutzer 2026-12-19)
+        let app = |name: &str, version: &str, play: Hash256, cover: [u8; 32]| Cmd::App {
+            tld: "moon".into(), ip: [10, 0, 0, 1], name: name.into(), about: "ein Spiel".into(), version: version.into(), genre: "arcade".into(),
+            players: "1".into(), play: id_of(&play), cover, icon: [0; 32], rights: 1 | 2,
+        };
+        let txs = vec![
+            tx(kb, &app("Moon Run", "1.0", reveal_id, id_of(&head_id)), None, &[]),
+            tx(kb, &app("Moon Run", "1.0", reveal_id, [0; 32]), None, &[]),
+            tx(ka, &app("Fremd", "1.0", reveal_id, [0; 32]), None, &[]),
+            tx(kb, &Cmd::PropCreate { tld: "moon".into(), ip: [10, 0, 0, 1], kind: 1, name: "Mono".into(), ticker: "mono".into(), supply: None }, None, &[]),
+        ];
+        let (h, _) = block(txs, 1271, next_time());
+        let ev = events(h);
+        check("App: Cover muss ein Bild sein, nur der IP-Besitzer", ev[0]["why"] == "the cover is not an image" && ev[1]["ok"] == true && ev[2]["why"] == "the sender does not own the IP", &ev);
+        let txs = vec![tx(kb, &app("moon run", "1.1", reveal_id, [0; 32]), None, &[]), tx(kb, &Cmd::Mint { ticker: "MONO".into(), amount: 7 }, None, &[])];
+        block(txs, 1272, next_time());
+        let apps = rpc("mb_apps", json!(["moon", "home"]));
+        check("neue Version ersetzt die alte ganz", apps.as_array().map(Vec::len) == Some(1) && apps[0]["version"] == "1.1" && apps[0]["rights"] == json!(["wallet", "multiplayer"]) && apps[0]["owner"] == ad(kb), &apps);
+        // B gibt 10.0.0.1 an C: Property und App gehen mit
+        let txs = vec![tx(kb, &Cmd::IpGive { tld: "moon".into(), ip: [10, 0, 0, 1] }, Some(kc), &[])];
+        block(txs, 1273, next_time());
+        let txs = vec![
+            tx(kb, &Cmd::Mint { ticker: "MONO".into(), amount: 1 }, None, &[]),
+            tx(kc, &Cmd::Mint { ticker: "MONO".into(), amount: 3 }, None, &[]),
+            tx(kc, &app("Moon Run", "2.0", reveal_id, [0; 32]), None, &[]),
+        ];
+        let (h, _) = block(txs, 1274, next_time());
+        let ev = events(h);
+        let mono = rpc("mb_property", json!(["MONO"]));
+        let ipv = rpc("mb_ip", json!(["moon", "10.0.0.1"]));
+        check("nach der Weitergabe mintet C, nicht mehr B; Spielseite muss von C sein",
+            ev[0]["why"] == "only the owner of the property's IP mints" && ev[1]["ok"] == true && ev[2]["why"] == "the play page is another sender's inscription"
+            && mono["owner"] == ad(kc) && mono["creator"] == ad(kb) && mono["supply"] == 10, &ev);
+        check("die IP zeigt ihre Properties und Apps", ipv["properties"] == json!(["MBX", "MONO"]) && ipv["apps"] == json!(["moon run"]) && rpc("mb_apps", json!([]))[0]["owner"] == ad(kc), &ipv);
+
         // 128: Reorg: B schickt D 50 MBX, der Block verschwindet (zwei andere an seiner Stelle)
         let fork = node.lock().unwrap().height();
         let snapshot = coins.borrow().clone();
@@ -632,7 +667,7 @@ fn main() {
         let (_, _) = block(vec![], 9129, next_time() + 1);
         let bd = rpc("mb_balances", json!([ad(kd)]));
         let bb = rpc("mb_balances", json!([ad(kb)]));
-        check("nach der Reorg: D hat nichts, B wieder 900", bd == json!([]) && bb == json!([{"ticker": "MBX", "balance": 900}]), &bb);
+        check("nach der Reorg: D hat nichts, B wieder 900 MBX (und seine 7 MONO)", bd == json!([]) && bb == json!([{"ticker": "MBX", "balance": 900}, {"ticker": "MONO", "balance": 7}]), &bb);
     }));
     let _ = child.kill();
     let _ = child.wait();

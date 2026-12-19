@@ -141,6 +141,9 @@ pub fn apply(st: &mut St, c: &Ctx, cmd: &Cmd) -> Result<Rej, String> {
         Cmd::SwapOffer { x, n, y, m, dmin, key: k, exp } => swap_offer(st, c, *x, *n, *y, *m, *dmin, k, *exp)?,
         Cmd::SwapTake { offer, h, d, key: k, lock, vout, t } => swap_take(st, c, offer, h, *d, k, lock, *vout, *t)?,
         Cmd::SwapCancel { offer } => swap_cancel(st, c, offer)?,
+        Cmd::App { tld, ip, name, about, version, genre, players, play, cover, icon, rights } => {
+            app(st, c, tld, *ip, &AppText { name, about, version, genre, players }, play, cover, icon, *rights)?
+        }
     })
 }
 
@@ -573,9 +576,11 @@ fn prop_create(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4], kind: u8, name: &st
     if supply.is_some() && s == 0 {
         return Ok(no("a fixed supply is more than 0"));
     }
-    st.jput(&rk, &json!({"ticker": tic, "name": name, "kind": kind, "owner": c.sender, "tld": t, "ip": ip_text(ip), "supply": s,
+    // the property belongs to the IP (user 2026-12-19): whoever owns the IP manages it; the creator is only noted
+    st.jput(&rk, &json!({"ticker": tic, "name": name, "kind": kind, "creator": c.sender, "tld": t, "ip": ip_text(ip), "supply": s,
         "h": c.h, "txid": id_hex(&c.txid)}))?;
     st.put(&nk, tic.as_bytes())?;
+    st.put(&key(b'U', &[t.as_bytes(), &ip, tic.as_bytes()]), &[])?;
     if s > 0 {
         st.u64put(&key(b'B', &[tic.as_bytes(), c.sender.as_bytes()]), s)?;
     }
@@ -608,8 +613,8 @@ fn mint(st: &mut St, c: &Ctx, ticker: &str, amount: u64) -> Out {
     let tic = ticker.to_ascii_uppercase();
     let rk = key(b'R', &[tic.as_bytes()]);
     let Some(mut p) = st.jget(&rk)? else { return Ok(no("no such property")) };
-    if p["owner"] != c.sender.as_str() {
-        return Ok(no("only the property's owner mints"));
+    if !holds_ip_of(st, &p, &c.sender)? {
+        return Ok(no("only the owner of the property's IP mints"));
     }
     if !(p["kind"] == 1 || p["kind"] == 3) {
         return Ok(no("only a managed property is minted"));
@@ -623,6 +628,60 @@ fn mint(st: &mut St, c: &Ctx, ticker: &str, amount: u64) -> Out {
     p["supply"] = json!(supply);
     st.jput(&rk, &p)?;
     st.u64put(&bk, b)?;
+    Ok(Ok(()))
+}
+
+/// Does `addr` own the IP a record names ("tld", "ip" as text)?
+fn holds_ip_of(st: &St, rec: &Value, addr: &str) -> Result<bool, String> {
+    let (Some(t), Some(ip)) = (rec["tld"].as_str(), rec["ip"].as_str().and_then(crate::wire::ip_parse)) else { return Ok(false) };
+    Ok(st.jget(&ip_key(t, ip))?.is_some_and(|v| v["owner"] == addr))
+}
+
+// ------------------------------------------------------------------ apps (27)
+
+pub struct AppText<'a> {
+    pub name: &'a str,
+    pub about: &'a str,
+    pub version: &'a str,
+    pub genre: &'a str,
+    pub players: &'a str,
+}
+
+/// An app on an IP (user 2026-12-19): the sender owns the IP; the play page is an inscription of the sender; cover and
+/// icon (if any) are images. The same name on the same IP again replaces the app (no old versions are kept).
+#[allow(clippy::too_many_arguments)]
+fn app(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4], x: &AppText, play: &Id, cover: &Id, icon: &Id, rights: u64) -> Out {
+    let Some(t) = tld_name(tld) else { return Ok(no("no such TLD")) };
+    let Some(v) = st.jget(&ip_key(&t, ip))? else { return Ok(no("no such IP")) };
+    if v["owner"] != c.sender.as_str() {
+        return Ok(no("the sender does not own the IP"));
+    }
+    if x.name.trim().is_empty() || !text_ok(x.name, 60) || !text_ok(x.about, 280) || !text_ok(x.version, 20) || !text_ok(x.genre, 24) || !text_ok(x.players, 20) {
+        return Ok(no("app texts: name 1-60, description 280, version 20, genre 24, players 20 bytes"));
+    }
+    let all: u64 = crate::cmd::APP_RIGHTS.iter().map(|r| r.0).sum();
+    if rights & !all != 0 {
+        return Ok(no("unknown app right"));
+    }
+    match st.jget(&key(b'D', &[play]))? {
+        Some(p) if p["sender"] == c.sender.as_str() => {}
+        Some(_) => return Ok(no("the play page is another sender's inscription")),
+        None => return Ok(no("no such play page")),
+    }
+    for (what, id) in [("cover", cover), ("icon", icon)] {
+        if *id == [0; 32] {
+            continue;
+        }
+        let Some(d) = st.jget(&key(b'D', &[id]))? else { return Ok(Err(format!("no such {what}"))) };
+        if !d["mime"].as_str().is_some_and(|m| m.to_ascii_lowercase().starts_with("image/")) {
+            return Ok(Err(format!("the {what} is not an image")));
+        }
+    }
+    let shown = |id: &Id| if *id == [0; 32] { Value::Null } else { json!(id_hex(id)) };
+    let list: Vec<&str> = crate::cmd::APP_RIGHTS.iter().filter(|r| rights & r.0 != 0).map(|r| r.1).collect();
+    st.jput(&key(b'A', &[t.as_bytes(), &ip, x.name.trim().to_lowercase().as_bytes()]), &json!({
+        "tld": t, "ip": ip_text(ip), "name": x.name.trim(), "about": x.about, "version": x.version, "genre": x.genre, "players": x.players,
+        "play": id_hex(play), "cover": shown(cover), "icon": shown(icon), "rights": list, "sender": c.sender, "h": c.h, "txid": id_hex(&c.txid)}))?;
     Ok(Ok(()))
 }
 

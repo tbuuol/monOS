@@ -72,7 +72,13 @@ pub enum Cmd {
     SwapOffer { x: u8, n: u64, y: u8, m: u64, dmin: u8, key: [u8; 33], exp: u64 },
     SwapTake { offer: Id, h: [u8; 32], d: u8, key: [u8; 33], lock: Id, vout: u64, t: u64 },
     SwapCancel { offer: Id },
+    /// 27: an app on an IP (user 2026-12-19): name, description, version, genre, players, play page, cover, icon
+    /// (32 zero bytes = none), rights bits (APP_RIGHTS)
+    App { tld: String, ip: [u8; 4], name: String, about: String, version: String, genre: String, players: String, play: Id, cover: Id, icon: Id, rights: u64 },
 }
+
+/// The rights an app asks for (bits of App.rights), as the arcade's app window asks for them
+pub const APP_RIGHTS: [(u64, &str); 7] = [(1, "wallet"), (2, "multiplayer"), (4, "media"), (8, "pictures"), (16, "notify"), (32, "contacts"), (64, "groups")];
 
 /// A wallets record holds at most this many proofs
 pub const MAX_PROOFS: usize = 7;
@@ -108,6 +114,7 @@ impl Cmd {
             SwapOffer { .. } => 24,
             SwapTake { .. } => 25,
             SwapCancel { .. } => 26,
+            App { .. } => 27,
         }
     }
 
@@ -202,6 +209,10 @@ impl Cmd {
             24 => Cmd::SwapOffer { x: r.u8()?, n: r.var()?, y: r.u8()?, m: r.var()?, dmin: r.u8()?, key: r.arr()?, exp: r.var()? },
             25 => Cmd::SwapTake { offer: r.arr()?, h: r.arr()?, d: r.u8()?, key: r.arr()?, lock: r.arr()?, vout: r.var()?, t: r.var()? },
             26 => Cmd::SwapCancel { offer: r.arr()? },
+            27 => Cmd::App {
+                tld: r.str()?, ip: ip(&mut r)?, name: r.str()?, about: r.str()?, version: r.str()?, genre: r.str()?, players: r.str()?,
+                play: r.arr()?, cover: r.arr()?, icon: r.arr()?, rights: r.var()?,
+            },
             _ => return Err("unknown command"),
         };
         r.end()?;
@@ -295,6 +306,9 @@ impl Cmd {
             SwapCancel { offer } => {
                 w.raw(offer);
             }
+            App { tld, ip, name, about, version, genre, players, play, cover, icon, rights } => {
+                w.str(tld).raw(ip).str(name).str(about).str(version).str(genre).str(players).raw(play).raw(cover).raw(icon).var(*rights);
+            }
         }
         w.0
     }
@@ -356,6 +370,8 @@ mod tests {
             SwapOffer { x: 2, n: 1000, y: 5, m: 2000, dmin: 4, key: [2; 33], exp: 500 },
             SwapTake { offer: [1; 32], h: [2; 32], d: 6, key: [3; 33], lock: [4; 32], vout: 1, t: 77 },
             SwapCancel { offer: [1; 32] },
+            App { tld: t(), ip: [1, 2, 3, 4], name: "Moon Run".into(), about: "a game".into(), version: "1.0".into(), genre: "arcade".into(),
+                players: "1-4".into(), play: [2; 32], cover: [0; 32], icon: [3; 32], rights: 1 | 2 },
         ]
     }
 
@@ -370,7 +386,7 @@ mod tests {
             ops.push(c.op());
         }
         ops.dedup();
-        assert_eq!(ops, (0..=26).collect::<Vec<u64>>());
+        assert_eq!(ops, (0..=27).collect::<Vec<u64>>());
     }
 
     #[test]
@@ -381,7 +397,7 @@ mod tests {
         assert!(Cmd::parse(&p[..p.len() - 1], false).is_err());
         // other marker, unknown command
         assert!(Cmd::parse(b"MC\x03\x04moon", false).is_err());
-        assert_eq!(Cmd::parse(b"MB\x1b", false), Err("unknown command"));
+        assert_eq!(Cmd::parse(b"MB\x1c", false), Err("unknown command"));
         // property kinds
         assert!(Cmd::parse(&Wr::default().raw(b"MB").var(19).str("t").raw(&[1, 2, 3, 4]).u8(5).str("n").str("TIC").0, false).is_err());
     }
