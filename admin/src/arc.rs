@@ -318,6 +318,16 @@ fn sync_with(source: &dyn Source, their: u64, now: u64) -> Result<(u64, bool), S
     Ok((tip, round.more || tip < their))
 }
 
+/// Die Regeln der geliehenen ARCADE-Kette (arcgit.rs)
+pub fn net() -> &'static Net {
+    &def().net
+}
+
+/// Der Ledger-Snapshot, den Block 0 nennt (§15 Schritt 19: @tags, Tokens, Guthaben der Heimat-Chain), sein SHA-256
+pub fn ledger_hash() -> Option<Hash> {
+    def().genesis.ledger
+}
+
 /// Block 0 dieser Kette (ein Teiler nennt ihn im Angebot als "g"; eine lokale Test-Chain hat einen anderen)
 pub fn block0_hex() -> String {
     def().zero.to_hex()

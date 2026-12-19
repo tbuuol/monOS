@@ -21,15 +21,19 @@ use serde_json::{json, Value};
 
 use crate::{now, App};
 
+/// ein @name-Claim (v1 build_claim): hoechstens 80 Bytes OP_RETURN-Daten samt "arcd"
+const CLAIM_MAX: usize = 80;
 /// v1 auf ARCADE: 2 * MIN_FEE_PER_KB je kB anteilig, DUST
 const FEE_PER_KB: u64 = 2 * arcade_arc::params::MIN_FEE_PER_KB;
 const DUST: u64 = arcade_arc::params::DUST;
 /// so lange gelten eingereichte Transaktionen als unterwegs (danach zaehlt nur, was die Teiler nennen)
 const PENDING_FOR: u64 = 3 * 3600;
 
-/// Eingereicht, von den Teilern noch nicht genannt: (wann, Skript, verbrauchte Coins, Wechselgeld)
+/// Eingereicht, von den Teilern noch nicht genannt: (wann, txid, @name eines Claims, Skript, verbrauchte Coins, Wechselgeld)
 struct Sent {
     at: u64,
+    txid: String,
+    claim: Option<String>,
     script: String,
     spent: Vec<(String, u32)>,
     change: Option<(String, u32, u64)>,
@@ -78,6 +82,34 @@ pub fn fund_outputs(app: &App, account: &str, outs: Vec<(u64, String)>, label: &
 }
 
 
+
+/// OP_RETURN-Ausgabe (hex) mit "arcd" + `data`, hoechstens `max` Bytes Daten
+fn data_output(data: &[u8], max: usize) -> Result<String, (u16, String)> {
+    let d = [crate::MARKER, data].concat();
+    if d.len() > max {
+        return Err((400, format!("too long for one ARCADE transaction ({} bytes, at most {})", data.len(), max - crate::MARKER.len())));
+    }
+    let mut s = vec![0x6a];
+    if d.len() < 0x4c {
+        s.push(d.len() as u8);
+    } else {
+        s.extend([0x4c, d.len() as u8]);
+    }
+    s.extend(d);
+    Ok(hex::encode(s))
+}
+
+/// Ein @name-Claim des Betreibers auf ARCADE (Nutzer 2026-12-19: der Admin bleibt auf ARCADE, sonst erkennen andere
+/// Arcades uns nicht als @atlantis): `data` = AnyData-Kopf + "INSC" 01 03 + Name, ohne "arcd". Wie v1 build_claim.
+pub fn fund_claim(app: &App, account: &str, data: &[u8], tag: &str) -> Result<Value, (u16, String)> {
+    build(app, account, vec![(0, data_output(data, CLAIM_MAX)?)], tag, Some(tag))
+}
+
+/// Die eingereichten, noch nicht im Ledger stehenden Claims dieses Namens (txids), von dieser Box
+pub fn pending_claims(tag: &str) -> Vec<String> {
+    let t = now();
+    sent().lock().unwrap().iter().filter(|x| x.at + PENDING_FOR > t && x.claim.as_deref() == Some(tag)).map(|x| x.txid.clone()).collect()
+}
 
 /// v1 tx.rs estimate_size + fee_for_size (ARCADE: anteilig); `lens` = Skriptlaengen aller Ausgaben samt Wechselgeld
 fn fee_for(n_in: usize, lens: &[usize]) -> u64 {
@@ -149,7 +181,7 @@ pub fn send(tx: &Value, hexs: &str) -> Result<String, (u16, String)> {
     // die Coins des Kontos: sein P2PKH-Skript (die Eingaben); das Wechselgeld steht im Angebot
     let script = tx["inputs"][0]["script"].as_str().unwrap_or("").to_string();
     let change = tx["change"].as_u64().and_then(|n| tx["outputs"][n as usize]["value"].as_u64().map(|v| (txid.clone(), n as u32, v))).filter(|c| c.2 > 0);
-    sent().lock().unwrap().push(Sent { at: now(), script, spent: got.0, change });
+    sent().lock().unwrap().push(Sent { at: now(), txid: txid.clone(), claim: tx["claim"].as_str().map(str::to_string), script, spent: got.0, change });
     Ok(txid)
 }
 
@@ -173,9 +205,16 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_is_one_op_return_with_arcd() {
+        let out = data_output(b"xy", CLAIM_MAX).unwrap();
+        assert_eq!(out, format!("6a06{}{}", hex::encode(crate::MARKER), hex::encode(b"xy")));
+        assert!(data_output(&[0; 77], CLAIM_MAX).is_err());
+    }
+
+    #[test]
     fn sent_coins_are_taken_and_change_offered() {
         let s = "76a914".to_string() + &"07".repeat(20) + "88ac";
-        let mk = |_: &str, spent: (String, u32), change: (String, u32, u64)| Sent { at: now(), script: s.clone(), spent: vec![spent], change: Some(change) };
+        let mk = |txid: &str, spent: (String, u32), change: (String, u32, u64)| Sent { at: now(), txid: txid.into(), claim: None, script: s.clone(), spent: vec![spent], change: Some(change) };
         let mut all = vec![("aa".repeat(32), 0, 9000)];
         let sent = vec![mk("t1", ("aa".repeat(32), 0), ("bb".repeat(32), 1, 5000))];
         merge_sent(&mut all, &sent, &s);

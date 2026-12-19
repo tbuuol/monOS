@@ -131,6 +131,12 @@ pub fn script_of(addr: &str) -> Option<String> {
 }
 
 /// Stand der Heimat fuer die Seiten
+/// Wie `describe`, fuer ARCADE: die Form, in der das Admin-Panel den Betreiber rechnet (der Admin bleibt auf ARCADE)
+pub fn describe_arcade() -> serde_json::Value {
+    let h = arcade();
+    serde_json::json!({"net": h.net, "name": h.name, "unit": h.unit, "mainnet": false, "pkh": h.pkh, "p2sh": h.p2sh, "sig_magic": h.sig_magic})
+}
+
 pub fn describe() -> serde_json::Value {
     let h = home();
     serde_json::json!({"net": h.net, "name": h.name, "unit": h.unit, "mainnet": true, "pkh": h.pkh, "p2sh": h.p2sh, "sig_magic": h.sig_magic})

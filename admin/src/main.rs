@@ -42,6 +42,8 @@ mod ord;
 mod arc;
 mod appnets;
 mod arcpay;
+mod arcgit;
+mod arcl;
 mod home;
 mod names;
 mod chainwatch;
@@ -253,6 +255,13 @@ impl App {
         let v = r.lines().find_map(|l| l.strip_prefix("VERSION=")).unwrap_or("?");
         format!("ArcadeOS {v}")
     }
+    /// Der Betreiber auf ARCADE (Nutzer 2026-12-19: "Der Admin account soll auf ARCADE bleiben", sonst erkennen andere
+    /// Arcades uns nicht als @atlantis): derselbe Schluessel in ARCADE-Form
+    fn operator_arc(&self) -> Option<String> {
+        let a = self.admin.lock().unwrap()["operator"]["address"].as_str().map(str::to_string)?;
+        Some(b58check(home::arcade().pkh, &home::key_hash(&a)?))
+    }
+    #[allow(dead_code)]
     fn operator_addr(&self) -> Option<String> {
         // in der Form der Heimat (derselbe Schluessel, home.rs): admin.json kann noch die Pepecoin-Testnet-Form haben
         self.admin.lock().unwrap()["operator"]["address"].as_str().map(home::norm)
@@ -260,8 +269,10 @@ impl App {
     /// about.json fuer meshd (op/me-Rahmen): @name nur, wenn er dem Betreiber laut Chain gehoert
     fn write_about(&self) {
         let admin = self.admin.lock().unwrap().clone();
-        let Some(addr) = admin["operator"]["address"].as_str() else { return };
-        let tag = names::tag_of(self, addr).unwrap_or_default();
+        if admin["operator"]["address"].as_str().is_none() {
+            return;
+        }
+        let tag = self.operator_arc().and_then(|a| arcgit::tag_of_address(&a)).unwrap_or_default();
         let mut about = json!({"tag": tag, "name": admin["name"], "version": self.version()});
         if !admin["owner"].is_null() {
             about["owner"] = admin["owner"].clone();
@@ -287,17 +298,18 @@ fn err(code: u16, msg: impl Into<String>) -> Resp {
 
 fn status(app: &App) -> Resp {
     let admin = app.admin.lock().unwrap().clone();
-    let tag = app.operator_addr().and_then(|a| names::tag_of(app, &a));
+    // der Betreiber und sein @name auf ARCADE (arcgit.rs); die Seite rechnet Adressen in dieser Form ("home")
+    let tag = app.operator_arc().and_then(|a| arcgit::tag_of_address(&a));
     let mut operator = admin["operator"].clone();
-    if let Some(a) = app.operator_addr() {
+    if let Some(a) = app.operator_arc() {
         operator["address"] = json!(a);
     }
     (200, json!({
         "node_id": app.node_id(),
         "version": app.version(),
-        "home": home::describe(),
-        "names_height": names::height(app),
-        "names_ready": names::ready(app),
+        "home": home::describe_arcade(),
+        "names_height": arcgit::height().unwrap_or(0),
+        "names_ready": arcgit::caught_up(),
         "names": names::status(app),
         "operator": operator,
         "name": admin["name"],
@@ -381,22 +393,82 @@ pub(crate) fn is_offered(tx: &Value, got: &(Vec<(String, u32)>, Vec<(u64, String
 }
 
 fn balance(app: &App) -> Resp {
-    let Some(addr) = app.operator_addr() else { return err(409, "noch kein Betreiber") };
-    // das Guthaben des Betreibers auf der Heimat Kotia (P2PKH; Stake-Coins (P2PK) zaehlen hier nicht)
-    match wallets::coins_on(app, mbx::NET, &addr) {
+    let Some(addr) = app.operator_arc() else { return err(409, "noch kein Betreiber") };
+    // das Guthaben des Betreibers auf ARCADE (tARC, geliehen; utxos)
+    match utxos(app, &addr) {
         Ok(u) => {
-            let conf: u64 = u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) > 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum();
-            let unconf: u64 = u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) == 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum();
-            (200, json!({"address": addr, "confirmed": conf, "unconfirmed": unconf, "coins": u.len(), "unit": home::home().unit}))
+            let conf: u64 = u.iter().map(|x| x["sats"].as_u64().unwrap_or(0)).sum();
+            (200, json!({"address": addr, "confirmed": conf, "unconfirmed": 0, "coins": u.len(), "unit": home::arcade().unit}))
         }
         Err(e) => err(502, e),
     }
 }
 
+fn name_check(app: &App, q: &str) -> Resp {
+    let me = app.operator_arc();
+    (200, name_check_for(q, me.as_deref()))
+}
 
+/// Ist der @name auf ARCADE frei? `me`: die Adresse, fuer die gefragt wird ("gehoert schon dir")
+fn name_check_for(q: &str, me: Option<&str>) -> Value {
+    let tag = match validate_tag(q) {
+        Ok(t) => t,
+        Err(e) => return json!({"ok": false, "reason": e}),
+    };
+    if let Some((by, height)) = arcgit::tag_holder(&tag) {
+        let mine = me.is_some_and(|m| home::key_hash(m).is_some() && home::key_hash(m) == home::key_hash(&by));
+        return json!({"ok": mine, "tag": tag, "taken": !mine, "mine": mine, "by": by, "height": height,
+            "reason": if mine { "already yours" } else { "taken" }});
+    }
+    let pending = arcpay::pending_claims(&tag);
+    if !pending.is_empty() {
+        return json!({"ok": false, "tag": tag, "pending": pending, "reason": "being claimed right now (unconfirmed)"});
+    }
+    let ready = arcgit::caught_up();
+    json!({"ok": ready, "tag": tag, "free": true, "reason": if ready { "available" } else { "name index not ready yet" }})
+}
 
+fn claim(app: &App, b: &Value) -> Resp {
+    let Some(addr) = app.operator_arc() else { return err(409, "noch kein Betreiber") };
+    match build_claim(app, &addr, b["tag"].as_str().unwrap_or("")) {
+        Ok(v) => (200, v),
+        Err((c, e)) => err(c, e),
+    }
+}
 
+/// Unsignierte Claim-Transaktion fuer `addr` auf ARCADE: Inputs nur von dieser Adresse (Absender = erster Input)
+fn build_claim(app: &App, addr: &str, want: &str) -> Result<Value, (u16, String)> {
+    let tag = validate_tag(want).map_err(|e| (400, e))?;
+    match arcgit::tag_holder(&tag) {
+        Some((a, _)) if home::key_hash(&a) == home::key_hash(addr) => return Err((409, "already yours".into())),
+        Some(_) => return Err((409, "taken".into())),
+        None => {}
+    }
+    if !arcpay::pending_claims(&tag).is_empty() {
+        return Err((409, "being claimed right now (unconfirmed)".into()));
+    }
+    if !arcgit::caught_up() {
+        return Err((503, "name index not ready yet".into()));
+    }
+    // Claim als ARCADE-Transaktion im v1-Format (arcade-ledger tags.rs claim_payload); arcpay setzt "arcd" selbst davor
+    let data = tag_data(&tag, KIND_CLAIM);
+    let mut v = arcpay::fund_claim(app, addr, &data[MARKER.len()..], &tag)?;
+    v["tag"] = json!(tag);
+    Ok(v)
+}
 
+fn send(app: &App, b: &Value) -> Resp {
+    let Some(addr) = app.operator_arc() else { return err(409, "noch kein Betreiber") };
+    match send_offer(app, &addr, b) {
+        Ok((txid, tag)) => {
+            let mut admin = app.admin.lock().unwrap();
+            admin["pending"] = json!({"tag": tag, "txid": txid, "at": now()});
+            app.save_admin(&admin);
+            (200, json!({"txid": txid, "tag": tag}))
+        }
+        Err((c, e)) => err(c, e),
+    }
+}
 
 fn fmt_pep(s: u64) -> String {
     format!("{}.{:08}", s / COIN, s % COIN)
@@ -423,14 +495,14 @@ fn send_offer(app: &App, addr: &str, b: &Value) -> Result<(String, String), (u16
 }
 
 fn owner(app: &App, b: &Value) -> Resp {
-    let Some(addr) = app.operator_addr() else { return err(409, "noch kein Betreiber") };
+    let Some(addr) = app.operator_arc() else { return err(409, "noch kein Betreiber") };
     let Some(node) = app.node_id() else { return err(503, "meshd laeuft nicht") };
     let (Some(expires), Some(sig)) = (b["expires"].as_u64(), b["sig"].as_str()) else { return err(400, "expires und sig fehlen") };
     if expires <= now() || expires > now() + OWNER_MOST_DAYS * 86400 {
         return err(400, format!("Ablauf muss in der Zukunft liegen, hoechstens {OWNER_MOST_DAYS} Tage"));
     }
     // Netz-Wort der Heimat ("arctest"), signiert mit V1_SIGN_MAGIC (home.rs) wie bei arcade-v1
-    let words = format!("arcade-owner\n{}\n{node}\n{addr}\n{expires}", home::home().net);
+    let words = format!("arcade-owner\n{}\n{node}\n{addr}\n{expires}", home::arcade().net);
     if !verify_message(sig, &words, &addr) {
         return err(400, "Signatur passt nicht zum Betreiber");
     }
@@ -557,13 +629,19 @@ fn set_miner(app: &App, b: &Value) -> Resp {
 }
 
 fn route(app: &App, method: &str, url: &str, body: &Value) -> Resp {
-    let path = url.split_once('?').map_or(url, |x| x.0);
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let path = path.trim_start_matches("/admin/api");
     match (method, path) {
         ("GET", "/status") => status(app),
         ("GET", "/challenge") => challenge(app),
         ("POST", "/setup") => setup(app, body),
         ("GET", "/balance") => balance(app),
+        ("GET", "/name") => {
+            let q = query.split('&').find_map(|kv| kv.strip_prefix("tag=")).unwrap_or("");
+            name_check(app, &q.replace("%40", "@"))
+        }
+        ("POST", "/claim") => claim(app, body),
+        ("POST", "/send") => send(app, body),
         ("POST", "/owner") => owner(app, body),
         ("GET", "/chains") => (200, share::status()),
         ("POST", "/chains") => set_chains(app, body),
@@ -598,6 +676,8 @@ fn main() {
         // App-Index aus den Chains (appnets.rs; welche Apps Nutzer sehen, schaltet der Betreiber: apps.rs)
         let a = app.clone();
         std::thread::spawn(move || appnets::run(a));
+        // der @name des Betreibers auf ARCADE (arcgit.rs, nur @names; aus den geliehenen, selbst geprueften Bloecken)
+        arcgit::run();
         // Inschriften ausliefern (Sandbox; Caddy: /content/* der Arcade-Seite)
         let a = app.clone();
         let cl = env("ADMIN_CONTENT_LISTEN", "127.0.0.1:8098");

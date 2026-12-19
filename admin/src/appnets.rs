@@ -468,3 +468,14 @@ pub(crate) fn state_ready() -> bool {
     state_dir().get().is_some()
 }
 
+/// Ob die ARCADE-Chain gelesen wird (geliehen und eingeschaltet)
+pub(crate) fn arc_on() -> bool {
+    nets().iter().any(|n| n.src == Src::Arc)
+}
+
+/// Die ARCADE-Bloecke `from..=to` (geprueft wie fuer den App-Index, ihre Blobs gespeichert) fuer arcgit.rs
+pub(crate) fn arc_blocks(from: u32, to: u32) -> Result<Vec<Block>, String> {
+    let n = nets().into_iter().find(|n| n.src == Src::Arc).ok_or("ARCADE is not borrowed")?;
+    blocks(&n, from, to)
+}
+
