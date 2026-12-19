@@ -54,9 +54,16 @@ OUT=/state/update/build
 [ -f "$KEY" ] || { echo "kein Geraete-Schluessel $KEY" >&2; exit 1; }
 [ -x /state/build/enter.sh ] || { echo "keine Build-Umgebung (/state/build/enter.sh)" >&2; exit 1; }
 
-run=$(running_slot); r=$(echo "$run" | tr AB ab)
+# BASE_SLOT=A|B: anderen Slot als Basis nehmen (Standard: der laufende)
+run=${BASE_SLOT:-$(running_slot)}; r=$(echo "$run" | tr AB ab)
+case "$run" in A|B) ;; *) echo "BASE_SLOT muss A oder B sein" >&2; exit 2;; esac
 dev=$(find_part "rootfs-$r")
 base=$(sed -n 's/^VERSION=//p' $REL)
+if [ -n "${BASE_SLOT:-}" ]; then
+	upd=$(command -v monos-update || command -v arcadeos-update)
+	base=$($upd status | sed -n "s/.*\"$run\":{\"version\":\"\([^\"]*\)\".*/\1/p")
+	[ -n "$base" ] || { echo "Version von Slot $run unbekannt" >&2; exit 1; }
+fi
 git=${base#*-}; git=${git%%+*}
 ver="$(date -u +%Y%m%d.%H%M)-$git+$TAG"
 echo "Basis: Slot $run ($base) -> $ver" >&2
