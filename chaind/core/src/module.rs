@@ -91,6 +91,10 @@ pub struct Progress {
     pub stored: AtomicU32,
     /// set by the module: the highest block it has processed
     pub indexed: AtomicU32,
+    /// The highest block the module has worked through in memory, written or not: during a rebuild the coin index
+    /// gathers many blocks before it writes them, `indexed` moves only on the write. For getblockchaininfo and the
+    /// monitor (2026-12-12). Read it with `indexed_ram()`.
+    pub indexed_ram: AtomicU32,
     /// The raw stage the core persists: false = Init, true = Live (Synchron is not stored: it is worked out, see `stage`).
     pub live: AtomicBool,
     /// Init only: 0 = headers (until the peers have no more), 1 = blocks up to `phase_target`. They run one after the other.
@@ -122,6 +126,11 @@ impl Progress {
         } else {
             Stage::Live
         }
+    }
+
+    /// The highest block worked through, in memory or written: never below `indexed`.
+    pub fn indexed_ram(&self) -> u32 {
+        self.indexed_ram.load(Ordering::SeqCst).max(self.indexed.load(Ordering::SeqCst))
     }
 
     /// A peer has nothing newer than this tip (the header thread, on an empty answer).
@@ -240,6 +249,11 @@ impl ChainView {
     }
     pub fn set_indexed(&self, height: u32) {
         self.progress.indexed.store(height, Ordering::SeqCst);
+        self.progress.indexed_ram.store(height, Ordering::SeqCst);
+    }
+    /// ... and how far it has got in memory, not written yet (a bulk batch). A dropped batch sets it back with `set_indexed`.
+    pub fn set_indexed_ram(&self, height: u32) {
+        self.progress.indexed_ram.store(height, Ordering::SeqCst);
     }
     /// Sleep until the core has stored more blocks, the chain is stopped, or `d` has passed.
     pub fn wait_for_blocks(&self, d: Duration) {
@@ -273,5 +287,17 @@ mod tests {
         p.confirm(b);
         assert!(p.tip_confirmed(b, Duration::from_secs(120)).is_ok());
         assert!(p.tip_confirmed(a, Duration::from_secs(120)).is_err());
+    }
+
+    #[test]
+    fn the_height_in_memory_is_never_below_the_written_one() {
+        let p = Progress::default();
+        assert_eq!(p.indexed_ram(), 0);
+        p.indexed.store(100, Ordering::SeqCst);
+        assert_eq!(p.indexed_ram(), 100); // nothing in memory: the written height
+        p.indexed_ram.store(250, Ordering::SeqCst);
+        assert_eq!((p.indexed.load(Ordering::SeqCst), p.indexed_ram()), (100, 250)); // a batch, not written yet
+        p.indexed_ram.store(40, Ordering::SeqCst);
+        assert_eq!(p.indexed_ram(), 100); // a stale value never shows less than what is written
     }
 }

@@ -433,7 +433,7 @@ fn stage_json(ctx: &RpcCtx) -> Value {
     json!({
         "indexes": indexes,
         "stage": c.stage().name(), "init_phase": c.init_phase_name(), "headers": c.htip(), "blocks_on_disk": c.stored(),
-        "indexed": c.progress.indexed.load(std::sync::atomic::Ordering::SeqCst), "network_height": c.network_height(),
+        "indexed": c.progress.indexed.load(std::sync::atomic::Ordering::SeqCst), "indexed_ram": c.progress.indexed_ram(), "network_height": c.network_height(),
         "init_slot": ctx.slot.holder(), "memory_mb": ctx.pool.used_by(&c.name) >> 20, "pool_mb": ctx.pool.total() >> 20,
         "peers": {"known": p.known, "connected": p.connected, "resting": p.paused, "connects": p.connects, "drops": p.drops},
     })

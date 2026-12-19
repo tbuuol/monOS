@@ -852,6 +852,7 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                 h = next;
                 n += 1;
                 if bulk {
+                    view.set_indexed_ram(h);  // for the monitor: how far the batch has got, not written yet
                     let bytes = idx.buffered() + w.bytes();
                     while held < bytes && held + LEASE <= BUFFER_MAX && view.mem.try_take(&view.chain, LEASE) {
                         held += LEASE;
@@ -900,6 +901,7 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                 }
             }
             Err(e) => {
+                view.set_indexed(indexed);  // the batch is dropped: what is in memory goes back to what is written
                 say(&format!("stopped at block {}: {e}; trying again in a minute", indexed + 1));
                 view.wait_for_blocks(Duration::from_secs(60));
             }
