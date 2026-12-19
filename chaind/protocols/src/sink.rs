@@ -172,6 +172,14 @@ impl ProtocolsSink {
 
   /// Write the EVM's state (before the protocols' write transaction is committed: after a crash in between the EVM is
   /// ahead and `prog_rewind` takes it back)
+  /// The Bitcoin block the EVM has run up to, its RAM blocks included (None: no EVM, or only its genesis)
+  pub fn prog_done(&self) -> R<Option<u32>> {
+    match self.prog.get() {
+      Some(p) => Ok(crate::prog::bitcoin_height(p.latest()?)),
+      None => Ok(None),
+    }
+  }
+
   pub fn prog_commit(&self) -> R<()> {
     match self.prog.get() {
       Some(p) => p.commit(),

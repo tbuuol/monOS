@@ -543,10 +543,20 @@ fn run_protocol(view: ChainView, parts: Arc<OrdParts>, n: usize) {
     let mut last_say = Instant::now();
     // for which (its disk, Ord's layer: top, id of top) the RAM layer was built last
     let mut layer_of = None::<(u32, u32, Option<[u8; 32]>)>;
+    // BRC2.0 (the EVM next to BRC-20) as an index of its own: the monitor shows it (user 2026-12-15)
+    let prog_label = format!("{label}-prog");
     let report = |d: u32| {
         // with its RAM layer (above the disk up to the tip), as Ord's inscriptions and runes and as the queries answer
         let shown = parts.proto_layer_top(n).map_or(d, |t| t.max(d));
         view.index_at(label, shown, 0);
+        match p.prog_done() {
+            Ok(Some(h)) => {
+                view.index_at(&prog_label, h, 0);
+                view.index_error(&prog_label, None);
+            }
+            Ok(None) => {}
+            Err(e) => view.index_error(&prog_label, Some(e)),
+        }
     };
     while !view.stopping() {
         let t0 = Instant::now();
