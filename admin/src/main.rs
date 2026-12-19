@@ -678,6 +678,23 @@ fn main() {
         std::thread::spawn(move || appnets::run(a));
         // der @name des Betreibers auf ARCADE (arcgit.rs, nur @names; aus den geliehenen, selbst geprueften Bloecken)
         arcgit::run();
+        // about.json (meshd op/me) bekommt den @name, sobald der Ledger ihn kennt, und jede Aenderung danach
+        let a = app.clone();
+        std::thread::spawn(move || {
+            let mut last: Option<String> = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                if !arcgit::caught_up() {
+                    continue;
+                }
+                let tag = a.operator_arc().and_then(|x| arcgit::tag_of_address(&x)).unwrap_or_default();
+                if last.as_deref() != Some(tag.as_str()) {
+                    a.write_about();
+                    log(&format!("about.json: @name {}", if tag.is_empty() { "-".to_string() } else { format!("@{tag}") }));
+                    last = Some(tag);
+                }
+            }
+        });
         // Inschriften ausliefern (Sandbox; Caddy: /content/* der Arcade-Seite)
         let a = app.clone();
         let cl = env("ADMIN_CONTENT_LISTEN", "127.0.0.1:8098");
