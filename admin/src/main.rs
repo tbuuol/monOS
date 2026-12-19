@@ -37,7 +37,6 @@ mod viewer;
 mod sendreq;
 mod trade;
 mod wallets;
-mod walletproofs;
 mod omni;
 mod ord;
 mod arc;
@@ -61,9 +60,6 @@ use sha2::{Digest, Sha256};
 /// ARCADE-Werte fuer die ARCADE-Bausteine (Ledger, Class B/C, Tausch): home.rs arcade
 fn pkh() -> u8 {
     home::arcade().pkh
-}
-fn p2sh() -> u8 {
-    home::arcade().p2sh
 }
 const MARKER: &[u8] = b"arcd"; // config.py MARKER (Class C: OP_RETURN marker || payload)
 const ANYDATA: u16 = 200; // payload.py AnyData (Omni-Kopf: version u16 BE, type u16 BE)
@@ -124,16 +120,6 @@ fn b58check(version: u8, payload: &[u8]) -> String {
 }
 fn p2pkh_script(h: &[u8; 20]) -> String {
     format!("76a914{}88ac", hex::encode(h))
-}
-/// Adresse aus einem Ausgabe-Skript (nur P2PKH und P2SH, wie die Arcades als Absender zulassen)
-fn script_address(spk: &[u8]) -> Option<String> {
-    if spk.len() == 25 && spk[0] == 0x76 && spk[1] == 0xa9 && spk[2] == 0x14 && spk[23] == 0x88 && spk[24] == 0xac {
-        return Some(b58check(pkh(), &spk[3..23]));
-    }
-    if spk.len() == 23 && spk[0] == 0xa9 && spk[1] == 0x14 && spk[22] == 0x87 {
-        return Some(b58check(p2sh(), &spk[2..22]));
-    }
-    None
 }
 fn varint(n: usize) -> Vec<u8> {
     if n < 0xfd {

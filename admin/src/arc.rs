@@ -251,10 +251,6 @@ pub fn stored_with_blobs(raw: &[u8]) -> Result<(arcade_chain::Block, Vec<BlobOut
     Ok((arcade_arc::store::stored_block(&b), blobs))
 }
 
-/// Die Kennung eines Blobs aus seinen Bytes (so wie gespeichert, gzip oder nicht), wie die Kette sie bildet
-pub fn blob_id(bytes: &[u8]) -> Hash {
-    arcade_arc::blob::id_of_bytes(&def().net, bytes)
-}
 
 #[cfg(test)]
 mod tests {
@@ -303,7 +299,7 @@ mod tests {
 }
 
 /// Eine signierte Transaktion an den eigenen Knoten (arcnode): er prueft sie gegen seine Coins, nimmt sie in seinen
-/// Mempool und gibt sie an die verbundenen Arcades weiter (frueher arcwrite.rs, bis S5)
+/// Mempool und gibt sie an die verbundenen Arcades weiter (bis S5)
 pub(crate) fn broadcast(hexs: &str) -> Result<String, String> {
     one("sendrawtransaction", serde_json::json!([hexs])).map(|r| r.as_str().unwrap_or("").to_string())
 }

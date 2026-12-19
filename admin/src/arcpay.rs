@@ -20,10 +20,6 @@ use serde_json::{json, Value};
 
 use crate::{now, App};
 
-/// v1 tx.rs ARCADE_CLASS_C_MAX
-const CLASS_C_MAX: usize = 4 + 1024;
-/// v1 build_claim: ein Claim ist immer Class C bis 80 Bytes
-const CLAIM_MAX: usize = 80;
 /// v1 auf ARCADE: 2 * MIN_FEE_PER_KB je kB anteilig, DUST
 const FEE_PER_KB: u64 = 2 * arcade_arc::params::MIN_FEE_PER_KB;
 const DUST: u64 = arcade_arc::params::DUST;
@@ -147,30 +143,8 @@ fn coins_of(script_hex: &str, incoming: bool) -> Vec<(String, u32, u64, bool)> {
     all
 }
 
-/// Unsignierte Transaktion von der ARCADE-Adresse des Kontos `account` (jede Form desselben Schluessels) mit einer
-/// Class-C-Ausgabe "arcd" + `data` (AnyData-Kopf schon vorn). Als Angebot gemerkt (wie fund(): send_offer sendet es).
-pub fn fund(app: &App, account: &str, data: &[u8], label: &str) -> Result<Value, (u16, String)> {
-    fund_with(app, account, data, None, label)
-}
 
-/// Wie `fund`, aber wie v1 arcade_outputs: passt "arcd" + `data` nicht in ARCADE_CLASS_C_MAX, wird es Class B mit
-/// `pubkey` (komprimiert, der Schluessel der Konto-Adresse) als erstem Multisig-Schluessel.
-pub fn fund_with(app: &App, account: &str, data: &[u8], pubkey: Option<&[u8]>, label: &str) -> Result<Value, (u16, String)> {
-    build(app, account, payload_outputs(account, data, pubkey)?, label, None)
-}
 
-/// Die Ausgaben einer Nutzlast: Class C, wenn sie passt, sonst (mit Schluessel) Class B
-fn payload_outputs(account: &str, data: &[u8], pubkey: Option<&[u8]>) -> Result<Vec<(u64, String)>, (u16, String)> {
-    let Some(pk) = pubkey.filter(|_| crate::MARKER.len() + data.len() > CLASS_C_MAX) else {
-        return Ok(vec![(0, data_output(data, CLASS_C_MAX)?)]);
-    };
-    let h = crate::home::key_hash(account).ok_or((400, "P2PKH addresses only".to_string()))?;
-    if pk.len() != 33 || crate::hash160(pk) != h {
-        return Err((400, "the public key does not belong to this account".into()));
-    }
-    let from = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
-    crate::msgs::class_b_payload(&from, pk, data).map_err(|e| (400, e))
-}
 
 /// Unsignierte Transaktion von der ARCADE-Adresse des Kontos mit diesen Ausgaben (Wert, Skript hex): eine Zahlung, eine
 /// Uebertragung einer Inschrift (v1 walletsvc: Datenausgabe, dann DUST an den Empfaenger, Wechselgeld zuletzt).
@@ -178,19 +152,7 @@ pub fn fund_outputs(app: &App, account: &str, outs: Vec<(u64, String)>, label: &
     build(app, account, outs, label, None)
 }
 
-/// Die Class-C-Ausgabe "arcd" + `data`, hoechstens `max` Bytes
-fn data_output(data: &[u8], max: usize) -> Result<String, (u16, String)> {
-    if crate::MARKER.len() + data.len() > max {
-        return Err((400, format!("too long for one ARCADE transaction ({} bytes, at most {})", data.len(), max - crate::MARKER.len())));
-    }
-    Ok(hex::encode(op_return(&[crate::MARKER, data].concat())))
-}
 
-/// Ein @name-Claim auf ARCADE (Plan names-nur-arcade): `data` = AnyData-Kopf + "INSC" 01 03 + Name, ohne "arcd".
-/// Wie v1 build_claim mit den ARCADE-Saetzen aus claims.rs fees_of (ARCADE ist in v1 nicht node.params).
-pub fn fund_claim(app: &App, account: &str, data: &[u8], tag: &str) -> Result<Value, (u16, String)> {
-    build(app, account, vec![(0, data_output(data, CLAIM_MAX)?)], tag, Some(tag))
-}
 
 /// v1 tx.rs estimate_size + fee_for_size (ARCADE: anteilig); `lens` = Skriptlaengen aller Ausgaben samt Wechselgeld
 fn fee_for(n_in: usize, lens: &[usize]) -> u64 {
@@ -198,11 +160,6 @@ fn fee_for(n_in: usize, lens: &[usize]) -> u64 {
     (size as u64 * FEE_PER_KB).div_ceil(1000)
 }
 
-/// Die eingereichten, noch nicht im Ledger stehenden Claims dieses Namens (txids), von dieser Box
-pub fn pending_claims(tag: &str) -> Vec<String> {
-    let t = now();
-    sent().lock().unwrap().iter().filter(|x| x.at + PENDING_FOR > t && x.claim.as_deref() == Some(tag)).map(|x| x.txid.clone()).collect()
-}
 
 /// Coins nur von der ARCADE-Adresse des Kontos (groesste zuerst), bis Ausgaben + Gebuehr + Mindestrest gedeckt sind;
 /// der Rest geht zurueck, wenn er nicht unter dem Mindestrest liegt (sonst wird er Gebuehr) - v1 plan_spend. Ein
@@ -210,7 +167,7 @@ pub fn pending_claims(tag: &str) -> Vec<String> {
 /// Wechselgeld ist, steht im Angebot ("change"), damit send() es als verfuegbar merkt.
 fn build(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str, claim: Option<&str>) -> Result<Value, (u16, String)> {
     let h = crate::home::key_hash(account).ok_or((400, "P2PKH addresses only".to_string()))?;
-    let arc = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    let arc = crate::b58check(crate::home::arcade().pkh, &h);
     let mine = crate::p2pkh_script(&h);
     let need: u64 = outs.iter().map(|o| o.0).sum();
     let lens: Vec<usize> = outs.iter().map(|o| o.1.len() / 2).chain(std::iter::once(25)).collect();
@@ -271,31 +228,7 @@ pub fn send(tx: &Value, hexs: &str) -> Result<String, (u16, String)> {
     Ok(txid)
 }
 
-/// Die Hoehen dieser Transaktionen beim eigenen ARCADE-Knoten (gettxheight): txid -> Some(Hoehe) im Block, None
-/// wartend; unbekannte fehlen. Ohne Knoten: leer.
-pub fn tx_heights(txids: &[String]) -> std::collections::HashMap<String, Option<u64>> {
-    let calls: Vec<(String, Value)> = txids.iter().map(|t| ("gettxheight".to_string(), json!([t]))).collect();
-    let Ok(answers) = crate::arc::call(&calls) else { return Default::default() };
-    txids.iter().zip(answers).filter_map(|(t, a)| {
-        let r = a.get("r")?;
-        (!r.is_null()).then(|| (t.clone(), r["height"].as_u64()))
-    }).collect()
-}
 
-/// OP_RETURN mit einer Nutzlast (kuerzester Push bis 65535 Bytes)
-fn op_return(d: &[u8]) -> Vec<u8> {
-    let mut s = vec![0x6a];
-    match d.len() {
-        0..=75 => s.push(d.len() as u8),
-        76..=255 => s.extend_from_slice(&[0x4c, d.len() as u8]),
-        _ => {
-            s.push(0x4d);
-            s.extend_from_slice(&(d.len() as u16).to_le_bytes());
-        }
-    }
-    s.extend_from_slice(d);
-    s
-}
 
 #[cfg(test)]
 mod tests {
@@ -304,52 +237,14 @@ mod tests {
     /// v1 arcade_outputs: bis 1028 Bytes Class C, darueber Class B - Marker und Datenschluessel genau wie v1
     /// (arcl/extract.rs = v1 extract.rs class_b_marker/class_b_keys), je 0.01, eigener Schluessel zuerst
     #[test]
-    fn class_b_like_v1_above_class_c_max() {
-        let sk = k256::SecretKey::from_slice(&[5u8; 32]).unwrap();
-        let pk = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&sk.public_key(), true).as_bytes().to_vec();
-        let account = crate::home::address(&crate::hash160(&pk));
-        let small = crate::msgs::anydata_bytes(&vec![1u8; 1024 - 4]);
-        let outs = payload_outputs(&account, &small, Some(&pk)).unwrap();
-        assert_eq!(outs.len(), 1);
-        assert!(outs[0].1.starts_with("6a"));
-        let big = crate::msgs::anydata_bytes(&(0..3000u32).map(|i| (i * 7) as u8).collect::<Vec<_>>());
-        assert!(payload_outputs(&account, &big, None).is_err(), "ohne Schluessel kein Class B");
-        assert!(payload_outputs(&account, &big, Some(&[2u8; 33])).is_err(), "fremder Schluessel");
-        let outs = payload_outputs(&account, &big, Some(&pk)).unwrap();
-        let keys = crate::arcl::extract::class_b_keys(&big, &account);
-        assert_eq!(outs.len(), 1 + keys.len().div_ceil(2));
-        assert!(outs.iter().all(|o| o.0 == 1_000_000));
-        let m = crate::home::decode(&crate::arcl::extract::class_b_marker(crate::arc::params())).unwrap().1;
-        assert_eq!(outs[0].1, format!("76a914{}88ac", hex::encode(m)));
-        let mut i = 0;
-        for o in &outs[1..] {
-            let s = hex::decode(&o.1).unwrap();
-            assert_eq!(&s[..2], &[0x51, 33]);
-            assert_eq!(&s[2..35], &pk[..]);
-            let n = (s.len() - 35 - 2) / 34;
-            assert_eq!(s[s.len() - 2], 0x51 + n as u8);
-            assert_eq!(*s.last().unwrap(), 0xae);
-            for j in 0..n {
-                let k = &s[35 + 34 * j + 1..35 + 34 * j + 34];
-                assert_eq!(&k[..32], &keys[i][..32], "Datenschluessel {i} wie v1");
-                assert!(k256::PublicKey::from_sec1_bytes(k).is_ok());
-                i += 1;
-            }
-        }
-        assert_eq!(i, keys.len());
-        let too_big = crate::msgs::anydata_bytes(&vec![0u8; 255 * 30]);
-        assert!(payload_outputs(&account, &too_big, Some(&pk)).is_err());
-    }
-
-    #[test]
     fn fees_like_v1_on_arcade() {
         // v1 estimate_size(1, [25, 25]) = 10 + 148 + 34 + 34 = 226 Bytes, fee_for_size anteilig bei 0.002 je kB
         assert_eq!(fee_for(1, &[25, 25]), 226 * 200);
         assert_eq!(fee_for(2, &[40, 25]), (10 + 296 + 49 + 34) * 200);
         assert_eq!(FEE_PER_KB, 200_000);
         assert_eq!(DUST, 100_000);
-        assert_eq!(crate::home::home().fee_per_kb, FEE_PER_KB);
-        assert_eq!(crate::home::home().dust, DUST);
+        assert_eq!(crate::home::arcade().fee_per_kb, FEE_PER_KB);
+        assert_eq!(crate::home::arcade().dust, DUST);
     }
 
     #[test]
@@ -372,7 +267,5 @@ mod tests {
         // das Wechselgeld weiter ausgegeben: nicht mehr da, das neue Wechselgeld schon
         sent().lock().unwrap().push(Sent { at: now(), txid: "t2".into(), claim: Some("bob".into()), script: s.clone(), spent: vec![("bb".repeat(32), 1)], change: Some(("cc".repeat(32), 1, 4000)) });
         assert_eq!(coins(&s), vec![("cc".repeat(32), 1, 4000)]);
-        assert_eq!(pending_claims("bob"), vec!["t2".to_string()]);
-        assert!(pending_claims("alice").is_empty());
     }
 }

@@ -1,3 +1,8 @@
+//! SEIT MOONBRIX S4: niemand fragt diesen Ledger mehr nach @tags, Repos, Wallet-Beweisen oder Swaps (das kommt aus
+//! MoonBrix auf Kotia); er laeuft nur noch, weil er die tARC-Coins fuer das ARCADE-Wallet fuehrt. In S5 (ARCADE nur
+//! noch leihen, arcnode aus) faellt er ganz weg - bis dahin bleiben seine Abfragen unbenutzt stehen.
+#![allow(dead_code)]
+//!
 //! Repositories der ARCADE-Chain (Arcade Git), aus den geliehenen und selbst geprueften ARCADE-Bloecken: ein
 //! eigener Ledger fuer @tags (mit dem Ablauf der ARCADE-Chain) und Repositories, nach den Regeln von arcade-v1
 //! (arcl/: tags.rs, repos.rs, extract.rs, payload.rs unveraendert; der Ablauf ueber Bloecke wie engine.rs dort:
@@ -542,7 +547,7 @@ fn wallets(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
 /// Ein Angebot braucht einen @tag; je Maker hoechstens EIN offenes, nicht abgelaufenes Angebot (Phase 1).
 /// Annehmen: offen, nicht abgelaufen, nicht der Maker selbst, Annehmer mit @tag, Frist d >= dmin.
 fn swap(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
-    use crate::swaps::{offer_ok, parse, take_ok, Rec};
+    use crate::swaps::{ledger_offer_ok as offer_ok, parse, take_ok, Rec};
     let Some(rec) = parse(data) else { return Ok(()) };
     let me = r.atx.sender.clone();
     if tag_of(l, &me).is_none() {

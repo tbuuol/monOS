@@ -26,7 +26,6 @@ pub struct Pub {
     old: Value,             // accounts.json, nur gelesen (die 9 alten Konten)
     sessions: Mutex<HashMap<String, (String, u64)>>, // nur RAM: sha256(token) -> (pubkey, Ablauf)
     hits: Mutex<HashMap<String, Vec<u64>>>,
-    notes: Mutex<HashMap<String, Value>>, // Angebot -> Angaben fuer den Verlauf (an @name, Inschrift)
     host: String,
 }
 
@@ -46,7 +45,6 @@ impl Pub {
             old,
             sessions: Default::default(),
             hits: Default::default(),
-            notes: Default::default(),
             host: conf(app, "PUBLIC_HOST", "arcade.liteworlds.quest"),
         }
     }

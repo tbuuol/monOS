@@ -9,7 +9,6 @@ use super::*;
 
 const MARKER_SEED: &[u8] = b"DogecoinArcade Class B marker v1"; // config.py MARKER_SEED
 const ANYDATA_HEAD: [u8; 4] = [0, 0, 0, 0xc8];
-const ARCM: &[u8] = b"arcm";
 const PACKET: usize = 31; // 1 Folgenummer + 30 Daten
 const MAX_PACKETS: usize = 255;
 /// jede Class-B-Ausgabe (Marker und jedes Multisig) traegt 0.01, wie arcade-v1 tx.rs CLASS_B_OUTPUT
@@ -208,7 +207,9 @@ pub fn class_b_payload(from: &str, pubkey: &[u8], payload: &[u8]) -> Result<Vec<
 }
 
 
-/// Eine arcm-Nutzlast als AnyData (fuer Class C auf ARCADE)
+
+/// Eine Nutzlast als AnyData (Class C auf ARCADE; nur noch fuer Tests der ARCADE-Leser)
+#[cfg(test)]
 pub fn anydata_bytes(p: &[u8]) -> Vec<u8> {
     [&ANYDATA_HEAD[..], p].concat()
 }
@@ -233,19 +234,6 @@ mod tests {
         assert_eq!(obfuscation(from, 2)[1], sha256(hex::encode_upper(sha256(from.as_bytes())).as_bytes()));
     }
 
-    /// Ankuendigung, wie arcpay.rs sie auf ARCADE schreibt ("arcd" + Nutzlast im OP_RETURN), mit dem @name lesbar
-    #[test]
-    fn announce_on_arcade_readable() {
-        for tag in ["ab", "tbuuol", "zzmsgtest1", "abcdefghijkl"] {
-            let s = crate::arcwrite::op_return(&[MARKER, &announce_data(&[9u8; 32], &[1u8; 20], Some(tag), 1024)].concat());
-            let d = op_return_data(&s).expect("OP_RETURN lesbar");
-            let p = d.strip_prefix(MARKER).unwrap().strip_prefix(&ANYDATA_HEAD).unwrap();
-            let (key, addr, _) = announcement(p).expect("Ankuendigung lesbar");
-            assert_eq!(key, hex::encode([9u8; 32]));
-            assert_eq!(addr, Some(crate::b58check(crate::home::arcade().pkh, &[1u8; 20])));
-            assert!(p.ends_with(tag.as_bytes()));
-        }
-    }
 }
 
 /// Die Adresse, die ein Input (laut scriptSig) ausgibt: P2PKH aus dem Pubkey, sonst P2SH aus dem letzten Push

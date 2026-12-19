@@ -32,6 +32,11 @@ pub fn height(_app: &App) -> u64 {
 
 /// Der Name (`name.tld`) des Schluessels hinter `addr` (Adresse irgendeiner bekannten Chain)
 pub fn tag_of(_app: &App, addr: &str) -> Option<String> {
+    name_of(addr)
+}
+
+/// Wie `tag_of`, ohne App (swaps.rs)
+pub fn name_of(addr: &str) -> Option<String> {
     let a = crate::home::home_address(addr)?;
     let now = crate::now();
     if let Some((at, v)) = cache().lock().unwrap().get(&a) {

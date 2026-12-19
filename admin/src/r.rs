@@ -76,18 +76,6 @@ fn allowed_viewer(app: &App, query: &str, pass: &str, origin: Option<&str>) -> R
     Ok(t)
 }
 
-/// Der angemeldete Betrachter einer freigeschalteten App, OHNE Wallet-Zustimmung: fuer Arcade Git (arcwrite.rs), wo
-/// jede Schreibaktion ohnehin einzeln im Fenster bestaetigt und im Browser signiert wird (wie arcade-v1 reposvc)
-fn signed_in_viewer(app: &App, query: &str, pass: &str, origin: Option<&str>) -> Result<crate::viewer::Ticket, (u16, Value)> {
-    let Some(t) = crate::viewer::viewer_of(app, query, pass, origin) else {
-        return Err((403, json!({"tag": null, "error": "nobody signed in is looking at this page"})));
-    };
-    if crate::viewer::enabled_app(app, &t.card).is_none_or(|(_, page)| page != t.page) {
-        return Err((403, json!({"tag": null, "error": "this app is not enabled on this arcade"})));
-    }
-    Ok(t)
-}
-
 /// POST /r/send (sendreq.rs): eine Bitte, nie eine Aktion
 pub fn post(app: &App, path: &str, query: &str, pass: &str, origin: Option<&str>, body: &Value) -> Option<(u16, Value)> {
     if path != "/r/send" {

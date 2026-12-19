@@ -413,13 +413,16 @@ mod tests {
     }
 
     #[test]
-    fn only_arcade_addresses_are_paid() {
-        // Pepecoin Mainnet (56), Pepecoin Testnet (113), Kotia (46) und Bitcoin: hier wird nur auf ARCADE gezahlt
-        for v in [56u8, 113, 46] {
+    fn coins_only_to_kotia_addresses() {
+        // Pepecoin Mainnet (56), Pepecoin Testnet (113), ARCADE und Bitcoin: Coins gehen nur auf Kotia (die Heimat)
+        for v in [56u8, 113, crate::home::arcade().pkh] {
             assert!(outputs("coins", &crate::b58check(v, &[7u8; 20]), 100, "").is_err());
         }
         assert!(outputs("coins", "1BoatSLRHtKNngkdXEeobR76b53LETtpyT", 100, "").is_err());
-        let arc = crate::b58check(crate::home::home().pkh, &[7u8; 20]);
-        assert_eq!(outputs("coins", &arc, 100, "").unwrap().len(), 1);
+        let kot = crate::b58check(46, &[7u8; 20]);
+        assert_eq!(outputs("coins", &kot, 100, "").unwrap(), vec![(100, format!("76a914{}88ac", "07".repeat(20)))]);
+        // eine Inschrift (ARCADE) geht an denselben Schluessel auf ARCADE
+        let o = outputs("inscription", &kot, 0, &"ab".repeat(32)).unwrap();
+        assert_eq!(o[1], (crate::home::arcade().dust, format!("76a914{}88ac", "07".repeat(20))));
     }
 }

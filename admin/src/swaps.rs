@@ -1,8 +1,12 @@
 //! Atomic Swaps mit HTLC und Secret (Plan /state/log/swap-plan-2026-12-08.md, v3; Nutzer 2026-12-08).
 //!
-//! Ablauf: A (Maker) stellt ein Angebot auf ARCADE ("SWAP" 01 01). B (Taker) nimmt an, nachdem eine Push-Probe A
+//! Seit MoonBrix S4 stehen Angebot, Annahme und Rueckzug auf Kotia (MoonBrix-Befehle 24, 25, 26, als OP_RETURN; der
+//! Browser kodiert sie selbst, /api/mbtx baut die Transaktion), gelesen aus chaind kotia (mb_swaps). ARCADE ist raus.
+//! Die Zeilen haben dieselbe Form wie im frueheren ARCADE-Ledger; Fristen ("exp") sind Kotia-Hoehen.
+//!
+//! Ablauf: A (Maker) stellt ein Angebot (Befehl 24). B (Taker) nimmt an, nachdem eine Push-Probe A
 //! erreicht hat: B erzeugt das Secret S (H = SHA256(S)), sperrt m Coins y im HTLC_B (Empfaenger A, Refund B, lange
-//! Frist T_B = 2d + 2 h) und schreibt die Zustimmung ("SWAP" 01 02) mit der Sperre. A sperrt dann n Coins x im HTLC_A
+//! Frist T_B = 2d + 2 h) und schreibt die Zustimmung (Befehl 25) mit der Sperre. A sperrt dann n Coins x im HTLC_A
 //! (Empfaenger B, Refund A, kurze Frist T_A = d) und signiert vorab sein Abholen von HTLC_B (ohne S) und seinen Refund.
 //! B holt HTLC_A mit S ab; die Box liest S und sendet A's vorab signiertes Abholen. Refunds sendet die Box nach Ablauf.
 //! Wer zuerst sperrt, haelt das Secret - sonst koennte der Secret-Halter abholen, ohne selbst zu sperren.
@@ -32,8 +36,7 @@ pub struct Ch {
     pub confs: u64,
 }
 
-pub const CHAINS: [Ch; 5] = [
-    Ch { id: 1, net: "arctest", spacing: 150, confs: 3 },
+pub const CHAINS: [Ch; 4] = [
     Ch { id: 2, net: "ltctest", spacing: 150, confs: 3 },
     Ch { id: 3, net: "btctest", spacing: 600, confs: 2 },
     // echte Coins: mehr Bestaetigungen. Kotia: 140 s gemessen (letzte 5000 Bloecke, 2026-12-09)
@@ -52,8 +55,10 @@ pub fn ch_id(id: u8) -> Option<&'static Ch> {
 /// Mindestfrist d_min des Makers und Frist d des Takers (Stunden)
 pub const D_MIN: u16 = 2;
 pub const D_MAX: u16 = 48;
-/// ein Angebot gilt hoechstens 7 Tage (in ARCADE-Bloecken mit Aufschlag)
-pub const VALID_MAX_BLOCKS: u32 = (7 * 86_400 / 150) + 100;
+/// Sekunden je Kotia-Block, wie MoonBrix (chaind-moonbrix KOTIA.spacing) die Fristen rechnet
+pub const KOT_SPACING: u64 = 140;
+/// ein Angebot gilt hoechstens 7 Tage (in Kotia-Bloecken mit Aufschlag, wie die MoonBrix-Regel)
+pub const VALID_MAX_BLOCKS: u32 = (7 * 86_400 / KOT_SPACING as u32) + 100;
 /// A muss so bald nach der Annahme sperren
 pub const LOCK_A_WITHIN: u64 = 2 * 3600;
 /// erreichbar: letztes Lebenszeichen hoechstens so alt (Nutzer: 3 h)
@@ -149,9 +154,32 @@ fn timed(net: &str) -> bool {
     crate::wallets::params(net).is_some_and(|p| p.format.tx_time)
 }
 
+// ------------------------------------------------------------------ MoonBrix auf Kotia (chaind kotia)
+
+/// Alle Swap-Angebote (mb_swaps: Zeilen mit id, maker, x, n, y, m, dmin, pub, exp, state, take ...); ohne Knoten leer
+pub fn swap_rows() -> Vec<Value> {
+    crate::mbx::call("mb_swaps", json!([])).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
+}
+
+/// Bis wohin MoonBrix auf Kotia gelesen hat (die Hoehe, an der Fristen gemessen werden)
+fn kot_height() -> u32 {
+    crate::mbx::call("mb_status", json!([])).ok().and_then(|v| v["height"].as_u64()).unwrap_or(0) as u32
+}
+
+/// Der Name einer Adresse (names.rs: die IP, die sie am laengsten haelt)
+fn the_name(addr: &str) -> Option<String> {
+    crate::names::name_of(addr)
+}
+
+/// Die bewiesenen Adressen eines Kontos (MoonBrix Befehl 23): (Coin, Adresse)
+fn proven(owner: &str) -> Vec<(String, String)> {
+    let w = crate::mbx::call("mb_wallets", json!([owner])).unwrap_or(Value::Null);
+    w["proofs"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string()))).collect()
+}
+
 /// Ist die Kette hier offen? Geliehene nur, solange der Betreiber sie leiht
 fn open(net: &str) -> bool {
-    net == crate::arc::NET || crate::wallets::own_port(net).is_some() || crate::wallets::borrow_on(net)
+    crate::wallets::own_port(net).is_some() || crate::wallets::borrow_on(net)
 }
 
 /// Das Ausgabe-Skript eines HTLC: P2SH (ARCADE) bzw. P2WSH
@@ -286,9 +314,16 @@ fn pubkey_ok(p: &[u8]) -> bool {
     p.len() == 33 && (p[0] == 2 || p[0] == 3) && k256::PublicKey::from_sec1_bytes(p).is_ok()
 }
 
-/// Regeln des Ledgers fuer ein Angebot (arcgit.rs): die Ketten, Betraege, Fristen
+/// Regeln fuer ein Angebot, wie MoonBrix sie auf Kotia prueft: die Ketten, Betraege, Fristen (Kotia-Hoehen)
 pub fn offer_ok(x: u8, n: u64, y: u8, m: u64, dmin: u16, pubk: &[u8], exp: u32, h: u32) -> bool {
     ch_id(x).is_some() && ch_id(y).is_some() && x != y && n > 0 && m > 0 && (D_MIN..=D_MAX).contains(&dmin) && pubkey_ok(pubk) && exp > h && exp <= h + VALID_MAX_BLOCKS
+}
+
+/// Die Regel des ARCADE-Ledgers (arcgit.rs, bis S5) unveraendert wie vor S4: Ketten 1 (ARCADE) bis 5, Fristen in
+/// ARCADE-Bloecken (150 s). Seine SWAP-Zeilen zeigt niemand mehr; die Regel bleibt, damit der Ledger dasselbe rechnet.
+pub fn ledger_offer_ok(x: u8, n: u64, y: u8, m: u64, dmin: u16, pubk: &[u8], exp: u32, h: u32) -> bool {
+    const LEDGER_VALID_MAX: u32 = (7 * 86_400 / 150) + 100;
+    (1..=5).contains(&x) && (1..=5).contains(&y) && x != y && n > 0 && m > 0 && (D_MIN..=D_MAX).contains(&dmin) && pubkey_ok(pubk) && exp > h && exp <= h + LEDGER_VALID_MAX
 }
 
 pub fn take_ok(d: u16, dmin: u16, pubk: &[u8]) -> bool {
@@ -696,7 +731,7 @@ fn notify(addr: &str, kind: &str, title: &str, body: &str, offer: &str, ttl: u32
 
 /// Push-Abo eintragen (Browser: PushSubscription.toJSON())
 pub fn subscribe(account: &str, b: &Value) -> Result<Value, (u16, String)> {
-    let me = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    let me = crate::home::home_address(account).ok_or((400, "no Kotia address".to_string()))?;
     let ep = b["endpoint"].as_str().unwrap_or("");
     let (p, a) = (b["keys"]["p256dh"].as_str().or(b["p256dh"].as_str()).unwrap_or(""), b["keys"]["auth"].as_str().or(b["auth"].as_str()).unwrap_or(""));
     if !ep.starts_with("https://") || ep.len() > 1000 || p.is_empty() || a.is_empty() || p.len() > 200 || a.len() > 100 {
@@ -718,7 +753,7 @@ pub fn subscribe(account: &str, b: &Value) -> Result<Value, (u16, String)> {
 }
 
 pub fn unsubscribe(account: &str, b: &Value) -> Result<Value, (u16, String)> {
-    let me = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    let me = crate::home::home_address(account).ok_or((400, "no Kotia address".to_string()))?;
     let ep = b["endpoint"].as_str().unwrap_or("");
     let mut g = st();
     if let Some(a) = g.push.get_mut(&me).and_then(|x| x.as_array_mut()) {
@@ -851,10 +886,10 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
     let leg = |(net, v): (&str, u64)| json!({"chain": net, "name": chain_name(net), "unit": unit(net), "value": v, "amount": fmt(v)});
     json!({
         "id": id, "role": role, "state": state, "step": step, "next": next, "done": done,
-        "with": crate::arcgit::tag_of_address(other).map(|t| format!("@{t}")).unwrap_or_else(|| other.to_string()),
-        "maker_tag": crate::arcgit::tag_of_address(maker), "give": leg(give), "get": leg(get), "x": x, "y": y, "n": n, "m": m,
+        "with": the_name(other).unwrap_or_else(|| other.to_string()),
+        "maker_tag": the_name(maker), "give": leg(give), "get": leg(get), "x": x, "y": y, "n": n, "m": m,
         "pub_maker": row["pub"], "pub_taker": take["pub"].as_str().or(loc["b"]["pub"].as_str()), "H": take["H"].as_str().or(loc["b"]["h"].as_str()),
-        "dmin": row["dmin"], "d": take["d"], "exp": exp, "exp_secs": exp.saturating_sub(arc_h) * 150,
+        "dmin": row["dmin"], "d": take["d"], "exp": exp, "exp_secs": exp.saturating_sub(arc_h) * KOT_SPACING,
         "locks": {"a": a, "b": b}, "secret_known": secret, "sent": loc["sent"], "presigned": {"refund_a": !pre["refund_a"].is_null(), "refund_b": !pre["refund_b"].is_null(), "redeem_a": !pre["redeem_a"].is_null()},
         "active": locked(&a) || locked(&b),
     })
@@ -862,8 +897,8 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
 
 pub fn overview(_app: &App, account: &str) -> Value {
     let me = crate::home::home_address(account).unwrap_or_default();
-    let arc_h = crate::arcgit::height().unwrap_or(0) as u64;
-    let rows = crate::arcgit::swap_rows();
+    let arc_h = kot_height() as u64;
+    let rows = swap_rows();
     let g = st();
     let t = now();
     let mut offers = Vec::new();
@@ -888,21 +923,20 @@ pub fn overview(_app: &App, account: &str) -> Value {
             }
             let (x, y) = (row_net(row, "x"), row_net(row, "y"));
             let (n, m) = (row["n"].as_u64().unwrap_or(0), row["m"].as_u64().unwrap_or(0));
-            offers.push(json!({"id": id, "maker": crate::arcgit::tag_of_address(maker).map(|t| format!("@{t}")).unwrap_or_default(), "mine": maker == me, "pub": row["pub"],
+            offers.push(json!({"id": id, "maker": the_name(maker).unwrap_or_default(), "mine": maker == me, "pub": row["pub"],
                 "give": {"chain": x, "name": chain_name(x), "unit": unit(x), "value": n, "amount": fmt(n)},
                 "get": {"chain": y, "name": chain_name(y), "unit": unit(y), "value": m, "amount": fmt(m)},
-                "dmin": row["dmin"], "exp_secs": row["exp"].as_u64().unwrap_or(0).saturating_sub(arc_h) * 150,
+                "dmin": row["dmin"], "exp_secs": row["exp"].as_u64().unwrap_or(0).saturating_sub(arc_h) * KOT_SPACING,
                 "online": t.saturating_sub(seen) <= ONLINE, "reachable": reachable, "seen_secs": t.saturating_sub(seen)}));
         }
     }
     mine.sort_by_key(|s| std::cmp::Reverse((s["active"] == true, s["done"] == false)));
-    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(|c| json!({"chain": c.net, "real": real(c.net), "borrowed": c.net != crate::arc::NET && crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": rate(c.net) as f64 / 1000.0, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
+    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(|c| json!({"chain": c.net, "real": real(c.net), "borrowed": crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": rate(c.net) as f64 / 1000.0, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
         "height": g.obs.get("_h").and_then(|h| h[c.net].as_u64()), "fee": spend_fee(c.net), "dust": dust(c.net)})).collect();
     json!({
-        "enabled": enabled(), "chains": chains, "vapid": drop_then(g, vapid_public), "arc_height": arc_h,
+        "enabled": enabled(), "chains": chains, "vapid": drop_then(g, vapid_public), "kot_height": arc_h,
         "offers": offers, "mine": mine, "open_offer": open_mine,
         "push": has_push(&st(), &me), "limits": {"dmin": D_MIN, "dmax": D_MAX, "valid_hours_max": 7 * 24, "reach_secs": REACH},
-        "tarc_fees": fmt(2 * 200_000 * 400 / 1000),
     })
 }
 
@@ -938,13 +972,14 @@ fn bad<T>(c: u16, e: impl Into<String>) -> Result<T, (u16, String)> {
     Err((c, e.into()))
 }
 
-/// Wieviel ein Maker auf `net` hat: ARCADE das Konto, sonst die bewiesenen Adressen (Wallet-Nachweise, A:// op 7)
+/// Wieviel ein Maker auf `net` hat: auf Kotia sein Konto, sonst die bewiesenen Adressen (Wallet-Beweise, MoonBrix
+/// Befehl 23: mb_wallets)
 fn maker_funds(app: &App, maker: &str, net: &str) -> Result<u64, String> {
-    if net == crate::arc::NET {
-        return Ok(crate::utxos(app, maker)?.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum());
+    if net == crate::mbx::NET {
+        return Ok(crate::wallets::coins_on(app, net, maker)?.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum());
     }
     let p = crate::wallets::params(net).ok_or("unknown chain")?;
-    let addrs: Vec<String> = crate::arcgit::proven(maker).into_iter().filter(|(k, ..)| k == p.key || k == net).map(|(_, a, _)| a).collect();
+    let addrs: Vec<String> = proven(maker).into_iter().filter(|(k, _)| k == p.key || k == net).map(|(_, a)| a).collect();
     if addrs.is_empty() {
         return Err(format!("the maker has no wallet proof on {} - their funds cannot be checked", chain_name(net)));
     }
@@ -967,21 +1002,16 @@ fn maker_funds(app: &App, maker: &str, net: &str) -> Result<u64, String> {
 }
 
 fn row_of(id: &str) -> Result<Value, (u16, String)> {
-    crate::arcgit::swap_row(id).ok_or((404, "this swap offer is not on the ARCADE chain (yet)".to_string()))
+    swap_rows().into_iter().find(|r| r["id"] == id).ok_or((404, "this swap offer is not on Kotia (yet)".to_string()))
 }
 
-/// Das Zahlungs-Angebot fuer eine Sperre: ARCADE vom Konto (arcpay), sonst von `from` (wallets::pay_offer)
-fn lock_offer(app: &App, account: &str, net: &str, from: &str, address: &str, script_out: &[u8], value: u64, fee: u64) -> Result<Value, (u16, String)> {
-    if net == crate::arc::NET {
-        let mut v = crate::arcpay::fund_outputs(app, account, vec![(value, hex::encode(script_out))], "#Swap lock")?;
-        v["kind"] = json!("account");
-        return Ok(v);
-    }
+/// Das Zahlungs-Angebot fuer eine Sperre: von `from` (wallets::pay_offer; auf Kotia das Konto selbst)
+fn lock_offer(app: &App, account: &str, net: &str, from: &str, address: &str, _script_out: &[u8], value: u64, fee: u64) -> Result<Value, (u16, String)> {
     crate::wallets::pay_offer(app, account, net, from, address, value, false, fee).map_err(|e| (400, e))
 }
 
 pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Value) -> Result<Value, (u16, String)> {
-    let me = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    let me = crate::home::home_address(account).ok_or((400, "no Kotia address".to_string()))?;
     if method == "GET" && op.is_empty() {
         return Ok(overview(app, account));
     }
@@ -1000,17 +1030,18 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
     if !enabled() {
         return bad(409, "atomic swaps are switched off on this arcade");
     }
-    let tag = crate::arcgit::tag_of_address(&me);
+    // ein Name = eine IP auf Kotia (MoonBrix: Angebot und Annahme brauchen eine)
+    let tag = the_name(&me);
     match (method, op) {
         ("POST", "offer") => {
             if tag.is_none() {
-                return bad(403, "a swap offer needs an @name: claim one first");
+                return bad(403, "a swap offer needs an IP (MoonBrix on Kotia): claim one first");
             }
             if !has_push(&st(), &me) {
                 return bad(409, "turn on notifications first: a swap needs you to be reachable");
             }
-            let arc_h = crate::arcgit::height().unwrap_or(0);
-            if crate::arcgit::swap_rows().iter().any(|r| r["maker"] == me.as_str() && r["state"] == "open" && r["exp"].as_u64().unwrap_or(0) > arc_h as u64) {
+            let arc_h = kot_height();
+            if swap_rows().iter().any(|r| r["maker"] == me.as_str() && r["state"] == "open" && r["exp"].as_u64().unwrap_or(0) > arc_h as u64) {
                 return bad(409, "you already have an open swap offer (one at a time for now): withdraw it first");
             }
             let (x, y) = (ch(b["give"]["chain"].as_str().unwrap_or("")).ok_or((400, "the chain you give is not open for swaps".to_string()))?, ch(b["get"]["chain"].as_str().unwrap_or("")).ok_or((400, "the chain you get is not open for swaps".to_string()))?);
@@ -1026,7 +1057,7 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
             let hours = b["valid_hours"].as_u64().unwrap_or(24).clamp(1, 7 * 24);
             let pubk = hex33(b, "pub")?;
             // der Browser nennt exp (sein Swap-Schluessel haengt daran: aus den Woertern wiederherstellbar), sonst aus der Dauer
-            let exp = b["exp"].as_u64().map_or(arc_h + (hours * 3600 / 150) as u32, |e| e as u32);
+            let exp = b["exp"].as_u64().map_or(arc_h + (hours * 3600 / KOT_SPACING) as u32, |e| e as u32);
             if !offer_ok(x.id, n, y.id, m, dmin, &pubk, exp, arc_h) {
                 return bad(400, format!("the offer breaks a rule (two different chains, minimum time {D_MIN}-{D_MAX} h)"));
             }
@@ -1034,8 +1065,8 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
             if have < n + spend_fee(x.net) {
                 return bad(409, format!("you hold {} {} on {} - not enough to lock {}", fmt(have), unit(x.net), chain_name(x.net), fmt(n)));
             }
-            let data = encode(&Rec::Offer { x: x.id, n, y: y.id, m, dmin, pubk, exp });
-            crate::arcpay::fund(app, account, &crate::msgs::anydata_bytes(&data), "#Swap offer")
+            // der Browser kodiert Befehl 24 selbst und laesst ihn ueber /api/mbtx bauen
+            Ok(json!({"cmd": {"op": 24, "x": x.id, "n": n, "y": y.id, "m": m, "dmin": dmin, "key": hex::encode(pubk), "exp": exp}}))
         }
         ("POST", "cancel") => {
             let id = b["offer"].as_str().unwrap_or("").to_ascii_lowercase();
@@ -1043,8 +1074,8 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
             if row["maker"] != me.as_str() || row["state"] != "open" {
                 return bad(409, "only your own open offer can be withdrawn");
             }
-            let data = encode(&Rec::Cancel { offer: hex32(&json!({"o": id}), "o")? });
-            crate::arcpay::fund(app, account, &crate::msgs::anydata_bytes(&data), "#Swap withdraw")
+            hex32(&json!({"o": id}), "o")?;
+            Ok(json!({"cmd": {"op": 26, "offer": id}}))
         }
         ("POST", "probe") => {
             let id = b["offer"].as_str().unwrap_or("").to_ascii_lowercase();
@@ -1074,16 +1105,10 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
             if row["state"] != "open" {
                 return bad(409, "the offer is no longer open - your lock is refunded after its time");
             }
-            let data = encode(&Rec::Take {
-                offer: hex32(&json!({"o": id}), "o")?,
-                h: hex32(&loc["b"], "h")?,
-                d: loc["b"]["d"].as_u64().unwrap_or(0) as u16,
-                pubk: hex33(&loc["b"], "pub")?,
-                lock: hex32(l, "txid")?,
-                vout: l["vout"].as_u64().unwrap_or(0) as u32,
-                t: l["t"].as_u64().unwrap_or(0) as u32,
-            });
-            crate::arcpay::fund(app, account, &crate::msgs::anydata_bytes(&data), "#Swap take")
+            hex32(&json!({"o": id}), "o")?;
+            Ok(json!({"cmd": {"op": 25, "offer": id, "h": hex::encode(hex32(&loc["b"], "h")?), "d": loc["b"]["d"].as_u64().unwrap_or(0),
+                "key": hex::encode(hex33(&loc["b"], "pub")?), "lock": hex::encode(hex32(l, "txid")?), "vout": l["vout"].as_u64().unwrap_or(0),
+                "t": l["t"].as_u64().unwrap_or(0)}}))
         }
         ("POST", "spendtx") => spendtx(app, &me, b),
         ("POST", "sign") => sign(&me, b),
@@ -1104,12 +1129,12 @@ fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Res
     let (net, value, script, t, extra) = match side {
         "b" => {
             if tag.is_none() {
-                return bad(403, "taking a swap needs an @name: claim one first");
+                return bad(403, "taking a swap needs an IP (MoonBrix on Kotia): claim one first");
             }
             if maker == me {
                 return bad(409, "you cannot take your own offer");
             }
-            let arc_h = crate::arcgit::height().unwrap_or(0) as u64;
+            let arc_h = kot_height() as u64;
             if row["state"] != "open" || row["exp"].as_u64().unwrap_or(0) <= arc_h {
                 return bad(409, "this offer is no longer open");
             }
@@ -1192,11 +1217,7 @@ fn locksend(app: &App, account: &str, me: &str, b: &Value) -> Result<Value, (u16
     if crate::chainwatch::follows(&net) {
         crate::chainwatch::watch(&net, p["out"].as_str().unwrap_or("")).map_err(|e| (503, format!("nothing sent: {e}")))?;
     }
-    let txid = if net == crate::arc::NET {
-        crate::send_offer(app, account, &json!({"offer": pid, "hex": b["hex"]}))?.0
-    } else {
-        crate::wallets::pay_send(app, account, &json!({"offer": pid, "hex": b["hex"]})).map_err(|e| (400, e))?["txid"].as_str().unwrap_or("").to_string()
-    };
+    let txid = crate::wallets::pay_send(app, account, &json!({"offer": pid, "hex": b["hex"]})).map_err(|e| (400, e))?["txid"].as_str().unwrap_or("").to_string();
     let id = p["offer"].as_str().unwrap_or("").to_string();
     let side = p["side"].as_str().unwrap_or("").to_string();
     let lockv = json!({"net": net, "txid": txid, "vout": vout, "value": p["value"], "script": p["script"], "t": p["t"], "address": p["address"], "at": now(), "by": me});
@@ -1440,7 +1461,7 @@ fn is_final(ob: &Value, height: Option<u64>) -> bool {
 }
 
 fn tick() {
-    let rows = crate::arcgit::swap_rows();
+    let rows = swap_rows();
     let (local, prev_obs) = {
         let g = st();
         (g.local.clone(), g.obs.clone())
@@ -1634,10 +1655,15 @@ mod tests {
         }
         assert_eq!(parse(b"SWAP\x01\x01short"), None);
         assert_eq!(parse(b"INSC\x01\x01"), None);
-        assert!(offer_ok(1, 1, 2, 1, 6, &pk, 101, 100));
-        assert!(!offer_ok(1, 1, 1, 1, 6, &pk, 101, 100)); // dieselbe Kette
-        assert!(!offer_ok(1, 1, 2, 1, 1, &pk, 101, 100)); // Frist zu kurz
-        assert!(!offer_ok(1, 1, 2, 1, 6, &pk, 100 + VALID_MAX_BLOCKS + 1, 100));
+        assert!(offer_ok(5, 1, 2, 1, 6, &pk, 101, 100));
+        assert!(!offer_ok(1, 1, 2, 1, 6, &pk, 101, 100)); // ARCADE (1) ist raus
+        assert!(!offer_ok(5, 1, 5, 1, 6, &pk, 101, 100)); // dieselbe Kette
+        assert!(!offer_ok(5, 1, 2, 1, 1, &pk, 101, 100)); // Frist zu kurz
+        assert!(!offer_ok(5, 1, 2, 1, 6, &pk, 100 + VALID_MAX_BLOCKS + 1, 100));
+        assert_eq!(VALID_MAX_BLOCKS, 7 * 86_400 / 140 + 100); // wie die MoonBrix-Regel (Kotia, 140 s)
+        // der ARCADE-Ledger rechnet weiter wie vor S4
+        assert!(ledger_offer_ok(1, 1, 2, 1, 6, &pk, 101, 100));
+        assert!(!ledger_offer_ok(1, 1, 2, 1, 6, &pk, 100 + (7 * 86_400 / 150) + 101, 100));
         assert!(take_ok(6, 6, &pk) && !take_ok(5, 6, &pk) && !take_ok(49, 6, &pk));
     }
 
@@ -1683,8 +1709,9 @@ mod tests {
 
     #[test]
     fn timing_rules() {
-        let (a, l, b) = (ch("arctest").unwrap(), ch("ltctest").unwrap(), ch("btctest").unwrap());
-        assert_eq!(blocks_for(a, 3600), 30);
+        let (a, l, b) = (ch("kot").unwrap(), ch("ltctest").unwrap(), ch("btctest").unwrap());
+        assert!(ch("arctest").is_none());
+        assert_eq!(blocks_for(a, 3600), 33); // 3600 s / 140 s mit Aufschlag
         assert_eq!(blocks_for(b, 3600), 8);
         // frisch angenommen: d = 6 -> T_B = 14 h * 1.25; A darf sperren
         let t_b = 1000 + blocks_for(l, t_b_secs(6));
