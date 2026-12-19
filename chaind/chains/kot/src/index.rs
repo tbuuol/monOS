@@ -474,6 +474,18 @@ fn mtp(view: &ChainView, h: u32) -> Option<u32> {
 
 /// One block on top of `state`: coins, the coin and block rules, and when `full` the scripts and Kotia's rules; the
 /// state moves on and the modifier is written. Used by the index run and by the replay of stored blocks.
+/// Kotia Core CheckInputs: no transaction is older than a coin it spends, coinstakes too
+/// (bad-txns-time-earlier-than-input).
+fn not_older_than_inputs(txs: &[Tx], coins: &[Vec<SpentCoin>]) -> Result<(), String> {
+    for (tx, spent) in txs.iter().zip(coins) {
+        let t = tx.time.unwrap_or(0);
+        if let Some(c) = spent.iter().find(|c| c.time > t) {
+            return Err(format!("tx {}: time {t} before its input's {} (bad-txns-time-earlier-than-input)", tx.txid.to_hex(), c.time));
+        }
+    }
+    Ok(())
+}
+
 pub fn index_block(idx: &Index, w: &mut RwTxn, view_params: &'static arcade_chain::params::ChainParams, rules: &arcade_chain::params::ChainParams, b: &Block, height: u32, state: &mut PosState, full: bool, mtp: &dyn Fn(u32) -> Option<u32>) -> Result<(), String> {
     let coins = idx.apply_block(w, b, height)?;
     if full {
@@ -487,6 +499,7 @@ pub fn index_block(idx: &Index, w: &mut RwTxn, view_params: &'static arcade_chai
         let reactivated = height > crate::kotia::LAST_POW_BLOCK
             && crate::kotia::scrypt_reactivated(height, mtp(height - 1).ok_or_else(|| format!("no median time past at {}", height - 1))?);
         state.check(view_params, b, height, kernel, reactivated)?;
+        not_older_than_inputs(&b.txs, &coins)?;
     }
     let spent: Vec<Vec<Spent>> = coins
         .iter()
@@ -684,6 +697,21 @@ mod tests {
         let s = apply(&i, &pay, 30);
         assert_eq!(s[0].time, 1_600_000_000);
         assert_eq!((s[0].coin.value, s[0].coin.height, s[0].coin.coinbase), (50, 3, true));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_transaction_older_than_a_coin_it_spends_is_refused() {
+        let (i, d) = open_tmp("earlier");
+        let cb = tx(1_600_000_000, &[(Hash256::ZERO, 0xffff_ffff)], &[(50, p2pkh(1)), (50, p2pkh(1))]);
+        apply(&i, &cb, 3);
+        let ok = tx(1_600_000_000, &[(cb.txid, 0)], &[(40, p2pkh(2))]);
+        let early = tx(1_599_999_999, &[(cb.txid, 1)], &[(40, p2pkh(2))]);
+        let s_ok = apply(&i, &ok, 30);
+        not_older_than_inputs(std::slice::from_ref(&ok), &[s_ok]).unwrap();
+        let s_early = apply(&i, &early, 30);
+        let e = not_older_than_inputs(std::slice::from_ref(&early), &[s_early]).unwrap_err();
+        assert!(e.contains("bad-txns-time-earlier-than-input"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
