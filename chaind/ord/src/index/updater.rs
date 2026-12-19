@@ -555,8 +555,13 @@ impl InscriptionUpdater<'_, '_, '_> {
           self.b.put(&key::home(sequence_number), &inscription_id.value())?;
 
           if self.home_inscription_count == 100 {
-            // home_inscriptions.pop_first()
-            if let Some((k, _)) = self.b.prefix(b"M")?.into_iter().next() {
+            // home_inscriptions.pop_first(): jetzt sind es 101, der kleinste geht. Von hinten gelesen (hoechstens
+            // 101), denn vorn liegen in RocksDB die Loeschmarken aller frueher entfernten; von vorn liefe jede neue
+            // Inschrift ueber alle (Nutzer 2026-12-12: Ord-Aufbau ltcmain haengt an einem Kern). Sind es nicht genau
+            // 101, wie bisher von vorn.
+            let newest = self.b.prefix_rev(b"M", 101)?;
+            let first = if newest.len() == 101 { newest.into_iter().last() } else { self.b.prefix(b"M")?.into_iter().next() };
+            if let Some((k, _)) = first {
               self.b.delete(&k)?;
             }
           } else {
@@ -847,7 +852,9 @@ fn index_utxo_entries(
     None => 0,
   };
 
-  let home_inscription_count = store.count(b.w, b"M")?;
+  // es sind nie mehr als 100 (siehe pop_first oben): von hinten hoechstens 100 lesen statt von vorn ueber alle
+  // Loeschmarken der frueher entfernten
+  let home_inscription_count = store.prefix_rev(b.w, b"M", 100)?.len() as u64;
 
   let mut inscription_updater = InscriptionUpdater {
     b: &mut *b,
