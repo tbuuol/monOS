@@ -37,6 +37,8 @@ fn no(why: &str) -> Rej {
 pub struct Ctx<'c> {
     pub net: &'static Net,
     pub h: u32,
+    /// the transaction's place in its block (with h: since when an owner holds an IP)
+    pub pos: u32,
     pub time: u32,
     pub txid: Id,
     /// the sender's address (spec §2.3)
@@ -324,7 +326,7 @@ fn ip_claim(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4]) -> Out {
         }
         st.u64put(&lk, n + 1)?;
     }
-    st.jput(&ik, &json!({"owner": c.sender, "name": "", "key": null, "h": c.h, "txid": id_hex(&c.txid)}))?;
+    st.jput(&ik, &json!({"owner": c.sender, "name": "", "key": null, "h": c.h, "txid": id_hex(&c.txid), "since": [c.h, c.pos]}))?;
     st.put(&own_key(&c.sender, &t, ip), &[])?;
     Ok(Ok(()))
 }
@@ -349,6 +351,8 @@ fn ip_give(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4]) -> Out {
     let Some(t) = tld_name(tld) else { return Ok(no("no such TLD")) };
     let r = with_ip(st, c, tld, ip, |v| {
         v["owner"] = json!(to);
+        // held since this command (the shown name of an address is its IP held the longest, user 2026-12-19)
+        v["since"] = json!([c.h, c.pos]);
         // the old owner's message key must not read the new owner's messages
         v["key"] = Value::Null;
         Ok(())

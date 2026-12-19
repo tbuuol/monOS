@@ -74,7 +74,8 @@ pub fn connect(s: &Store, w: &mut RwTxn, net: &'static Net, look: &dyn Lookup, h
     let active = rules::active(&st)?;
     let mut n = 0usize;
     let mut ev = 0u32;
-    for tx in txs {
+    for (pos, tx) in txs.iter().enumerate() {
+        let pos = pos as u32;
         if tx.is_coinbase() {
             continue;
         }
@@ -143,7 +144,7 @@ pub fn connect(s: &Store, w: &mut RwTxn, net: &'static Net, look: &dyn Lookup, h
         };
         let outs: Vec<(Option<String>, u64)> = tx.outputs.iter().map(|o| (addr(net, &o.script_pubkey), o.value)).collect();
         let mono = || mono_ok(look);
-        let ctx = Ctx { net, h, time, txid, sender: sender.clone(), outs, mono_ok: &mono };
+        let ctx = Ctx { net, h, pos, time, txid, sender: sender.clone(), outs, mono_ok: &mono };
         if cmd.needs_target() && ctx.target().is_none() {
             event(&mut st, op, &sender, Err("no target".into()))?;
             continue;

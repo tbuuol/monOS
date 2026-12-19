@@ -84,15 +84,24 @@ pub fn call(st: &Store, method: &str, p: &[Value]) -> Option<Out> {
                 let a = s(p, 0, "address")?;
                 let mut pre = key(b'O', &[a.as_bytes()]);
                 pre.push(0);
-                let ips: Vec<Value> = scan(st, &r, &pre)?.into_iter().filter_map(|(k, _)| {
-                    let rest = k.get(pre.len()..)?;
-                    let (t, ip) = (rest.get(..rest.len().checked_sub(5)?)?, rest.get(rest.len() - 4..)?);
-                    let ip: [u8; 4] = ip.try_into().ok()?;
-                    Some(json!({"tld": String::from_utf8_lossy(t), "ip": ip_text(ip)}))
-                }).collect();
+                let mut ips: Vec<Value> = Vec::new();
+                for (k, _) in scan(st, &r, &pre)? {
+                    let Some(rest) = k.get(pre.len()..) else { continue };
+                    let (Some(t), Some(ip)) = (rest.get(..rest.len().saturating_sub(5)), rest.get(rest.len().saturating_sub(4)..)) else { continue };
+                    let Ok(ip): Result<[u8; 4], _> = ip.try_into() else { continue };
+                    let v = j(st.t.get(&r, &key(b'I', &[t, &ip])).map_err(e)?);
+                    ips.push(json!({"tld": String::from_utf8_lossy(t), "ip": ip_text(ip), "name": v["name"], "since": v["since"]}));
+                }
+                // the name an address shows: its IP held the longest (user 2026-12-19), as name.tld, else ip.tld
+                let since = |v: &Value| (v["since"][0].as_u64().unwrap_or(u64::MAX), v["since"][1].as_u64().unwrap_or(u64::MAX));
+                ips.sort_by_key(since);
+                let shown = ips.first().map(|v| {
+                    let n = v["name"].as_str().filter(|n| !n.is_empty()).or(v["ip"].as_str()).unwrap_or_default();
+                    format!("{n}.{}", v["tld"].as_str().unwrap_or_default())
+                });
                 let tlds: Vec<Value> = scan(st, &r, b"T")?.into_iter().filter(|(_, v)| j(Some(v.clone()))["owner"] == a)
                     .map(|(k, _)| json!(String::from_utf8_lossy(&k[1..]))).collect();
-                Ok(json!({"address": a, "tlds": tlds, "ips": ips, "wallets": j(st.t.get(&r, &key(b'W', &[a.as_bytes()])).map_err(e)?)}))
+                Ok(json!({"address": a, "shown": shown, "tlds": tlds, "ips": ips, "wallets": j(st.t.get(&r, &key(b'W', &[a.as_bytes()])).map_err(e)?)}))
             }
             "mb_files" => {
                 let t = tld_name(s(p, 0, "tld")?).ok_or("not a TLD name")?;

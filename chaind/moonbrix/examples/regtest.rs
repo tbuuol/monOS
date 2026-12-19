@@ -504,7 +504,11 @@ fn main() {
         let home = rpc("mb_ip", json!(["moon", "home"]));
         check("IP-Name home -> 10.0.0.1, doppelt abgelehnt", home["ip"] == "10.0.0.1" && ev[1]["why"] == "the name is taken in this TLD", &home);
         let d = rpc("mb_owner", json!([ad(kd)]));
-        check("10.0.0.2 gehoert jetzt D", d["ips"] == json!([{"tld": "moon", "ip": "10.0.0.2"}]), &d);
+        // Besitz zaehlt ab der Weitergabe (Block 110), nicht ab dem Claim (109); gezeigt wird die am laengsten gehaltene IP
+        check("10.0.0.2 gehoert jetzt D, seit 110, gezeigt als 10.0.0.2.moon",
+            d["ips"].as_array().map(Vec::len) == Some(1) && d["ips"][0]["ip"] == "10.0.0.2" && d["ips"][0]["since"][0] == 110 && d["shown"] == "10.0.0.2.moon", &d);
+        let b = rpc("mb_owner", json!([ad(kb)]));
+        check("B zeigt home.moon (10.0.0.1 seit 108)", b["shown"] == "home.moon" && b["ips"][0]["since"][0] == 108, &b);
         let txs = vec![tx(kb, &Cmd::ListAdd { tld: "moon".into() }, Some(kd), &[])];
         block(txs, 111, next_time());
         let txs = vec![tx(kd, &ip("moon", [5, 5, 5, 5]), None, &[])];
