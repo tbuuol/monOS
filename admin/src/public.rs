@@ -115,7 +115,7 @@ fn is_hex(s: &str, len: usize) -> bool {
 }
 
 fn login_message(p: &Pub, nonce: &str) -> String {
-    format!("arcadeos-login\n{}\n{nonce}", p.host)
+    format!("monos-login\n{}\n{nonce}", p.host)
 }
 
 fn take_nonce(app: &App, nonce: &str) -> bool {

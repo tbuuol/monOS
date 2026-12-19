@@ -203,11 +203,11 @@ pub fn public_list(app: &App) -> Value {
     json!({"apps": list})
 }
 
-/// Was der Betreiber signiert: "arcadeos-apps\n<Knoten>\n<Zufallszahl>\napps <id>=1|0 ..." ueber die gesendeten
+/// Was der Betreiber signiert: "monos-apps\n<Knoten>\n<Zufallszahl>\napps <id>=1|0 ..." ueber die gesendeten
 /// Schalter, nach id sortiert (so baut die Seite sie auch)
 pub fn message(node: &str, nonce: &str, apps: &Map<String, Value>) -> String {
     let parts: Vec<String> = apps.iter().map(|(k, v)| format!("{k}={}", if v.as_bool() == Some(true) { 1 } else { 0 })).collect();
-    format!("arcadeos-apps\n{node}\n{nonce}\napps {}", parts.join(" "))
+    format!("monos-apps\n{node}\n{nonce}\napps {}", parts.join(" "))
 }
 
 pub fn save(app: &App, apps: &Map<String, Value>) -> Result<(), String> {

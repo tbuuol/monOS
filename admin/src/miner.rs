@@ -17,7 +17,7 @@ fn boot_id() -> String {
 
 /// Der signierte Text: wie die Apps, mit "miner on" oder "miner off"
 pub fn message(node: &str, nonce: &str, on: bool) -> String {
-    format!("arcadeos-miner\n{node}\n{nonce}\nminer {}", if on { "on" } else { "off" })
+    format!("monos-miner\n{node}\n{nonce}\nminer {}", if on { "on" } else { "off" })
 }
 
 fn switch_on(file: &Path, boot: &str) -> bool {
@@ -82,7 +82,7 @@ mod tests {
         assert_eq!((v["watcher"].clone(), v["running"].clone(), v["miner"]["rate"].clone()), (json!(true), json!(true), json!(21000)));
         let v = view(&f, &s, "b1", 1031);
         assert_eq!((v["watcher"].clone(), v["running"].clone(), v["miner"].clone()), (json!(false), json!(false), Value::Null));
-        assert_eq!(message("n", "x", true), "arcadeos-miner\nn\nx\nminer on");
+        assert_eq!(message("n", "x", true), "monos-miner\nn\nx\nminer on");
         std::fs::remove_dir_all(&d).ok();
     }
 }

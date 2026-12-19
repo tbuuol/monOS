@@ -1,9 +1,15 @@
-// ArcadeOS · Arcade einrichten. Schluessel und Woerter bleiben in diesem Browser; zur Box gehen nur
+// monOS · Arcade einrichten. Schluessel und Woerter bleiben in diesem Browser; zur Box gehen nur
 // oeffentlicher Schluessel, Adresse und fertige Signaturen. Assistent wie in den Arcades: Konto -> Guthaben -> @name -> fertig.
 import * as C from './crypto.js';
 
 const API = 'api';
-const VAULT = 'arcadeos-admin-vault';
+const VAULT = 'monos-admin-vault';
+// Umbenennung ArcadeOS -> monOS (2026-12-19): der Tresor unter dem alten Namen wird einmal hierher kopiert (der alte bleibt fuer den Rueckfall, faellt beim naechsten Aufraeumen weg)
+(() => {
+  const OLD = 'arcadeos-admin-vault';
+  const v = localStorage.getItem(OLD);
+  if (v !== null && localStorage.getItem(VAULT) === null) localStorage.setItem(VAULT, v);
+})();
 const $ = (s) => document.querySelector(s);
 const view = $('#view');
 let S = null;          // letzter Status der Box
@@ -375,7 +381,7 @@ async function chainsView(quiet = false) {
     ];
     try {
       msg(box, 'Signiere und speichere …', 'wait');
-      await signed('/chains', 'arcadeos-chains', lines, { share: sh, borrow: br, payto: pt });
+      await signed('/chains', 'monos-chains', lines, { share: sh, borrow: br, payto: pt });
       msg(box, 'Gespeichert. Angebote ändern sich innerhalb von 20 Sekunden.', 'ok');
       setTimeout(() => { if (tab === 'chains') chainsView(true); }, 1500);
     } catch (e) { msg(box, e.message); }
@@ -418,7 +424,7 @@ async function appsView() {
     const sorted = Object.fromEntries(keys.map((k) => [k, on[k]]));
     try {
       msg(box, 'Signiere und speichere …', 'wait');
-      await signed('/apps', 'arcadeos-apps', ['apps ' + keys.map((k) => `${k}=${on[k] ? 1 : 0}`).join(' ')], { apps: sorted });
+      await signed('/apps', 'monos-apps', ['apps ' + keys.map((k) => `${k}=${on[k] ? 1 : 0}`).join(' ')], { apps: sorted });
       msg(box, 'Gespeichert.', 'ok');
     } catch (e) { msg(box, e.message); }
   };
@@ -458,7 +464,7 @@ async function minerView(quiet) {
     const on = ev.target.checked, box = ev.target.closest('.box');
     try {
       msg(box, 'Signiere …', 'wait');
-      await signed('/miner', 'arcadeos-miner', ['miner ' + (on ? 'on' : 'off')], { on });
+      await signed('/miner', 'monos-miner', ['miner ' + (on ? 'on' : 'off')], { on });
       msg(box, on ? 'An – startet in wenigen Sekunden.' : 'Aus – stoppt in wenigen Sekunden.', 'ok');
       setTimeout(() => { if (tab === 'miner') minerView(true); }, 5000);
     } catch (e) { ev.target.checked = !on; msg(box, e.message); }

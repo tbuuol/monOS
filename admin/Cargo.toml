@@ -1,8 +1,8 @@
 [package]
-name = "arcadeos-admin"
+name = "monos-admin"
 version = "0.1.0"
 edition = "2021"
-description = "ArcadeOS-Admin: Einrichtung der Arcade (Betreiber-Konto, @name auf Pepecoin-Testnet, Besitz-Nachweis)"
+description = "monOS-Admin: Einrichtung der Arcade (Betreiber-Konto, @name auf Pepecoin-Testnet, Besitz-Nachweis)"
 license = "MIT"
 publish = false
 

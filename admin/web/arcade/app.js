@@ -1,4 +1,4 @@
-// LiteWorldsQuest ArcadeOS: die Nutzer-Seite (Wallet, Nachrichten, Apps, Deine Arcade). Konten wie in den Arcades: 12 Woerter, im Browser mit dem Passwort verschluesselt;
+// LiteWorldsQuest monOS: die Nutzer-Seite (Wallet, Nachrichten, Apps, Deine Arcade). Konten wie in den Arcades: 12 Woerter, im Browser mit dem Passwort verschluesselt;
 // die Box kann es nicht oeffnen. Seit S4 (Plan /state/log/moonbrix-s4-plan-2026-12-19.md) ist Kotia die Heimat: Namen
 // sind MoonBrix-IPs (name.tld) statt @names, Nachrichten und Wallet-Beweise sind MoonBrix-Befehle (moonbrix.js).
 //
@@ -1175,7 +1175,7 @@ async function arcadeArea() {
   P.M.innerHTML = `<div class="box" id="accbox"><h2>Wallet access</h2><p class="muted">Apps you show your wallet to (address, balance, inscriptions). Sending still asks every time.</p><div id="acc"><p class="muted">Loading …</p></div></div>
     <div class="box"><h2>This arcade</h2>
       <div class="kv"><b>Address</b><span class="mono">${esc(location.host)}</span>
-      <b>System</b><span>ArcadeOS</span>
+      <b>System</b><span>monOS</span>
       <b>Network</b><span>${HN} · own node, every block checked here</span>
       <b>Apps</b><span id="arcapps">…</span></div></div>`;
   P.R.innerHTML = `<div class="box" id="keepbox"><h2>This device</h2><p class="muted" id="keeptxt">…</p>

@@ -1,4 +1,4 @@
-// App-Fenster (LiteWorldsQuest ArcadeOS): oeffnet eine eingeschriebene App, die der Betreiber freigeschaltet hat, in
+// App-Fenster (LiteWorldsQuest monOS): oeffnet eine eingeschriebene App, die der Betreiber freigeschaltet hat, in
 // einer Sandbox (eigener leerer Ursprung: kein Zugriff auf diese Seite, ihre Cookies oder den Browser-Speicher mit
 // den Woertern) und beantwortet ihre Fragen - nur die aus genau diesem Rahmen:
 //   storage  arcade.storage: angemeldet auf der Box (je Konto und Seite), als Gast nur in diesem Browser
@@ -624,7 +624,7 @@ async function sendRequests() {
 // Browser, seine Box prueft es gegen die Absprache, er signiert seine Inputs, seine Box fuegt zusammen und sendet.
 // Jeder sagt in SEINEM Fenster Ja (Karte, Passwort fuer den Tresor); die App hoert nur Zustaende. Eine Transaktion:
 // beide Seiten bewegen sich oder keine. Nur Spieler mit @name-Nachweis im Raum, keine Gaeste; nur ARCADE (die Heimat).
-// Das versiegelte Teilstueck ist unser eigenes Format ({kind: 'arcadeos-trade'}): ein Spieler auf einer anderen
+// Das versiegelte Teilstueck ist unser eigenes Format ({kind: 'monos-trade'}): ein Spieler auf einer anderen
 // Arcade kann es nicht lesen und bekommt 'failed'.
 const TRADE = '\u001farcade-trade:', TRADE_PIECE = 360, TRADE_PIECES = 64, TRADE_WATCH = 30 * 60 * 1000;
 const trades = {}, proposeParts = {};
@@ -756,7 +756,7 @@ async function tradeSign(t, title, before) {
       lines: [feeLine(b, t), 'Only your half is signed; once the other player signs theirs, their arcade sends both together.'],
       go: async () => {
         const hex = C.signTxPart(b.tx, a);
-        const body = new TextEncoder().encode(JSON.stringify({ v: 1, kind: 'arcadeos-trade', id: t.id, a: a.address, b: t.peer.address, raw: hex }));
+        const body = new TextEncoder().encode(JSON.stringify({ v: 1, kind: 'monos-trade', id: t.id, a: a.address, b: t.peer.address, raw: hex }));
         const parts = b64(C.boxSeal(body, C.hexToBytes(key.pubkey))).match(new RegExp(`.{1,${TRADE_PIECE}}`, 'g')) || [];
         if (parts.length > TRADE_PIECES) throw new Error('This trade is too big for the room.');
         if (before && !t.saidYes) { await before(); t.saidYes = true; }
@@ -782,7 +782,7 @@ async function tradeFinish(t) {
       let open;
       try { open = JSON.parse(new TextDecoder().decode(C.boxSealOpen(new Uint8Array(unb64(t.parts.join(''))), a.msg.secret, C.hexToBytes(a.msg.pubkey)))); }
       catch { throw new Error('The signed half cannot be opened with your key (a different key, or a format from another arcade).'); }
-      if (!open || open.kind !== 'arcadeos-trade' || open.id !== t.id || open.a !== t.peer.address || open.b !== a.address || typeof open.raw !== 'string') {
+      if (!open || open.kind !== 'monos-trade' || open.id !== t.id || open.a !== t.peer.address || open.b !== a.address || typeof open.raw !== 'string') {
         throw new Error('This signed half does not belong to this trade with this player.');
       }
       const c = await post('/api/trades/check', { card: id, with: t.peer.address, give: t.give, get: t.get, raw: open.raw, chain: 'arctest' });
@@ -974,7 +974,7 @@ async function start() {
   if (!app) { $('#note').textContent = 'This app is not enabled on this arcade.'; return; }
   try { account = await get('/api/me'); } catch { account = null; }
   page = app.page;
-  document.title = `${app.name} · LiteWorldsQuest ArcadeOS`;
+  document.title = `${app.name} · LiteWorldsQuest monOS`;
   $('#name').textContent = app.name;
   $('#by').textContent = app.by ? `by ${app.by}` : '';
   $('#who').textContent = account ? `${account.tag || account.guest || 'signed in'}` : 'Guest: progress saved only in this browser, wallet off';

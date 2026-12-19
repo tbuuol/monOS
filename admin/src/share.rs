@@ -40,7 +40,7 @@ pub struct Chain {
     pub rpc: &'static str,
 }
 
-/// Die Chains, deren Knoten chaind-ng auf ArcadeOS fuehren kann: Name in chaind, Name im Mesh (wie die Arcades), Anzeige,
+/// Die Chains, deren Knoten chaind-ng auf monOS fuehren kann: Name in chaind, Name im Mesh (wie die Arcades), Anzeige,
 /// Share-Port (rpc_share der chain.conf; die chain.conf selbst darf dieser Dienst nicht lesen, sie gehoert chaind).
 pub const KNOWN: &[Chain] = &[
     Chain { node: "ltcmain", net: "ltc", name: "Litecoin", rpc: "127.0.0.1:9334" },

@@ -75,7 +75,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "arcadeos-admin"
+name = "monos-admin"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
