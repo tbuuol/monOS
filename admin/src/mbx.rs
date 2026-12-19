@@ -107,7 +107,10 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         let s = crate::home::script_of(to).ok_or_else(|| format!("{to} is not a Kotia address."))?;
         outputs.push(json!({"value": v, "script": s}));
     }
-    let mut v = fund(app, account, outputs, fee)?;
+    // `parent`: eine eigene, noch unbestaetigte MoonBrix-Transaktion, deren Wechselgeld diese ausgibt -> sie steht im
+    // Block zwingend danach (Name-Claim: IP claimen + benennen im selben Block, Nutzer 2026-12-19)
+    let parent = b["parent"].as_str().filter(|p| p.len() == 64 && p.bytes().all(|c| c.is_ascii_hexdigit()));
+    let mut v = fund_after(app, account, outputs, fee, parent)?;
     v["payload"] = json!(hex::encode(&payload));
     Ok(v)
 }
@@ -115,14 +118,23 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
 /// Eine unsignierte Kotia-Transaktion mit diesen Ausgaben (in dieser Reihenfolge), Coins nur von der Kotia-Adresse
 /// des Kontos (bestaetigt, groesste zuerst), genau `fee` Gebuehr, Wechselgeld zurueck; als Angebot gemerkt
 /// (/api/chainsend sendet nur genau dieses)
-pub fn fund(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64) -> Result<Value, String> {
+pub fn fund(app: &App, account: &str, outputs: Vec<Value>, fee: u64) -> Result<Value, String> {
+    fund_after(app, account, outputs, fee, None)
+}
+
+/// Wie fund; mit `parent` zuerst (und als einzige unbestaetigte) die Ausgaben dieser Transaktion an das Konto
+pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, parent: Option<&str>) -> Result<Value, String> {
     let h = crate::home::home();
     let from = crate::home::home_address(account).ok_or("this account has no Kotia address")?;
     let mine = crate::home::script_of(&from).ok_or("this account has no Kotia address")?;
     let need: u64 = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum();
     let mut coins = crate::wallets::coins_on(app, NET, &from)?;
-    coins.retain(|c| c["confirmations"].as_u64().unwrap_or(0) > 0 && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100));
-    coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
+    let from_parent = |c: &Value| parent.is_some_and(|p| c["txid"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(p)));
+    coins.retain(|c| (c["confirmations"].as_u64().unwrap_or(0) > 0 || from_parent(c)) && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100));
+    if parent.is_some() && !coins.iter().any(from_parent) {
+        return Err("The first transaction is not in the mempool (yet): its change cannot be spent.".into());
+    }
+    coins.sort_by_key(|c| (!from_parent(c), std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0))));
     let (mut inputs, mut total) = (Vec::new(), 0u64);
     for c in &coins {
         inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]}));
@@ -148,6 +160,12 @@ pub fn fund(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_parent_must_be_a_full_txid() {
+        let ok = |p: &str| p.len() == 64 && p.bytes().all(|c| c.is_ascii_hexdigit());
+        assert!(ok(&"ab".repeat(32)) && !ok("ab") && !ok(&"zz".repeat(32)));
+    }
 
     #[test]
     fn payloads_must_carry_the_marker() {
