@@ -176,177 +176,28 @@ fn guest_name(addr: &str) -> String {
 
 fn me(app: &App, p: &Pub, pk: &str) -> Out {
     let a = p.accounts.lock().unwrap().get(pk).cloned().unwrap_or(Value::Null);
-    let addr = a["address"].as_str().unwrap_or("").to_string();
+    // das Konto in Kotia-Form (derselbe Schluessel, home.rs)
+    let addr = crate::home::norm(a["address"].as_str().unwrap_or(""));
+    // der Name: die IP, die das Konto am laengsten haelt (MoonBrix, names.rs)
     let held = crate::names::tag_of(app, &addr);
-    let (conf, unconf) = match utxos(app, &addr) {
+    let (conf, unconf) = match crate::wallets::coins_on(app, crate::mbx::NET, &addr) {
         Ok(u) => (
             u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) > 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>(),
             u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) == 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>(),
         ),
         Err(_) => (0, 0),
     };
-    let pending = if held.is_some() { Value::Null } else { a["pending"].clone() };
-    let tag = held.clone().map(Value::from).unwrap_or_else(|| a["tag"].clone());
-    let guest = if held.is_none() && tag.is_null() { json!(guest_name(&addr)) } else { Value::Null };
-    ok(json!({"pubkey": pk, "tag": tag, "held": held, "guest": guest, "address": addr, "confirmed": conf, "unconfirmed": unconf,
-        "pending": pending,
-        "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": crate::names::ready(app), "home": crate::home::describe()}))
+    let guest = if held.is_none() { json!(guest_name(&addr)) } else { Value::Null };
+    ok(json!({"pubkey": pk, "tag": held, "held": held, "guest": guest, "address": addr, "confirmed": conf, "unconfirmed": unconf,
+        "names_ready": crate::names::ready(app), "home": crate::home::describe()}))
 }
 
-fn claim_public(app: &App, p: &Pub, pk: &str, tag: &str) -> Out {
-    let addr = p.accounts.lock().unwrap()[pk]["address"].as_str().unwrap_or("").to_string();
-    match build_claim(app, &addr, tag) {
-        Ok(v) => ok(v),
-        Err((c, e)) => bad(c, e),
-    }
-}
 
-fn send_public(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
-    let addr = p.accounts.lock().unwrap()[pk]["address"].as_str().unwrap_or("").to_string();
-    // fuer den Verlauf: was die angebotene Transaktion an andere zahlt (alles, was nicht zurueck an uns geht)
-    let offered = b["offer"].as_str().and_then(|id| app.offers.lock().unwrap().get(id).cloned());
-    let res = send_offer(app, &addr, b);
-    if let (Ok((txid, label)), Some((_, tx, _))) = (&res, &offered) {
-        let own = crate::key_script(&addr).unwrap_or_default();
-        let outs = tx["outputs"].as_array().cloned().unwrap_or_default();
-        let paid: u64 = outs.iter().filter(|o| o["script"] != own.as_str()).map(|o| o["value"].as_u64().unwrap_or(0)).sum();
-        // kein Empfaenger: Daten (OP_RETURN), der Class-B-Marker und die Multisig-Ausgaben einer Class-B-Nutzlast (eine
-        // Nachricht ist versiegelt - an wen, weiss die Box nicht)
-        let marker = hex::encode(crate::msgs::marker());
-        let to = outs.iter().find(|o| { let sc = o["script"].as_str().unwrap_or(""); sc != own && !sc.starts_with("6a") && sc != marker && !sc.ends_with("ae") })
-            .and_then(|o| hex::decode(o["script"].as_str().unwrap_or("")).ok()).and_then(|s| script_address(&s));
-        let kind = if label.starts_with('#') { label.trim_start_matches('#').to_string() } else { format!("@{label} claimed") };
-        let entry = json!({"txid": txid, "at": now(), "kind": kind, "paid": paid, "fee": tx["fee"], "to": to,
-            "note": p.notes.lock().unwrap().remove(b["offer"].as_str().unwrap_or(""))});
-        let mut a = p.accounts.lock().unwrap();
-        let mut list = a[pk]["history"].as_array().cloned().unwrap_or_default();
-        list.push(entry);
-        let n = list.len();
-        a[pk]["history"] = json!(list.into_iter().skip(n.saturating_sub(300)).collect::<Vec<_>>());
-    }
-    match res {
-        Ok((txid, tag)) if tag.starts_with('#') => {
-            ok(json!({"txid": txid, "kind": tag}))
-        }
-        Ok((txid, tag)) => {
-            p.accounts.lock().unwrap()[pk]["pending"] = json!({"tag": tag, "txid": txid, "at": now()});
-            p.accounts.lock().unwrap()[pk]["tag"] = json!(tag);
-            ok(json!({"txid": txid, "tag": tag}))
-        }
-        Err((c, e)) => bad(c, e),
-    }
-}
 
 // ------------------------------------------------------------------ Wallet-Seite
-/// Coins oder eine eigene Inschrift an einen @name / eine Pepecoin-Testnet-Adresse: unsigniert bauen (wie claim),
-/// der Browser signiert, /api/send sendet genau das. Mainnet-Adressen sind hier unlesbar und werden abgelehnt.
-fn pay(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
-    let addr = p.accounts.lock().unwrap()[pk]["address"].as_str().unwrap_or("").to_string();
-    let to = match crate::sendreq::resolve_to(app, b["to"].as_str().unwrap_or("")) {
-        Ok(a) => a,
-        Err(_) => return bad(400, format!("Unknown recipient: enter an @name or a {} address.", crate::home::home().name)),
-    };
-    if to == addr {
-        return bad(400, "That is your own address.");
-    }
-    let insc = b["inscription"].as_str().unwrap_or("").to_ascii_lowercase();
-    let (kind, sats, label) = if insc.is_empty() {
-        match crate::sendreq::parse_amount(&b["amount"]) {
-            Some(s) if s >= dust() => ("coins", s, "#Sent"),
-            _ => return bad(400, format!("Amount missing or smaller than {} {}.", fmt_pep(dust()), crate::home::home().unit)),
-        }
-    } else {
-        if crate::home_inscription(&insc).is_none_or(|i| !crate::home::same_key(&i.owner, &addr)) {
-            return bad(409, "This inscription is not yours (any more).");
-        }
-        ("inscription", 0, "#Inscription sent")
-    };
-    let outs = match crate::sendreq::outputs(kind, &to, sats, &insc) {
-        Ok(o) => o,
-        Err(e) => return bad(400, e),
-    };
-    match fund(app, &addr, outs, label) {
-        Ok(mut v) => {
-            let tag = crate::names::tag_of(app, &to);
-            if let Some(id) = v["offer"].as_str() {
-                let mut n = p.notes.lock().unwrap();
-                if n.len() > 500 {
-                    n.clear();
-                }
-                n.insert(id.to_string(), json!({"to_tag": tag, "inscription": if insc.is_empty() { Value::Null } else { json!(insc) }}));
-            }
-            v["to"] = json!(to);
-            v["to_tag"] = json!(tag);
-            v["sats"] = json!(sats);
-            ok(v)
-        }
-        Err((c, e)) => bad(c, e),
-    }
-}
 
-/// Verlauf: was ueber diese Arcade gesendet wurde (Konto-Log) und die eingegangenen Coins, die noch da sind (UTXO-Index;
-/// der Index kennt nur Unverbrauchtes). Bestaetigungen der gesendeten aus dem Knoten (nur die letzten 30).
-fn history(app: &App, p: &Pub, pk: &str) -> Out {
-    let (addr, sent) = {
-        let a = p.accounts.lock().unwrap();
-        (a[pk]["address"].as_str().unwrap_or("").to_string(), a[pk]["history"].as_array().cloned().unwrap_or_default())
-    };
-    let coins = match utxos(app, &addr) {
-        Ok(c) => c,
-        Err(e) => return bad(503, e),
-    };
-    let own: std::collections::HashSet<String> = sent.iter().filter_map(|x| x["txid"].as_str().map(String::from)).collect();
-    // eingegangen: Coins je Transaktion (Wechselgeld eigener Sendungen zaehlt nicht als Eingang)
-    let mut inc: Vec<(String, u64, u64)> = Vec::new();
-    for c in &coins {
-        let t = c["txid"].as_str().unwrap_or("").to_string();
-        if own.contains(&t) {
-            continue;
-        }
-        let (s, conf) = (c["sats"].as_u64().unwrap_or(0), c["confirmations"].as_u64().unwrap_or(0));
-        match inc.iter_mut().find(|x| x.0 == t) {
-            Some(x) => x.1 += s,
-            None => inc.push((t, s, conf)),
-        }
-    }
-    // Hoehen und Bestaetigungen vom eigenen ARCADE-Knoten (gettxheight), Spitze = Ledger-Hoehe; nur die letzten 30 Sendungen
-    let tip = crate::arcgit::height().unwrap_or(0) as u64;
-    let n = sent.len();
-    let mut ask: Vec<String> = inc.iter().map(|x| x.0.clone()).collect();
-    ask.extend(sent.iter().skip(n.saturating_sub(30)).filter_map(|x| x["txid"].as_str().map(String::from)));
-    let heights = crate::arcpay::tx_heights(&ask);
-    let at = |t: &str| heights.get(t).copied().flatten();
-    let conf_of = |h: Option<u64>| h.map(|h| (tip + 1).saturating_sub(h));
-    let marker_addr = script_address(&crate::msgs::marker());
-    let mut rows: Vec<Value> = inc.into_iter().map(|(t, s, conf)| {
-        let h = at(&t);
-        json!({"dir": "in", "txid": t, "sats": s, "confirmations": conf_of(h).unwrap_or(conf.min(1)), "height": h, "kind": "Received"})
-    }).collect();
-    for x in sent {
-        let h = at(x["txid"].as_str().unwrap_or(""));
-        // fruehere Eintraege nannten bei Class B den Marker als Empfaenger: der ist keiner
-        let to = x["to"].as_str().filter(|a| Some(*a) != marker_addr.as_deref());
-        let tag = to.and_then(|a| crate::names::tag_of(app, a));
-        rows.push(json!({"dir": "out", "txid": x["txid"], "sats": x["paid"], "fee": x["fee"], "at": x["at"], "kind": x["kind"],
-            "to": to, "to_tag": tag, "inscription": x["note"]["inscription"], "confirmations": conf_of(h), "height": h}));
-    }
-    let pending: u64 = coins.iter().filter(|c| c["confirmations"].as_u64() == Some(0)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum();
-    ok(json!({"address": addr, "tip": tip, "rows": rows, "unconfirmed_in": pending,
-        "note": "Incoming coins show while they are unspent; sent coins only if they went out through this arcade."}))
-}
 
 // ------------------------------------------------------------------ Messenger
-/// Alle versiegelten Nachrichten (Typ 1) ab `from` + Schluessel-Verzeichnis; der Browser probiert selbst, was ihm gehoert
-fn messages(app: &App, r: &Req) -> Out {
-    let from: usize = r.query.split('&').find_map(|q| q.strip_prefix("from=")).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let m = app.msgs.lock().unwrap();
-    let tags = crate::names::all_by_addr(app);
-    let items: Vec<Value> = m.items.iter().enumerate().skip(from).filter(|(_, i)| i.p.get(5) == Some(&1)).take(5000)
-        .map(|(n, i)| json!({"i": n, "h": i.h, "txid": i.txid, "p": hex::encode(&i.p)})).collect();
-    let next = items.last().and_then(|x| x["i"].as_u64()).map(|n| n as usize + 1).unwrap_or(m.items.len().max(from));
-    let keys: Vec<Value> = m.keys.iter().map(|(a, k)| json!({"address": a, "tag": tags.get(a), "pubkey": k.0, "name": k.3})).collect();
-    ok(json!({"next": next, "items": items, "keys": keys}))
-}
 
 /// Schluessel eines @name oder einer Adresse
 /// "0.5" / "12,25" -> kleinste Einheit (8 Nachkommastellen); None bei Unlesbarem oder 0
@@ -375,22 +226,6 @@ mod amount_tests {
     }
 }
 
-fn key_of(app: &App, to: &str) -> Value {
-    let to = to.trim().trim_start_matches('@');
-    let (addr, tag) = if crate::home::key_hash(to).is_some() {
-        (crate::home::norm(to), crate::names::tag_of(app, to))
-    } else {
-        let t = to.to_lowercase();
-        match crate::names::holder(app, &t) {
-            Some(e) => (e.address, Some(t)),
-            None => return json!({"error": format!("@{t} does not exist")}),
-        }
-    };
-    match app.msgs.lock().unwrap().keys.get(&addr) {
-        Some(k) => json!({"address": addr, "tag": tag, "pubkey": k.0, "height": k.1, "name": k.3, "own": k.4}),
-        None => json!({"address": addr, "tag": tag, "pubkey": null}),
-    }
-}
 
 fn coinpub_of(p: &Pub, pk: &str, b: &Value, addr: &str) -> Option<Vec<u8>> {
     let stored = p.accounts.lock().unwrap()[pk]["coinpub"].as_str().map(String::from);
@@ -398,39 +233,7 @@ fn coinpub_of(p: &Pub, pk: &str, b: &Value, addr: &str) -> Option<Vec<u8>> {
     (cp.len() == 33 && crate::home::key_hash(addr) == Some(hash160(&cp))).then_some(cp)
 }
 
-fn announce(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
-    let (addr, tag) = {
-        let a = p.accounts.lock().unwrap();
-        (a[pk]["address"].as_str().unwrap_or("").to_string(), a[pk]["tag"].as_str().unwrap_or("").to_string())
-    };
-    let Some(key) = b["pubkey"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|v| <[u8; 32]>::try_from(v).ok()) else {
-        return bad(400, "key missing");
-    };
-    let h160 = crate::home::key_hash(&addr).unwrap_or([0; 20]);
-    let held = crate::names::tag_of(app, &addr);
-    let name = held.as_deref().or(Some(tag.as_str())).filter(|t| !t.is_empty());
-    // Nachrichten und Schluessel stehen auf ARCADE (arcpay.rs)
-    match crate::arcpay::fund(app, &addr, &msgs::announce_data(&key, &h160, name, 1024), "#Messenger key") {
-        Ok(v) => ok(v),
-        Err((c, e)) => bad(c, e),
-    }
-}
 
-fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
-    let addr = p.accounts.lock().unwrap()[pk]["address"].as_str().unwrap_or("").to_string();
-    let Some(payload) = b["payload"].as_str().and_then(|h| hex::decode(h).ok()) else { return bad(400, "message missing") };
-    if !payload.starts_with(b"arcm\x01\x01") || payload.len() < 8 + 120 {
-        return bad(400, "not a sealed message");
-    }
-    let Some(cp) = coinpub_of(p, pk, b, &addr) else { return bad(400, "the account's public key is missing") };
-    if p.accounts.lock().unwrap()[pk]["coinpub"].is_null() {
-        p.accounts.lock().unwrap()[pk]["coinpub"] = json!(hex::encode(&cp));
-    }
-    match crate::arcpay::fund_with(app, &addr, &msgs::anydata_bytes(&payload), Some(&cp), "#Message") {
-        Ok(v) => ok(v),
-        Err((c, e)) => bad(c, e),
-    }
-}
 
 fn route(app: &App, p: &Pub, r: &Req) -> Out {
     // kein Wallet mehr unter dem @name (Plan 2026-12-16): anmelden nur mit den 12 Woertern
@@ -538,7 +341,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     return bad(405, "POST");
                 }
                 let res = match rest.split_once('/') {
-                    Some((id, "build")) => crate::sendreq::build(app, &pk, id),
+                    Some((id, "build")) => crate::sendreq::build(app, &pk, id, r.body),
                     Some((id, "send")) => crate::sendreq::send(app, &pk, id, r.body),
                     Some((id, "deny")) => crate::sendreq::deny(app, &pk, id),
                     _ => Err((404, "unknown".to_string())),

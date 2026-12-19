@@ -52,6 +52,26 @@ pub fn home() -> &'static Home {
     &H
 }
 
+/// ARCADE (tARC): nicht mehr die Heimat, aber die Kette, deren Transaktionen der eigene Ledger (arcgit.rs), der
+/// Inschriften-Index und die Class-B/C-Kodierung (msgs.rs) bis S5 noch lesen und bauen. Wer ARCADE-Bytes liest oder
+/// schreibt, nimmt diese Werte, nie `home()`.
+pub fn arcade() -> &'static Home {
+    static A: std::sync::OnceLock<Home> = std::sync::OnceLock::new();
+    A.get_or_init(|| {
+        let p = crate::arc::params();
+        Home {
+            net: crate::arc::NET,
+            name: "ARCADE",
+            unit: "tARC",
+            pkh: p.p2pkh_version,
+            p2sh: p.p2sh_version,
+            sig_magic: V1_SIGN_MAGIC,
+            fee_per_kb: 2 * arcade_arc::params::MIN_FEE_PER_KB,
+            dust: arcade_arc::params::DUST,
+        }
+    })
+}
+
 /// (Version, hash160) einer Base58-Adresse (Pruefsumme geprueft), auf welcher Chain auch immer
 pub fn decode(addr: &str) -> Option<(u8, [u8; 20])> {
     let a = bs58::decode(addr.trim()).into_vec().ok()?;

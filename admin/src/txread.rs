@@ -77,13 +77,13 @@ pub fn parse_tx(b: &[u8]) -> Result<Tx<'_>, String> {
     read_tx(&mut r)
 }
 
-/// Die Kennung einer Adresse der Heimat (P2PKH oder P2SH); andere Netze: None
+/// Die Kennung einer ARCADE-Adresse (P2PKH oder P2SH; der ARCADE-Ledger); andere Netze: None
 pub fn key_of(addr: &str) -> Option<Key> {
     let (v, h) = home::decode(addr)?;
     let mut k = [0u8; 21];
     k[0] = match v {
-        v if v == home::home().pkh => 0,
-        v if v == home::home().p2sh => 1,
+        v if v == home::arcade().pkh => 0,
+        v if v == home::arcade().p2sh => 1,
         _ => return None,
     };
     k[1..].copy_from_slice(&h);
@@ -117,11 +117,11 @@ mod tests {
     #[test]
     fn keys_of_the_home_chain_only() {
         let h = [7u8; 20];
-        let a = crate::b58check(home::home().pkh, &h);
+        let a = crate::b58check(home::arcade().pkh, &h);
         let k = key_of(&a).unwrap();
         assert_eq!(k[0], 0);
         assert_eq!(script_of(&k), format!("76a914{}88ac", hex::encode(h)));
-        let s = crate::b58check(home::home().p2sh, &h);
+        let s = crate::b58check(home::arcade().p2sh, &h);
         assert_eq!(key_of(&s).unwrap()[0], 1);
         assert_eq!(key_of(&crate::b58check(113, &h)), None);
         let t = [1u8; 32];

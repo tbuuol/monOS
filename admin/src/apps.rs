@@ -100,7 +100,7 @@ pub fn status(app: &App) -> Value {
     for (net, c, id) in inscribed() {
         let g = &c.game;
         // @name des Erstellers (names.rs, ARCADE; je Schluessel)
-        let tag = names.get(&crate::home::norm(&c.creator)).cloned();
+        let tag = names.get(&c.creator);
         list.push(json!({"id": id, "name": g["name"], "about": g["description"], "version": g["version"], "genre": g["genre"],
             "creator": c.creator, "tag": tag, "txid": c.txid, "height": c.h, "chain": net, "chain_name": chain_name(net),
             "wallet": g["wallet"], "media": g["media"], "multiplayer": g["multiplayer"], "builtin": false, "on": is_on(&v, &id, false)}));
@@ -144,7 +144,7 @@ pub fn public_list(app: &App) -> Value {
         }
         let page = g["play"].as_str().filter(|p| insc_any(p).is_some_and(|i| i.1 == c.creator)).unwrap_or(&c.txid).to_string();
         let (cover, icon) = card_images(&c.txid);
-        let by = names.get(&crate::home::norm(&c.creator)).cloned();
+        let by = names.get(&c.creator);
         list.push(json!({"id": id, "name": g["name"], "about": g["description"], "card": c.txid, "page": page, "url": format!("/app/?id={}", c.txid),
             "by": by, "chain": net, "wallet": g["wallet"], "media": g["media"], "version": g["version"], "cover": cover, "icon": icon}));
     }

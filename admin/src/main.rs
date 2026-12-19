@@ -60,12 +60,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 // ------------------------------------------------------------------ Heimat und Arcade-Regeln
-/// Adress-Versionen, Signier-Praefix, Gebuehr der Heimat-Chain ARCADE (home.rs)
+/// ARCADE-Werte fuer die ARCADE-Bausteine (Ledger, Class B/C, Tausch): home.rs arcade
 fn pkh() -> u8 {
-    home::home().pkh
+    home::arcade().pkh
 }
 fn p2sh() -> u8 {
-    home::home().p2sh
+    home::arcade().p2sh
 }
 const MARKER: &[u8] = b"arcd"; // config.py MARKER (Class C: OP_RETURN marker || payload)
 const ANYDATA: u16 = 200; // payload.py AnyData (Omni-Kopf: version u16 BE, type u16 BE)
@@ -74,10 +74,10 @@ const KIND_CLAIM: u8 = 3;
 const KIND_TRANSFER: u8 = 4;
 const COIN: u64 = 100_000_000;
 fn min_fee_per_kb() -> u64 {
-    home::home().fee_per_kb
+    home::arcade().fee_per_kb
 }
 fn dust() -> u64 {
-    home::home().dust
+    home::arcade().dust
 }
 fn sig_magic() -> &'static str {
     home::home().sig_magic
@@ -247,7 +247,7 @@ struct App {
     admin: Mutex<Value>, // admin.json: operator, name, pending
     nonces: Mutex<HashMap<String, u64>>,
     offers: Mutex<HashMap<String, (String, Value, String)>>, // offer id -> (tag, unsigned tx, Adresse)
-    msgs: Mutex<msgs::Msgs>,
+
 }
 
 impl App {
@@ -295,11 +295,6 @@ impl App {
     }
 }
 
-/// Eingereichte Claims fuer diesen Namen, die noch in keinem Block stehen: die Box kennt nur ihre eigenen (arcpay.rs),
-/// sonst entscheidet der Block (ein zweiter Claim desselben Namens verliert nach den Regeln)
-fn pending_claims(_app: &App, tag: &str) -> Vec<String> {
-    arcpay::pending_claims(tag)
-}
 
 // ------------------------------------------------------------------ HTTP
 type Resp = (u16, Value);
@@ -402,105 +397,44 @@ pub(crate) fn is_offered(tx: &Value, got: &(Vec<(String, u32)>, Vec<(u64, String
 
 fn balance(app: &App) -> Resp {
     let Some(addr) = app.operator_addr() else { return err(409, "noch kein Betreiber") };
-    match utxos(app, &addr) {
+    // das Guthaben des Betreibers auf der Heimat Kotia (P2PKH; Stake-Coins (P2PK) zaehlen hier nicht)
+    match wallets::coins_on(app, mbx::NET, &addr) {
         Ok(u) => {
             let conf: u64 = u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) > 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum();
             let unconf: u64 = u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) == 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum();
-            (200, json!({"address": addr, "confirmed": conf, "unconfirmed": unconf, "coins": u.len()}))
+            (200, json!({"address": addr, "confirmed": conf, "unconfirmed": unconf, "coins": u.len(), "unit": home::home().unit}))
         }
         Err(e) => err(502, e),
     }
 }
 
-fn name_check(app: &App, q: &str) -> Resp {
-    let me = app.operator_addr();
-    (200, name_check_for(app, q, me.as_deref()))
-}
 
-/// Ist der @name frei? `me`: die Adresse, fuer die gefragt wird ("gehoert schon dir")
-fn name_check_for(app: &App, q: &str, me: Option<&str>) -> Value {
-    let tag = match validate_tag(q) {
-        Ok(t) => t,
-        Err(e) => return json!({"ok": false, "reason": e}),
-    };
-    // auf ARCADE (names.rs); "dir" heisst: derselbe Schluessel, in welcher Adress-Form auch immer
-    if let Some(hd) = names::holder(app, &tag) {
-        let mine = me.is_some_and(|m| names::holds(app, &tag, m));
-        return json!({"ok": mine, "tag": tag, "taken": !mine, "mine": mine, "by": hd.address, "height": hd.height,
-            "reason": if mine { "already yours" } else { "taken" }});
-    }
-    let pending = pending_claims(app, &tag);
-    if !pending.is_empty() {
-        return json!({"ok": false, "tag": tag, "pending": pending, "reason": "being claimed right now (unconfirmed)"});
-    }
-    let ready = names::ready(app);
-    json!({"ok": ready, "tag": tag, "free": true, "reason": if ready { "available" } else { "name index not ready yet" }})
-}
 
-fn claim(app: &App, b: &Value) -> Resp {
-    let Some(addr) = app.operator_addr() else { return err(409, "noch kein Betreiber") };
-    match build_claim(app, &addr, b["tag"].as_str().unwrap_or("")) {
-        Ok(v) => (200, v),
-        Err((c, e)) => err(c, e),
-    }
-}
 
-/// Unsignierte Claim-Transaktion fuer `addr`: Inputs nur von dieser Adresse (Absender = erster Input)
-fn build_claim(app: &App, addr: &str, want: &str) -> Result<Value, (u16, String)> {
-    let tag = validate_tag(want).map_err(|e| (400, e))?;
-    // frei auf der Heimat und (E1) auf ARCADE frei oder schon derselbe Schluessel (names.rs)
-    names::claim_check(app, &tag, addr).map_err(|e| (409, e))?;
-    if !pending_claims(app, &tag).is_empty() {
-        return Err((409, "being claimed right now (unconfirmed)".into()));
-    }
-    if !names::ready(app) {
-        return Err((503, "name index not ready yet".into()));
-    }
-    // Claim als ARCADE-Transaktion im v1-Format (arcade-ledger tags.rs claim_payload); arcpay setzt "arcd" selbst davor
-    let data = tag_data(&tag, KIND_CLAIM);
-    let mut v = arcpay::fund_claim(app, addr, &data[MARKER.len()..], &tag)?;
-    v["tag"] = json!(tag);
-    Ok(v)
-}
 
-/// Unsignierte Transaktion von `addr` auf ARCADE: diese Outputs, Coins nur von `addr`, Rest zurueck (arcpay.rs).
-/// Als Angebot gemerkt; `label` ist der @name (Claim) oder "#..." fuer anderes.
-fn fund(app: &App, addr: &str, outs: Vec<(u64, String)>, label: &str) -> Result<Value, (u16, String)> {
-    arcpay::fund_outputs(app, addr, outs, label)
-}
 
 fn fmt_pep(s: u64) -> String {
     format!("{}.{:08}", s / COIN, s % COIN)
 }
 
-fn send(app: &App, b: &Value) -> Resp {
-    let Some(addr) = app.operator_addr() else { return err(409, "noch kein Betreiber") };
-    match send_offer(app, &addr, b) {
-        Ok((txid, tag)) => {
-            let mut admin = app.admin.lock().unwrap();
-            admin["pending"] = json!({"tag": tag, "txid": txid, "at": now()});
-            app.save_admin(&admin);
-            (200, json!({"txid": txid, "tag": tag}))
-        }
-        Err((c, e)) => err(c, e),
-    }
-}
 
-/// Sendet nur genau die fuer `addr` angebotene Transaktion (gleiche Inputs, gleiche Outputs)
+
+/// Sendet nur genau die fuer `addr` angebotene Transaktion (gleiche Inputs, gleiche Outputs): Kotia (die Heimat)
+/// ueber wallets.rs pay_send, ARCADE (bis S5: Inschriften, Swap-Sperren) ueber arcpay.rs
 fn send_offer(app: &App, addr: &str, b: &Value) -> Result<(String, String), (u16, String)> {
     let (Some(id), Some(hexs)) = (b["offer"].as_str(), b["hex"].as_str()) else { return Err((400, "offer and hex missing".into())) };
     let Some((tag, tx, owner)) = app.offers.lock().unwrap().get(id).cloned() else { return Err((404, "offer unknown (build it again)".into())) };
     if owner != addr {
         return Err((403, "This offer belongs to another account.".into()));
     }
-    // alles geht auf ARCADE (arcpay.rs): dort pruefen und einreichen
-    if tx["chain"].as_str() != Some(crate::arc::NET) {
-        return Err((400, "This offer is not for the ARCADE chain - build it again.".into()));
+    if tx["chain"].as_str() == Some(crate::arc::NET) {
+        let txid = arcpay::send(&tx, hexs)?;
+        app.offers.lock().unwrap().remove(id);
+        log(&format!("{tag} auf ARCADE gesendet: {txid}"));
+        return Ok((txid, tag));
     }
-    let txid = arcpay::send(&tx, hexs)?;
-    app.offers.lock().unwrap().remove(id);
-    log(&format!("{} auf ARCADE gesendet: {txid}", if tag.starts_with('#') { tag.clone() } else { format!("Claim @{tag}") }));
-    Ok((txid, tag))
+    let v = wallets::pay_send(app, addr, b).map_err(|e| (400, e))?;
+    Ok((v["txid"].as_str().unwrap_or("").to_string(), tag))
 }
 
 fn owner(app: &App, b: &Value) -> Resp {
@@ -638,19 +572,13 @@ fn set_miner(app: &App, b: &Value) -> Resp {
 }
 
 fn route(app: &App, method: &str, url: &str, body: &Value) -> Resp {
-    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let path = url.split_once('?').map_or(url, |x| x.0);
     let path = path.trim_start_matches("/admin/api");
     match (method, path) {
         ("GET", "/status") => status(app),
         ("GET", "/challenge") => challenge(app),
         ("POST", "/setup") => setup(app, body),
         ("GET", "/balance") => balance(app),
-        ("GET", "/name") => {
-            let q = query.split('&').find_map(|kv| kv.strip_prefix("tag=")).unwrap_or("");
-            name_check(app, &q.replace("%40", "@"))
-        }
-        ("POST", "/claim") => claim(app, body),
-        ("POST", "/send") => send(app, body),
         ("POST", "/owner") => owner(app, body),
         ("GET", "/chains") => (200, share::status()),
         ("POST", "/chains") => set_chains(app, body),
@@ -677,13 +605,11 @@ fn main() {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({"operator": null, "name": "", "pending": null, "owner": null}));
-    let app = Arc::new(App { cfg, admin: Mutex::new(admin), nonces: Default::default(), offers: Default::default(), msgs: Default::default() });
+    let app = Arc::new(App { cfg, admin: Mutex::new(admin), nonces: Default::default(), offers: Default::default() });
     // ADMIN_ONLY=share: nur das Teilen (Tests mit eigener meshd-Instanz; keine Indizes)
     appnets::set_state_dir(&app.cfg.state);
     if env("ADMIN_ONLY", "") != "share" {
         app.write_about();
-        let a = app.clone();
-        std::thread::spawn(move || msgs::run(a));
         // App-Index aus den Chains (appnets.rs; welche Apps Nutzer sehen, schaltet der Betreiber: apps.rs)
         let a = app.clone();
         std::thread::spawn(move || appnets::run(a));

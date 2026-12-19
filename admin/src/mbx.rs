@@ -54,7 +54,6 @@ fn payload_of(hex_s: &str) -> Result<Vec<u8>, String> {
 pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     let h = crate::home::home();
     let from = crate::home::home_address(account).ok_or("this account has no Kotia address")?;
-    let mine = crate::home::script_of(&from).ok_or("this account has no Kotia address")?;
     let payload = payload_of(b["payload"].as_str().unwrap_or(""))?;
     let fee = b["fee"].as_u64().unwrap_or(0);
     // wohin die Nutzlast gehoert, nach den Bau-Werten von chaind kotia (chain.conf moonbrix_*)
@@ -63,7 +62,6 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         return Err("This command needs Taproot, which Kotia does not have.".into());
     }
     let mut outputs: Vec<Value> = placed["scripts"].as_array().cloned().unwrap_or_default().into_iter().map(|s| json!({"value": 0, "script": s})).collect();
-    let mut need = 0u64;
     if let Some(t) = b["target"].as_str().filter(|t| !t.trim().is_empty()) {
         let t = t.trim();
         if crate::home::same_key(t, &from) {
@@ -71,7 +69,6 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         }
         let s = crate::home::script_of(t).ok_or("The target is not a Kotia address.")?;
         outputs.push(json!({"value": h.dust, "script": s}));
-        need += h.dust;
     }
     for p in b["pay"].as_array().cloned().unwrap_or_default() {
         let to = p["to"].as_str().unwrap_or("");
@@ -81,9 +78,20 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         }
         let s = crate::home::script_of(to).ok_or_else(|| format!("{to} is not a Kotia address."))?;
         outputs.push(json!({"value": v, "script": s}));
-        need += v;
     }
-    // Coins nur von der Konto-Adresse, bestaetigt, groesste zuerst
+    let mut v = fund(app, account, outputs, fee)?;
+    v["payload"] = json!(hex::encode(&payload));
+    Ok(v)
+}
+
+/// Eine unsignierte Kotia-Transaktion mit diesen Ausgaben (in dieser Reihenfolge), Coins nur von der Kotia-Adresse
+/// des Kontos (bestaetigt, groesste zuerst), genau `fee` Gebuehr, Wechselgeld zurueck; als Angebot gemerkt
+/// (/api/chainsend sendet nur genau dieses)
+pub fn fund(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64) -> Result<Value, String> {
+    let h = crate::home::home();
+    let from = crate::home::home_address(account).ok_or("this account has no Kotia address")?;
+    let mine = crate::home::script_of(&from).ok_or("this account has no Kotia address")?;
+    let need: u64 = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum();
     let mut coins = crate::wallets::coins_on(app, NET, &from)?;
     coins.retain(|c| c["confirmations"].as_u64().unwrap_or(0) > 0 && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100));
     coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
@@ -97,7 +105,7 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     }
     if inputs.is_empty() || total < need + fee {
         return Err(format!("Not enough KOT on {from}: {} needed (with fee). Coins from staking (P2PK) do not count: send them to {from} first.",
-            (need + fee) as f64 / 1e8));
+            crate::fmt_pep(need + fee)));
     }
     let change = total - need - fee;
     if change >= h.dust {
@@ -106,7 +114,7 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     let fee = total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>();
     let tx = json!({"version": 1, "locktime": 0, "time": crate::now(), "inputs": inputs, "outputs": outputs, "fee": fee, "chain": NET, "kind": "legacy"});
     let id = crate::wallets::store_offer(app, NET, &tx, account);
-    Ok(json!({"offer": id, "tx": tx, "from": from, "payload": hex::encode(&payload), "unit": h.unit, "min_rate": crate::wallets::min_rate(NET)}))
+    Ok(json!({"offer": id, "tx": tx, "from": from, "unit": h.unit, "min_rate": crate::wallets::min_rate(NET)}))
 }
 
 #[cfg(test)]

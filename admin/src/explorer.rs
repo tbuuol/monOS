@@ -698,12 +698,9 @@ fn search(app: &App, x: &Ctx, q: &str) -> R {
     if crate::wallets::script_to(x.p, q).is_ok() {
         return hit("address", q.to_string());
     }
-    if let Some(t) = q.strip_prefix('@') {
-        let t = t.to_ascii_lowercase();
-        if x.src == Src::Arc {
-            return hit("address", crate::names::holder(app, &t).ok_or_else(|| format!("@{t} is not claimed"))?.address);
-        }
-        return Err(format!("@{t}: tags live on {}, not on this chain", crate::home::home().name));
+    // name.tld (MoonBrix auf Kotia): auf Kotia die Adresse des Besitzers, auf anderen Ketten seine bewiesene Adresse
+    if crate::wallets::name_parts(q).is_some() {
+        return crate::wallets::pay_to(app, x.net, q).map(|a| hit("address", a))?;
     }
     Err(format!("nothing matches \"{q}\" (looked in blocks, transactions and addresses)"))
 }
