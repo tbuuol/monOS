@@ -1,38 +1,18 @@
-//! Messenger (arcm) auf ARCADE, der Heimat: sammelt ab Beginn von ARCADE jede arcm-Nutzlast aus Class C (OP_RETURN
-//! "arcd", wie arcade-v1 send_payloads_arc; Class B wird mitgelesen) und fuehrt das Verzeichnis der angekuendigten
-//! X25519-Schluessel. Gesendet wird nur Class C auf ARCADE (public.rs -> arcpay.rs). Entschluesselt wird NUR im Browser (Probe-Entschluesselung): die Box sieht
-//! keine Inhalte, keine Empfaenger und keine geheimen Schluessel.
+//! Class B / Class C auf ARCADE (wie dogecoin-arcade / arcade-v1): AnyData-Kopf, Marker, Verschleierung, Absender aus
+//! dem ersten Input. Gebraucht vom Inschriften- und App-Index (insc.rs, appnets.rs: tARC, tPEP), vom ARCADE-Ledger
+//! (bis S5), von Omni (Class B) und den ARCADE-Sendungen (arcpay.rs).
 //!
-//! Format wie dogecoin-arcade (envelope.py, encoding.py), damit Nachrichten zwischen den Arcades gehen:
-//!   Nutzlast = AnyData (00 00 00 c8) || "arcm" 01 <Typ> ...
-//!   Typ 1: clen(2, BE) || crypto_box_seal(Empfaenger, Absender-pk || nonce || crypto_box("arcm" 01 01 || Text))
-//!   Typ 3: X25519-pk(32) [ 01 hash160(20) len name ] [02 hash160] [03 len tag] ...
-use super::txread::{shown, Tx, Txid};
+//! Der arcm-Messenger ist seit MoonBrix S4 weg (Nachrichten: MoonBrix-Befehl 22 auf Kotia, nur im Browser ver- und
+//! entschluesselt).
+use super::txread::Tx;
 use super::*;
 
 const MARKER_SEED: &[u8] = b"DogecoinArcade Class B marker v1"; // config.py MARKER_SEED
 const ANYDATA_HEAD: [u8; 4] = [0, 0, 0, 0xc8];
-const ARCM: &[u8] = b"arcm";
 const PACKET: usize = 31; // 1 Folgenummer + 30 Daten
 const MAX_PACKETS: usize = 255;
 /// jede Class-B-Ausgabe (Marker und jedes Multisig) traegt 0.01, wie arcade-v1 tx.rs CLASS_B_OUTPUT
 const CLASS_B_OUTPUT: u64 = 1_000_000;
-
-pub struct Item {
-    pub h: u32,
-    pub txid: String,
-    pub from: String,
-    pub p: Vec<u8>, // "arcm" ... (Class-B-Polster haengt noch dran)
-}
-
-#[derive(Default)]
-pub struct Msgs {
-    height: u32,
-    hash: Txid,
-    pub items: Vec<Item>,
-    /// Adresse -> (pubkey, Hoehe, txid, Name, selbst angekuendigt?)
-    pub keys: HashMap<String, (String, u32, String, String, bool)>,
-}
 
 fn marker_script() -> Vec<u8> {
     let mut s = vec![0x76, 0xa9, 0x14];
@@ -67,9 +47,9 @@ pub struct Ver {
     pub p2sh: u8,
 }
 
-/// Die Heimat-Chain (home.rs)
+/// ARCADE (home.rs arcade): die Kette, deren Class B/C diese Datei liest und baut
 pub fn home_ver() -> Ver {
-    Ver { pkh: crate::home::home().pkh, p2sh: crate::home::home().p2sh }
+    Ver { pkh: crate::home::arcade().pkh, p2sh: crate::home::arcade().p2sh }
 }
 
 /// Absender wie die Arcades: Adresse des ersten Inputs
@@ -83,7 +63,7 @@ fn sender_on(tx: &Tx, v: &Ver) -> Option<String> {
 }
 
 /// Pubkeys eines Multisig-Outputs (OP_m <pk>... OP_n OP_CHECKMULTISIG)
-fn multisig_keys(spk: &[u8]) -> Option<Vec<&[u8]>> {
+pub(crate) fn multisig_keys(spk: &[u8]) -> Option<Vec<&[u8]>> {
     if spk.len() < 37 || !(0x51..=0x53).contains(&spk[0]) || *spk.last()? != 0xae {
         return None;
     }
@@ -100,7 +80,7 @@ fn multisig_keys(spk: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 /// encoding.py prepare_obfuscated_hashes: SHA256(Adresse), dann SHA256(HEX GROSS des vorigen)
-fn obfuscation(seed: &str, count: usize) -> Vec<[u8; 32]> {
+pub(crate) fn obfuscation(seed: &str, count: usize) -> Vec<[u8; 32]> {
     let mut out = Vec::with_capacity(count);
     let mut input = seed.as_bytes().to_vec();
     for _ in 0..count {
@@ -111,7 +91,7 @@ fn obfuscation(seed: &str, count: usize) -> Vec<[u8; 32]> {
     out
 }
 
-fn decode_class_b(from: &str, outs: &[(u64, &[u8])]) -> Option<Vec<u8>> {
+pub(crate) fn decode_class_b(from: &str, outs: &[(u64, &[u8])]) -> Option<Vec<u8>> {
     let mut packets: Vec<&[u8]> = Vec::new();
     for (_, spk) in outs {
         if let Some(keys) = multisig_keys(spk) {
@@ -163,161 +143,10 @@ pub fn anydata_on(tx: &Tx, marker: &[u8], v: &Ver) -> Option<(String, Vec<u8>)> 
     Some((from, data))
 }
 
-/// Schluessel-Ankuendigung: (pubkey, behauptete Adresse, Name)
-fn announcement(p: &[u8]) -> Option<(String, Option<String>, String)> {
-    let key = p.get(6..38)?;
-    if p.get(38) != Some(&1) {
-        return Some((hex::encode(key), None, String::new()));
-    }
-    let h = p.get(39..59)?;
-    let n = *p.get(59)? as usize;
-    let name = p.get(60..60 + n).map(|s| String::from_utf8_lossy(s).chars().filter(|c| !c.is_control()).take(64).collect()).unwrap_or_default();
-    Some((hex::encode(key), Some(b58check(crate::home::home().pkh, h)), name))
-}
-
-impl Msgs {
-    fn add(&mut self, h: u32, txid: String, from: String, p: Vec<u8>) {
-        if p.get(4) == Some(&1) && p.get(5) == Some(&3) {
-            if let Some((key, claimed, name)) = announcement(&p) {
-                // Selbst angekuendigt (Absender = Adresse) gewinnt immer; nur behauptet gilt, solange nichts Eigenes da ist
-                let own = claimed.as_deref().map(|c| c == from).unwrap_or(true);
-                let who = claimed.unwrap_or_else(|| from.clone());
-                let keep = self.keys.get(&who).map(|k| k.4 && !own).unwrap_or(false);
-                if !keep {
-                    self.keys.insert(who, (key, h, txid.clone(), name, own));
-                }
-            }
-        }
-        self.items.push(Item { h, txid, from, p });
-    }
-
-    fn save(&self, path: &PathBuf) {
-        let items: Vec<Value> = self.items.iter().map(|i| json!([i.h, i.txid, i.from, hex::encode(&i.p)])).collect();
-        let v = json!({"height": self.height, "hash": hex::encode(self.hash), "items": items});
-        let tmp = path.with_extension("new");
-        if std::fs::write(&tmp, v.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
-
-    /// Stand aus der Datei; ohne Datei ab Hoehe `before` + 1
-    fn load_from(path: &PathBuf, before: u32) -> Msgs {
-        let mut m = Msgs { height: before, ..Default::default() };
-        let Some(v) = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return m };
-        let (Some(h), Some(hash)) = (v["height"].as_u64(), v["hash"].as_str().and_then(|s| hex::decode(s).ok()).and_then(|b| b.try_into().ok())) else { return m };
-        m.height = h as u32;
-        m.hash = hash;
-        for i in v["items"].as_array().cloned().unwrap_or_default() {
-            let p = hex::decode(i[3].as_str().unwrap_or("")).unwrap_or_default();
-            m.add(i[0].as_u64().unwrap_or(0) as u32, i[1].as_str().unwrap_or("").into(), i[2].as_str().unwrap_or("").into(), p);
-        }
-        m
-    }
-
-
-    /// Alles ab Hoehe `h` vergessen; `hash` = Block h-1 (ARCADE: aus den gepruefen Koepfen von arc.rs)
-    fn cut(&mut self, h: u32, hash: Txid) {
-        let items = std::mem::take(&mut self.items);
-        self.keys.clear();
-        for i in items.into_iter().filter(|i| i.h < h) {
-            self.add(i.h, i.txid, i.from, i.p);
-        }
-        self.height = h - 1;
-        self.hash = hash;
-    }
-
-}
-
-// ------------------------------------------------------------------ ARCADE als Quelle
-//
-// Nachrichten und Schluessel stehen auf ARCADE (Class C "arcd", wie arcade-v1 send_payloads_arc). Bloecke ueber
-// appnets.rs vom eigenen Knoten (jeder Block gegen die selbst geprueften Koepfe von arc.rs); Absender in ARCADE-Form.
-
-const ARC_BATCH: u32 = 100;
-
-fn arc_id(h: u32) -> Option<Txid> {
-    crate::arc::id_at(h as u64).map(|i| i.0)
-}
-
-fn step_arc(app: &App, path: &PathBuf, marker: &[u8]) -> Result<bool, String> {
-    let start = crate::arc::params().index_start.max(1);
-    let tip = crate::arc::status()["headers"].as_u64().ok_or("ARCADE: no headers yet")? as u32;
-    let height = {
-        let mut m = app.msgs.lock().unwrap();
-        // der zuletzt gelesene Block ist nicht mehr der an seiner Hoehe (Reorg) oder die Koepfe stehen tiefer
-        let moved = m.height >= start && m.hash != [0; 32] && arc_id(m.height).is_some_and(|id| id != m.hash);
-        // steht der eigene Knoten tiefer (er synchronisiert noch), wird gewartet, nicht neu gelesen
-        if moved {
-            let back = tip.min(m.height).saturating_sub(20).max(start);
-            let hash = if back > start { arc_id(back - 1).unwrap_or([0; 32]) } else { [0; 32] };
-            log(&format!("Messenger (ARCADE): Kette hat sich geaendert, lese ab Block {back} neu"));
-            m.cut(back, hash);
-        }
-        m.height
-    };
-    if tip <= height {
-        return Ok(false);
-    }
-    let to = tip.min(height + ARC_BATCH);
-    let blocks = crate::appnets::arc_blocks(height + 1, to)?;
-    let v = Ver { pkh: crate::arc::params().p2pkh_version, p2sh: crate::arc::params().p2sh_version };
-    let mut m = app.msgs.lock().unwrap();
-    if m.height != height {
-        return Ok(true);
-    }
-    let mut found = false;
-    for (i, b) in blocks.iter().enumerate() {
-        let h = height + 1 + i as u32;
-        if m.hash != [0; 32] && b.header.prev.0 != m.hash {
-            log(&format!("Messenger (ARCADE): Reorg bei Block {h}, lese die letzten Bloecke neu"));
-            let back = h.saturating_sub(20).max(start);
-            let hash = if back > start { arc_id(back - 1).unwrap_or([0; 32]) } else { [0; 32] };
-            m.cut(back, hash);
-            return Ok(true);
-        }
-        for tx in &crate::appnets::txs_of(b) {
-            if let Some((from, p)) = anydata_on(tx, marker, &v).filter(|(_, d)| d.starts_with(ARCM)) {
-                m.add(h, shown(&tx.txid), crate::home::norm(&from), p);
-                found = true;
-            }
-        }
-        m.height = h;
-        m.hash = b.id.0;
-    }
-    if found || m.height == tip || m.height % 1000 < ARC_BATCH {
-        m.save(path);
-    }
-    Ok(m.height < tip)
-}
-
-pub fn run(app: Arc<App>) {
-    let path = app.cfg.state.join("arcm-arc.json");
-    let marker = marker_script();
-    *app.msgs.lock().unwrap() = Msgs::load_from(&path, crate::arc::params().index_start.max(1) - 1);
-    let mut logged = false;
-    loop {
-        match step_arc(&app, &path, &marker) {
-            Ok(true) => continue,
-            Ok(false) => {
-                if !logged {
-                    let m = app.msgs.lock().unwrap();
-                    log(&format!("Messenger: bis Block {} gelesen, {} Nutzlasten, {} Schluessel", m.height, m.items.len(), m.keys.len()));
-                    logged = true;
-                }
-                std::thread::sleep(Duration::from_secs(5));
-            }
-            Err(e) => {
-                log(&format!("Messenger: {e}"));
-                std::thread::sleep(Duration::from_secs(15));
-            }
-        }
-    }
-}
-
 // ------------------------------------------------------------------ Senden: Class B / Class C bauen
 
 /// Gueltiger komprimierter Punkt aus 31 verschleierten Bytes (encoding.py _make_fake_pubkey)
-fn fake_pubkey(obf: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn fake_pubkey(obf: &[u8]) -> Option<Vec<u8>> {
     let mut r = [0u8; 1];
     getrandom::getrandom(&mut r).ok();
     for off in 0..=255u8 {
@@ -377,25 +206,10 @@ pub fn class_b_payload(from: &str, pubkey: &[u8], payload: &[u8]) -> Result<Vec<
     Ok(outs)
 }
 
-/// Die Ankuendigung als AnyData-Nutzlast (ohne "arcd"): AnyData || "arcm" 01 03 pk [01 hash160 0] [03 len tag]; der
-/// @name nur, wenn alles in `most` Bytes passt (ARCADE: 1024)
-pub fn announce_data(pubkey: &[u8; 32], addr_h160: &[u8], tag: Option<&str>, most: usize) -> Vec<u8> {
-    let mut d = ANYDATA_HEAD.to_vec();
-    d.extend_from_slice(ARCM);
-    d.extend_from_slice(&[1, 3]);
-    d.extend_from_slice(pubkey);
-    d.push(1);
-    d.extend_from_slice(addr_h160);
-    d.push(0);
-    if let Some(t) = tag.filter(|t| d.len() + 2 + t.len() <= most) {
-        d.push(3);
-        d.push(t.len() as u8);
-        d.extend_from_slice(t.as_bytes());
-    }
-    d
-}
 
-/// Eine arcm-Nutzlast als AnyData (fuer Class C auf ARCADE)
+
+/// Eine Nutzlast als AnyData (Class C auf ARCADE; nur noch fuer Tests der ARCADE-Leser)
+#[cfg(test)]
 pub fn anydata_bytes(p: &[u8]) -> Vec<u8> {
     [&ANYDATA_HEAD[..], p].concat()
 }
@@ -420,19 +234,6 @@ mod tests {
         assert_eq!(obfuscation(from, 2)[1], sha256(hex::encode_upper(sha256(from.as_bytes())).as_bytes()));
     }
 
-    /// Ankuendigung, wie arcpay.rs sie auf ARCADE schreibt ("arcd" + Nutzlast im OP_RETURN), mit dem @name lesbar
-    #[test]
-    fn announce_on_arcade_readable() {
-        for tag in ["ab", "tbuuol", "zzmsgtest1", "abcdefghijkl"] {
-            let s = crate::arcwrite::op_return(&[MARKER, &announce_data(&[9u8; 32], &[1u8; 20], Some(tag), 1024)].concat());
-            let d = op_return_data(&s).expect("OP_RETURN lesbar");
-            let p = d.strip_prefix(MARKER).unwrap().strip_prefix(&ANYDATA_HEAD).unwrap();
-            let (key, addr, _) = announcement(p).expect("Ankuendigung lesbar");
-            assert_eq!(key, hex::encode([9u8; 32]));
-            assert_eq!(addr, Some(crate::b58check(crate::home::home().pkh, &[1u8; 20])));
-            assert!(p.ends_with(tag.as_bytes()));
-        }
-    }
 }
 
 /// Die Adresse, die ein Input (laut scriptSig) ausgibt: P2PKH aus dem Pubkey, sonst P2SH aus dem letzten Push

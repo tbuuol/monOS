@@ -2,21 +2,20 @@
 //! Seite das wissen?
 //!
 //! * ZUSTIMMUNG je Konto und App (Karte): das App-Fenster fragt den angemeldeten Nutzer ("App X moechte deine Wallet
-//!   sehen"), die Antwort liegt hier (<state>/access.json, {Konto: {Karte: {"wallet": Zeitpunkt}}}) und laesst sich
+//!   sehen"), die Antwort fuehrt der Browser (Plan 2026-12-16) und gibt sie beim Anmelden; die Box haelt sie nur im RAM. Laesst sich
 //!   zuruecknehmen. Gaeste haben keine Wallet.
 //! * BETRACHTER-TICKET wie bei den Arcades (dogecoin-arcade app.py _viewer_of): die Seite laeuft in einer Sandbox
 //!   ohne Ursprung und schickt kein Cookie mit; das Fenster holt (mit Cookie) ein Ticket, gebunden an Konto und Seite,
 //!   und rahmt /content/<Seite>?v=<Ticket>. content.rs setzt das Ticket als Seiten-Pass in die Seite (shims/page.js),
 //!   ihre Aufrufe an /r/ tragen es als Kopfzeile X-Arcade-Page (wie arcade-v1, nie mehr ueber den Referer).
 //!   connect-src erlaubt nur diese Arcade, das Ticket geht nirgends sonst hin. Eine Seite darf v= auch selbst anhaengen. Ein Ticket gilt 12 Stunden und verlaengert sich beim Gebrauch;
-//!   gespeichert wird nur sha256(Ticket) (<state>/viewer-tickets.json), damit ein Neustart offene Seiten nicht trennt.
+//!   gehalten wird nur sha256(Ticket), nur im RAM (ein Neustart der Box trennt offene Seiten).
 //!
 //! Das Ticket allein oeffnet nichts: /r/wallet (r.rs) prueft bei JEDER Frage die Zustimmung und ob die App noch
 //! freigeschaltet ist. Deshalb bekommt jedes angemeldete Fenster sein Ticket schon beim Oeffnen - eine Zustimmung
 //! mitten im Spiel wirkt sofort, ohne die Seite neu zu laden, und Zuruecknehmen ebenso.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -25,6 +24,7 @@ use crate::{now, sha256, App};
 
 pub const TICKET_SECS: u64 = 12 * 3600;
 const MAX_TICKETS: usize = 20_000;
+const MAX_GRANTS: usize = 200;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ticket {
@@ -35,47 +35,19 @@ pub struct Ticket {
     pub exp: u64,
 }
 
-impl Ticket {
-    fn to_json(&self) -> Value {
-        json!({"account": self.account, "address": self.address, "card": self.card, "page": self.page, "exp": self.exp})
-    }
-    fn from_json(v: &Value) -> Option<Ticket> {
-        Some(Ticket {
-            account: v["account"].as_str()?.into(),
-            address: v["address"].as_str()?.into(),
-            card: v["card"].as_str()?.into(),
-            page: v["page"].as_str()?.into(),
-            exp: v["exp"].as_u64()?,
-        })
-    }
-}
-
 struct Store {
-    path: PathBuf,
     tickets: HashMap<String, Ticket>, // sha256(Ticket) hex -> Ticket
 }
 
+// Nur im RAM (Plan 2026-12-16: keine Nutzerdaten auf der Box): ein Neustart der Box trennt offene App-Seiten
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
-static CONSENT: Mutex<()> = Mutex::new(());
+// Zustimmungen je Konto {Karte: Zeitpunkt}: gefuehrt im Browser, beim Anmelden hierher gegeben, nur im RAM
+static CONSENT: Mutex<Option<HashMap<String, HashMap<String, u64>>>> = Mutex::new(None);
 
-fn with_store<R>(app: &App, f: impl FnOnce(&mut Store) -> R) -> R {
+fn with_store<R>(_app: &App, f: impl FnOnce(&mut Store) -> R) -> R {
     let mut g = STORE.lock().unwrap();
-    let s = g.get_or_insert_with(|| {
-        let path = app.cfg.state.join("viewer-tickets.json");
-        let raw: HashMap<String, Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let t = now();
-        let tickets = raw.iter().filter_map(|(k, v)| Ticket::from_json(v).map(|x| (k.clone(), x))).filter(|(_, x)| x.exp > t).collect();
-        Store { path, tickets }
-    });
+    let s = g.get_or_insert_with(|| Store { tickets: HashMap::new() });
     f(s)
-}
-
-fn save(s: &Store) {
-    let m: serde_json::Map<String, Value> = s.tickets.iter().map(|(k, v)| (k.clone(), v.to_json())).collect();
-    let tmp = s.path.with_extension("new");
-    if std::fs::write(&tmp, Value::Object(m).to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, &s.path);
-    }
 }
 
 fn hashed(tok: &str) -> String {
@@ -100,7 +72,6 @@ pub fn mint(app: &App, account: &str, address: &str, card: &str, page: &str) -> 
             }
         }
         s.tickets.insert(hashed(&tok), Ticket { account: account.into(), address: address.into(), card: card.into(), page: page.into(), exp });
-        save(s);
     });
     (tok, exp)
 }
@@ -143,7 +114,6 @@ pub fn viewer_of(app: &App, query: &str, pass: &str, origin: Option<&str>) -> Op
             if let Some(x) = s.tickets.get_mut(&hashed(&tok)) {
                 x.exp = t + TICKET_SECS;
             }
-            save(s);
         }
         Some(held)
     })
@@ -176,54 +146,64 @@ pub fn with_pass(html: &[u8], pass: &str) -> Vec<u8> {
     out
 }
 
-// ------------------------------------------------------------------ Zustimmungen
+// ------------------------------------------------------------------ Zustimmungen (nur RAM, die Liste fuehrt der Browser)
 
-fn consent_path(app: &App) -> PathBuf {
-    app.cfg.state.join("access.json")
-}
-
-fn consent_load(p: &Path) -> Value {
-    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+fn with_consent<R>(f: impl FnOnce(&mut HashMap<String, HashMap<String, u64>>) -> R) -> R {
+    let mut g = CONSENT.lock().unwrap();
+    f(g.get_or_insert_with(HashMap::new))
 }
 
 /// Darf diese App (Karte) die Wallet dieses Kontos sehen?
-pub fn wallet_allowed(app: &App, account: &str, card: &str) -> bool {
-    let _g = CONSENT.lock().unwrap();
-    consent_load(&consent_path(app))[account][card]["wallet"].is_u64()
+pub fn wallet_allowed(_app: &App, account: &str, card: &str) -> bool {
+    with_consent(|m| m.get(account).is_some_and(|c| c.contains_key(card)))
 }
 
 /// Zustimmung geben (on) oder zuruecknehmen
-pub fn set_wallet(app: &App, account: &str, card: &str, on: bool) -> Result<(), String> {
-    let _g = CONSENT.lock().unwrap();
-    let p = consent_path(app);
-    let mut v = consent_load(&p);
-    let all = v.as_object_mut().unwrap();
-    if on {
-        let mine = all.entry(account.to_string()).or_insert_with(|| json!({}));
-        if !mine.is_object() {
-            *mine = json!({});
+pub fn set_wallet(_app: &App, account: &str, card: &str, on: bool) -> Result<(), String> {
+    with_consent(|m| {
+        let mine = m.entry(account.to_string()).or_default();
+        if on {
+            if mine.len() >= MAX_GRANTS && !mine.contains_key(card) {
+                return Err("too many apps with wallet access".to_string());
+            }
+            mine.insert(card.to_string(), now());
+        } else {
+            mine.remove(card);
         }
-        mine.as_object_mut().unwrap().insert(card.to_string(), json!({"wallet": now()}));
-    } else if let Some(mine) = all.get_mut(account).and_then(Value::as_object_mut) {
-        mine.remove(card);
         if mine.is_empty() {
-            all.remove(account);
+            m.remove(account);
         }
-    }
-    let tmp = p.with_extension("new");
-    std::fs::write(&tmp, v.to_string()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+        Ok(())
+    })
+}
+
+/// Beim Anmelden: die Zustimmungen, die der Browser fuer dieses Konto fuehrt ({Karte: Zeitpunkt}); ersetzt die alten
+pub fn set_all(account: &str, given: &Value) {
+    let list: HashMap<String, u64> = given
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .filter(|(k, _)| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+                .take(MAX_GRANTS)
+                .map(|(k, t)| (k.to_ascii_lowercase(), t.as_u64().unwrap_or_else(now)))
+                .collect()
+        })
+        .unwrap_or_default();
+    with_consent(|m| {
+        if list.is_empty() {
+            m.remove(account);
+        } else {
+            m.insert(account.to_string(), list);
+        }
+    });
 }
 
 /// Alle Apps, denen dieses Konto die Wallet zeigt: {Karte: Zeitpunkt}
-pub fn wallet_list(app: &App, account: &str) -> Value {
-    let _g = CONSENT.lock().unwrap();
-    let v = consent_load(&consent_path(app));
-    let m: serde_json::Map<String, Value> = v[account]
-        .as_object()
-        .map(|o| o.iter().filter_map(|(k, x)| x["wallet"].as_u64().map(|t| (k.clone(), json!(t)))).collect())
-        .unwrap_or_default();
-    Value::Object(m)
+pub fn wallet_list(_app: &App, account: &str) -> Value {
+    with_consent(|m| {
+        let o: serde_json::Map<String, Value> = m.get(account).map(|c| c.iter().map(|(k, t)| (k.clone(), json!(t))).collect()).unwrap_or_default();
+        Value::Object(o)
+    })
 }
 
 /// Die freigeschaltete App zu einer Karte, wie die Nutzer sie sehen (apps.rs public_list): (Name, Seite)
@@ -280,5 +260,19 @@ mod tests {
         // nichts, was kein Ticket sein kann, kommt in die Seite
         assert_eq!(with_pass(b"<p>", "a'b"), b"<p>".to_vec());
         assert_eq!(with_pass(b"<p>", ""), b"<p>".to_vec());
+    }
+}
+
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+
+    #[test]
+    fn consents_come_from_the_browser_and_stay_in_ram() {
+        let (acct, card) = ("ab".repeat(32), "cd".repeat(32));
+        set_all(&acct, &json!({ card.clone(): 5, "not-a-card": 1 }));
+        assert!(with_consent(|m| m[&acct].contains_key(&card) && m[&acct].len() == 1));
+        set_all(&acct, &json!({}));
+        assert!(with_consent(|m| !m.contains_key(&acct)));
     }
 }

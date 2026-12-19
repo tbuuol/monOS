@@ -108,6 +108,13 @@ export function addressOf(c, type, key) {
   throw new Error(`unknown address type ${type}`);
 }
 
+/** Ausgabe-Skript (hex) einer eigenen Legacy- oder Nested-Adresse (Omni: Pruefung der Class-B-Rueckholung) */
+export function scriptOf(type, key) {
+  if (type === 'legacy') return C.bytesToHex(C.concatBytes(Uint8Array.of(0x76, 0xa9, 0x14), key.h160, Uint8Array.of(0x88, 0xac)));
+  if (type === 'nested') return C.bytesToHex(C.concatBytes(Uint8Array.of(0xa9, 0x14), C.hash160(C.concatBytes(Uint8Array.of(0, 20), key.h160)), Uint8Array.of(0x87)));
+  throw new Error(`no script for address type ${type}`);
+}
+
 /** Alle Adressen eines Kontos: {chain: {legacy, nested?, native?, taproot?}} (nur oeffentliche Teile) */
 export function allAddresses(words, chains) {
   const out = {};
@@ -184,19 +191,33 @@ export function signMeasured(tx, key, type) {
  *  bei omni_funded_send die Gebuehren-Adresse). Jeder Eingang der Box nennt `address` und `kind`; keys: {Adresse: {key,
  *  type}}. Legacy: Signatur-Hash wie Core (SIGHASH_ALL, scriptCode = das ausgegebene Skript); Nested/Native: BIP143.
  *  Mit einem SegWit-Eingang wird mit Witness serialisiert (Legacy-Eingaenge haben dann eine leere Witness).
+ *  Class-B-Rueckholung (kind 'multisig', User 2026-12-16): ein nacktes 1-aus-n-Multisig, dessen ERSTER Schluessel der des
+ *  Absenders ist (`owner` = sein Typ, `address` = seine Adresse); Legacy-Signatur-Hash mit scriptCode = das Multisig,
+ *  scriptSig OP_0 <sig>.
  *  -> {hex, vsize} (vsize wie BIP141). */
 export function signInputs(tx, keys) {
   const who = tx.inputs.map((inp) => {
     const k = keys[inp.address];
-    if (!k || k.type !== inp.kind) throw new Error('An input does not belong to this wallet – nothing signed.');
+    if (!k || k.type !== (inp.kind === 'multisig' ? inp.owner : inp.kind)) throw new Error('An input does not belong to this wallet – nothing signed.');
     return k;
   });
-  const segwit = who.some((k) => k.type !== 'legacy');
+  const segwit = tx.inputs.some((inp) => inp.kind === 'nested' || inp.kind === 'native');
   const outs = C.concatBytes(varint(tx.outputs.length), outputsBytes(tx));
   const scripts = [], witnesses = [];
   tx.inputs.forEach((inp, i) => {
     const { key, type } = who[i];
-    if (type === 'legacy') {
+    if (inp.kind === 'multisig') {
+      const ms = C.hexToBytes(inp.script);
+      if (!(ms.length >= 37 && ms[0] === 0x51 && ms[1] === 33 && ms[ms.length - 1] === 0xae && C.bytesToHex(ms.subarray(2, 35)) === C.bytesToHex(key.pubBytes))) {
+        throw new Error('A multisig input does not start with your key – nothing signed.');
+      }
+      const pre = C.concatBytes(u32(tx.version), varint(tx.inputs.length),
+        ...tx.inputs.map((x, j) => C.concatBytes(outpoint(x), j === i ? push(ms) : Uint8Array.of(0), seqOf(x))),
+        outs, u32(tx.locktime || 0), u32(1));
+      const sig = C.secp256k1.sign(dsha(pre), key.priv, { prehash: false, format: 'der' });
+      scripts.push(C.concatBytes(Uint8Array.of(0), push(C.concatBytes(sig, Uint8Array.of(1)))));
+      witnesses.push(Uint8Array.of(0));
+    } else if (type === 'legacy') {
       const want = C.bytesToHex(C.concatBytes(Uint8Array.of(0x76, 0xa9, 0x14), key.h160, Uint8Array.of(0x88, 0xac)));
       if (inp.script !== want) throw new Error('An input does not belong to this key – nothing signed.');
       const pre = C.concatBytes(u32(tx.version), varint(tx.inputs.length),
@@ -216,4 +237,13 @@ export function signInputs(tx, keys) {
   if (!segwit) return { hex: C.bytesToHex(base), vsize: base.length };
   const full = C.concatBytes(u32(tx.version), Uint8Array.of(0x00, 0x01), ins, outs, ...witnesses, u32(tx.locktime || 0));
   return { hex: C.bytesToHex(full), vsize: Math.ceil((base.length * 3 + full.length) / 4) };
+}
+
+/** Das Konto auf der Heimat Kotia (Nutzer 2026-12-19): der Schluessel der Kotia-Wallet (m/44'/10'/0'/0/0 wie
+ *  Electrum-Kotia), nicht mehr der fruehere Konto-Pfad m/44'/1'/0'/0/0. Anmeldung, MoonBrix-Absender (IPs, Nachrichten,
+ *  Wallet-Beweise) und Gebuehren laufen ueber diese Adresse; der Anmelde-Schluessel (login) bleibt. */
+export function homeAccount(words, pkh) {
+  const a = C.fullAccount(words);
+  const k = keyFor(words, { chain: 'kot', testnet: false }, 'legacy');
+  return { ...a, priv: k.priv, pub: k.pub, address: C.address(k.pubBytes, pkh) };
 }

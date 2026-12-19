@@ -13,8 +13,9 @@
 //! * Inschrift uebertragen: OP_RETURN "arcd" + AnyData-Kopf + "INSC" 01 02 <txid, Leitungs-Reihenfolge>, dazu eine
 //!   kleine Ausgabe an den Empfaenger, die nach determine_reference (appindex.rs reference) die Referenz ist; das
 //!   Wechselgeld geht an den Absender und zaehlt dort nicht. Nur der jetzige Besitzer.
-//! * Nur die Heimat-Chain (home.rs, ARCADE; Plan E5: Apps duerfen dort um Zahlungen bitten): Adressen anderer Netze
-//!   werden abgelehnt.
+//! * Coins auf der Heimat Kotia (home.rs, Plan S4; mbx.rs fund), an eine Kotia-Adresse oder `name.tld` (MoonBrix).
+//!   Inschriften sind (bis S5) die des ARCADE-Index: sie gehen weiter auf ARCADE (arcpay.rs), an dieselbe Person in
+//!   ARCADE-Form. Adressen anderer Netze werden abgelehnt.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -161,19 +162,22 @@ pub fn transfer_data(txid: &str) -> Option<Vec<u8>> {
 
 /// Die Ausgaben, die eine Bitte verlangt (fund() haengt das Wechselgeld an den Absender an)
 pub fn outputs(kind: &str, to_address: &str, sats: u64, inscription: &str) -> Result<Vec<(u64, String)>, String> {
-    let to = crate::home::script_of(to_address).ok_or_else(|| format!("not a {} address", crate::home::home().name))?;
     match kind {
-        "coins" => Ok(vec![(sats, to)]),
-        "inscription" => Ok(vec![(0, crate::op_return_script(&transfer_data(inscription).ok_or("not an inscription id")?)), (dust(), to)]),
+        "coins" => Ok(vec![(sats, crate::home::script_of(to_address).ok_or_else(|| format!("not a {} address", crate::home::home().name))?)]),
+        "inscription" => {
+            // dieselbe Person auf ARCADE (derselbe Schluessel)
+            let h = crate::home::key_hash(to_address).ok_or("not an address of a known chain")?;
+            let to = format!("76a914{}88ac", hex::encode(h));
+            Ok(vec![(0, crate::op_return_script(&transfer_data(inscription).ok_or("not an inscription id")?)), (crate::home::arcade().dust, to)])
+        }
         _ => Err("a page may ask for coins or an inscription".into()),
     }
 }
 
 pub fn resolve_to(app: &App, to: &str) -> Result<String, String> {
     let t = to.trim();
-    if let Some(tag) = t.strip_prefix('@') {
-        let tag = tag.to_ascii_lowercase();
-        return crate::names::holder(app, &tag).map(|h| h.address).ok_or_else(|| format!("nobody holds @{tag} on this chain"));
+    if crate::wallets::name_parts(t).is_some() {
+        return crate::names::holder(app, t).map(|h| h.address).ok_or_else(|| format!("nobody holds {t}"));
     }
     // nur Adressen der Heimat: andere Netze haben andere Versionsbytes
     crate::home::script_of(t).map(|_| t.to_string()).ok_or_else(|| format!("not a {} address (other networks are refused)", crate::home::home().name))
@@ -268,9 +272,9 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
 /// GET /r/send/<id>: wie die Bitte steht (mit Bestaetigungen, wenn gesendet)
 pub fn status(app: &App, id: &str) -> (u16, Value) {
     let Some(a) = with(app, |s| s.rows.get(id).cloned()) else { return (404, json!({"error": "no such request"})) };
-    // Bestaetigungen vom eigenen ARCADE-Knoten (gettxheight)
+    // Bestaetigungen von den Teilern des geliehenen ARCADE (arc.rs confirmations)
     let conf = if a.status == "sent" && !a.txid.is_empty() {
-        crate::arc::one("gettxheight", json!([a.txid])).ok().map(|v| v["confirmations"].as_u64().unwrap_or(0))
+        crate::arc::confirmations(&a.txid)
     } else {
         None
     };
@@ -300,15 +304,21 @@ fn mine(app: &App, account: &str, id: &str) -> Result<Ask, (u16, String)> {
     Ok(a)
 }
 
-/// Die unsignierte Transaktion zur Bitte (Coins nur von der Adresse des Kontos): {offer, tx, fee}
-pub fn build(app: &App, account: &str, id: &str) -> Result<Value, (u16, String)> {
+/// Die unsignierte Transaktion zur Bitte (Coins nur von der Adresse des Kontos): {offer, tx, fee}. Coins auf Kotia mit
+/// genau b.fee Gebuehr (der Browser baut zuerst mit 0, signiert, liest die Groesse ab, wie bei jeder Zahlung).
+pub fn build(app: &App, account: &str, id: &str, b: &Value) -> Result<Value, (u16, String)> {
     let a = mine(app, account, id)?;
     if a.kind == "inscription" && crate::home_inscription(&a.inscription).is_none_or(|i| !crate::home::same_key(&i.owner, &a.address)) {
         fail(app, id, "that inscription is not yours to send any more");
         return Err((409, "that inscription is not yours to send any more".into()));
     }
     let outs = outputs(&a.kind, &a.to_address, a.sats, &a.inscription).map_err(|e| (400, e))?;
-    let mut v = crate::fund(app, &a.address, outs, "#Sent by app")?;
+    let mut v = if a.kind == "coins" {
+        let outs = outs.into_iter().map(|(v, s)| json!({"value": v, "script": s})).collect();
+        crate::mbx::fund(app, &a.address, outs, b["fee"].as_u64().unwrap_or(0)).map_err(|e| (400, e))?
+    } else {
+        crate::arcpay::fund_outputs(app, &a.address, outs, "#Sent by app")?
+    };
     let offer = v["offer"].as_str().unwrap_or("").to_string();
     with(app, |s| {
         if let Some(x) = s.rows.get_mut(id) {
@@ -403,13 +413,16 @@ mod tests {
     }
 
     #[test]
-    fn only_arcade_addresses_are_paid() {
-        // Pepecoin Mainnet (56), Pepecoin Testnet (113), Kotia (46) und Bitcoin: hier wird nur auf ARCADE gezahlt
-        for v in [56u8, 113, 46] {
+    fn coins_only_to_kotia_addresses() {
+        // Pepecoin Mainnet (56), Pepecoin Testnet (113), ARCADE und Bitcoin: Coins gehen nur auf Kotia (die Heimat)
+        for v in [56u8, 113, crate::home::arcade().pkh] {
             assert!(outputs("coins", &crate::b58check(v, &[7u8; 20]), 100, "").is_err());
         }
         assert!(outputs("coins", "1BoatSLRHtKNngkdXEeobR76b53LETtpyT", 100, "").is_err());
-        let arc = crate::b58check(crate::home::home().pkh, &[7u8; 20]);
-        assert_eq!(outputs("coins", &arc, 100, "").unwrap().len(), 1);
+        let kot = crate::b58check(46, &[7u8; 20]);
+        assert_eq!(outputs("coins", &kot, 100, "").unwrap(), vec![(100, format!("76a914{}88ac", "07".repeat(20)))]);
+        // eine Inschrift (ARCADE) geht an denselben Schluessel auf ARCADE
+        let o = outputs("inscription", &kot, 0, &"ab".repeat(32)).unwrap();
+        assert_eq!(o[1], (crate::home::arcade().dust, format!("76a914{}88ac", "07".repeat(20))));
     }
 }

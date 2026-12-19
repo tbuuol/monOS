@@ -199,13 +199,13 @@ pub fn assemble(t: &Terms, a_pub: Option<&[u8]>, a_coins: &[Coin], b_coins: &[Co
         }
         if !oka {
             if na == ua.len() {
-                return Err(format!("not enough {} at {}: {} needed", crate::home::home().unit, t.a, pep(need_a + dust())));
+                return Err(format!("not enough {} at {}: {} needed", crate::home::arcade().unit, t.a, pep(need_a + dust())));
             }
             na += 1;
         }
         if !okb {
             if nb == ub.len() {
-                return Err(format!("not enough {} at {}: {} needed", crate::home::home().unit, t.b, pep(need_b + dust())));
+                return Err(format!("not enough {} at {}: {} needed", crate::home::arcade().unit, t.b, pep(need_b + dust())));
             }
             nb += 1;
         }
@@ -433,12 +433,12 @@ pub fn api(app: &App, me: &str, tag: Option<&str>, coinpub: Option<Vec<u8>>, op:
     // Der Index liest auf ARCADE (appnets.rs, Idx::for_chain swaps: false) keine Tausche - ein Tausch wuerde gesendet,
     // ohne dass sich die Inschrift bewegt. Bis ein eigener Plan das oeffnet (D4): keiner.
     if !TRADES_OPEN {
-        return Err((409, format!("trades between players are not open on {} yet", crate::home::home().name)));
+        return Err((409, format!("trades between players are not open on {} yet", crate::home::arcade().name)));
     }
     for k in ["chain", "network"] {
         if let Some(n) = b[k].as_str().filter(|n| !n.is_empty()) {
-            if n != crate::home::home().net {
-                return Err((400, format!("only {}: this arcade trades on its home chain only", crate::home::home().name)));
+            if n != crate::home::arcade().net {
+                return Err((400, format!("only {}: this arcade trades on its home chain only", crate::home::arcade().name)));
             }
         }
     }
@@ -478,7 +478,7 @@ pub fn api(app: &App, me: &str, tag: Option<&str>, coinpub: Option<Vec<u8>>, op:
             let raw_b = hexbytes(b, "raw_b")?;
             let whole = merge(&t, &raw, &raw_b, &a_coins).map_err(|e| (400, e))?;
             verify(&t, &whole, &a_coins, &b_coins, &owners, h, true).map_err(|e| (400, e))?;
-            let txid = crate::arcwrite::broadcast(&hex::encode(&whole)).map_err(|e| (502, format!("the node refused it: {e}")))?;
+            let txid = crate::arc::broadcast(&hex::encode(&whole)).map_err(|e| (502, format!("the node refused it: {e}")))?;
             crate::log(&format!("Tausch {} gesendet: {txid} ({} <-> {})", if t.bundle { "Buendel" } else { "eins gegen eins" }, t.a, t.b));
             Ok(json!({"ok": true, "txid": txid}))
         }

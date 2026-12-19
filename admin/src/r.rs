@@ -76,26 +76,8 @@ fn allowed_viewer(app: &App, query: &str, pass: &str, origin: Option<&str>) -> R
     Ok(t)
 }
 
-/// Der angemeldete Betrachter einer freigeschalteten App, OHNE Wallet-Zustimmung: fuer Arcade Git (arcwrite.rs), wo
-/// jede Schreibaktion ohnehin einzeln im Fenster bestaetigt und im Browser signiert wird (wie arcade-v1 reposvc)
-fn signed_in_viewer(app: &App, query: &str, pass: &str, origin: Option<&str>) -> Result<crate::viewer::Ticket, (u16, Value)> {
-    let Some(t) = crate::viewer::viewer_of(app, query, pass, origin) else {
-        return Err((403, json!({"tag": null, "error": "nobody signed in is looking at this page"})));
-    };
-    if crate::viewer::enabled_app(app, &t.card).is_none_or(|(_, page)| page != t.page) {
-        return Err((403, json!({"tag": null, "error": "this app is not enabled on this arcade"})));
-    }
-    Ok(t)
-}
-
-/// POST /r/send (sendreq.rs), POST /r/repo/<op> (arcwrite.rs): eine Bitte, nie eine Aktion
+/// POST /r/send (sendreq.rs): eine Bitte, nie eine Aktion
 pub fn post(app: &App, path: &str, query: &str, pass: &str, origin: Option<&str>, body: &Value) -> Option<(u16, Value)> {
-    if let Some(op) = path.strip_prefix("/r/repo/") {
-        return Some(match signed_in_viewer(app, query, pass, origin) {
-            Ok(t) => crate::arcwrite::file(app, &t, op, body),
-            Err(e) => e,
-        });
-    }
     if path != "/r/send" {
         return None;
     }
@@ -126,10 +108,6 @@ fn wallet(app: &App, query: &str, pass: &str, origin: Option<&str>) -> (u16, Val
 
 /// (HTTP-Status, Antwort) fuer GET /r/...; None: keine dieser Schnittstellen
 pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&str>) -> Option<(u16, Value)> {
-    // Repositories der ARCADE-Chain (arcgit.rs: /r/git/repos, repo, items)
-    if let Some(r) = crate::arcgit::page_read(path, query) {
-        return Some(r);
-    }
     // Explorer fuer Apps (explorer.rs: /r/explorer/<name>?args=<json>)
     if let Some(r) = crate::explorer::page_read(app, path, query) {
         return Some(r);
@@ -172,32 +150,21 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
         }
         ["wallet"] => wallet(app, query, pass, origin),
         ["send", id] => crate::sendreq::status(app, id),
-        // Arcade Git schreiben (arcwrite.rs): der eigene @tag auf ARCADE, der Stand einer Bitte
-        ["repo", "me"] => match signed_in_viewer(app, query, pass, origin) {
-            Ok(t) => crate::arcwrite::me(&t),
-            Err(e) => e,
-        },
-        ["repo", "req", id] => {
-            let page = crate::viewer::viewer_of(app, query, pass, origin).map(|t| t.page);
-            crate::arcwrite::status(app, page.as_deref(), id)
-        }
-        // Ist eine Transaktion im Block? (fuer Tausche: settled erst nach dem Block) - beim eigenen ARCADE-Knoten
+        // Ist eine Transaktion im Block? - beim geliehenen ARCADE (das Wort des Teilers, arc.rs confirmations)
         ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) => {
             let t = txid.to_ascii_lowercase();
-            match crate::arc::one("gettxheight", json!([t])) {
-                Ok(v) if !v.is_null() => {
-                    let c = v["confirmations"].as_u64().unwrap_or(0);
-                    (200, json!({"txid": t, "known": true, "confirmed": c > 0, "confirmations": c, "conflicted": false}))
-                }
-                _ => (200, json!({"txid": t, "known": false, "confirmed": false, "confirmations": 0, "conflicted": false})),
+            match crate::arc::confirmations(&t) {
+                Some(c) => (200, json!({"txid": t, "known": true, "confirmed": c > 0, "confirmations": c, "conflicted": false})),
+                None => (200, json!({"txid": t, "known": false, "confirmed": false, "confirmations": 0, "conflicted": false})),
             }
         }
         ["blockheight"] => (200, json!(crate::home_index_height())),
         ["blocktime"] => {
             let t = crate::arc::one("getblockcount", json!([]))
                 .and_then(|n| crate::arc::one("getblockhash", json!([n])))
-                .and_then(|h| crate::arc::one("getblock", json!([h, true])))
-                .map(|b| b["time"].clone())
+                .and_then(|h| crate::arc::one("getblock", json!([h, 0])))
+                .and_then(|r| crate::arc::stored(&hex::decode(r.as_str().unwrap_or("")).map_err(|e| e.to_string())?))
+                .map(|b| json!(b.header.time))
                 .unwrap_or(Value::Null);
             (200, t)
         }

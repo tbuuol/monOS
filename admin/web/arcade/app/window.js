@@ -17,9 +17,11 @@ async function get(url) {
   return r.json();
 }
 // Krypto erst bei Bedarf, dann auf die Heimat-Chain der Arcade gestellt (Adressform, Signatur-Praefix: crypto.js setHome)
+let HOMEP = null;   // /api/home (Kotia)
 async function loadC() {
   const c = await import('../crypto.js?v=15');
-  c.setHome(await get('/api/home').catch(() => null));
+  HOMEP = await get('/api/home').catch(() => null);
+  c.setHome(HOMEP);
   return c;
 }
 async function post(url, body) {
@@ -27,6 +29,45 @@ async function post(url, body) {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   return j;
+}
+
+// ------------------------------------------------------------------ Woerter und Zustimmungen (Plan 2026-12-16)
+// Die Box hat keine Nutzerdatenbank: die 12 Woerter liegen versiegelt (Passwort des Arcade-Tabs) in diesem Browser.
+// Dieses Fenster ist ein eigener Tab: es nimmt den Block aus seinem sessionStorage, sonst aus "Remember on this device"
+// (IndexedDB), sonst fragt es den offenen Arcade-Tab ueber BroadcastChannel – im selben Browser, nie ueber das Netz.
+const SEAL = 'arcade-sealed';
+const idbGet = () => new Promise((res) => {
+  try {
+    const o = indexedDB.open('arcade', 1);
+    o.onupgradeneeded = () => o.result.createObjectStore('kv');
+    o.onerror = () => res(null);
+    o.onsuccess = () => { try { const r = o.result.transaction('kv', 'readonly').objectStore('kv').get(SEAL); r.onsuccess = () => res(r.result || null); r.onerror = () => res(null); } catch { res(null); } };
+  } catch { res(null); }
+});
+async function sealedBlob() {
+  try { const b = JSON.parse(sessionStorage.getItem(SEAL) || 'null'); if (b) return b; } catch { /* weiter */ }
+  const kept = await idbGet();
+  if (kept) return kept;
+  return new Promise((res) => {
+    try {
+      const bc = new BroadcastChannel('arcade-seal'), q = Math.random().toString(36).slice(2);
+      const t = setTimeout(() => { bc.close(); res(null); }, 1500);
+      bc.onmessage = (e) => { if (e.data && e.data.a === 'sealed' && e.data.id === q && e.data.blob) { clearTimeout(t); bc.close(); res(e.data.blob); } };
+      bc.postMessage({ q: 'sealed', id: q });
+    } catch { res(null); }
+  });
+}
+// Zustimmungen fuehrt der Browser je Konto (Schluessel = Hash des Anmeldeschluessels, wie app.js localId)
+async function grantsKey() {
+  C = C || await loadC();
+  return `arcade-grants:${C.bytesToHex(C.sha256(new TextEncoder().encode(`arcade-local:${account.pubkey}`))).slice(0, 24)}`;
+}
+async function grantSet(on) {
+  const k = await grantsKey();
+  let g = {};
+  try { g = JSON.parse(localStorage.getItem(k) || '{}'); } catch { /* leer */ }
+  if (on) g[id] = Math.floor(Date.now() / 1000); else delete g[id];
+  try { localStorage.setItem(k, JSON.stringify(g)); } catch { /* egal */ }
 }
 
 // ------------------------------------------------------------------ Speicher
@@ -352,7 +393,8 @@ window.addEventListener('pagehide', () => {
 
 // ------------------------------------------------------------------ Wallet-Zugriff (arcade.access.wallet)
 // Die Karte zeichnet DIESES Fenster ueber dem Rahmen, wo die App nicht hinkommt; die App bekommt nur die Antwort.
-// Die Zustimmung liegt auf der Box je Konto und App (/api/access/<Karte>); /r/wallet fragt sie bei jedem Aufruf,
+// Die Zustimmung fuehrt der Browser (grantSet) und gibt sie der Box (/api/access/<Karte>, dort nur im RAM der Sitzung);
+// /r/wallet fragt sie bei jedem Aufruf,
 // darum wirken Ja und Zuruecknehmen sofort, ohne die Seite neu zu laden (das Ticket hat der Rahmen schon).
 let walletOn = false, asking = null, appInfo = null;
 
@@ -386,11 +428,12 @@ async function walletAsk() {
   asking = (async () => {
     const name = appInfo.name || 'This app';
     const yes = await card(`${name} wants to see your wallet`, [
-      `${name}${appInfo.by ? ` by @${appInfo.by}` : ''} wants to know who is playing: your address${account.tag ? ` and @${account.tag}` : ''}, your balance (ARCADE, testnet) and how many inscriptions you own.`,
+      `${name}${appInfo.by ? ` by ${appInfo.by}` : ''} wants to know who is playing: your address${account.tag ? ` and ${account.tag}` : ''}, your balance (Kotia) and how many inscriptions you own.`,
       'The app cannot spend anything with this. You can revoke your consent in the bar at the top at any time.',
     ], 'Yes, show', 'No');
     if (!yes) return { wallet: false, status: 'declined' };
     await post(`/api/access/${id}`, { wallet: true });
+    await grantSet(true);
     walletOn = true; showWallet();
     return { wallet: true, status: 'allowed' };
   })();
@@ -421,7 +464,7 @@ function certCard(who) {
     let pw = null;
     if (!acct) {
       pw = document.createElement('input'); pw.type = 'password'; pw.className = 'pw';
-      pw.placeholder = 'Your password'; pw.autocomplete = 'current-password';
+      pw.placeholder = 'Password of your Arcade tab'; pw.autocomplete = 'current-password';
       c.append(pw);
     }
     const row = document.createElement('div'); row.className = 'row';
@@ -465,35 +508,44 @@ async function unlockWith(pw) {
   if (acct) return acct;
   C = C || await loadC();
   const me = await get('/api/me');
-  if (!me.tag) throw new Error('This account has no @name yet: please sign in on the Arcade page.');
-  const w = await get(`/signin/${encodeURIComponent(me.tag)}`);
-  const a = C.fullAccount(await C.arcadeOpen(w.blob, pw));
-  if (a.address !== me.address) throw new Error('This vault does not belong to this account.');
+  const blob = await sealedBlob();
+  if (!blob) throw new Error('Open the Arcade page in this browser and sign in with your 12 words first (or unlock it there).');
+  let words;
+  try { words = await C.arcadeOpen(blob, pw); } catch { throw new Error('The password is wrong.'); }
+  // das Kotia-Konto (wallet.js homeAccount, Nutzer 2026-12-19: Electrum-Pfad 44'/10')
+  const a = (await import('../wallet.js?v=13')).homeAccount(words, HOMEP.pkh);
+  if (a.address !== me.address) throw new Error('These words do not belong to the signed-in account.');
+  try { sessionStorage.setItem(SEAL, JSON.stringify(blob)); } catch { /* egal */ }
   acct = a;
   return acct;
 }
 
+// Coins gehen auf Kotia (S4), Inschriften noch auf ARCADE (bis S5). Gebuehr wie bei jeder Zahlung (Nutzer 2026-12-01,
+// ohne Schaetzung): nach dem Ja wird mit Gebuehr 0 gebaut und signiert, die Groesse abgelesen, mit vByte x Satz + 1 neu
+// gebaut und signiert; erst dann zeigt die Karte die Gebuehr und "Send now".
+const unitOf = (r) => (r.kind === 'inscription' ? 'tARC' : 'KOT');
+function costs(tx) {
+  const inSum = tx.inputs.reduce((s, i) => s + i.amount, 0);
+  const own = tx.outputs.filter((o) => o.script === tx.inputs[0].script).reduce((s, o) => s + o.value, 0);
+  return { fee: inSum - tx.outputs.reduce((s, o) => s + o.value, 0), total: inSum - own };
+}
 function sendCard(r, offer) {
   return new Promise((done) => {
     const name = (appInfo && appInfo.name) || 'This app';
     const tx = offer && offer.tx;
-    const inSum = tx ? tx.inputs.reduce((s, i) => s + i.amount, 0) : 0;
-    const outSum = tx ? tx.outputs.reduce((s, o) => s + o.value, 0) : 0;
-    const own = tx ? tx.outputs.filter((o) => o.script === tx.inputs[0].script).reduce((s, o) => s + o.value, 0) : 0;
-    const fee = inSum - outSum, total = inSum - own;
     const box = document.createElement('div'); box.className = 'ask';
     const c = document.createElement('div'); c.className = 'card';
     const add = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; c.append(e); return e; };
     add('h2', `${name} wants to send ${r.kind === 'inscription' ? 'an inscription' : 'coins'}`);
-    add('p', `To: ${r.to_tag ? `@${r.to_tag} (${r.to_address})` : r.to_address}`);
-    add('p', r.kind === 'inscription' ? `Inscription: ${r.name || r.inscription}` : `Amount: ${pep(r.sats)} tARC (Testnet)`);
+    add('p', `To: ${r.to_tag ? `${r.to_tag} (${r.to_address})` : r.to_address}`);
+    add('p', r.kind === 'inscription' ? `Inscription: ${r.name || r.inscription}` : `Amount: ${pep(r.sats)} KOT (real money)`);
     if (r.label || r.note) add('p', `The app says: ${[r.label, r.note].filter(Boolean).join(' – ')}`);
-    if (tx) add('p', `Fee: ${pep(fee)} tARC · total ${pep(total)} tARC from your balance`);
+    const feeLine = tx ? add('p', r.kind === 'inscription' ? `Fee: ${pep(costs(tx).fee)} tARC · total ${pep(costs(tx).total)} tARC` : 'Fee: computed exactly after “Yes” (size × fee rate), shown before anything is sent') : null;
     const why = add('p', offer ? '' : 'The box could not build the transaction.');
     let pw = null;
     if (offer && !acct) {
       pw = document.createElement('input');
-      pw.type = 'password'; pw.placeholder = 'Your password to sign'; pw.autocomplete = 'current-password';
+      pw.type = 'password'; pw.placeholder = 'Password of your Arcade tab'; pw.autocomplete = 'current-password';
       pw.className = 'pw';
       c.append(pw);
     }
@@ -504,14 +556,35 @@ function sendCard(r, offer) {
     c.append(row); box.append(c);
     const end = (v) => { box.remove(); done(v); };
     bn.onclick = () => end(false);
+    let ready = null;   // {offer, hex} nach dem Messen
     const go = async () => {
       by.disabled = bn.disabled = true;
       try {
-        why.textContent = 'Signing …';
-        const a = await unlockWith(pw ? pw.value : '');
-        const hex = C.signTx(offer.tx, a);
+        if (!ready) {
+          why.textContent = 'Signing …';
+          const a = await unlockWith(pw ? pw.value : '');
+          let o = offer, hex = C.signTx(o.tx, a);
+          if (r.kind !== 'inscription') {
+            const h = await get('/api/feehint?chain=kot').catch(() => ({}));
+            const rate = h.min || 10;
+            for (let n = 0; n < 5; n++) {
+              const want = Math.ceil((hex.length / 2) * rate) + 1;
+              if (o.tx.fee >= want) break;
+              o = await post(`/api/sendreqs/${r.id}/build`, { fee: want });
+              hex = C.signTx(o.tx, a);
+            }
+          }
+          ready = { offer: o, hex };
+          const k = costs(o.tx);
+          if (feeLine) feeLine.textContent = `Fee: ${pep(k.fee)} ${unitOf(r)} (${hex.length / 2} bytes) · total ${pep(k.total)} ${unitOf(r)} from your balance`;
+          if (pw) { pw.remove(); pw = null; }
+          by.textContent = 'Send now';
+          why.textContent = '';
+          by.disabled = bn.disabled = false;
+          return;
+        }
         why.textContent = 'Sending …';
-        await post(`/api/sendreqs/${r.id}/send`, { offer: offer.offer, hex });
+        await post(`/api/sendreqs/${r.id}/send`, { offer: ready.offer.offer, hex: ready.hex });
         end(true);
       } catch (e) {
         why.textContent = String(e.message || e);
@@ -540,80 +613,6 @@ async function sendRequests() {
       if (!sent) await post(`/api/sendreqs/${r.id}/deny`, {}).catch(() => {});
     }
   } finally { sendBusy = false; }
-}
-
-// ------------------------------------------------------------------ Arcade Git schreiben (POST /r/repo/<op>, arcwrite.rs)
-// Wie Senden: die App bittet nur. Die Box baut die Schritte UNSIGNIERT (zuerst die Blobs - Packs oder Text -, dann
-// den Datensatz, der das Wechselgeld davon ausgibt). Nach dem Ja signiert der Browser jeden Schritt (crypto.js signTx,
-// derselbe Schluessel wie das Konto, ARCADE-Testnet), die Box prueft ihn und baut erst dann den naechsten.
-let repoBusy = false;
-const tarc = (s) => (s / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
-
-function repoCard(r, first) {
-  return new Promise((done) => {
-    const name = (appInfo && appInfo.name) || 'This app';
-    const box = document.createElement('div'); box.className = 'ask';
-    const c = document.createElement('div'); c.className = 'card';
-    const add = (tag, text) => { const e = document.createElement(tag); e.textContent = text; c.append(e); return e; };
-    add('h2', `${name} wants to write on the ARCADE chain`);
-    add('p', `${r.what.charAt(0).toUpperCase()}${r.what.slice(1)}.`);
-    add('p', `As @${r.tag} (${r.address}), ARCADE testnet.`);
-    if (first) add('p', `Fee: about ${tarc(first.total_fee)} tARC${first.steps > 1 ? ` in ${first.steps} transactions` : ''}.`);
-    const why = add('p', first ? '' : `Not possible: ${r.buildError}`);
-    let pw = null;
-    if (first && !acct) {
-      pw = document.createElement('input');
-      pw.type = 'password'; pw.placeholder = 'Your password to sign'; pw.autocomplete = 'current-password';
-      pw.className = 'pw';
-      c.append(pw);
-    }
-    const row = document.createElement('div'); row.className = 'row';
-    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = 'No';
-    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = 'Yes, sign';
-    row.append(bn); if (first) row.append(by);
-    c.append(row); box.append(c);
-    const end = (v) => { box.remove(); done(v); };
-    bn.onclick = () => end(false);
-    const go = async () => {
-      by.disabled = bn.disabled = true;
-      try {
-        why.textContent = 'Signing …';
-        const a = await unlockWith(pw ? pw.value : '');
-        let step = first;
-        for (;;) {
-          const hex = C.signTx(step.tx, a);
-          const res = await post(`/api/repoasks/${r.id}/next`, { step: step.step, hex });
-          if (res.done) break;
-          step = res;
-          why.textContent = `Signing ${step.step + 1} of ${step.steps} …`;
-        }
-        end(true);
-      } catch (e) {
-        why.textContent = String(e.message || e);
-        by.disabled = bn.disabled = false;
-      }
-    };
-    by.onclick = go;
-    if (pw) pw.onkeydown = (e) => { if (e.key === 'Enter') go(); };
-    $('#stage').append(box);
-    (pw || by).focus();
-  });
-}
-
-async function repoRequests() {
-  if (!account || repoBusy) return;
-  let list;
-  try { list = (await get(`/api/repoasks?card=${id}`)).requests || []; } catch { return; }
-  if (!list.length) return;
-  repoBusy = true;
-  try {
-    for (const r of list) {
-      let first = null;
-      try { first = await post(`/api/repoasks/${r.id}/build`, {}); } catch (e) { r.buildError = e.message; }
-      const sent = await repoCard(r, first);
-      if (!sent) await post(`/api/repoasks/${r.id}/deny`, {}).catch(() => {});
-    }
-  } finally { repoBusy = false; }
 }
 
 // ------------------------------------------------------------------ Tausch (arcade.swap.trade, trade.rs)
@@ -700,7 +699,7 @@ function tradeCard(title, lead, prepare, yesText) {
     let pw = null;
     if (!acct) {
       pw = document.createElement('input'); pw.type = 'password'; pw.className = 'pw';
-      pw.placeholder = 'Your password'; pw.autocomplete = 'current-password';
+      pw.placeholder = 'Password of your Arcade tab'; pw.autocomplete = 'current-password';
       c.append(pw);
     }
     const row = document.createElement('div'); row.className = 'row';
@@ -977,8 +976,8 @@ async function start() {
   page = app.page;
   document.title = `${app.name} · LiteWorldsQuest monOS`;
   $('#name').textContent = app.name;
-  $('#by').textContent = app.by ? `by @${app.by}` : '';
-  $('#who').textContent = account ? (account.tag ? `@${account.tag}` : 'signed in') : 'Guest: progress saved only in this browser, wallet off';
+  $('#by').textContent = app.by ? `by ${app.by}` : '';
+  $('#who').textContent = account ? `${account.tag || account.guest || 'signed in'}` : 'Guest: progress saved only in this browser, wallet off';
   appInfo = app;
   // Angemeldet: Zustimmung lesen und das Betrachter-Ticket fuer diese Seite holen (die Seite sieht damit nur etwas,
   // wenn der Nutzer zustimmt: /r/wallet prueft das jedes Mal)
@@ -988,9 +987,8 @@ async function start() {
     try { ticket = (await post('/api/viewer', { card: id })).ticket || ''; } catch { ticket = ''; }
     showWallet();
     setInterval(sendRequests, 2500);               // Bitten der App zu senden (nur mit Wallet-Zugriff)
-    setInterval(repoRequests, 2500);               // Arcade Git: jede Schreibaktion einzeln bestaetigt
     $('#revoke').onclick = async () => {
-      try { await post(`/api/access/${id}`, { wallet: false }); walletOn = false; showWallet(); }
+      try { await post(`/api/access/${id}`, { wallet: false }); await grantSet(false); walletOn = false; showWallet(); }
       catch (e) { alert(`Revoking failed: ${e.message}`); }
     };
   }

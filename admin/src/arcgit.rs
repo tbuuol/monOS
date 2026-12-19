@@ -1,3 +1,8 @@
+//! SEIT MOONBRIX S5 (Nutzer 2026-12-19: "Der Admin account soll auf ARCADE bleiben ... sonst erkennen uns andere Arcades
+//! nicht im Netzwerk als @atlantis"): dieser Ledger laeuft fuer den @name des Betreibers auf ARCADE (Admin-Panel,
+//! about.json fuer meshd), aus den geliehenen und selbst geprueften ARCADE-Bloecken. Swaps liest er nicht mehr.
+#![allow(dead_code)]
+//!
 //! Repositories der ARCADE-Chain (Arcade Git), aus den geliehenen und selbst geprueften ARCADE-Bloecken: ein
 //! eigener Ledger fuer @tags (mit dem Ablauf der ARCADE-Chain) und Repositories, nach den Regeln von arcade-v1
 //! (arcl/: tags.rs, repos.rs, extract.rs, payload.rs unveraendert; der Ablauf ueber Bloecke wie engine.rs dort:
@@ -490,9 +495,7 @@ fn any_data(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
     if data.len() >= 5 && &data[..4] == b"A://" {
         return wallets(l, c, r, data);
     }
-    if data.len() >= 6 && &data[..4] == crate::swaps::MAGIC {
-        return swap(l, c, r, data);
-    }
+    // "SWAP" (die frueheren ARCADE-Swaps) liest dieser Ledger seit MoonBrix S5 nicht mehr: Swaps stehen auf Kotia
     if data.len() >= 6 && &data[..4] == repos::MARKER {
         return repo(l, c, r);
     }
@@ -538,80 +541,6 @@ fn wallets(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
 }
 
 
-/// Atomic Swaps (Testnet, swaps.rs): "SWAP" 01 01 Angebot / 02 Annahme / 03 Rueckzug.
-/// Ein Angebot braucht einen @tag; je Maker hoechstens EIN offenes, nicht abgelaufenes Angebot (Phase 1).
-/// Annehmen: offen, nicht abgelaufen, nicht der Maker selbst, Annehmer mit @tag, Frist d >= dmin.
-fn swap(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
-    use crate::swaps::{offer_ok, parse, take_ok, Rec};
-    let Some(rec) = parse(data) else { return Ok(()) };
-    let me = r.atx.sender.clone();
-    if tag_of(l, &me).is_none() {
-        return Err("a swap needs an @name".into());
-    }
-    match rec {
-        Rec::Offer { x, n, y, m, dmin, pubk, exp } => {
-            if !offer_ok(x, n, y, m, dmin, &pubk, exp, c.h) {
-                return Err("swap offer out of bounds".into());
-            }
-            let by = [k(), me.as_bytes().to_vec(), vec![0]].concat();
-            for (key, _) in l.scan(SWAP_BY, &by) {
-                let id = &key[by.len()..];
-                if let Some(o) = l.jget(SWAP, &[k(), id.to_vec()].concat()) {
-                    if o["state"] == "open" && o["exp"].as_u64().unwrap_or(0) > c.h as u64 {
-                        return Err("one open swap offer per maker".into());
-                    }
-                }
-            }
-            let id = r.txid.clone();
-            l.jput(SWAP, &[k(), id.as_bytes().to_vec()].concat(), &json!({
-                "id": id, "maker": me, "x": x, "n": n, "y": y, "m": m, "dmin": dmin, "pub": hex::encode(pubk),
-                "exp": exp, "state": "open", "h": c.h, "time": c.time}));
-            l.put(SWAP_BY, &[by, id.as_bytes().to_vec()].concat(), &[]);
-        }
-        Rec::Take { offer, h, d, pubk, lock, vout, t } => {
-            let id = hex::encode(offer);
-            let key = [k(), id.as_bytes().to_vec()].concat();
-            let Some(mut o) = l.jget(SWAP, &key) else { return Err("no such swap offer".into()) };
-            if o["state"] != "open" || o["exp"].as_u64().unwrap_or(0) < c.h as u64 {
-                return Err("swap offer not open".into());
-            }
-            if o["maker"] == me.as_str() {
-                return Err("the maker cannot take their own offer".into());
-            }
-            if !take_ok(d, o["dmin"].as_u64().unwrap_or(u64::MAX) as u16, &pubk) {
-                return Err("swap take out of bounds".into());
-            }
-            o["state"] = json!("taken");
-            o["take"] = json!({"taker": me, "H": hex::encode(h), "d": d, "pub": hex::encode(pubk),
-                "lock": hex::encode(lock), "vout": vout, "T": t, "t": c.time, "h": c.h, "txid": r.txid});
-            l.jput(SWAP, &key, &o);
-            l.put(SWAP_BY, &[k(), me.as_bytes().to_vec(), vec![0], id.as_bytes().to_vec()].concat(), &[]);
-        }
-        Rec::Cancel { offer } => {
-            let id = hex::encode(offer);
-            let key = [k(), id.as_bytes().to_vec()].concat();
-            let Some(mut o) = l.jget(SWAP, &key) else { return Err("no such swap offer".into()) };
-            if o["maker"] != me.as_str() || o["state"] != "open" {
-                return Err("only the maker can withdraw an open offer".into());
-            }
-            o["state"] = json!("cancelled");
-            o["cancel"] = json!({"h": c.h, "txid": r.txid});
-            l.jput(SWAP, &key, &o);
-        }
-    }
-    Ok(())
-}
-
-/// Alle SWAP-Angebote des Ledgers (Zeilen wie swap() sie schreibt; "id" = txid des Angebots)
-pub fn swap_rows() -> Vec<Value> {
-    let l = led().lock().unwrap();
-    l.scan(SWAP, &k()).into_iter().filter_map(|(_, v)| serde_json::from_slice(&v).ok()).collect()
-}
-
-/// Ein SWAP-Angebot nach txid
-pub fn swap_row(id: &str) -> Option<Value> {
-    led().lock().unwrap().jget(SWAP, &[k(), id.to_ascii_lowercase().as_bytes().to_vec()].concat())
-}
 fn utxo_key(txid: &[u8; 32], vout: u32) -> Vec<u8> {
     [txid.to_vec(), vout.to_be_bytes().to_vec()].concat()
 }
@@ -918,79 +847,9 @@ fn repo_full(name: &str) -> Result<String, String> {
     repos::full_name(name, None).map_err(|e| format!("{name}: {e}"))
 }
 
-pub fn repos_of(owner: Option<&str>) -> Result<Value, String> {
-    let l = led().lock().unwrap();
-    ready(&l)?;
-    let mut pre = k();
-    if let Some(o) = owner {
-        pre.extend_from_slice(format!("{}/", o.trim_start_matches('@').to_lowercase()).as_bytes());
-    }
-    let list: Vec<Value> = l.scan(REPO, &pre).into_iter().filter_map(|(key, v)| {
-        let v: Value = serde_json::from_slice(&v).ok()?;
-        Some(json!({"repo": format!("@{}", String::from_utf8_lossy(&key[2..])), "manifest": v["m"], "fork": v["fork"], "pushes": v["n"]}))
-    }).collect();
-    Ok(json!({"repos": list}))
-}
 
-pub fn repo_of(name: &str) -> Result<Value, String> {
-    let full = repo_full(name)?;
-    let l = led().lock().unwrap();
-    ready(&l)?;
-    let row = l.jget(REPO, &Led::tkey(&full)).ok_or_else(|| format!("no repository @{full} on the ARCADE chain"))?;
-    let pre = repo_pre(&full);
-    let maint: Vec<String> = l.scan(REPO_MAINT, &pre).into_iter().map(|(key, _)| String::from_utf8_lossy(&key[pre.len()..]).into_owned()).collect();
-    let log: Vec<Value> = l.scan(REPO_LOG, &pre).into_iter().filter_map(|(key, v)| {
-        let mut e: Value = serde_json::from_slice(&v).ok()?;
-        e["height"] = json!(u32::from_be_bytes(key.get(pre.len()..pre.len() + 4)?.try_into().ok()?));
-        Some(e)
-    }).collect();
-    Ok(json!({"repo": format!("@{full}"), "manifest": row["m"], "fork": row["fork"], "pushes": row["n"], "by": row["by"], "height": row["h"], "maintainers": maint, "log": log}))
-}
 
-/// Der Text eines Eintrags: sein Blob als JSON (fehlt er hier, wird er von den verbundenen Arcades geholt)
-fn body_of(hash: &str) -> Value {
-    let get = || crate::appnets::blob(hash).map(|x| x.2);
-    let b = get().or_else(|| crate::arcblob::fetch(hash).ok().and_then(|_| get()));
-    b.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
-}
 
-pub fn items_of(repo: &str, only: Option<u32>) -> Result<Value, String> {
-    let full = repo_full(repo)?;
-    // erst die Zeilen (unter der Sperre), dann die Texte (die ein Holen ueber das Mesh brauchen koennen)
-    let rows: Vec<(u32, Value, Vec<Value>)> = {
-        let l = led().lock().unwrap();
-        ready(&l)?;
-        let pre = repo_pre(&full);
-        let mut out = Vec::new();
-        for (key, v) in l.scan(REPO_ITEM, &pre) {
-            let Some(n) = key.get(pre.len()..pre.len() + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes) else { continue };
-            if only.is_some_and(|o| o != n) {
-                continue;
-            }
-            let v: Value = serde_json::from_slice(&v).unwrap_or(Value::Null);
-            let epre = item_key(&full, n);
-            let events: Vec<Value> = l.scan(REPO_EVENT, &epre).into_iter().filter_map(|(ek, ev)| {
-                let mut e: Value = serde_json::from_slice(&ev).ok()?;
-                e["height"] = json!(u32::from_be_bytes(ek.get(epre.len()..epre.len() + 4)?.try_into().ok()?));
-                Some(e)
-            }).collect();
-            out.push((n, v, events));
-        }
-        out
-    };
-    let mut items = Vec::new();
-    for (n, v, mut events) in rows {
-        for e in events.iter_mut() {
-            if matches!(e["w"].as_str(), Some("comment" | "review" | "open")) {
-                e["text"] = body_of(e["b"].as_str().unwrap_or(""));
-            }
-        }
-        let state = ["", "open", "closed", "merged"].get(v["s"].as_u64().unwrap_or(0) as usize).copied().unwrap_or("");
-        items.push(json!({"number": n, "kind": if v["k"] == 2 { "pull" } else { "issue" }, "by": v["by"], "state": state,
-                          "height": v["h"], "txid": v["txid"], "text": body_of(v["b"].as_str().unwrap_or("")), "events": events}));
-    }
-    Ok(json!({"repo": format!("@{full}"), "items": items}))
-}
 
 fn decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -1014,100 +873,12 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// GET /r/git/<repos|repo|items>: (Status, Antwort). None fuer jeden anderen Pfad.
-pub fn page_read(path: &str, query: &str) -> Option<(u16, Value)> {
-    let rest = path.strip_prefix("/r/git/")?;
-    let s = |key: &str| query.split('&').find_map(|kv| kv.strip_prefix(key).and_then(|r| r.strip_prefix('='))).map(decode).filter(|v| !v.is_empty());
-    let r = match rest {
-        "repos" => repos_of(s("owner").as_deref()),
-        "repo" => match s("name") {
-            Some(n) => repo_of(&n),
-            None => Err("name required (@owner/name)".into()),
-        },
-        "items" => match s("repo") {
-            Some(r) => items_of(&r, s("number").and_then(|n| n.parse().ok())),
-            None => Err("repo required (@owner/name)".into()),
-        },
-        _ => return Some((404, json!({"ok": false, "error": "no such git read"}))),
-    };
-    Some(match r {
-        Ok(v) => (200, json!({"ok": true, "result": v})),
-        Err(e) => (if e.contains("no repository") { 404 } else { 400 }, json!({"ok": false, "error": e})),
-    })
-}
 
 // ------------------------------------------------------------------ git clone (Gits einfaches HTTP-Protokoll)
 
-/// Die Bytes eines Blobs, ungepackt: hier gespeichert oder von den verbundenen Arcades geholt; eine Datei aus mehreren
-/// Blobs (Datei-Manifest {"arcade": "file", "parts": [[id, Laenge], ...]}, arcade-v1 arcblob.rs) zusammengesetzt
-fn blob_bytes(id: &str, depth: u8) -> Result<Vec<u8>, String> {
-    let get = || crate::appnets::blob(id);
-    let (_, enc, bytes) = get().or_else(|| crate::arcblob::fetch(id).ok().and_then(|_| get())).ok_or_else(|| format!("blob {id} isn't here nor at the arcades linked to this one"))?;
-    if enc != 0 {
-        return Err(format!("blob {id} is compressed, which this arcade can't serve to git yet"));
-    }
-    if depth == 0 && bytes.first() == Some(&b'{') {
-        if let Ok(m) = serde_json::from_slice::<Value>(&bytes) {
-            if m["arcade"] == "file" {
-                let mut out = Vec::new();
-                for p in m["parts"].as_array().into_iter().flatten() {
-                    out.extend(blob_bytes(p[0].as_str().unwrap_or(""), 1)?);
-                    if out.len() > 256 << 20 {
-                        return Err("file too large".into());
-                    }
-                }
-                return Ok(out);
-            }
-        }
-    }
-    Ok(bytes)
-}
 
-/// GET /git/@owner/name/<info/refs | HEAD | objects/info/packs | objects/pack/pack-<sha>.(pack|idx)>:
-/// (Status, Typ, Bytes). Wie arcade-v1 arcgit.rs: jedes git klont damit, ohne etwas auf der Arcade ausser Dateien.
-pub fn git_http(path: &str) -> Option<(u16, &'static str, Vec<u8>)> {
-    let rest = path.strip_prefix("/git/@")?;
-    let mut it = rest.splitn(3, '/');
-    let (owner, name, file) = (it.next()?, it.next()?, it.next().unwrap_or(""));
-    let text = |code: u16, s: String| Some((code, "text/plain; charset=utf-8", s.into_bytes()));
-    let Ok(full) = repo_full(&format!("{owner}/{name}")) else { return text(404, "no such repository\n".into()) };
-    let Some((mid, _)) = repo_info(&full) else { return text(404, format!("no repository @{full} on the ARCADE chain\n")) };
-    let m: Value = match blob_bytes(&mid, 1).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())) {
-        Ok(m) if m["git"] == "manifest" => m,
-        Ok(_) => return text(502, "the repository's manifest isn't a git manifest\n".into()),
-        Err(e) => return text(502, format!("{e}\n")),
-    };
-    match file {
-        "info/refs" => {
-            let mut out = String::new();
-            let refs = m["refs"].as_object().cloned().unwrap_or_default();
-            for (r, sha) in refs.iter().filter(|(r, _)| r.as_str() != "HEAD") {
-                out.push_str(&format!("{}\t{r}\n", sha.as_str().unwrap_or("")));
-            }
-            text(200, out)
-        }
-        "HEAD" => text(200, format!("ref: {}\n", m["head"].as_str().unwrap_or("refs/heads/main"))),
-        "objects/info/packs" => {
-            let mut out = String::new();
-            for p in m["packs"].as_array().into_iter().flatten() {
-                out.push_str(&format!("P pack-{}.pack\n", p["name"].as_str().unwrap_or("")));
-            }
-            out.push('\n');
-            text(200, out)
-        }
-        f => {
-            let Some(p) = f.strip_prefix("objects/pack/pack-") else { return text(404, "not found\n".into()) };
-            let (sha, kind) = if let Some(s) = p.strip_suffix(".pack") { (s, "pack") } else if let Some(s) = p.strip_suffix(".idx") { (s, "idx") } else { return text(404, "not found\n".into()) };
-            let Some(entry) = m["packs"].as_array().into_iter().flatten().find(|x| x["name"].as_str() == Some(sha)) else { return text(404, "not found\n".into()) };
-            match blob_bytes(entry[kind].as_str().unwrap_or(""), 0) {
-                Ok(b) => Some((200, "application/octet-stream", b)),
-                Err(e) => text(502, format!("{e}\n")),
-            }
-        }
-    }
-}
 
-// ------------------------------------------------------------------ fuer das Schreiben (arcwrite.rs)
+// ------------------------------------------------------------------ Abfragen
 
 /// Hoehe des zuletzt verarbeiteten Blocks (None: noch keiner)
 pub fn height() -> Option<u32> {
@@ -1279,67 +1050,6 @@ mod tests {
     }
 
 
-    #[test]
-    fn swap_offers_one_per_maker_take_and_reorg() {
-        use crate::swaps::{encode, Rec};
-        let p = crate::arc::params();
-        tags::set_expiry(C, Some(expiry()));
-        let x = expiry();
-        let mut l = Led::default();
-        let pk = |n: u8| -> [u8; 33] {
-            let sk = k256::ecdsa::SigningKey::from_slice(&[n; 32]).unwrap();
-            sk.verifying_key().to_encoded_point(true).as_bytes().try_into().unwrap()
-        };
-        let any = |r: &Rec| crate::msgs::anydata_bytes(&encode(r));
-        let cb = tx_c(vec![], vec![(10 * 100_000_000, p2pkh(1)), (10 * 100_000_000, p2pkh(2)), (10 * 100_000_000, p2pkh(3))]);
-        let mut b = Block { id: arcade_chain::Hash256([1; 32]), header: arcade_chain::Header { version: 1, prev: arcade_chain::Hash256([0; 32]), merkle_root: arcade_chain::Hash256([0; 32]), time: 1_794_800_000, bits: 0, nonce: 0 }, auxpow: None, txs: vec![cb.clone()], sig: None, extra: vec![] };
-        connect(&mut l, p, x, 0, &b);
-        let mut next = |l: &mut Led, b: &mut Block, h: u32, txs: Vec<arcade_chain::Tx>| {
-            b.header.prev = b.id;
-            b.id = arcade_chain::Hash256([h as u8 + 1; 32]);
-            b.header.time += 150;
-            b.txs = txs;
-            connect(l, p, x, h, b);
-        };
-        // Block 1: @alice (1) und @bob (2); 3 bleibt ohne Namen
-        let ca = tx_c(vec![(cb.txid.0, 0)], vec![(0, opret(&tags::claim_payload("alice"))), (9 * 100_000_000, p2pkh(1))]);
-        let cbob = tx_c(vec![(cb.txid.0, 1)], vec![(0, opret(&tags::claim_payload("bobby"))), (9 * 100_000_000, p2pkh(2))]);
-        next(&mut l, &mut b, 1, vec![ca.clone(), cbob.clone()]);
-        // Block 2: Angebot von alice, ein zweites von alice (abgelehnt), eins von 3 ohne Namen (abgelehnt)
-        let offer = Rec::Offer { x: 1, n: 5_000_000, y: 2, m: 100_000, dmin: 6, pubk: pk(1), exp: 500 };
-        let o1 = tx_c(vec![(ca.txid.0, 1)], vec![(0, opret(&any(&offer))), (8 * 100_000_000, p2pkh(1))]);
-        let o2 = tx_c(vec![(o1.txid.0, 1)], vec![(0, opret(&any(&offer))), (7 * 100_000_000, p2pkh(1))]);
-        let o3 = tx_c(vec![(cb.txid.0, 2)], vec![(0, opret(&any(&offer))), (9 * 100_000_000, p2pkh(3))]);
-        next(&mut l, &mut b, 2, vec![o1.clone(), o2.clone(), o3.clone()]);
-        let id = o1.txid.to_hex();
-        assert_eq!(swap_rows_of(&l).len(), 1);
-        assert_eq!(l.jget(SWAP, &[k(), id.as_bytes().to_vec()].concat()).unwrap()["state"], "open");
-        // Block 3: bob nimmt an (d 4 < dmin 6: abgelehnt, dann d 8), alice selbst darf nicht
-        let raw_id = hex::decode(&id).unwrap();
-        let offer_b: [u8; 32] = raw_id.try_into().unwrap();
-        let take = |d: u16| Rec::Take { offer: offer_b, h: [9; 32], d, pubk: pk(2), lock: [4; 32], vout: 0, t: 2_900_000 };
-        let t_low = tx_c(vec![(cbob.txid.0, 1)], vec![(0, opret(&any(&take(4)))), (8 * 100_000_000, p2pkh(2))]);
-        let t_self = tx_c(vec![(o2.txid.0, 1)], vec![(0, opret(&any(&take(8)))), (6 * 100_000_000, p2pkh(1))]);
-        let t_ok = tx_c(vec![(t_low.txid.0, 1)], vec![(0, opret(&any(&take(8)))), (7 * 100_000_000, p2pkh(2))]);
-        next(&mut l, &mut b, 3, vec![t_low, t_self, t_ok.clone()]);
-        let row = l.jget(SWAP, &[k(), id.as_bytes().to_vec()].concat()).unwrap();
-        assert_eq!(row["state"], "taken");
-        assert_eq!(row["take"]["d"], 8);
-        assert_eq!(row["take"]["txid"], t_ok.txid.to_hex());
-        assert_eq!(row["take"]["H"], hex::encode([9u8; 32]));
-        // Block 4: Rueckzug nach der Annahme aendert nichts
-        let cancel = tx_c(vec![(o1.txid.0, 1)], vec![(0, opret(&any(&Rec::Cancel { offer: offer_b }))), (7 * 100_000_000, p2pkh(1))]);
-        next(&mut l, &mut b, 4, vec![cancel]);
-        assert_eq!(l.jget(SWAP, &[k(), id.as_bytes().to_vec()].concat()).unwrap()["state"], "taken");
-        // Reorg: Block 4 und 3 zurueck -> wieder offen
-        assert!(l.undo_top());
-        assert!(l.undo_top());
-        assert_eq!(l.jget(SWAP, &[k(), id.as_bytes().to_vec()].concat()).unwrap()["state"], "open");
-    }
-
-    fn swap_rows_of(l: &Led) -> Vec<Value> {
-        l.scan(SWAP, &k()).into_iter().filter_map(|(_, v)| serde_json::from_slice(&v).ok()).collect()
-    }
     #[test]
     fn query_values_are_decoded() {
         assert_eq!(decode("%40strawberry%2Farcade-v1"), "@strawberry/arcade-v1");

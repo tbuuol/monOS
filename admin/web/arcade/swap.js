@@ -1,5 +1,6 @@
-// Atomic Swaps – HTLC zwischen tARC, tLTC, tBTC, Kotia (eigene Knoten) und Pepecoin (geliehen) (Plan v3,
-// /state/log/swap-plan-2026-12-08.md). Die Box haelt nie Schluessel oder Muenzen: sie baut Transaktionen, der Browser
+// Atomic Swaps – HTLC zwischen tLTC, tBTC, Kotia (eigene Knoten) und Pepecoin (geliehen) (Plan v3,
+// /state/log/swap-plan-2026-12-08.md). Seit S4 (G3) stehen Angebot, Annahme und Rueckzug als MoonBrix-Befehle 24-26 auf
+// Kotia (OP_RETURN); die Box nennt nur die Felder, die Seite kodiert und sendet (app.js mbSend). Die Box haelt nie Schluessel oder Muenzen: sie baut Transaktionen, der Browser
 // rechnet Skript, Adresse, Betraege, Ausgaben und Zeitsperren SELBST nach und signiert erst dann.
 //
 // Schluessel je Swap aus den 12 Woertern (nichts im Browser-Speicher, Neuladen = gesperrt):
@@ -8,13 +9,13 @@
 //   Taker: label "taker:<offer txid>";  Secret S = HMAC-SHA256(Taker-Schluessel, offer txid), H = sha256(S)
 // Der Taker sperrt zuerst und haelt deshalb das Secret. Texte der Seite auf Englisch (Nutzer 2026-12-08).
 import * as C from './crypto.js?v=15';
-import * as W from './wallet.js?v=11';
+import * as W from './wallet.js?v=13';
 
 let X = null;          // Hilfen aus app.js (setup)
 let ov = null;         // letzte Antwort von /api/swaps
 let maskTab = 'how';
 let timer = null;
-const ACC = 'arctest';
+const ACC = 'kot';
 const SEQ = 0xfffffffe;
 
 export function setup(ctx) { X = ctx; }
@@ -142,7 +143,7 @@ function heightOf(net) {
 }
 
 // ------------------------------------------------------------------ eigene Adressen
-// Auszahlungen: Native SegWit auf tLTC/tBTC, sonst Legacy (auf ARCADE die Konto-Adresse)
+// Auszahlungen: Native SegWit auf tLTC/tBTC, sonst Legacy (auf Kotia die Konto-Adresse)
 function payTo(net) {
   const c = params(net);
   const type = segwit(net) && c.segwit && c.hrp ? 'native' : 'legacy';
@@ -215,12 +216,14 @@ async function buildLock(body, net, scriptFor, value) {
   return { r, hex: () => signed.hex, fee: r.tx.fee };
 }
 
-async function sendArcade(r, what) {
-  if (r.tx.chain !== ACC) throw new Error('The transaction is not on ARCADE – nothing sent.');
-  const own = r.tx.inputs[0].script;
-  if (r.tx.outputs.some((o) => o.script !== own && o.value !== 0)) throw new Error(`The ${what} pays somewhere else – nothing sent.`);
-  return X.api('/api/send', { offer: r.offer, hex: C.signTx(r.tx, X.acct()) });
+// Die Felder der Box (r.cmd) als MoonBrix-Befehl; gesendet wie jeder MoonBrix-Befehl (Pruefung + Bestaetigung in mbSend)
+function mbCmd(c) {
+  if (c.op === 24) return { cmd: 'swapOffer', x: c.x, n: c.n, y: c.y, m: c.m, dmin: c.dmin, key: unhex(c.key), exp: c.exp };
+  if (c.op === 25) return { cmd: 'swapTake', offer: c.offer, h: unhex(c.h), d: c.d, key: unhex(c.key), lock: c.lock, vout: c.vout, t: c.t };
+  if (c.op === 26) return { cmd: 'swapCancel', offer: c.offer };
+  throw new Error('unexpected swap command');
 }
+const sendMb = (box, r, what, lines = []) => X.mbSend(box, mbCmd(r.cmd), { what, lines });
 
 // eine Ausgabe der Sperre vorab (bzw. beim Abholen sofort) signieren
 async function presign(s, kind, key) {
@@ -295,7 +298,7 @@ const NEXT = {
   lock: ['Lock my side now', 'lock'],
   redeem: ['Collect my coins', 'redeem'],
   presign: ['Sign the safety transactions', 'presign'],
-  take: ['Write the acceptance to ARCADE', 'take'],
+  take: ['Write the acceptance to Kotia', 'take'],
   wait_b: ['Waiting for confirmations of the taker’s lock …'],
   wait_a: ['Waiting for confirmations of the maker’s lock …'],
   too_late: ['Too late for this step – the coins go back to their owners after the time lock.'],
@@ -410,17 +413,14 @@ async function redeem(box, s) {
 
 
 async function takeAgain(box, s) {
-  X.msg(box, 'Writing the acceptance to ARCADE …', 'wait');
   const tk = await X.api('/api/swaps/take', { offer: s.id });
-  if (!await X.confirmCard(box, 'Write the acceptance to ARCADE?', [['Fee', `${coins(tk.tx.fee)} tARC (Testnet)`]], 'Write')) return;
-  await sendArcade(tk, 'acceptance');
+  if (!await sendMb(box, tk, 'Write the acceptance to Kotia?')) return;
   X.toast('Acceptance sent – the maker gets a notification with the next block.');
 }
 async function cancel(box, s) {
   X.msg(box, 'Building the withdrawal …', 'wait');
   const r = await X.api('/api/swaps/cancel', { offer: s.id });
-  if (!await X.confirmCard(box, 'Withdraw your swap offer?', [['Fee', `${coins(r.tx.fee)} tARC (Testnet)`]], 'Withdraw')) return;
-  await sendArcade(r, 'withdrawal');
+  if (!await sendMb(box, r, 'Withdraw your swap offer?')) return;
   X.toast('Offer withdrawn – gone with the next block.');
 }
 
@@ -475,8 +475,8 @@ function howText() {
   <p>The taker of an offer creates the secret. Whoever collects first has to publish S on the chain – and with that S the other side can collect too. That is what makes it atomic.</p>
   <h3>Who does what</h3>
   <ol class="timeline">
-    <li><b>Maker (A) posts an offer</b> on the ARCADE chain: “I give n of coin x for m of coin y”, a minimum time d<sub>min</sub> (${lim.dmin}–${lim.dmax} h) and how long the offer is valid (at most 7 days). One open offer per person for now. A needs an @name and notifications switched on.</li>
-    <li><b>Taker (B) accepts</b> – the box first sends A a silent check notification; only if A’s browser answers within 30 seconds (or A is online right now) can B go on. In one step B picks the time d ≥ d<sub>min</sub>, <b>locks m of coin y</b> on a swap address for A (time lock T<sub>B</sub> ≈ 2·d + 2 hours), signs the refund in advance, and writes the acceptance to the ARCADE chain. B’s browser computes the secret S from B’s words; it never leaves the browser before B collects.</li>
+    <li><b>Maker (A) posts an offer</b> on the Kotia chain (MoonBrix): “I give n of coin x for m of coin y”, a minimum time d<sub>min</sub> (${lim.dmin}–${lim.dmax} h) and how long the offer is valid (at most 7 days). One open offer per person for now. A needs an @name and notifications switched on.</li>
+    <li><b>Taker (B) accepts</b> – the box first sends A a silent check notification; only if A’s browser answers within 30 seconds (or A is online right now) can B go on. In one step B picks the time d ≥ d<sub>min</sub>, <b>locks m of coin y</b> on a swap address for A (time lock T<sub>B</sub> ≈ 2·d + 2 hours), signs the refund in advance, and writes the acceptance to the Kotia chain. B’s browser computes the secret S from B’s words; it never leaves the browser before B collects.</li>
     <li><b>A locks n of coin x</b> on a swap address for B (time lock T<sub>A</sub> ≈ d hours) after B’s lock has its confirmations – within 2 hours of the acceptance, otherwise the swap lapses and B gets a refund. A’s browser signs in advance: A’s refund, and A’s collection of B’s coins (still without S).</li>
     <li><b>B collects</b> A’s coins with S (at least one hour before T<sub>A</sub>). The box sees S.</li>
     <li><b>The box completes A’s side:</b> it inserts S into A’s pre-signed collection and sends it. If anything stops, the box sends the pre-signed refunds once the time locks run out.</li>
@@ -492,7 +492,7 @@ function howText() {
   <h3>Reachable</h3>
   <p>Only offers of makers that are reachable show up: notifications are on and their arcade has seen them within the last ${Math.round((lim.reach_secs || 10800) / 3600)} hours. Notifications carry no amounts, addresses or names.</p>
   <h3>Costs</h3>
-  <p>No fee for the arcade. You pay the normal network fees: the lock on your chain, the offer/acceptance on ARCADE (tARC), and the fee of the collection or refund, which is taken from the coins you receive.</p>`;
+  <p>No fee for the arcade. You pay the normal network fees: the lock on your chain, the offer/acceptance on Kotia (KOT), and the fee of the collection or refund, which is taken from the coins you receive.</p>`;
 }
 
 function pushLine() {
@@ -542,7 +542,7 @@ function takeCard(body, o) {
     el.querySelector('#tkinfo').innerHTML = `You lock <b>${X.esc(o.get.amount)} ${X.esc(o.get.unit)}</b> on ${X.esc(gy.name)} for about ${dur(tB(d) * 1.25)} at most.
       You receive <b>${X.esc(o.give.amount)} ${X.esc(o.give.unit)}</b> minus ${coins(gx.fee)} ${X.esc(gx.unit)} collection fee.
       The maker has 2 hours to lock their side, then about ${dur(tA(d) * 1.25)} for you to collect.
-      Fees: your lock on ${X.esc(gy.name)} (shown before signing) and about ${X.esc(ov.tarc_fees)} tARC for the acceptance on ARCADE.`;
+      Fees: your lock on ${X.esc(gy.name)} (shown before signing) and a small KOT fee for the acceptance on Kotia.`;
   };
   el.innerHTML = `<label>Time d (hours, at least the maker’s ${o.dmin})</label><select id="tkd">${opts.join('')}</select>
     <p class="small" id="tkinfo"></p><div class="row"><button type="button" id="tkgo">Accept and lock</button><button type="button" class="alt" id="tkno">Cancel</button></div>`;
@@ -586,17 +586,16 @@ async function take(el, o, d) {
   const okc = await X.confirmCard(el, `Lock ${coins(value)} ${chainOf(net).unit} and take the offer?`, [
     ['You give', `${o.get.amount} ${o.get.unit} (${chainOf(net).name})`], ['You get', `${o.give.amount} ${o.give.unit} (${chainOf(o.give.chain).name})`],
     ['Swap address', r.lock.address], ['Refund from block', `${r.lock.t} (about ${dur(tB(d) * 1.25)})`], ['Time d', `${d} h`],
-    ['Lock fee', `${coins(built.fee)} ${chainOf(net).unit}`], ['Acceptance fee', `about ${ov.tarc_fees} tARC`], ...realRow(net, o.give.chain)], 'Lock and take');
+    ['Lock fee', `${coins(built.fee)} ${chainOf(net).unit}`], ['Acceptance fee', 'a small KOT fee (shown next)'], ...realRow(net, o.give.chain)], 'Lock and take');
   if (!okc) { X.msg(el, 'Cancelled – nothing locked.', 'muted'); return; }
-  // 3. senden, Refund vorab signieren, Annahme auf ARCADE
+  // 3. senden, Refund vorab signieren, Annahme auf Kotia
   X.msg(el, 'Sending your lock …', 'wait');
   await X.api('/api/swaps/locksend', { offer: r.offer, hex: built.hex() });
   await load();
   const s = (ov.mine || []).find((x) => x.id === o.id);
   if (s) { X.msg(el, 'Signing your refund …', 'wait'); await presign(s, 'refund_b', k); }
-  X.msg(el, 'Writing the acceptance to ARCADE …', 'wait');
   const tk = await X.api('/api/swaps/take', { offer: o.id });
-  await sendArcade(tk, 'acceptance');
+  if (!await sendMb(el, tk, 'Write the acceptance to Kotia?')) { X.msg(el, 'Your lock is out; write the acceptance from “My swaps” (your refund is signed).', 'wait'); return; }
   X.msg(el, '', 'muted');
   X.toast('Locked and taken. The maker has up to 2 hours to lock – you get a notification. Your refund is signed in case they do not.');
   closeMask();
@@ -611,11 +610,11 @@ function drawNew(body) {
     return;
   }
   body.innerHTML = `${pushLine()}<div class="swapform">
-    <label>You give</label><div class="row2">${sel('nwx', 'arctest')}<input id="nwn" inputmode="decimal" placeholder="amount"></div>
+    <label>You give</label><div class="row2">${sel('nwx', ACC)}<input id="nwn" inputmode="decimal" placeholder="amount"></div>
     <label>You get</label><div class="row2">${sel('nwy', 'ltctest')}<input id="nwm" inputmode="decimal" placeholder="amount"></div>
     <label>Minimum time d<sub>min</sub> (hours, ${ov.limits.dmin}–${ov.limits.dmax})</label><input id="nwd" inputmode="numeric" value="6">
     <label>Offer valid for (hours, at most 168)</label><input id="nwv" inputmode="numeric" value="24">
-    <p class="muted small">The taker picks a time d ≥ d<sub>min</sub>: your coins are locked up to about d hours plus 25 %, the taker’s about 2·d + 2 hours. Writing the offer costs a small tARC fee, so does withdrawing it.</p>
+    <p class="muted small">The taker picks a time d ≥ d<sub>min</sub>: your coins are locked up to about d hours plus 25 %, the taker’s about 2·d + 2 hours. Writing the offer costs a small KOT fee on Kotia, so does withdrawing it.</p>
     <div class="row"><button type="button" id="nwgo">Post offer</button></div></div>`;
   wirePush(body);
   body.querySelector('#nwgo').onclick = async () => {
@@ -644,17 +643,16 @@ async function postOffer(body) {
   if (!(hours >= 1 && hours <= 168 && Number.isInteger(hours))) throw new Error('Validity: 1 to 168 whole hours.');
   if (!ov.push) throw new Error('Turn on notifications first: a swap needs you to be reachable.');
   if (!await X.unlock(body, 'To post the offer I need your password (it signs):')) return;
-  const exp = Number(ov.arc_height) + Math.ceil((hours * 3600) / 150);
+  const exp = Number(ov.kot_height) + Math.ceil((hours * 3600) / 140);   // Kotia: 140 s je Block
   const k = swapKey(makerLabel(x, n, y, m, dmin, exp));
   X.msg(body, 'Building the offer …', 'wait');
   const r = await X.api('/api/swaps/offer', { give: { chain: x, amount: na.replace(',', '.') }, get: { chain: y, amount: ma.replace(',', '.') }, dmin, valid_hours: hours, exp, pub: k.pubHex });
   X.msg(body, '', 'muted');
-  const okc = await X.confirmCard(body, 'Post this swap offer on ARCADE?', [
+  const okc = await sendMb(body, r, 'Post this swap offer on Kotia?', [
     ['You give', `${coins(n)} ${chainOf(x).unit} (${chainOf(x).name})`], ['You get', `${coins(m)} ${chainOf(y).unit} (${chainOf(y).name})`],
-    ['Minimum time', `${dmin} h`], ['Valid', `${hours} h (until ARCADE block ${exp})`], ['Fee', `${coins(r.tx.fee)} tARC (Testnet)`], ...realRow(x, y)], 'Post offer');
-  if (!okc) { X.msg(body, 'Cancelled.', 'muted'); return; }
-  await sendArcade(r, 'offer');
-  X.toast('Offer posted – it shows up with the next ARCADE block. Keep notifications on.');
+    ['Minimum time', `${dmin} h`], ['Valid', `${hours} h (until Kotia block ${exp})`], ...realRow(x, y)]);
+  if (!okc) return;
+  X.toast('Offer posted – it shows up with the next Kotia block. Keep notifications on.');
   maskTab = 'offers';
   setTimeout(drawMask, 300);
 }

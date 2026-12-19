@@ -28,8 +28,8 @@ pub fn get(_app: &App, txid: &str) -> Result<(String, Vec<u8>), (u16, String)> {
     if txid.len() != 64 || !txid.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
         return Err((400, "not an inscription id".into()));
     }
-    // der Inhalt liegt schon geprueft als Datei (appnets.rs: ARCADE, Kotia und die anderen Chains)
-    crate::appnets::content(txid).map(|(i, b)| (i.ctype, b)).ok_or((404, "no such inscription".to_string()))
+    // INSC (tARC, tPEP) liegt schon geprueft als Datei (appnets.rs); sonst eine MoonBrix-Inschrift (Kotia, tLTC, tBTC)
+    crate::appnets::content(txid).map(|(i, b)| (i.ctype, b)).or_else(|| crate::mbx::inscription(txid)).ok_or((404, "no such inscription".to_string()))
 }
 
 /// Inhaltstypen, die als Seite oder Bild/Ton gezeigt werden duerfen, gekuerzt; alles andere als Download
@@ -90,8 +90,7 @@ pub fn serve(app: Arc<App>, listen: String) {
             if req.method().as_str() == "POST" && path.starts_with("/r/") {
                 let query = url.split_once('?').map(|x| x.1).unwrap_or("").to_string();
                 let mut body = String::new();
-                // ein Push aus Arcade Git bringt Packs mit (base64, bis 3,8 MB: arcwrite.rs MAX_PUSH); alles andere ist klein
-                let most = if path == "/r/repo/push" { (crate::arcwrite::MAX_PUSH as u64 * 4 / 3) + 64 * 1024 } else { 16 * 1024 };
+                let most = 16 * 1024;
                 let _ = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), most), &mut body);
                 let body: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
                 let (code, v) = crate::r::post(&app, path, &query, &pass, origin.as_deref(), &body).unwrap_or((404, serde_json::json!({"error": "not answered by this arcade yet"})));
@@ -101,45 +100,14 @@ pub fn serve(app: Arc<App>, listen: String) {
                     .with_header(h("Cache-Control: no-store")));
                 continue;
             }
-            // Blobs der ARCADE-Chain (Arcade Git: Manifeste, Git-Packs), roh. Als gzip gespeicherte gehen mit
-            // Content-Encoding hinaus: der Browser packt sie aus, die App bekommt die Bytes wie geschrieben.
-            if let Some(id) = path.strip_prefix("/r/git/blob/").filter(|_| req.method().as_str() == "GET") {
-                // fehlt er hier, wird er von den verbundenen Arcades geholt (arcblob.rs, bis ~60 s) - in einem eigenen
-                // Faden, damit das Warten die Arbeiter nicht aufhaelt
-                let id = id.to_string();
-                std::thread::spawn(move || {
-                let h = |s: &str| s.parse::<tiny_http::Header>().unwrap();
-                let got = crate::appnets::blob(&id).or_else(|| match crate::arcblob::fetch(&id) {
-                    Ok(()) => crate::appnets::blob(&id),
-                    Err(e) => {
-                        crate::log(&format!("arcblob: {id}: {e}"));
-                        None
-                    }
-                });
-                let resp = match got {
-                    Some((_, enc, bytes)) => {
-                        let r = tiny_http::Response::from_data(bytes)
-                            .with_header(h("Content-Type: application/octet-stream"))
-                            .with_header(h("Access-Control-Allow-Origin: *"))
-                            .with_header(h("Cache-Control: public, max-age=31536000, immutable"));
-                        if enc == 1 { r.with_header(h("Content-Encoding: gzip")) } else { r }
-                    }
-                    None => tiny_http::Response::from_data(b"no such blob here nor at the arcades linked to this one".to_vec()).with_status_code(404)
-                        .with_header(h("Content-Type: text/plain; charset=utf-8")).with_header(h("Access-Control-Allow-Origin: *")),
-                };
-                let _ = req.respond(resp);
-                });
-                continue;
-            }
-            // git clone https://<arcade>/git/@owner/name (arcgit.rs git_http): in einem eigenen Faden, Blobs koennen
-            // erst von den verbundenen Arcades kommen
-            if path.starts_with("/git/@") && matches!(req.method().as_str(), "GET" | "HEAD") {
-                let path = path.to_string();
+            // Explorer (explorer.rs): in einem eigenen Faden, geliehene Ketten antworten erst nach einer Frage ans Mesh
+            if path.starts_with("/r/explorer/") && req.method().as_str() == "GET" {
+                let (app, path, query) = (app.clone(), path.to_string(), url.split_once('?').map(|x| x.1.to_string()).unwrap_or_default());
                 std::thread::spawn(move || {
                     let h = |s: &str| s.parse::<tiny_http::Header>().unwrap();
-                    let (code, ct, bytes) = crate::arcgit::git_http(&path).unwrap_or((404, "text/plain; charset=utf-8", b"not found\n".to_vec()));
-                    let _ = req.respond(tiny_http::Response::from_data(bytes).with_status_code(code)
-                        .with_header(h(&format!("Content-Type: {ct}")))
+                    let (code, v) = crate::explorer::page_read(&app, &path, &query).unwrap_or((404, serde_json::json!({"ok": false, "error": "unknown"})));
+                    let _ = req.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code)
+                        .with_header(h("Content-Type: application/json; charset=utf-8"))
                         .with_header(h("Access-Control-Allow-Origin: *"))
                         .with_header(h("Cache-Control: no-store")));
                 });
