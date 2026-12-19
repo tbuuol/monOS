@@ -622,7 +622,7 @@ fn rnd() -> String {
 
 /// Lebenszeichen eines angemeldeten Kontos (jede Anfrage der Seite)
 pub fn seen(addr: &str) {
-    if let Some(a) = crate::home::arc_address(addr) {
+    if let Some(a) = crate::home::home_address(addr) {
         st().seen.insert(a, now());
     }
 }
@@ -696,7 +696,7 @@ fn notify(addr: &str, kind: &str, title: &str, body: &str, offer: &str, ttl: u32
 
 /// Push-Abo eintragen (Browser: PushSubscription.toJSON())
 pub fn subscribe(account: &str, b: &Value) -> Result<Value, (u16, String)> {
-    let me = crate::home::arc_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    let me = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
     let ep = b["endpoint"].as_str().unwrap_or("");
     let (p, a) = (b["keys"]["p256dh"].as_str().or(b["p256dh"].as_str()).unwrap_or(""), b["keys"]["auth"].as_str().or(b["auth"].as_str()).unwrap_or(""));
     if !ep.starts_with("https://") || ep.len() > 1000 || p.is_empty() || a.is_empty() || p.len() > 200 || a.len() > 100 {
@@ -718,7 +718,7 @@ pub fn subscribe(account: &str, b: &Value) -> Result<Value, (u16, String)> {
 }
 
 pub fn unsubscribe(account: &str, b: &Value) -> Result<Value, (u16, String)> {
-    let me = crate::home::arc_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    let me = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
     let ep = b["endpoint"].as_str().unwrap_or("");
     let mut g = st();
     if let Some(a) = g.push.get_mut(&me).and_then(|x| x.as_array_mut()) {
@@ -861,7 +861,7 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
 }
 
 pub fn overview(_app: &App, account: &str) -> Value {
-    let me = crate::home::arc_address(account).unwrap_or_default();
+    let me = crate::home::home_address(account).unwrap_or_default();
     let arc_h = crate::arcgit::height().unwrap_or(0) as u64;
     let rows = crate::arcgit::swap_rows();
     let g = st();
@@ -981,7 +981,7 @@ fn lock_offer(app: &App, account: &str, net: &str, from: &str, address: &str, sc
 }
 
 pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Value) -> Result<Value, (u16, String)> {
-    let me = crate::home::arc_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    let me = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
     if method == "GET" && op.is_empty() {
         return Ok(overview(app, account));
     }

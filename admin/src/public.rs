@@ -454,12 +454,6 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
         ("GET", "/api/apps") => ok(crate::apps::public_list(app)),
         // die Heimat-Chain (crypto.js setHome: Adressform, Signatur-Praefix), oeffentlich
         ("GET", "/api/home") => ok(crate::home::describe()),
-        ("GET", "/api/name") => {
-            let q = r.query.split('&').find_map(|kv| kv.strip_prefix("tag=")).unwrap_or("");
-            // "gehoert dir" nur fuer das angemeldete Konto, nie fuer den Betreiber der Box
-            let mine = me_pk.as_ref().and_then(|pk| p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().map(String::from));
-            ok(name_check_for(app, &q.replace("%40", "@"), mine.as_deref()))
-        }
         ("POST", "/api/login") => login(app, p, r),
         // Web Push (swaps.rs): der Service Worker quittiert eine Zustellung (ohne Anmeldung; nur die zufaellige id zaehlt)
         ("POST", "/api/push/ack") => {
@@ -671,37 +665,33 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                         Err(e) => bad(400, e),
                     }
                 }
-                ("POST", "/api/claim") => claim_public(app, p, &pk, r.body["tag"].as_str().unwrap_or("")),
-                ("POST", "/api/send") => send_public(app, p, &pk, r.body),
-                ("POST", "/api/pay") => pay(app, p, &pk, r.body),
-                ("GET", "/api/history") => history(app, p, &pk),
-                ("GET", "/api/msgs") => messages(app, r),
-                ("GET", "/api/key") => {
-                    let to = r.query.split('&').find_map(|q| q.strip_prefix("to=")).map(|v| v.replace("%40", "@")).unwrap_or_default();
-                    ok(key_of(app, &to))
-                }
-                // @name auf jeder Coin (wallets.rs pay_to, wie arcade-v1 pay_address)
+                // name.tld auf jeder Coin (wallets.rs pay_to: Kotia = IP-Besitzer, sonst sein Wallet-Beweis)
                 ("GET", "/api/payto") => {
-                    let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).map(|v| v.replace("%40", "@")).unwrap_or_default();
+                    let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or_default().to_string();
                     match crate::wallets::pay_to(app, &q("chain="), &q("to=")) {
                         Ok(a) => ok(json!({"address": a})),
                         Err(e) => ok(json!({"error": e})),
                     }
                 }
-                // Wallet-Beweise des Kontos (walletproofs.rs): Stand, und ein Datensatz als Angebot
-                ("GET", "/api/walletproofs") => {
-                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
-                    ok(crate::walletproofs::info(&addr))
-                }
-                ("POST", "/api/walletproofs") => {
-                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
-                    match crate::walletproofs::offer(app, &addr, r.body["body"].as_str().unwrap_or("")) {
-                        Ok(v) => ok(v),
-                        Err((c, e)) => bad(c, e),
+                // MoonBrix auf Kotia (mbx.rs, Plan S4): lesen ...
+                ("POST", "/api/mb") => {
+                    let m = r.body["method"].as_str().unwrap_or("");
+                    match crate::mbx::read(m, r.body["params"].clone()) {
+                        Ok(v) => ok(json!({"result": v})),
+                        Err(e) => bad(400, e),
                     }
                 }
-                ("POST", "/api/announce") => announce(app, p, &pk, r.body),
-                ("POST", "/api/message") => message(app, p, &pk, r.body),
+                // ... und ein vom Browser kodierter Befehl als Angebot (gesendet ueber /api/chainsend)
+                ("POST", "/api/mbtx") => {
+                    if !p.limit(&format!("mbtx:{pk}"), 600, 3600) {
+                        return bad(429, "too many requests");
+                    }
+                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                    match crate::mbx::offer(app, &addr, r.body) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(400, e),
+                    }
+                }
                 _ => bad(404, "unknown"),
             }
         }

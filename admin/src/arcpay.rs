@@ -168,7 +168,7 @@ fn payload_outputs(account: &str, data: &[u8], pubkey: Option<&[u8]>) -> Result<
     if pk.len() != 33 || crate::hash160(pk) != h {
         return Err((400, "the public key does not belong to this account".into()));
     }
-    let from = crate::home::arc_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    let from = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
     crate::msgs::class_b_payload(&from, pk, data).map_err(|e| (400, e))
 }
 
@@ -210,7 +210,7 @@ pub fn pending_claims(tag: &str) -> Vec<String> {
 /// Wechselgeld ist, steht im Angebot ("change"), damit send() es als verfuegbar merkt.
 fn build(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str, claim: Option<&str>) -> Result<Value, (u16, String)> {
     let h = crate::home::key_hash(account).ok_or((400, "P2PKH addresses only".to_string()))?;
-    let arc = crate::home::arc_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    let arc = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
     let mine = crate::p2pkh_script(&h);
     let need: u64 = outs.iter().map(|o| o.0).sum();
     let lens: Vec<usize> = outs.iter().map(|o| o.1.len() / 2).chain(std::iter::once(25)).collect();

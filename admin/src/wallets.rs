@@ -175,7 +175,7 @@ pub(crate) fn borrow_on(net: &str) -> bool {
 fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
     let p = params(net).ok_or("unknown chain")?;
     if net == crate::arc::NET {
-        // ARCADE ist das Konto der Arcade (Heimat): der eigene Ledger
+        // ARCADE: der eigene Ledger (arcnode; bis S5 noch eigener Knoten, nicht mehr die Heimat)
         return Ok((p, Src::Account));
     }
     if let Some(o) = OWN.iter().find(|o| o.0 == net) {
@@ -190,8 +190,9 @@ fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
 
 /// Die Ketten, die die Seite zeigt, mit allem, was sie zum Ableiten der Adressen braucht
 pub fn chain_params() -> Value {
-    let mut nets: Vec<&str> = vec![crate::arc::NET];
-    nets.extend(OWN.iter().map(|o| o.0));
+    // die Heimat (Kotia, Konto der Arcade) zuerst
+    let mut nets: Vec<&str> = vec![crate::home::home().net, crate::arc::NET];
+    nets.extend(OWN.iter().map(|o| o.0).filter(|n| *n != crate::home::home().net));
     let st = crate::borrow::status();
     for c in st["chains"].as_array().cloned().unwrap_or_default() {
         let net = c["net"].as_str().unwrap_or("");
@@ -202,8 +203,9 @@ pub fn chain_params() -> Value {
     let list: Vec<Value> = nets.iter().filter(|n| !n.is_empty()).filter_map(|net| {
         let (p, src) = chain_of(net).ok()?;
         let segwit = p.format.segwit && p.bech32_hrp.is_some();
-        let account = src == Src::Account;
-        Some(json!({"chain": net, "name": OWN.iter().find(|o| o.0 == *net).map(|o| o.1).unwrap_or(if account { "ARCADE (Arcade account)" } else { p.name }),
+        let account = *net == crate::home::home().net;
+        let name = OWN.iter().find(|o| o.0 == *net).map(|o| o.1).unwrap_or(if src == Src::Account { "ARCADE" } else { p.name });
+        Some(json!({"chain": net, "name": if account { format!("{name} (Arcade account)") } else { name.to_string() },
             "unit": unit(net), "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
             "testnet": TESTNETS.contains(net), "account": account, "source": match src { Src::Account | Src::Own(_) => "own", Src::Borrowed => "borrowed" },
             "send": true}))
@@ -758,27 +760,27 @@ pub(crate) fn own_port(net: &str) -> Option<&'static str> {
     OWN.iter().find(|o| o.0 == net).map(|o| o.3)
 }
 
-/// Wohin eine Zahlung auf `net` an `to` geht: eine Adresse bleibt, ein @name (auf ARCADE gehalten) wird wie arcade-v1
-/// hometag.rs pay_address aufgeloest, nie geraten: auf ARCADE die Adresse des Halters; auf einer Coin, die Schluessel wie
-/// ARCADE ableitet (derselbe BIP44-Coin-Type, z.B. die Testnetze), derselbe Schluessel dort; sonst die Adresse, die der
-/// Halter auf dieser Coin bewiesen hat (A:// op 7, arcgit.rs proven_on). Ohne Beweis: die Worte, warum nicht.
-pub fn pay_to(app: &App, net: &str, to: &str) -> Result<String, String> {
+/// Wohin eine Zahlung auf `net` an `to` geht (MoonBrix, Plan S4): eine Adresse bleibt; ein Name `name.tld` (eine IP
+/// in MoonBrix auf Kotia) wird nie geraten aufgeloest: auf Kotia die Adresse des IP-Besitzers, auf jeder anderen Coin die
+/// Adresse, die der Besitzer dort bewiesen hat (Befehl 23, mb_wallets). Ohne Beweis: die Worte, warum nicht.
+pub fn pay_to(_app: &App, net: &str, to: &str) -> Result<String, String> {
     let t = to.trim();
-    let Some(tag) = t.strip_prefix('@') else { return Ok(t.to_string()) };
-    let tag = tag.to_lowercase();
-    let holder = crate::names::holder(app, &tag).ok_or_else(|| format!("@{tag} is not claimed"))?.address;
-    if net == crate::arc::NET {
-        return Ok(holder);
+    let Some((ip, tld)) = name_parts(t) else { return Ok(t.to_string()) };
+    let v = crate::mbx::call("mb_ip", json!([tld, ip]))?;
+    let owner = v["owner"].as_str().ok_or_else(|| format!("{t} is not claimed"))?.to_string();
+    if net == crate::mbx::NET {
+        return Ok(owner);
     }
     let (p, _) = chain_of(net)?;
-    let arc = crate::arc::params();
-    if p.bip44_coin_type == arc.bip44_coin_type {
-        let (v, h) = crate::home::decode(&holder).ok_or_else(|| format!("@{tag}'s address doesn't read"))?;
-        let ver = if v == arc.p2pkh_version { p.p2pkh_version } else if v == arc.p2sh_version { p.p2sh_version } else { return Err(format!("@{tag}'s address doesn't read")) };
-        return Ok(crate::arcl::address::base58check(ver, &h));
-    }
-    crate::arcgit::proven_on(&holder, p.key)
-        .ok_or_else(|| format!("@{tag} hasn't proven a {} address (wallet proofs): paste their address, or ask them to publish one", p.name))
+    let w = crate::mbx::call("mb_wallets", json!([owner]))?;
+    w["proofs"].as_array().into_iter().flatten().find(|x| x[0] == net).and_then(|x| x[1].as_str().map(String::from))
+        .ok_or_else(|| format!("{t} hasn't proven a {} address (wallet proofs): paste their address, or ask them to publish one", p.name))
+}
+
+/// `name.tld` (auch `1.2.3.4.tld`): (Name oder IP, TLD); eine Adresse hat keinen Punkt
+pub fn name_parts(t: &str) -> Option<(String, String)> {
+    let (ip, tld) = t.rsplit_once('.')?;
+    (!ip.is_empty() && !tld.is_empty()).then(|| (ip.to_lowercase(), tld.to_lowercase()))
 }
 
 /// Ein Angebot merken wie pay_offer (omni.rs): /api/chainsend nimmt dann nur genau diese Transaktion
@@ -799,11 +801,8 @@ pub(crate) fn store_offer(app: &App, net: &str, tx: &Value, account: &str) -> St
 /// liest die Groesse in vByte ab und fragt dann mit (vByte + 1) x Satz noch einmal - erst das sieht der Nutzer.
 /// `all`: alles senden - alle Coins der Adresse, die Gebuehr geht ab, kein Wechselgeld (die Adresse ist danach leer).
 pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amount: u64, all: bool, fee: u64) -> Result<Value, String> {
-    if net == crate::arc::NET && crate::home::same_key(from, account) {
-        return Err("The ARCADE account sends via /api/pay".into());
-    }
     let (p, src) = chain_of(net)?;
-    let to_tag = to.trim().starts_with('@').then(|| to.trim().to_lowercase());
+    let to_tag = name_parts(to.trim()).map(|_| to.trim().to_lowercase());
     let to = &pay_to(app, net, to)?;
     let mine_s = hex::decode(script_to(p, from)?).unwrap_or_default();
     let kind = kind_of(&mine_s).ok_or("Sending from this address type is not possible here.")?;

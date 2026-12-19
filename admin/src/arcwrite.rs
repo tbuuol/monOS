@@ -185,7 +185,7 @@ fn reserved_by_others(id: &str) -> HashSet<String> {
 /// Die ARCADE-Adresse zum Pepecoin-Testnet-Konto: derselbe Schluessel (Pfad m/44'/1'/0'/0/0), andere Versionsnummer
 pub fn arc_address(account: &str) -> Option<String> {
     // jede bekannte P2PKH-Form desselben Schluessels (Kotia, Pepecoin Testnet, ARCADE)
-    crate::home::arc_address(account)
+    crate::home::home_address(account)
 }
 
 fn p2pkh_of(address: &str) -> Option<Vec<u8>> {

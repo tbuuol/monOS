@@ -53,6 +53,7 @@ mod chainwatch;
 mod swaps;
 mod webpush;
 mod miner;
+mod mbx;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};

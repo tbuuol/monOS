@@ -15,7 +15,7 @@ use crate::App;
 
 /// Stand fuer das Konto `account`: was die Kette haelt, ab wann op 7 gilt, und welche Coins zu beweisen sind
 pub fn info(account: &str) -> Value {
-    let owner = crate::home::arc_address(account).unwrap_or_default();
+    let owner = crate::home::home_address(account).unwrap_or_default();
     let tip = crate::arc::status()["headers"].as_u64().unwrap_or(0);
     let proven: Vec<Value> = crate::arcgit::proven(&owner).into_iter().map(|(c, a, h)| json!([c, a, h])).collect();
     // wie v1 every_signer: alle Coins von ALL_CHAINS (ARCADE selbst ist der Eigentuemer, nicht bewiesen)
@@ -27,7 +27,7 @@ pub fn info(account: &str) -> Value {
 
 /// Ein wallets-Datensatz (Koerper hex: set ‖ Beweise) des Kontos als unsignierte ARCADE-Transaktion
 pub fn offer(app: &App, account: &str, body_hex: &str) -> Result<Value, (u16, String)> {
-    let owner = crate::home::arc_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    let owner = crate::home::home_address(account).ok_or((400, "no ARCADE address".to_string()))?;
     let body = hex::decode(body_hex).map_err(|_| (400, "body is not hex".to_string()))?;
     let data = aproto::data(aproto::OP_WALLETS, &body);
     let (set, proofs) = match aproto::parse_wallets(&data) {

@@ -18,7 +18,7 @@ pub fn height(_app: &App) -> u64 {
 
 /// Der @name des Schluessels hinter `addr` (Adresse irgendeiner bekannten Chain)
 pub fn tag_of(_app: &App, addr: &str) -> Option<String> {
-    crate::arcgit::tag_of_address(&crate::home::arc_address(addr)?)
+    crate::arcgit::tag_of_address(&crate::home::home_address(addr)?)
 }
 
 /// Wo ein Name gehalten wird
