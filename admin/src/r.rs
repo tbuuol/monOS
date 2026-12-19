@@ -150,23 +150,21 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
         }
         ["wallet"] => wallet(app, query, pass, origin),
         ["send", id] => crate::sendreq::status(app, id),
-        // Ist eine Transaktion im Block? (fuer Tausche: settled erst nach dem Block) - beim eigenen ARCADE-Knoten
+        // Ist eine Transaktion im Block? - beim geliehenen ARCADE (das Wort des Teilers, arc.rs confirmations)
         ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) => {
             let t = txid.to_ascii_lowercase();
-            match crate::arc::one("gettxheight", json!([t])) {
-                Ok(v) if !v.is_null() => {
-                    let c = v["confirmations"].as_u64().unwrap_or(0);
-                    (200, json!({"txid": t, "known": true, "confirmed": c > 0, "confirmations": c, "conflicted": false}))
-                }
-                _ => (200, json!({"txid": t, "known": false, "confirmed": false, "confirmations": 0, "conflicted": false})),
+            match crate::arc::confirmations(&t) {
+                Some(c) => (200, json!({"txid": t, "known": true, "confirmed": c > 0, "confirmations": c, "conflicted": false})),
+                None => (200, json!({"txid": t, "known": false, "confirmed": false, "confirmations": 0, "conflicted": false})),
             }
         }
         ["blockheight"] => (200, json!(crate::home_index_height())),
         ["blocktime"] => {
             let t = crate::arc::one("getblockcount", json!([]))
                 .and_then(|n| crate::arc::one("getblockhash", json!([n])))
-                .and_then(|h| crate::arc::one("getblock", json!([h, true])))
-                .map(|b| b["time"].clone())
+                .and_then(|h| crate::arc::one("getblock", json!([h, 0])))
+                .and_then(|r| crate::arc::stored(&hex::decode(r.as_str().unwrap_or("")).map_err(|e| e.to_string())?))
+                .map(|b| json!(b.header.time))
                 .unwrap_or(Value::Null);
             (200, t)
         }

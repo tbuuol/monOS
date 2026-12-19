@@ -12,7 +12,8 @@
 //! = 1028 Bytes sind, sonst Class B (Marker + 1-aus-3-Multisig mit dem Schluessel des Kontos, je 0.01, bis 255*30).
 //! Ein @name-Claim wie build_claim: hoechstens 80 Bytes, Wechselgeld immer (Eingaben - Gebuehr).
 //! Damit zwei Sendungen kurz nacheinander nicht dieselben Coins nehmen: was diese Box gerade eingereicht hat, gilt
-//! als verbraucht, und sein Wechselgeld als verfuegbar (unbestaetigt), bis der Ledger (arcgit.rs) den Block kennt.
+//! als verbraucht, und sein Wechselgeld als verfuegbar (unbestaetigt), bis die Teiler es nennen (MoonBrix S5: ARCADE
+//! nur noch geliehen, kein eigener Ledger).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -23,14 +24,12 @@ use crate::{now, App};
 /// v1 auf ARCADE: 2 * MIN_FEE_PER_KB je kB anteilig, DUST
 const FEE_PER_KB: u64 = 2 * arcade_arc::params::MIN_FEE_PER_KB;
 const DUST: u64 = arcade_arc::params::DUST;
-/// so lange gelten eingereichte Transaktionen als unterwegs (danach zaehlt nur der Ledger)
+/// so lange gelten eingereichte Transaktionen als unterwegs (danach zaehlt nur, was die Teiler nennen)
 const PENDING_FOR: u64 = 3 * 3600;
 
-/// Eingereicht, noch nicht sicher im Ledger: (wann, txid, @name eines Claims, Skript, verbrauchte Coins, Wechselgeld)
+/// Eingereicht, von den Teilern noch nicht genannt: (wann, Skript, verbrauchte Coins, Wechselgeld)
 struct Sent {
     at: u64,
-    txid: String,
-    claim: Option<String>,
     script: String,
     spent: Vec<(String, u32)>,
     change: Option<(String, u32, u64)>,
@@ -41,110 +40,36 @@ fn sent() -> &'static Mutex<Vec<Sent>> {
     S.get_or_init(Default::default)
 }
 
-/// Die verfuegbaren Coins eines Skripts auf ARCADE zum Ausgeben: (txid, vout, Wert) - wie v1 plan_spend nur bestaetigte
-/// Coins und das eigene Wechselgeld, nicht fremde unbestaetigte Eingaenge
-fn coins(script_hex: &str) -> Vec<(String, u32, u64)> {
-    coins_of(script_hex, false).into_iter().map(|c| (c.0, c.1, c.2)).collect()
-}
-
-/// Was der eigene ARCADE-Knoten im Mempool hat: txid -> (verbrauchte Ausgaben, Ausgaben (Wert, Skript hex)); hoechstens
-/// alle 5 s neu gefragt, jede Transaktion nur einmal geholt
-type MpTx = (Vec<(String, u32)>, Vec<(u64, String)>);
-fn mempool() -> std::collections::HashMap<String, MpTx> {
-    static M: OnceLock<Mutex<(u64, std::collections::HashMap<String, MpTx>)>> = OnceLock::new();
-    let m = M.get_or_init(Default::default);
-    let mut g = m.lock().unwrap();
-    if g.0 + 5 > now() {
-        return g.1.clone();
-    }
-    g.0 = now();
-    let Ok(ids) = crate::arc::call(&[("getrawmempool".to_string(), json!([]))]) else { return g.1.clone() };
-    let ids: Vec<String> = ids[0]["r"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
-    g.1.retain(|k, _| ids.contains(k));
-    let new: Vec<String> = ids.into_iter().filter(|t| !g.1.contains_key(t)).take(500).collect();
-    if !new.is_empty() {
-        let calls: Vec<(String, Value)> = new.iter().map(|t| ("getrawtransaction".to_string(), json!([t]))).collect();
-        if let Ok(answers) = crate::arc::call(&calls) {
-            for (t, a) in new.iter().zip(answers) {
-                let Some(raw) = a["r"].as_str().and_then(|h| hex::decode(h).ok()) else { continue };
-                let Ok(tx) = arcade_chain::Tx::parse_with(&raw, &crate::arc::params().format) else { continue };
-                g.1.insert(t.clone(), (tx.inputs.iter().map(|i| (i.prevout.txid.to_hex(), i.prevout.vout)).collect(),
-                    tx.outputs.iter().map(|o| (o.value, hex::encode(&o.script_pubkey))).collect()));
-            }
-        }
-    }
-    g.1.clone()
-}
-
-/// Die Coins eines Kontos auf ARCADE zum Anzeigen: (txid, vout, Wert, im Ledger = bestaetigt). Aus dem eigenen Ledger,
-/// ohne das, was im Mempool schon ausgegeben wird, plus das Wechselgeld eigener Sendungen und eingehende Coins aus dem
-/// Mempool (unbestaetigt) - so ist die Liste live, nicht erst mit dem naechsten Block.
-pub fn account_coins(script_hex: &str) -> Vec<(String, u32, u64, bool)> {
-    coins_of(script_hex, true)
-}
-
-/// Gilt gemerktes Wechselgeld noch? Nur solange seine Transaktion wartet (oder der Ledger ihren Block noch nicht gelesen
-/// hat). Steht sie im Ledger, zaehlt allein der: dasselbe Konto kann das Wechselgeld ueber eine andere Arcade ausgegeben
-/// haben (2026-12-09, Swap: "missing_coin"). Kennt der Knoten sie nicht mehr, gibt es das Wechselgeld nicht.
-/// `a` = Antwort von gettxheight ({"r": ...} / {"e": ...}), None = kein Knoten.
-fn change_counts(a: Option<&Value>, ledger: Option<u32>) -> bool {
-    match a.and_then(|a| a.get("r")) {
-        None => true,
-        Some(r) if r.is_null() => false,
-        Some(r) => r["height"].as_u64().is_none_or(|h| ledger.is_none_or(|l| h > u64::from(l))),
-    }
-}
-
-/// Die Transaktionen eigener Sendungen, deren Wechselgeld nicht mehr gilt (change_counts)
-fn stale_change(script_hex: &str) -> Vec<String> {
-    let ids: Vec<String> = sent().lock().unwrap().iter().filter(|x| x.script == script_hex && x.change.is_some()).map(|x| x.txid.clone()).collect();
-    if ids.is_empty() {
-        return ids;
-    }
-    // erst der Stand des Ledgers, dann der Knoten: coins_of liest den Ledger danach, er ist also mindestens so weit
-    let ledger = crate::arcgit::height();
-    let calls: Vec<(String, Value)> = ids.iter().map(|t| ("gettxheight".to_string(), json!([t]))).collect();
-    let answers = crate::arc::call(&calls).unwrap_or_default();
-    ids.into_iter().enumerate().filter(|(i, _)| !change_counts(answers.get(*i), ledger)).map(|(_, t)| t).collect()
-}
-
-fn coins_of(script_hex: &str, incoming: bool) -> Vec<(String, u32, u64, bool)> {
-    let stale = stale_change(script_hex);
-    let script = hex::decode(script_hex).unwrap_or_default();
-    let mut all: Vec<(String, u32, u64, bool)> = crate::arcgit::coins_of(&script).into_iter().map(|c| (c.0, c.1, c.2, true)).collect();
+/// Die verfuegbaren Coins einer ARCADE-Adresse zum Ausgeben: (txid, vout, Wert) - wie v1 plan_spend nur bestaetigte
+/// Coins und das eigene Wechselgeld, nicht fremde unbestaetigte Eingaenge. Die Coins kommen von den Teilern des
+/// geliehenen ARCADE (wallets.rs coins_on: arcade_coinscan, jede im gepruefen Block nachgesehen; MoonBrix S5); was
+/// diese Box gerade eingereicht hat, gilt als verbraucht, sein Wechselgeld als verfuegbar, bis die Teiler es selbst
+/// nennen oder PENDING_FOR um ist.
+fn coins(app: &App, account: &str, script_hex: &str) -> Result<Vec<(String, u32, u64)>, String> {
+    let mut all: Vec<(String, u32, u64)> = crate::utxos(app, account)?.into_iter()
+        .filter_map(|c| Some((c["txid"].as_str()?.to_string(), c["vout"].as_u64()? as u32, c["sats"].as_u64()?)))
+        .collect();
     let mut s = sent().lock().unwrap();
     let t = now();
     s.retain(|x| x.at + PENDING_FOR > t);
+    merge_sent(&mut all, &s, script_hex);
+    Ok(all)
+}
+
+/// Eigene Sendungen einrechnen: ihre Eingaben sind weg, ihr Wechselgeld da (wenn nicht schon weiter ausgegeben)
+fn merge_sent(all: &mut Vec<(String, u32, u64)>, s: &[Sent], script_hex: &str) {
     for x in s.iter().filter(|x| x.script == script_hex) {
         all.retain(|c| !x.spent.iter().any(|(id, n)| *id == c.0 && *n == c.1));
     }
     for x in s.iter().filter(|x| x.script == script_hex) {
-        if let Some(c) = x.change.as_ref().filter(|_| !stale.contains(&x.txid)) {
+        if let Some(c) = x.change.as_ref() {
             let spent_later = s.iter().any(|y| y.spent.iter().any(|(id, n)| *id == c.0 && *n == c.1));
             if !spent_later && !all.iter().any(|a| a.0 == c.0 && a.1 == c.1) {
-                all.push((c.0.clone(), c.1, c.2, false));
+                all.push((c.0.clone(), c.1, c.2));
             }
         }
     }
-    drop(s);
-    // der Mempool des eigenen Knotens: was dort ausgegeben wird, ist weg; was dort an dieses Skript geht, kommt dazu
-    let mp = mempool();
-    all.retain(|c| !mp.values().any(|(ins, _)| ins.iter().any(|(id, n)| *id == c.0 && *n == c.1)));
-    if incoming {
-        for (txid, (_, outs)) in &mp {
-            for (n, (v, sc)) in outs.iter().enumerate() {
-                let spent = mp.values().any(|(ins, _)| ins.iter().any(|(id, k)| id == txid && *k == n as u32));
-                if sc == script_hex && !spent && !all.iter().any(|a| a.0 == *txid && a.1 == n as u32) {
-                    all.push((txid.clone(), n as u32, *v, false));
-                }
-            }
-        }
-    }
-    all
 }
-
-
-
 
 /// Unsignierte Transaktion von der ARCADE-Adresse des Kontos mit diesen Ausgaben (Wert, Skript hex): eine Zahlung, eine
 /// Uebertragung einer Inschrift (v1 walletsvc: Datenausgabe, dann DUST an den Empfaenger, Wechselgeld zuletzt).
@@ -171,7 +96,7 @@ fn build(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str, claim:
     let mine = crate::p2pkh_script(&h);
     let need: u64 = outs.iter().map(|o| o.0).sum();
     let lens: Vec<usize> = outs.iter().map(|o| o.1.len() / 2).chain(std::iter::once(25)).collect();
-    let mut list = coins(&mine);
+    let mut list = coins(app, account, &mine).map_err(|e| (503, format!("tARC coins of {arc}: {e}")))?;
     list.sort_by_key(|c| std::cmp::Reverse(c.2));
     let (mut inputs, mut total) = (Vec::new(), 0u64);
     for c in &list {
@@ -224,7 +149,7 @@ pub fn send(tx: &Value, hexs: &str) -> Result<String, (u16, String)> {
     // die Coins des Kontos: sein P2PKH-Skript (die Eingaben); das Wechselgeld steht im Angebot
     let script = tx["inputs"][0]["script"].as_str().unwrap_or("").to_string();
     let change = tx["change"].as_u64().and_then(|n| tx["outputs"][n as usize]["value"].as_u64().map(|v| (txid.clone(), n as u32, v))).filter(|c| c.2 > 0);
-    sent().lock().unwrap().push(Sent { at: now(), txid: txid.clone(), claim: tx["claim"].as_str().map(str::to_string), script, spent: got.0, change });
+    sent().lock().unwrap().push(Sent { at: now(), script, spent: got.0, change });
     Ok(txid)
 }
 
@@ -248,24 +173,17 @@ mod tests {
     }
 
     #[test]
-    fn change_counts_only_until_the_ledger_has_it() {
-        let at = |h: Value| json!({"r": {"height": h}});
-        assert!(change_counts(None, Some(100)), "no node: as before");
-        assert!(change_counts(Some(&json!({"e": [-1, "x"]})), Some(100)));
-        assert!(change_counts(Some(&at(Value::Null)), Some(100)), "waiting");
-        assert!(change_counts(Some(&at(json!(101))), Some(100)), "in a block the ledger has not read");
-        assert!(!change_counts(Some(&at(json!(100))), Some(100)), "the ledger knows it: only the ledger counts");
-        assert!(!change_counts(Some(&json!({"r": null})), Some(100)), "the node no longer knows it");
-    }
-
-    #[test]
-    fn sent_coins_are_taken_and_change_offered_until_the_ledger_knows() {
+    fn sent_coins_are_taken_and_change_offered() {
         let s = "76a914".to_string() + &"07".repeat(20) + "88ac";
-        sent().lock().unwrap().push(Sent { at: now(), txid: "t1".into(), claim: None, script: s.clone(), spent: vec![("aa".repeat(32), 0)], change: Some(("bb".repeat(32), 1, 5000)) });
-        let c = coins(&s);
-        assert_eq!(c, vec![("bb".repeat(32), 1, 5000)]);
+        let mk = |_: &str, spent: (String, u32), change: (String, u32, u64)| Sent { at: now(), script: s.clone(), spent: vec![spent], change: Some(change) };
+        let mut all = vec![("aa".repeat(32), 0, 9000)];
+        let sent = vec![mk("t1", ("aa".repeat(32), 0), ("bb".repeat(32), 1, 5000))];
+        merge_sent(&mut all, &sent, &s);
+        assert_eq!(all, vec![("bb".repeat(32), 1, 5000)]);
         // das Wechselgeld weiter ausgegeben: nicht mehr da, das neue Wechselgeld schon
-        sent().lock().unwrap().push(Sent { at: now(), txid: "t2".into(), claim: Some("bob".into()), script: s.clone(), spent: vec![("bb".repeat(32), 1)], change: Some(("cc".repeat(32), 1, 4000)) });
-        assert_eq!(coins(&s), vec![("cc".repeat(32), 1, 4000)]);
+        let mut all = vec![("aa".repeat(32), 0, 9000)];
+        let sent = vec![mk("t1", ("aa".repeat(32), 0), ("bb".repeat(32), 1, 5000)), mk("t2", ("bb".repeat(32), 1), ("cc".repeat(32), 1, 4000))];
+        merge_sent(&mut all, &sent, &s);
+        assert_eq!(all, vec![("cc".repeat(32), 1, 4000)]);
     }
 }

@@ -53,12 +53,15 @@ pub struct Net {
     pub src: Src,
 }
 
-/// Die Chains, deren INSC-Apps gelesen werden (Nutzer 2026-12-19, MoonBrix S4): nur noch ARCADE Testnet (eigener
-/// Knoten arcnode, bis S5) und Pepecoin Testnet (geliehen, wenn Leihen an). Apps auf Kotia, tLTC und tBTC kommen aus
+/// Die Chains, deren INSC-Apps gelesen werden (Nutzer 2026-12-19, MoonBrix S4): nur noch ARCADE Testnet und Pepecoin
+/// Testnet, beide geliehen, wenn ihr Leihen an ist (S5: arcnode aus). Apps auf Kotia, tLTC und tBTC kommen aus
 /// MoonBrix (Befehl 27, mbx.rs); das INSC-Format wird dort nicht mehr gelesen.
 pub fn nets() -> Vec<Net> {
-    let mut v = vec![Net { net: crate::arc::NET, name: "ARCADE Testnet", params: crate::arc::params(), src: Src::Arc }];
+    let mut v = Vec::new();
     for l in crate::borrow::lendable() {
+        if l.net == crate::arc::NET && crate::wallets::borrow_on(l.net) {
+            v.push(Net { net: l.net, name: "ARCADE Testnet", params: l.params, src: Src::Arc });
+        }
         if l.net == "test" && crate::wallets::borrow_on(l.net) {
             v.push(Net { net: l.net, name: l.name, params: l.params, src: Src::Borrowed });
         }
@@ -135,7 +138,7 @@ fn ask(n: &Net, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
 
 fn tip_of(n: &Net) -> Result<u32, String> {
     if n.src == Src::Arc {
-        // die Hoehe des eigenen Knotens (jeder Block bis dahin voll geprueft)
+        // die Koepfe, denen arc.rs folgt (jeder selbst geprueft)
         return crate::arc::status()["headers"].as_u64().map(|h| h as u32).ok_or_else(|| "ARCADE: no headers yet".into());
     }
     ask(n, &[("getblockcount".into(), json!([]))])?.first().and_then(Value::as_u64).map(|h| h as u32).ok_or_else(|| "getblockcount".into())
@@ -143,7 +146,9 @@ fn tip_of(n: &Net) -> Result<u32, String> {
 
 /// Die Bloecke `from..=to` als geparste Bloecke
 fn blocks(n: &Net, from: u32, to: u32) -> Result<Vec<Block>, String> {
-    let ids: Vec<String> = {
+    let ids: Vec<String> = if n.src == Src::Arc {
+        (from..=to).map(|h| crate::arc::id_at(h as u64).map(|i| i.to_hex()).ok_or_else(|| format!("ARCADE: no header at {h}"))).collect::<Result<_, _>>()?
+    } else {
         let calls: Vec<(String, Value)> = (from..=to).map(|h| ("getblockhash".to_string(), json!([h]))).collect();
         ask(n, &calls)?.into_iter().map(|v| v.as_str().map(String::from).ok_or_else(|| "getblockhash".to_string())).collect::<Result<_, _>>()?
     };
@@ -152,7 +157,7 @@ fn blocks(n: &Net, from: u32, to: u32) -> Result<Vec<Block>, String> {
     let mut out = Vec::with_capacity(raws.len());
     for (id, r) in ids.iter().zip(raws) {
         let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("getblock: no hex")?;
-        // ARCADE: der eigene Knoten (arcnode) hat den Block voll geprueft; er liegt auf seinem besten Zweig
+        // ARCADE: borrow.rs hat den Block schon gegen die gefolgten Koepfe geprueft (arc::check_block)
         let b = if n.src == Src::Arc {
             // dazu die Blobs (Arcade Git: Manifeste und Git-Packs liegen dort), jeder als Datei
             let (b, blobs) = crate::arc::stored_with_blobs(&raw)?;
@@ -249,7 +254,7 @@ fn step(n: &Net, o: &One, marker: &[u8]) -> Result<bool, String> {
     for (i, b) in got.iter().enumerate() {
         let h = height + 1 + i as u32;
         // angeschlossen an den vorigen? (der erste Block nach dem Anfang hat nichts davor, gegen das er stehen muss)
-        // ARCADE: jeder Block ist der des besten Zweigs des eigenen Knotens an seiner Hoehe
+        // ARCADE: jeder Block ist schon der der gefolgten Koepfe an seiner Hoehe (arc::check_block)
         if n.src != Src::Arc && g.hash != [0; 32] && b.header.prev.0 != g.hash {
             log(&format!("App-Index {}: Reorg bei Block {h}, lese ein Stueck neu", n.net));
             let back = h.saturating_sub(20).max(n.params.index_start.saturating_sub(1));
@@ -453,23 +458,13 @@ pub(crate) fn set_state_dir(p: &std::path::Path) {
     let _ = state_dir().set(p.to_path_buf());
 }
 
-/// Eine Datei im Zustands-Verzeichnis der Admin (arcgit.rs)
+/// Eine Datei im Zustands-Verzeichnis der Admin
 pub(crate) fn state_path(name: &str) -> PathBuf {
     state_dir().get().cloned().unwrap_or_default().join(name)
 }
 
-/// Ob die ARCADE-Chain gelesen wird (geliehen und eingeschaltet)
-pub(crate) fn arc_on() -> bool {
-    nets().iter().any(|n| n.src == Src::Arc)
-}
-
-/// Die ARCADE-Bloecke `from..=to` (geprueft wie fuer den App-Index, ihre Blobs gespeichert) fuer arcgit.rs
-pub(crate) fn arc_blocks(from: u32, to: u32) -> Result<Vec<Block>, String> {
-    let n = nets().into_iter().find(|n| n.src == Src::Arc).ok_or("ARCADE is not borrowed")?;
-    blocks(&n, from, to)
-}
-
-/// Ob das Zustands-Verzeichnis gesetzt ist (arcgit.rs wartet darauf)
+/// Ob das Zustands-Verzeichnis gesetzt ist
 pub(crate) fn state_ready() -> bool {
     state_dir().get().is_some()
 }
+

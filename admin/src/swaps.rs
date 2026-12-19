@@ -229,86 +229,7 @@ pub fn htlc_address(net: &str, script: &[u8]) -> Option<String> {
     }
 }
 
-// ------------------------------------------------------------------ Nutzlast auf ARCADE: "SWAP" 01 op ...
-
-pub const MAGIC: &[u8] = b"SWAP";
-const VER: u8 = 1;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Rec {
-    /// A: gibt n von x, bekommt m von y; Mindestfrist dmin (h); Schluessel; gilt bis ARCADE-Hoehe exp
-    Offer { x: u8, n: u64, y: u8, m: u64, dmin: u16, pubk: [u8; 33], exp: u32 },
-    /// B: nimmt an; H, Frist d, Schluessel, die Sperre auf y (txid, vout, Hoehe T_B)
-    Take { offer: [u8; 32], h: [u8; 32], d: u16, pubk: [u8; 33], lock: [u8; 32], vout: u32, t: u32 },
-    /// A zieht zurueck (nur offen)
-    Cancel { offer: [u8; 32] },
-}
-
-pub fn encode(r: &Rec) -> Vec<u8> {
-    let mut v = MAGIC.to_vec();
-    v.push(VER);
-    match r {
-        Rec::Offer { x, n, y, m, dmin, pubk, exp } => {
-            v.push(1);
-            v.push(*x);
-            v.extend_from_slice(&n.to_be_bytes());
-            v.push(*y);
-            v.extend_from_slice(&m.to_be_bytes());
-            v.extend_from_slice(&dmin.to_be_bytes());
-            v.extend_from_slice(pubk);
-            v.extend_from_slice(&exp.to_be_bytes());
-        }
-        Rec::Take { offer, h, d, pubk, lock, vout, t } => {
-            v.push(2);
-            v.extend_from_slice(offer);
-            v.extend_from_slice(h);
-            v.extend_from_slice(&d.to_be_bytes());
-            v.extend_from_slice(pubk);
-            v.extend_from_slice(lock);
-            v.extend_from_slice(&vout.to_be_bytes());
-            v.extend_from_slice(&t.to_be_bytes());
-        }
-        Rec::Cancel { offer } => {
-            v.push(3);
-            v.extend_from_slice(offer);
-        }
-    }
-    v
-}
-
-pub fn parse(d: &[u8]) -> Option<Rec> {
-    if d.len() < 6 || &d[..4] != MAGIC || d[4] != VER {
-        return None;
-    }
-    let b = &d[6..];
-    let a32 = |at: usize| -> Option<[u8; 32]> { b.get(at..at + 32)?.try_into().ok() };
-    let a33 = |at: usize| -> Option<[u8; 33]> { b.get(at..at + 33)?.try_into().ok() };
-    let u64at = |at: usize| -> Option<u64> { Some(u64::from_be_bytes(b.get(at..at + 8)?.try_into().ok()?)) };
-    let u32at = |at: usize| -> Option<u32> { Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?)) };
-    let u16at = |at: usize| -> Option<u16> { Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?)) };
-    match d[5] {
-        1 if b.len() == 1 + 8 + 1 + 8 + 2 + 33 + 4 => Some(Rec::Offer {
-            x: b[0],
-            n: u64at(1)?,
-            y: b[9],
-            m: u64at(10)?,
-            dmin: u16at(18)?,
-            pubk: a33(20)?,
-            exp: u32at(53)?,
-        }),
-        2 if b.len() == 32 + 32 + 2 + 33 + 32 + 4 + 4 => Some(Rec::Take {
-            offer: a32(0)?,
-            h: a32(32)?,
-            d: u16at(64)?,
-            pubk: a33(66)?,
-            lock: a32(99)?,
-            vout: u32at(131)?,
-            t: u32at(135)?,
-        }),
-        3 if b.len() == 32 => Some(Rec::Cancel { offer: a32(0)? }),
-        _ => None,
-    }
-}
+// ------------------------------------------------------------------ Regeln eines Angebots
 
 fn pubkey_ok(p: &[u8]) -> bool {
     p.len() == 33 && (p[0] == 2 || p[0] == 3) && k256::PublicKey::from_sec1_bytes(p).is_ok()
@@ -317,13 +238,6 @@ fn pubkey_ok(p: &[u8]) -> bool {
 /// Regeln fuer ein Angebot, wie MoonBrix sie auf Kotia prueft: die Ketten, Betraege, Fristen (Kotia-Hoehen)
 pub fn offer_ok(x: u8, n: u64, y: u8, m: u64, dmin: u16, pubk: &[u8], exp: u32, h: u32) -> bool {
     ch_id(x).is_some() && ch_id(y).is_some() && x != y && n > 0 && m > 0 && (D_MIN..=D_MAX).contains(&dmin) && pubkey_ok(pubk) && exp > h && exp <= h + VALID_MAX_BLOCKS
-}
-
-/// Die Regel des ARCADE-Ledgers (arcgit.rs, bis S5) unveraendert wie vor S4: Ketten 1 (ARCADE) bis 5, Fristen in
-/// ARCADE-Bloecken (150 s). Seine SWAP-Zeilen zeigt niemand mehr; die Regel bleibt, damit der Ledger dasselbe rechnet.
-pub fn ledger_offer_ok(x: u8, n: u64, y: u8, m: u64, dmin: u16, pubk: &[u8], exp: u32, h: u32) -> bool {
-    const LEDGER_VALID_MAX: u32 = (7 * 86_400 / 150) + 100;
-    (1..=5).contains(&x) && (1..=5).contains(&y) && x != y && n > 0 && m > 0 && (D_MIN..=D_MAX).contains(&dmin) && pubkey_ok(pubk) && exp > h && exp <= h + LEDGER_VALID_MAX
 }
 
 pub fn take_ok(d: u16, dmin: u16, pubk: &[u8]) -> bool {
@@ -539,9 +453,6 @@ pub fn spend_tx(net: &str, lock: &Value, to_script: &str, refund: bool) -> Resul
 // ------------------------------------------------------------------ Ketten fragen
 
 fn rpc(net: &str, method: &str, params: Value) -> Result<Value, String> {
-    if net == crate::arc::NET {
-        return crate::arc::one(method, params);
-    }
     let port = crate::wallets::own_port(net).ok_or("no own node for this chain")?;
     crate::wallets::share_rpc(port, method, params)
 }
@@ -571,15 +482,12 @@ fn rawtx(net: &str, txid: &str, h: Option<u64>) -> Result<Vec<u8>, String> {
     if crate::chainwatch::follows(net) {
         return crate::chainwatch::spender_raw(net, txid).ok_or_else(|| "no transaction".to_string());
     }
-    let r = if net == crate::arc::NET { rpc(net, "getrawtransaction", json!([txid]))? } else { rpc(net, "getrawtransaction", json!([txid, h]))? };
+    let r = rpc(net, "getrawtransaction", json!([txid, h]))?;
     let s = r.as_str().or_else(|| r["hex"].as_str()).ok_or("no transaction")?;
     hex::decode(s).map_err(|_| "transaction is not hex".to_string())
 }
 
 fn broadcast(net: &str, hexs: &str) -> Result<String, String> {
-    if net == crate::arc::NET {
-        return crate::arc::broadcast(hexs);
-    }
     if crate::wallets::own_port(net).is_none() {
         return crate::borrow::send_all(net, hexs);
     }
@@ -590,10 +498,8 @@ fn watch(net: &str, addr: &str) {
     if crate::chainwatch::follows(net) {
         return; // schon vor dem Senden angemeldet (locksend)
     }
-    if net != crate::arc::NET {
-        if let Err(e) = rpc(net, "watchaddress", json!([addr])) {
-            crate::log(&format!("Swap: watchaddress {net} nicht moeglich ({e}) - der Waechter liest Coins und eigene Sendungen"));
-        }
+    if let Err(e) = rpc(net, "watchaddress", json!([addr])) {
+        crate::log(&format!("Swap: watchaddress {net} nicht moeglich ({e}) - der Waechter liest Coins und eigene Sendungen"));
     }
 }
 
@@ -1641,29 +1547,14 @@ mod tests {
         assert!(sig_ok(&sighash(&tx(true), &s, true).unwrap(), &sig, &pk(2)));
     }
     #[test]
-    fn payloads_round_trip() {
+    fn offer_rules() {
         let (_, pk) = key(3);
-        let pubk: [u8; 33] = pk.clone().try_into().unwrap();
-        for r in [
-            Rec::Offer { x: 1, n: 5_000_000, y: 2, m: 123_456, dmin: 6, pubk, exp: 14_000 },
-            Rec::Take { offer: [7; 32], h: [9; 32], d: 8, pubk, lock: [1; 32], vout: 1, t: 2_900_000 },
-            Rec::Cancel { offer: [5; 32] },
-        ] {
-            let e = encode(&r);
-            assert!(crate::MARKER.len() + crate::msgs::anydata_bytes(&e).len() <= 1028);
-            assert_eq!(parse(&e), Some(r));
-        }
-        assert_eq!(parse(b"SWAP\x01\x01short"), None);
-        assert_eq!(parse(b"INSC\x01\x01"), None);
         assert!(offer_ok(5, 1, 2, 1, 6, &pk, 101, 100));
         assert!(!offer_ok(1, 1, 2, 1, 6, &pk, 101, 100)); // ARCADE (1) ist raus
         assert!(!offer_ok(5, 1, 5, 1, 6, &pk, 101, 100)); // dieselbe Kette
         assert!(!offer_ok(5, 1, 2, 1, 1, &pk, 101, 100)); // Frist zu kurz
         assert!(!offer_ok(5, 1, 2, 1, 6, &pk, 100 + VALID_MAX_BLOCKS + 1, 100));
         assert_eq!(VALID_MAX_BLOCKS, 7 * 86_400 / 140 + 100); // wie die MoonBrix-Regel (Kotia, 140 s)
-        // der ARCADE-Ledger rechnet weiter wie vor S4
-        assert!(ledger_offer_ok(1, 1, 2, 1, 6, &pk, 101, 100));
-        assert!(!ledger_offer_ok(1, 1, 2, 1, 6, &pk, 100 + (7 * 86_400 / 150) + 101, 100));
         assert!(take_ok(6, 6, &pk) && !take_ok(5, 6, &pk) && !take_ok(49, 6, &pk));
     }
 
@@ -1732,53 +1623,8 @@ mod tests {
         assert_eq!(crate::wallets::script_to(p, &a).unwrap(), hex::encode(out_script("ltctest", &s)));
         let b = htlc_address("btctest", &s).unwrap();
         assert!(b.starts_with("tb1q"), "{b}");
-        let c = htlc_address("arctest", &s).unwrap();
-        let pa = crate::wallets::params("arctest").unwrap();
-        assert_eq!(crate::wallets::script_to(pa, &c).unwrap(), hex::encode(out_script("arctest", &s)));
         assert_eq!(scriptnum(128), vec![0x80, 0]);
         assert_eq!(scriptnum(13_100), vec![0x2c, 0x33]);
-    }
-
-    /// ARCADE: Abholen mit S und Refund nach T laufen durch die Skript-Pruefung der Kette (arcade-arc)
-    #[test]
-    fn arcade_spends_verify() {
-        use arcade_arc::script::{verify_input, Rules};
-        let (sk_r, pk_r) = key(11);
-        let (sk_f, pk_f) = key(12);
-        let secret = [42u8; 32];
-        let h = crate::sha256(&secret);
-        let script = htlc_script(&h, &pk_r, &pk_f, 500);
-        let lock = json!({"txid": hex::encode([3u8; 32]), "vout": 0, "value": 10_000_000u64, "script": hex::encode(&script), "t": 500});
-        let to = crate::p2pkh_script(&crate::hash160(&pk_r));
-        let coin = out_script("arctest", &script);
-        let run = |tx: &Value, sig: &[u8], s: Option<&[u8]>| {
-            let raw = hex::decode(assemble(tx, &script, sig, s, false).unwrap()).unwrap();
-            let t = arcade_chain::Tx::parse_with(&raw, &crate::arc::params().format).unwrap();
-            let mut checks = 0;
-            verify_input(&t, 0, &coin, &mut checks, Rules::ALL)
-        };
-        let tx = spend_tx("arctest", &lock, &to, false).unwrap();
-        let hs = sighash(&tx, &script, false).unwrap();
-        let sig = sign_h(&sk_r, &hs);
-        assert!(sig_ok(&hs, &sig, &pk_r));
-        assert!(run(&tx, &sig, Some(&secret)).is_ok());
-        assert!(run(&tx, &sig, Some(&[43u8; 32])).is_err());
-        let mut long = secret.to_vec();
-        long.push(0);
-        assert!(run(&tx, &sig, Some(&long)).is_err());
-        // Refund: nur mit dem Refund-Schluessel und nLockTime >= T
-        let rtx = spend_tx("arctest", &lock, &to, true).unwrap();
-        let rs = sign_h(&sk_f, &sighash(&rtx, &script, false).unwrap());
-        assert!(run(&rtx, &rs, None).is_ok());
-        let wrong = sign_h(&sk_r, &sighash(&rtx, &script, false).unwrap());
-        assert!(run(&rtx, &wrong, None).is_err());
-        let mut early = rtx.clone();
-        early["locktime"] = json!(499);
-        let es = sign_h(&sk_f, &sighash(&early, &script, false).unwrap());
-        assert!(run(&early, &es, None).is_err());
-        // das Secret liest sich aus der Abhol-Transaktion
-        let raw = hex::decode(assemble(&tx, &script, &sig, Some(&secret), false).unwrap()).unwrap();
-        assert_eq!(find_secret(&raw, "arctest", &h), Some(secret));
     }
 
     /// Pepecoin und Kotia (P2SH): Abholen und Refund laufen durch Bitcoin Cores Skript-Pruefung mit den Regeln der Kette;

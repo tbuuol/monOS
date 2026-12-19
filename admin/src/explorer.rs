@@ -109,7 +109,10 @@ fn all() -> Vec<Ctx> {
         };
         Some(Ctx { key: c.0, net: c.1, unit: c.2, src: Src::Own(c.3), p })
     }).collect();
-    v.push(Ctx { key: crate::arc::NET, net: crate::arc::NET, unit: crate::wallets::unit(crate::arc::NET), src: Src::Arc, p: crate::arc::params() });
+    // ARCADE (MoonBrix S5): nur geliehen, Kennungen aus den Koepfen, denen arc.rs folgt
+    if crate::wallets::borrow_on(crate::arc::NET) {
+        v.push(Ctx { key: crate::arc::NET, net: crate::arc::NET, unit: crate::wallets::unit(crate::arc::NET), src: Src::Arc, p: crate::arc::params() });
+    }
     for l in crate::borrow::lendable() {
         if v.iter().all(|x| x.net != l.net) && crate::wallets::borrow_on(l.net) {
             v.push(Ctx { key: l.params.key, net: l.net, unit: crate::wallets::unit(l.net), src: Src::Borrowed, p: l.params });
@@ -244,24 +247,35 @@ fn read(app: &App, x: &Ctx, name: &str, a: &Value) -> R {
 
 fn chains() -> Value {
     Value::Array(all().iter().map(|x| {
-        let borrowed = x.src == Src::Borrowed;
-        // geliehen: die Hoehe aus den Angeboten, ohne Anfrage
-        let t = if borrowed { crate::borrow::offered_height(x.net) } else { tip(x).ok().map(u64::from) };
+        let borrowed = !matches!(x.src, Src::Own(_));
+        // geliehen: die Hoehe aus den Angeboten, ohne Anfrage (ARCADE: die gefolgten Koepfe)
+        let t = if x.src == Src::Borrowed { crate::borrow::offered_height(x.net) } else { tip(x).ok().map(u64::from) };
         json!({"key": x.key, "name": x.p.name, "installed": !borrowed && t.is_some(), "home": false, "borrowed": borrowed && t.is_some(),
             "indexes": [], "tip": t, "mode": if borrowed { "borrowed" } else { "own node" }})
     }).collect())
 }
 
 fn tip(x: &Ctx) -> Result<u32, String> {
+    if x.src == Src::Arc {
+        return crate::arc::status()["headers"].as_u64().map(|h| h as u32).ok_or_else(|| "ARCADE: no headers yet".into());
+    }
     x.call("getblockcount", json!([]))?.as_u64().map(|t| t as u32).ok_or_else(|| "no height".into())
 }
 
 fn hash_at(x: &Ctx, h: u32) -> Result<String, String> {
+    if x.src == Src::Arc {
+        return crate::arc::id_at(h as u64).map(|i| i.to_hex()).ok_or_else(|| format!("no block {h}"));
+    }
     x.call("getblockhash", json!([h]))?.as_str().map(String::from).ok_or_else(|| format!("no block {h}"))
 }
 
 /// Kopf eines Blocks als (Hoehe, Zeit) aus getblockheader
 fn header(x: &Ctx, hash: &str) -> Result<(u32, u64), String> {
+    if x.src == Src::Arc {
+        // ARCADE: der Block selbst (borrow.rs prueft ihn gegen die gefolgten Koepfe), seine Hoehe und Zeit
+        let raw = hex::decode(x.call("getblock", json!([hash, 0]))?.as_str().ok_or("block not available")?).map_err(|_| "block unreadable".to_string())?;
+        return crate::arc::height_time(&raw);
+    }
     let v = x.call("getblockheader", json!([hash, true]))?;
     Ok((v["height"].as_u64().ok_or("unknown block")? as u32, v["time"].as_u64().unwrap_or(0)))
 }
@@ -374,13 +388,10 @@ fn block(x: &Ctx, id: &str) -> R {
         })
         .collect();
     let hd = &b.header;
-    let mut v = json!({"height": height, "hash": hash, "prev": hd.prev.to_hex(), "next": next, "time": hd.time,
+    let v = json!({"height": height, "hash": hash, "prev": hd.prev.to_hex(), "next": next, "time": hd.time,
         "bits": format!("{:08x}", hd.bits), "nonce": hd.nonce, "version": hd.version, "merkle_root": hd.merkle_root.to_hex(),
         "best": best, "confirmations": if best { t.saturating_sub(height) + 1 } else { 0 },
         "tx_count": b.txs.len(), "size": b.encode().len(), "txs": txs, "inscriptions": null, "unit": x.unit});
-    if x.src == Src::Arc {
-        v["size"] = x.call("getblock", json!([hash, 1]))?["size"].clone();
-    }
     Ok(v)
 }
 
@@ -388,13 +399,8 @@ fn block(x: &Ctx, id: &str) -> R {
 
 /// Eine Transaktion und ihre Hoehe (None: wartet); nur hier gelesene Bloecke und die letzten SCAN_BACK
 fn find_tx(x: &Ctx, txid: &Hash256, scan: bool) -> Result<Option<(Tx, Option<u32>)>, String> {
-    if x.src == Src::Arc {
-        // der eigene ARCADE-Knoten kennt jede Transaktion
-        let Ok(v) = x.call("getrawtransaction", json!([txid.to_hex(), true])) else { return Ok(None) };
-        return Ok(tx_from(x, v["hex"].as_str()).map(|t| (t, v["height"].as_u64().map(|h| h as u32))));
-    }
     let mut at = known().lock().unwrap().get(&(x.key, txid.0)).copied();
-    if x.src == Src::Borrowed && at.is_none() {
+    if !matches!(x.src, Src::Own(_)) && at.is_none() {
         if let Some(t) = crate::borrow::pool_tx(x.net, txid).and_then(|r| Tx::parse_with(&r, &x.p.format).ok()) {
             return Ok(Some((t, None)));
         }
@@ -454,15 +460,14 @@ fn prevs(x: &Ctx, t: &Tx) -> HashMap<[u8; 32], Tx> {
         .filter_map(|r| tx_from(x, r.ok()?.as_str())).map(|t| (t.txid.0, t)).collect()
 }
 
-/// Wer die ersten 20 Ausgaben ausgab: ARCADE sagt es genau; geliehen sagt der Teiler nur, dass es geschah
+/// Wer die ersten 20 Ausgaben ausgab: geliehen (auch ARCADE) sagt der Teiler nur, dass es geschah
 fn spends(x: &Ctx, t: &Tx) -> Vec<Value> {
     let id = t.txid.to_hex();
     let n = t.outputs.len().min(20);
     let ask = |m: &str, f: &dyn Fn(usize) -> Value| x.many((0..n).map(|k| (m.to_string(), f(k))).collect()).unwrap_or_default();
     match x.src {
         Src::Own(_) => Vec::new(),
-        Src::Arc => ask("getspender", &|k| json!([id, k])).into_iter().map(|r| r.unwrap_or(Value::Null)).collect(),
-        Src::Borrowed => ask("gettxout", &|k| json!([id, k, true])).into_iter().enumerate()
+        Src::Arc | Src::Borrowed => ask("gettxout", &|k| json!([id, k, true])).into_iter().enumerate()
             .map(|(k, r)| if matches!(r, Ok(Value::Null)) && t.outputs[k].script_pubkey.first() != Some(&0x6a) { json!({"txid": null, "vin": null}) } else { Value::Null }).collect(),
     }
 }
@@ -741,30 +746,13 @@ mod tests {
     }
 
     #[test]
-    fn arcade_is_listed_once_and_header_time_is_read() {
-        assert_eq!(all().iter().filter(|x| x.src == Src::Arc).count(), 1);
-        assert!(ctx("arctest").is_ok() && ctx("kot").is_ok() && ctx("doge").is_err(), "borrowing is off by default");
+    fn arcade_is_only_listed_when_borrowed_and_header_time_is_read() {
+        assert_eq!(all().iter().filter(|x| x.src == Src::Arc).count(), 0, "MoonBrix S5: ARCADE only borrowed");
+        assert!(ctx("arctest").is_err() && ctx("kot").is_ok() && ctx("doge").is_err(), "borrowing is off by default");
         let raw = include_str!("testdata/peptest-1570000.hex").trim();
         let b = Block::parse_with(&hex::decode(raw).unwrap(), &arcade_chain::params::PEPECOIN_TEST.format).unwrap();
         assert_eq!(raw_time(raw), Some(b.header.time));
         assert_eq!(crate::borrow::coinbase_height(&arcade_chain::params::PEPECOIN_TEST, &b), Some(1_570_000));
-    }
-
-    /// Nur von Hand: gegen den laufenden ARCADE-Knoten (nur lesen)
-    #[test]
-    #[ignore]
-    fn live_arcade() {
-        let x = ctx("arctest").unwrap();
-        let s = summary(&x).unwrap();
-        println!("{s}");
-        println!("{}", block(&x, "13929").unwrap());
-        let b = block(&x, s["blocks"][0]["hash"].as_str().unwrap()).unwrap();
-        assert_eq!(b["best"], true);
-        let t = tx(&x, "e3c5d85fa046a5f7e9ce4fe310a662510c4fd5259b1cc79067729d392b387209").unwrap();
-        println!("{t}");
-        assert!(t["fee"].as_u64().is_some() && t["outputs"][0]["spent_by"]["txid"].is_string());
-        println!("{}", address(&x, "abhLmxASuJHdGAAxeAUdMx7wZSfetSzWwg").unwrap());
-        println!("{}", mempool(&x).unwrap());
     }
 
     #[test]

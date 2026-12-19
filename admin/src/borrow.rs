@@ -54,8 +54,15 @@ pub fn lendable() -> &'static [Lendable] {
             Lendable { net: "dgbtest", name: "DigiByte Testnet", params: &DIGIBYTE_TEST },
             Lendable { net: "jkc", name: "Junkcoin", params: &JUNKCOIN_MAIN },
             Lendable { net: "shic", name: "Shibacoin", params: &SHIBACOIN_MAIN },
+            // ohne Arbeit: Koepfe ab Block 0 nach den Regeln der Kette (arc.rs; MoonBrix S5: arcnode aus, nur noch geliehen)
+            Lendable { net: crate::arc::NET, name: "ARCADE Testnet", params: crate::arc::params() },
         ]
     })
+}
+
+/// Ob der Betreiber das Leihen dieser Chain freigeschaltet hat
+pub fn is_on(net: &str) -> bool {
+    st().lock().unwrap().borrow.get(net) == Some(&true)
 }
 
 const FAILING: u32 = 3;
@@ -340,6 +347,8 @@ fn allowed(m: &str, p: &Value) -> Result<(), String> {
         "getblockchaininfo" | "getblockcount" | "getbestblockhash" | "getblockhash" | "getrawmempool" | "getmempoolentry"
         | "getmempoolinfo" | "gettxout" | "getdifficulty" | "estimatefee" | "estimatesmartfee" | "getnetworkinfo" | "sendrawtransaction" => Ok(()),
         // die Coins von Adressen (arcade-v1 / arcade coinscan.py): das Wort des Teilers; wallets.rs prueft jede im Block
+        // ARCADE: die Koepfe ab einer Hoehe (arcade-v1 rpc.rs; arc.rs prueft jeden selbst)
+        "arcade_headers" if p.get(0).and_then(Value::as_u64).is_some() && p.get(1).and_then(Value::as_u64).is_some_and(|n| (1..=crate::arc::LENT_HEADERS).contains(&n)) => Ok(()),
         "arcade_coinscan" if p.get(0).and_then(|o| o["addresses"].as_array()).is_some_and(|a| !a.is_empty() && a.len() <= 20 && a.iter().all(Value::is_string)) => Ok(()),
         _ => Err(format!("{m} is not borrowed")),
     }
@@ -371,6 +380,24 @@ fn work_ok(p: &ChainParams, h: &Header, b: Option<&Block>) -> Result<(), String>
 /// Eine Antwort pruefen, soweit sie sich aus den Bytes pruefen laesst
 fn check(p: &ChainParams, m: &str, params: &Value, a: &Value) -> Result<(), String> {
     let Some(r) = a.get("r") else { return Ok(()) }; // ein Fehler des Knotens: nichts zu pruefen
+    // ARCADE: keine 80-Byte-Koepfe, keine Arbeit; ein Block zaehlt nur auf dem gefolgten Zweig (arc.rs)
+    if p.chain_no == crate::arc::params().chain_no {
+        return match m {
+            "getblock" => {
+                let want = params.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or("hash")?;
+                let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("block is not hex")?;
+                crate::arc::check_block(&raw, &want).map(|_| ())
+            }
+            "getrawtransaction" => {
+                let want = params.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or("txid")?;
+                let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("tx is not hex")?;
+                let t = Tx::parse_with(&raw, &p.format).map_err(|_| "tx does not parse".to_string())?;
+                (t.txid == want).then_some(()).ok_or_else(|| "tx is not the one asked for".into())
+            }
+            "getblockheader" => Err("ARCADE headers come only as arcade_headers".into()),
+            _ => Ok(()),
+        };
+    }
     match m {
         "getblock" => {
             let want = params.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or("hash")?;
@@ -427,10 +454,6 @@ pub fn call_skip(net: &str, calls: &[(String, Value)], skip: &[String]) -> Resul
 /// Wie `call_skip`, aber die Teiler in `prefer` (Kennung, in dieser Reihenfolge) zuerst, soweit sie die Chain gerade
 /// anbieten; danach die anderen wie immer (wallets.rs: wer arcade_coinscan zuletzt beantwortet hat)
 pub fn call_pick(net: &str, calls: &[(String, Value)], skip: &[String], prefer: &[String]) -> Result<(String, Vec<Value>), String> {
-    // ARCADE Testnet nur vom eigenen Knoten (arcnode, Knoten-Plan K2: kein Leihen, kein Rueckfall)
-    if net == crate::arc::NET {
-        return crate::arc::call(calls).map(|a| ("arcnode".to_string(), a));
-    }
     let l = lendable().iter().find(|l| l.net == net).ok_or("unknown chain")?;
     if st().lock().unwrap().borrow.get(net) != Some(&true) {
         return Err(format!("borrowing {} is off (Admin: Chains)", l.name));
@@ -735,12 +758,13 @@ pub fn status() -> Value {
         let g = st().lock().unwrap();
         let nets: std::collections::BTreeSet<String> = g.offers.values().flat_map(|m| m.keys().cloned()).collect();
         drop(g);
-        // ARCADE nie: es laeuft hier selbst (arcnode), geliehen wird es nicht (Knoten-Plan K2)
-        nets.into_iter().filter(|n| n != crate::arc::NET && !lendable().iter().any(|l| l.net == n)).map(|n| {
+        nets.into_iter().filter(|n| !lendable().iter().any(|l| l.net == n)).map(|n| {
             let s = sharers(&n);
             (n, s)
         }).collect()
     };
+    // vor der Sperre: arc.rs fragt beim Folgen selbst ueber diese Datei
+    let arc = crate::arc::status();
     let own = crate::share::own_nets();
     let g = st().lock().unwrap();
     let list = |net: &str, peers: &[String]| -> Vec<Value> {
@@ -756,7 +780,8 @@ pub fn status() -> Value {
         .map(|(l, peers, pay)| {
             json!({"net": l.net, "name": l.name, "checkable": true, "borrow": g.borrow.get(l.net).copied().unwrap_or(false),
                    "sharers": list(l.net, peers), "mempool": g.pool.get(l.net).map_or(0, |p| p.txs.len()), "sharers_agree": g.tips.get(l.net),
-                   "sharer_paid_at": pay.as_ref().map(|(p, a)| json!({"peer": &p[..16.min(p.len())], "address": a}))})
+                   "sharer_paid_at": pay.as_ref().map(|(p, a)| json!({"peer": &p[..16.min(p.len())], "address": a})),
+                   "arc": if l.net == crate::arc::NET { arc.clone() } else { Value::Null }})
         })
         .collect();
     let mut rest: Vec<Value> = others

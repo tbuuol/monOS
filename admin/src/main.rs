@@ -1,8 +1,8 @@
 //! arcadeos-admin – Einrichtung der Arcade auf ArcadeOS.
 //!
 //! Der Betreiber hat ein Konto, dessen Schluessel nur in seinem Browser liegen (12 Woerter, wie in den
-//! Arcade-Wallets). Diese Box kennt davon nur den oeffentlichen Schluessel und die Adresse. Die Heimat ist ARCADE
-//! (home.rs; eigener Knoten arcnode, eigener Ledger arcgit.rs). Die Box
+//! Arcade-Wallets). Diese Box kennt davon nur den oeffentlichen Schluessel und die Adresse. Die Heimat ist Kotia
+//! (home.rs, MoonBrix; ARCADE seit S5 nur noch geliehen, ohne eigenen Knoten und Ledger). Die Box
 //!   * nimmt den Betreiber einmal an (Beweis: Signatur ueber eine Zufallszahl der Box),
 //!   * kennt seine Coins und seinen @name aus dem eigenen ARCADE-Ledger,
 //!   * baut die unsignierte Claim-Transaktion und sendet nur genau diese, wenn sie signiert zurueckkommt (arcpay.rs),
@@ -42,8 +42,6 @@ mod ord;
 mod arc;
 mod appnets;
 mod arcpay;
-mod arcgit;
-mod arcl;
 mod home;
 mod names;
 mod chainwatch;
@@ -358,12 +356,15 @@ fn clean_name(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_string()
 }
 
-/// Die Coins eines Kontos auf ARCADE (arcpay.rs: eigener Ledger plus Wechselgeld eigener Sendungen):
-/// {txid, vout, sats, confirmations (1 = im Ledger, 0 = eingereicht), scriptPubKey}
-fn utxos(_app: &App, addr: &str) -> Result<Vec<Value>, String> {
-    let script = key_script(addr).ok_or("P2PKH addresses only")?;
-    Ok(arcpay::account_coins(&script).into_iter()
-        .map(|c| json!({"txid": c.0, "vout": c.1, "sats": c.2, "confirmations": u64::from(c.3), "scriptPubKey": script}))
+/// Die Coins eines Kontos auf ARCADE (MoonBrix S5: geliehen, wallets.rs coins_on; jede in ihrem geprueften Block
+/// nachgesehen): {txid, vout, sats, confirmations (1 = im Block), scriptPubKey}
+pub(crate) fn utxos(app: &App, addr: &str) -> Result<Vec<Value>, String> {
+    let h = home::key_hash(addr).ok_or("P2PKH addresses only")?;
+    let arc = b58check(home::arcade().pkh, &h);
+    let script = p2pkh_script(&h);
+    wallets::read_borrowed(arc::NET, &arc);
+    Ok(wallets::coins_on(app, arc::NET, &arc)?.into_iter()
+        .map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"], "confirmations": 1, "scriptPubKey": script}))
         .collect())
 }
 
@@ -597,7 +598,6 @@ fn main() {
         // App-Index aus den Chains (appnets.rs; welche Apps Nutzer sehen, schaltet der Betreiber: apps.rs)
         let a = app.clone();
         std::thread::spawn(move || appnets::run(a));
-        arcgit::run();
         // Inschriften ausliefern (Sandbox; Caddy: /content/* der Arcade-Seite)
         let a = app.clone();
         let cl = env("ADMIN_CONTENT_LISTEN", "127.0.0.1:8098");
@@ -672,11 +672,6 @@ fn selftest() {
 /// Eine eingeschriebene Inschrift auf der Heimat ARCADE (appnets.rs "arctest")
 pub(crate) fn home_inscription(txid: &str) -> Option<insc::Insc> {
     appnets::inscription(txid).filter(|(net, _)| *net == arc::NET).map(|(_, i)| i)
-}
-
-/// P2PKH-Skript (hex) des Schluessels hinter einer Adresse (gleich auf welcher bekannten Chain)
-pub(crate) fn key_script(addr: &str) -> Option<String> {
-    home::key_hash(addr).map(|h| p2pkh_script(&h))
 }
 
 #[cfg(test)]

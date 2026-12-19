@@ -8,8 +8,7 @@
 //! nimmt nur die Muenzen der gewaehlten Adresse.
 //!
 //! Drei Quellen:
-//!   - ARCADE, das Konto der Arcade (Heimat): der eigene Ledger (arcgit.rs) ueber main.rs utxos / arcpay.rs; die
-//!     Konto-Adresse sendet ueber /api/pay (arcpay), wie Claims und Nachrichten.
+//!   - ARCADE Testnet (MoonBrix S5): nur noch geliehen wie jede andere geliehene Kette (arc.rs folgt den Koepfen).
 //!   - Ketten mit eigenem Knoten (chaind-ng: Kotia, Litecoin, Litecoin-Testnet): getaddresscoins am Lese-Port (ohne
 //!     Cookie, nur Lesen). Solange der Index des Knotens nicht durch ist (Stufe nicht "synchron"): "Index baut auf".
 //!   - Geliehene Ketten (die der Betreiber zum Leihen eingeschaltet hat), wie arcade-v1 (borrow.rs): der Teiler nennt die
@@ -65,10 +64,6 @@ pub(crate) fn params(net: &str) -> Option<&'static ChainParams> {
     // Bitcoin testnet4 (2026-12-01): nur als eigener Knoten (chaind-ng btctest), nicht leihbar, daher nicht in lendable()
     if net == "btctest" {
         return Some(&arcade_chain::params::BITCOIN_TEST4);
-    }
-    // ARCADE Testnet: vom eigenen Knoten (arcnode), nicht leihbar
-    if net == crate::arc::NET {
-        return Some(crate::arc::params());
     }
     crate::borrow::lendable().iter().find(|l| l.net == net).map(|l| l.params)
 }
@@ -162,8 +157,6 @@ fn own_script(p: &ChainParams, kind: &str, address: &str) -> Option<Vec<u8>> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Src {
-    /// ARCADE, das Konto der Arcade: der eigene Ledger
-    Account,
     Own(&'static str),
     Borrowed,
 }
@@ -174,10 +167,6 @@ pub(crate) fn borrow_on(net: &str) -> bool {
 
 fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
     let p = params(net).ok_or("unknown chain")?;
-    if net == crate::arc::NET {
-        // ARCADE: der eigene Ledger (arcnode; bis S5 noch eigener Knoten, nicht mehr die Heimat)
-        return Ok((p, Src::Account));
-    }
     if let Some(o) = OWN.iter().find(|o| o.0 == net) {
         return Ok((p, Src::Own(o.3)));
     }
@@ -191,7 +180,7 @@ fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
 /// Die Ketten, die die Seite zeigt, mit allem, was sie zum Ableiten der Adressen braucht
 pub fn chain_params() -> Value {
     // die Heimat (Kotia, Konto der Arcade) zuerst
-    let mut nets: Vec<&str> = vec![crate::home::home().net, crate::arc::NET];
+    let mut nets: Vec<&str> = vec![crate::home::home().net];
     nets.extend(OWN.iter().map(|o| o.0).filter(|n| *n != crate::home::home().net));
     let st = crate::borrow::status();
     for c in st["chains"].as_array().cloned().unwrap_or_default() {
@@ -204,10 +193,10 @@ pub fn chain_params() -> Value {
         let (p, src) = chain_of(net).ok()?;
         let segwit = p.format.segwit && p.bech32_hrp.is_some();
         let account = *net == crate::home::home().net;
-        let name = OWN.iter().find(|o| o.0 == *net).map(|o| o.1).unwrap_or(if src == Src::Account { "ARCADE" } else { p.name });
+        let name = OWN.iter().find(|o| o.0 == *net).map(|o| o.1).unwrap_or(p.name);
         Some(json!({"chain": net, "name": if account { format!("{name} (Arcade account)") } else { name.to_string() },
             "unit": unit(net), "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
-            "testnet": TESTNETS.contains(net), "account": account, "source": match src { Src::Account | Src::Own(_) => "own", Src::Borrowed => "borrowed" },
+            "testnet": TESTNETS.contains(net), "account": account, "source": match src { Src::Own(_) => "own", Src::Borrowed => "borrowed" },
             "send": true}))
     }).collect();
     let mut offered = Vec::new();
@@ -379,8 +368,8 @@ fn check_in_blocks(net: &str, p: &ChainParams, script: &[u8], coins: &[Coin]) ->
             let (_, a) = crate::borrow::call(net, &[("getblock".into(), json!([hash, 0]))]).ok()?;
             hex::decode(answer(a.first()?).ok()?.as_str()?).ok()
         });
-        // ARCADE: der Block ist vom eigenen Knoten voll geprueft (arcnode), hier nur in der
-        // Form der anderen Ketten gelesen
+        // ARCADE: borrow.rs hat den Block schon gegen die gefolgten Koepfe geprueft (arc::check_block), hier nur in
+        // der Form der anderen Ketten gelesen
         let block = |r: Vec<u8>| if net == crate::arc::NET { crate::arc::stored(&r).ok() } else { Block::parse_with(&r, &p.format).ok() };
         let Some(b) = raw.and_then(block) else { failed += cs.len(); continue };
         for c in cs {
@@ -529,7 +518,7 @@ fn named(p: &ChainParams, given: &Value) -> Vec<(String, String, Vec<u8>)> {
 
 /// Je Kette: die genannten Adressen mit Guthaben (je Adresse) und das Total. `addrs`: {chain: {legacy, nested, native}}
 /// (vom Browser). ARCADE: die Konto-Adresse, auch ohne Nennung.
-pub fn list(app: &App, _account: &str, addrs: &Value) -> Value {
+pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
     let cp = chain_params();
     let mut out = Vec::new();
     for c in cp["chains"].as_array().cloned().unwrap_or_default() {
@@ -548,17 +537,6 @@ pub fn list(app: &App, _account: &str, addrs: &Value) -> Value {
         }
         let mut items = Vec::new();
         match src {
-            Src::Account => {
-                for (t, a, _) in &ns {
-                    match crate::utxos(app, a) {
-                        Ok(cs) => {
-                            let sum = |conf: bool| cs.iter().filter(|x| (x["confirmations"].as_u64().unwrap_or(0) > 0) == conf).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>();
-                            items.push(json!({"type": t, "address": a, "ready": true, "confirmed": sum(true), "unconfirmed": sum(false), "coins": cs.len()}));
-                        }
-                        Err(e) => items.push(json!({"type": t, "address": a, "ready": false, "error": e})),
-                    }
-                }
-            }
             Src::Own(port) => match own_stage(port) {
                 Err(e) => items.extend(ns.iter().map(|(t, a, _)| json!({"type": t, "address": a, "ready": false, "error": e}))),
                 // Index zieht nach (User 2026-12-02): den Kontostand bis zur indizierten Hoehe trotzdem zeigen; "ready"
@@ -705,7 +683,6 @@ pub fn fee_hint(net: &str) -> Value {
             },
             Err(e) => json!({"min": min, "note": e}),
         },
-        Src::Account => json!({"min": min, "suggest": min}),
     }
 }
 
@@ -723,13 +700,11 @@ fn kind_of(s: &[u8]) -> Option<&'static str> {
 }
 
 /// Die unverbrauchten Coins EINER Adresse auf einer Kette
-pub fn coins_on(app: &App, net: &str, address: &str) -> Result<Vec<Value>, String> {
+pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, String> {
     let (p, src) = chain_of(net)?;
     let script = hex::decode(script_to(p, address)?).unwrap_or_default();
     kind_of(&script).ok_or("This address type is not kept here.")?;
     match src {
-        Src::Account => Ok(crate::utxos(app, address)?.into_iter().map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"],
-            "confirmations": c["confirmations"], "height": Value::Null, "coinbase": false})).collect()),
         Src::Own(port) => match own_stage(port)? {
             Ok(()) => own_coins(port, address),
             Err((h, tip)) if tip.saturating_sub(h) <= SEND_LAG => own_coins(port, address),
@@ -891,7 +866,6 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
             let (_, a) = crate::borrow::call(&net, &[("sendrawtransaction".into(), json!([hexs]))])?;
             answer(a.first().ok_or("no answer")?)?.as_str().unwrap_or("").to_string()
         }
-        Src::Account => crate::arc::broadcast(hexs)?,
     };
     app.offers.lock().unwrap().remove(id);
     for (k, e) in cache().lock().unwrap().iter_mut() {

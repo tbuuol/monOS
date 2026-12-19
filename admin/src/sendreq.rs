@@ -272,9 +272,9 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
 /// GET /r/send/<id>: wie die Bitte steht (mit Bestaetigungen, wenn gesendet)
 pub fn status(app: &App, id: &str) -> (u16, Value) {
     let Some(a) = with(app, |s| s.rows.get(id).cloned()) else { return (404, json!({"error": "no such request"})) };
-    // Bestaetigungen vom eigenen ARCADE-Knoten (gettxheight)
+    // Bestaetigungen von den Teilern des geliehenen ARCADE (arc.rs confirmations)
     let conf = if a.status == "sent" && !a.txid.is_empty() {
-        crate::arc::one("gettxheight", json!([a.txid])).ok().map(|v| v["confirmations"].as_u64().unwrap_or(0))
+        crate::arc::confirmations(&a.txid)
     } else {
         None
     };
