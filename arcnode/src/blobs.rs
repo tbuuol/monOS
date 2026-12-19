@@ -393,3 +393,127 @@ mod tests {
         assert!(!on_answer("aa", &json!({"id": 3, "seq": 0}), b""));
     }
 }
+
+/// Wie viele Blob-Bytes die echte Kette hat und wie viele Kopien ihre Segmente haben (nur lesen;
+/// `ARCNODE_TEST_DATA=<Kopie von data> cargo test -- --ignored --nocapture blobs_of_the_real_chain`).
+#[cfg(test)]
+mod real {
+    use arcade_arc::blob::Class;
+    use arcade_arc::chain::Chain;
+    use arcade_arc::segment::{FAMILY_BLOBS, FAMILY_BLOBS_TEMP};
+    use std::collections::HashSet;
+
+    #[test]
+    #[ignore]
+    fn blobs_of_the_real_chain() {
+        let Ok(dir) = std::env::var("ARCNODE_TEST_DATA") else { return };
+        let d = crate::settings::def();
+        let (_store, blocks) = crate::store::Store::open(std::path::Path::new(&dir), &d.zero).unwrap();
+        let mut chain = Chain::new(d.net, &d.genesis, crate::settings::Clock, crate::settings::registry().unwrap(), &d.checkpoints);
+        {
+            let _t = crate::settings::Trust::hold();
+            arcade_arc::log::replay(&mut chain, blocks);
+        }
+        let top = chain.tip().height;
+        let mut seen = HashSet::new();
+        let (mut n, mut by) = ([0u64; 4], [0u64; 4]);
+        let mut alive_timed = 0u64;
+        for h in 0..=top {
+            let Some(id) = chain.id_at(h) else { continue };
+            for b in chain.blob_ids(&id) {
+                if !seen.insert(b) {
+                    continue;
+                }
+                let Some(s) = chain.blob_state(&b) else { continue };
+                let c = match s.class { Class::Permanent => 0, Class::Release => 1, Class::Temporary => 2, _ => 3 };
+                n[c] += 1;
+                by[c] += s.len;
+                if s.until != u64::MAX && s.until > top {
+                    alive_timed += s.len;
+                }
+            }
+        }
+        eprintln!("tip {top}: blobs perm {} ({} B), release {} ({} B), temp {} ({} B), other {} ({} B); timed still alive {} B",
+            n[0], by[0], n[1], by[1], n[2], by[2], n[3], by[3], alive_timed);
+        let reg = chain.storage();
+        for key in [d.net.key, "arc", "arctest"] {
+            for fam in [FAMILY_BLOBS, FAMILY_BLOBS_TEMP] {
+                for (first, last, l) in reg.catalog().spans(key, fam) {
+                    match l {
+                        Some(l) => eprintln!("{key} fam {fam} {first}..={last}: listed {} B, replicas {}", l.entry.bytes, reg.holders_of(&l.id)),
+                        None => eprintln!("{key} fam {fam} {first}..={last}: not listed"),
+                    }
+                }
+            }
+        }
+        let (segs, bytes) = reg.catalog().totals();
+        eprintln!("catalog: {segs} listed segments, {bytes} B");
+    }
+}
+
+/// Was versiegelt ist: je Kette und Familie die gelisteten Segmente und die registrierten Kopien (nur lesen;
+/// `ARCNODE_TEST_DATA=<Kopie von data> cargo test -- --ignored --nocapture sealed_of_the_real_chain`).
+#[cfg(test)]
+mod sealed {
+    use arcade_arc::chain::Chain;
+    use arcade_arc::segment::FAMILIES;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    #[ignore]
+    fn sealed_of_the_real_chain() {
+        let Ok(dir) = std::env::var("ARCNODE_TEST_DATA") else { return };
+        let d = crate::settings::def();
+        let (_store, blocks) = crate::store::Store::open(std::path::Path::new(&dir), &d.zero).unwrap();
+        let mut chain = Chain::new(d.net, &d.genesis, crate::settings::Clock, crate::settings::registry().unwrap(), &d.checkpoints);
+        {
+            let _t = crate::settings::Trust::hold();
+            arcade_arc::log::replay(&mut chain, blocks);
+        }
+        let reg = chain.storage();
+        let cat = reg.catalog();
+        // (Kette, Familie) -> (Segmente, Bytes, Segmente mit Kopie, Kopien, Bytes aller Kopien, Halter)
+        let mut rows: BTreeMap<(String, u8), (u64, u64, u64, u64, u64, BTreeSet<[u8; 32]>)> = BTreeMap::new();
+        let mut keys: Vec<String> = d.net.listed.iter().chain(d.net.listed_v4.iter()).map(|s| s.to_string()).collect();
+        keys.push("btctest".into());
+        let mut by_seg: BTreeMap<[u8; 32], (String, u8, u64)> = BTreeMap::new();
+        for k in &keys {
+            for &f in FAMILIES {
+                for (_, _, l) in cat.spans(k, f) {
+                    if let Some(l) = l {
+                        let r = rows.entry((k.clone(), f)).or_default();
+                        r.0 += 1;
+                        r.1 += l.entry.bytes;
+                        by_seg.insert(l.id, (k.clone(), f, l.entry.bytes));
+                    }
+                }
+            }
+        }
+        let mut with: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut unknown = 0;
+        for (_rid, seg, owner, _share) in reg.all_replicas() {
+            let Some((k, f, b)) = by_seg.get(&seg).cloned() else { unknown += 1; continue };
+            let r = rows.get_mut(&(k, f)).unwrap();
+            if with.insert(seg) {
+                r.2 += 1;
+            }
+            r.3 += 1;
+            r.4 += b;
+            r.5.insert(owner);
+        }
+        let all_owners: BTreeSet<_> = reg.all_replicas().iter().map(|r| r.2).collect();
+        println!("TIP {}", chain.tip().height);
+        for ((k, f), r) in &rows {
+            println!("ROW\t{k}\t{f}\t{}\t{}\t{}\t{}\t{}\t{}", r.0, r.1, r.2, r.3, r.4, r.5.len());
+        }
+        println!("REPLICAS {} owners {} unknown-seg {unknown}", reg.all_replicas().len(), all_owners.len());
+        let mut w: Vec<(u64, String)> = all_owners.iter().map(|o| (reg.owner_draw_weight(o), hex::encode(&o[..4]))).collect();
+        w.sort();
+        w.reverse();
+        let tot: u64 = w.iter().map(|x| x.0).sum();
+        for (x, o) in w.iter().take(15) {
+            println!("OWNER\t{o}\t{x}\t{:.1}", *x as f64 * 100.0 / tot.max(1) as f64);
+        }
+        println!("GENESIS {:?}", reg.genesis_earners().iter().map(|g| (g.1, g.2.len())).collect::<Vec<_>>());
+    }
+}
