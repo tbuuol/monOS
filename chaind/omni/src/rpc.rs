@@ -20,7 +20,7 @@ use crate::store::Store;
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, Tx};
 use chaind_core::mempool::Coin;
-use heed::RoTxn;
+use chaind_core::kv::RoTxn;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -1873,7 +1873,18 @@ impl Rpc<'_> {
         arity("omni_dryrun", p, 1, 1, "\"rawtx\"")?;
         let tx = self.parse_raw(arg(p, 0))?.ok_or_else(|| populate_failure(MP_TX_IS_NOT_OMNI_PROTOCOL))?;
         let tip = self.chain.tip();
-        let (mut obj, coins) = single(self.decoded(&tx, &[], tip))?;
+        // Eine DEx-Zahlung zeigt populate nur bestaetigt (wie OmniLite: "Unconfirmed transactions are not supported"); der
+        // Trockenlauf rechnet sie trotzdem durch und meldet die Kaeufe (User 2026-12-17: Zahlung wurde nie gebaut)
+        let first = self.resolve(&tx, &[]);
+        let dexpay = first.as_ref().is_some_and(|c| {
+            let pairs: Vec<(Vec<u8>, u64)> = c.iter().map(|c| (c.script.clone(), c.value)).collect();
+            matches!(parse_tx(self.net, &tx, Some(&pairs), tip), Ok(Dec::DexPayment))
+        });
+        let (mut obj, coins) = if dexpay {
+            (json!({"txid": tx.txid.to_hex(), "type": "DEx Purchase", "confirmations": 0}), first)
+        } else {
+            single(self.decoded(&tx, &[], tip))?
+        };
         let Some(coins) = coins else { return Err(populate_failure(MP_RPC_DECODE_INPUTS_MISSING)) };
         let sender = obj["sendingaddress"].as_str().unwrap_or_default().to_string();
         // die eigenen unbestaetigten davor; ihre Eingaenge aus Mempool/Index bzw. aus den fruheren der Liste
@@ -1902,6 +1913,27 @@ impl Rpc<'_> {
         let block = synthetic_block(txs, tip_time.max(now));
         let recs = self.sink.dry_run(&block, tip + 1, &spent).map_err(|e| (IN_WARMUP, e))?;
         let txid = tx.txid.to_hex();
+        if dexpay {
+            // die Kaeufe aus dem Eintrag wie dex_purchase; keiner = die Zahlung waere verloren (kein passendes Accept)
+            let list = recs.iter().find(|(t, _)| *t == txid).and_then(|(_, r)| r["purchases"].as_array().cloned()).unwrap_or_default();
+            let mut purchases = Vec::new();
+            for x in &list {
+                let vout = x["vout"].as_u64().unwrap_or(0);
+                let prop = x["property"].as_u64().unwrap_or(0) as u32;
+                let paid = tx.outputs.get(vout as usize).map_or(0, |o| o.value as i64);
+                let bought = self.view(|v| v.fmt_mp(prop, x["amount"].as_i64().unwrap_or(0)))?;
+                purchases.push(json!({"vout": vout, "amountpaid": fmt_div(paid), "referenceaddress": x["seller"], "propertyid": prop, "amountbought": bought, "valid": true}));
+            }
+            if let Some(b) = list.first().and_then(|x| x["buyer"].as_str()) {
+                obj["sendingaddress"] = json!(b);
+            }
+            let valid = !purchases.is_empty();
+            obj["purchases"] = json!(purchases);
+            obj["valid"] = json!(valid);
+            obj["invalidreason"] = json!(if valid { "" } else { "no matching DEx accept – nothing would be bought" });
+            obj["code"] = json!(0);
+            return Ok(obj);
+        }
         let (valid, code) = match recs.iter().find(|(t, _)| *t == txid) {
             Some((_, r)) => (r["valid"].as_bool() == Some(true), r["code"].as_i64().unwrap_or(0)),
             // nicht verbucht (z.B. unlesbare Nutzlast, -9002 im C++)

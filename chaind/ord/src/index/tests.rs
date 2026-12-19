@@ -8,7 +8,6 @@
 //! height_limit, --no-index-inscriptions, Event-Kanaele), Adressen und Runes (eigene Schritte).
 //! `Context::configurations()` ist wie bei ord: ohne und mit --index-sats.
 
-mod meta;
 mod rpc;
 mod runes;
 mod sats;
@@ -18,7 +17,7 @@ mod mweb;
 mod moves;
 
 use super::entry::{unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic};
-use super::{Heights, OrdSink, REGTEST};
+use super::{Heights, OrdSink, Part, REGTEST};
 use super::rune_entry::RuneEntry;
 use crate::runes::{Network, RuneId, Runestone};
 use std::collections::HashMap;
@@ -93,8 +92,6 @@ pub struct ContextBuilder {
   sats: bool,
   /// --index-addresses (Schritt 8: die addr-Tabelle von chaind)
   addresses: bool,
-  /// ord-metaprotocols (Schritt 6) mit Profil standard dazu
-  meta: bool,
   /// Bestaetigungen vor dem Eintragen (OrdSink::with_lag; ltcmain 6)
   lag: u32,
 }
@@ -111,7 +108,7 @@ impl ContextBuilder {
       Chain::Mainnet => super::LTC_MAINNET,
     };
     let mut context =
-      Context::start_full(heights, self.runes.then(|| self.chain.network()), self.meta.then_some(self.chain), self.sats, self.lag);
+      Context::start_full(heights, self.runes.then(|| self.chain.network()), self.sats, self.lag);
     context.chain = self.chain;
     context.addresses = self.addresses;
     context
@@ -125,12 +122,6 @@ impl ContextBuilder {
       "--index-addresses" => self.addresses = true,
       _ => panic!("unbekanntes Argument {arg}"),
     }
-    self
-  }
-
-  /// ord-metaprotocols (LTC-20, .ltc, .litemap; Profil standard) dazu
-  pub fn meta(mut self) -> Self {
-    self.meta = true;
     self
   }
 
@@ -217,25 +208,39 @@ pub struct Context {
   chain: Chain,
   /// Plan Schritt 10.2: so viele Bloecke liegen die Koepfe vor dem Index (gesetzte Bloecke ohne Rueckweg)
   ahead: std::cell::Cell<u32>,
+  /// Schritt 4 des Index-Neubaus: derselbe Ord-Index mit eigenen Betraegen (OrdSink::connect_own, eigene DB) laeuft
+  /// jedem Test hinterher; am Ende muss er Eintrag fuer Eintrag gleich sein (ohne `w` und `x`, die es nur dort gibt)
+  shadow: (Arc<OrdSink>, chaind_core::kv::Env),
+  shadow_done: std::cell::Cell<u32>,
+  /// Ord in Teilen (Nutzer 2026-12-13): Inschriften, Runen, Sats je ein Sink mit eigener Schreibspur in einer
+  /// Umgebung, Block fuer Block hinterher; am Ende gleich dem Ord-Index (siehe `split_compare`)
+  split: (Vec<Arc<OrdSink>>, chaind_core::kv::Env),
+  runes_on: bool,
+  sats_on: bool,
+  /// Weg B (2026-12-15): die Belegung, mit der flow.rs (die Protokolle) jedem Test hinterherrechnet; jeder Block muss
+  /// dieselben Bewegungen ergeben wie Ords Protokoll `V`
+  flow_occ: RefCell<HashMap<Vec<u8>, Vec<u8>>>,
+  /// eine Reorg unter den Schatten-Stand: kein Vergleich (Ord hat keinen Rueckweg)
+  tainted: std::cell::Cell<bool>,
 }
 
 impl Drop for Context {
   fn drop(&mut self) {
+    if !std::thread::panicking() && !self.tainted.get() {
+      self.shadow_compare();
+    }
     self.progress.stop.store(true, Ordering::SeqCst);
     self.progress.wake();
     if let Some(t) = self.run.take() {
       let _ = t.join();
     }
-    // heed 0.20 haelt jede offene Umgebung in seiner globalen Tabelle fest; ohne prepare_for_closing bliebe die
-    // 64-GiB-Abbildung jedes Tests bis zum Prozessende stehen (nach ~126 Tests: mmap EAGAIN)
-    let _ = self.i.env.clone().prepare_for_closing();
     let _ = std::fs::remove_dir_all(&self.dir);
   }
 }
 
 impl Context {
   pub fn builder() -> ContextBuilder {
-    ContextBuilder { chain: Chain::Regtest, runes: false, sats: false, addresses: false, meta: false, lag: 0 }
+    ContextBuilder { chain: Chain::Regtest, runes: false, sats: false, addresses: false, lag: 0 }
   }
 
   /// ord: [ohne --index-sats, mit --index-sats]
@@ -243,8 +248,8 @@ impl Context {
     vec![Context::builder().build(), Context::builder().arg("--index-sats").build()]
   }
 
-  /// `meta`: ord-metaprotocols (Profil standard) fuer das Netz dieser Kette dazu; `sats`: --index-sats
-  fn start_full(heights: Heights, runes: Option<Network>, meta: Option<Chain>, sats: bool, lag: u32) -> Context {
+  /// `sats`: --index-sats
+  fn start_full(heights: Heights, runes: Option<Network>, sats: bool, lag: u32) -> Context {
     static N: AtomicU32 = AtomicU32::new(0);
     let tag = format!("ord{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-ord-{tag}-{}", std::process::id()));
@@ -253,14 +258,43 @@ impl Context {
       Some(network) => OrdSink::with_runes(heights, network),
       None => OrdSink::new(heights),
     };
+    // das Bewegungs-Protokoll nur in den Tests (moves.rs, Gegenprobe von flow.rs); im Betrieb aus
     let ord = match sats {
-      true => ord.with_sats().with_lag(lag),
-      false => ord.with_lag(lag),
+      true => ord.with_sats().with_lag(lag).with_move_log(),
+      false => ord.with_lag(lag).with_move_log(),
     };
-    let ord = Arc::new(match meta {
-      Some(chain) => ord.with_meta(chain.meta_network(), crate::meta::config::ProtocolProfile::Standard).unwrap(),
-      None => ord,
-    });
+    let ord = Arc::new(ord);
+    let shadow = {
+      let o = match runes {
+        Some(network) => OrdSink::with_runes(heights, network),
+        None => OrdSink::new(heights),
+      };
+      let o = Arc::new(if sats { o.with_sats() } else { o }.with_move_log());
+      std::fs::create_dir_all(dir.join("shadow")).unwrap();
+      let env = chaind_core::kv::Env::open(&dir.join("shadow")).unwrap();
+      let mut w = env.write_txn().unwrap();
+      o.open(&env, &mut w).unwrap();
+      w.commit().unwrap();
+      (o, env)
+    };
+    let split = {
+      let mut parts = vec![Part::Inscriptions];
+      if runes.is_some() {
+        parts.push(Part::Runes);
+      }
+      if sats {
+        parts.push(Part::Sats);
+      }
+      let sinks: Vec<Arc<OrdSink>> = parts.iter().map(|&p| Arc::new(OrdSink::part(heights, p, runes, false).with_lag(0).with_move_log())).collect();
+      std::fs::create_dir_all(dir.join("split")).unwrap();
+      let env = chaind_core::kv::Env::open(&dir.join("split")).unwrap();
+      let mut w = env.write_txn().unwrap();
+      for s in &sinks {
+        s.open(&env, &mut w).unwrap();
+      }
+      w.commit().unwrap();
+      (sinks, env)
+    };
     // wie ltcmain (Schritt 9): Omni (hier OmniLite-Regtest) laeuft im selben Durchlauf mit
     let omni = Arc::new(chaind_omni::state::OmniSink::new(&chaind_omni::params::OMNILITE_LTCREGTEST));
     let i = Arc::new(Index::open_with(&dir, vec![ord.clone() as Arc<dyn BlockSink>, omni as Arc<dyn BlockSink>]).unwrap());
@@ -295,6 +329,144 @@ impl Context {
       chain: Chain::Regtest,
       addresses: false,
       ahead: std::cell::Cell::new(0),
+      shadow,
+      shadow_done: std::cell::Cell::new(0),
+      split,
+      runes_on: runes.is_some(),
+      sats_on: sats,
+      flow_occ: RefCell::new(HashMap::new()),
+      tainted: std::cell::Cell::new(false),
+    }
+  }
+
+  /// Der Schatten-Index (eigene Betraege) bis dorthin, wo der Ord-Index steht
+  fn shadow_sync(&self) {
+    let target = {
+      let (env, _) = self.ord.db().unwrap();
+      let r = env.read_txn().unwrap();
+      self.ord.done(&r).unwrap()
+    };
+    let (o, env) = &self.shadow;
+    let state = self.state.borrow();
+    // Skript und Hoehe einer ausgegebenen Muenze (wie im Betrieb ueber den txindex)
+    let lookup = |txid: &Txid, vout: u32| -> Result<Option<(Vec<u8>, u32)>, String> {
+      Ok(state.blocks.iter().enumerate().find_map(|(h, txs)| {
+        txs.iter().find(|t| &t.txid.0 == txid).and_then(|t| t.outputs.get(vout as usize)).map(|o| (o.script_pubkey.clone(), h as u32))
+      }))
+    };
+    for h in self.shadow_done.get() + 1..=target {
+      let b = StoreBlocks(&self.store).block(h).unwrap();
+      let id = self.store.id_at(h).unwrap().0;
+      let mut w = env.write_txn().unwrap();
+      o.connect_own(&mut w, &b, h, id, &lookup).unwrap_or_else(|e| panic!("Schatten-Index, Block {h}: {e}"));
+      w.commit().unwrap();
+      // Ord in Teilen: in der Reihenfolge, in der die Teile aufeinander warten (Inschriften, Runen, Sats), jeder auf
+      // seiner Schreibspur; die Inschriften mit den Betraegen aus dem Betrags-Log des Coin-Index
+      let (sinks, senv) = &self.split;
+      for (lane, s) in sinks.iter().enumerate() {
+        let mut w = senv.write_txn_lane(lane).unwrap();
+        let r = if s.part_of() == Some(Part::Inscriptions) && h < s.heights().first_inscription {
+          // wie ordrun: unter der ersten Inschrift springt der Inschriften-Teil nur weiter (kein Log dort)
+          s.skip_to(&mut w, h, id)
+        } else if s.part_of() == Some(Part::Inscriptions) {
+          let amounts = self.i.amounts(h).unwrap().unwrap_or_else(|| panic!("Teile: Betrags-Log von Block {h} fehlt"));
+          let spent = chaind_ltc::ordrun::spent_from_amounts(&b, &amounts, h).unwrap();
+          s.connect_coins(&mut w, &b, h, id, &spent)
+        } else {
+          s.connect_own(&mut w, &b, h, id, &lookup)
+        };
+        r.unwrap_or_else(|e| panic!("Teile ({:?}), Block {h}: {e}", s.part_of()));
+        w.commit().unwrap();
+      }
+      self.flow_check(&b, h);
+      self.shadow_done.set(h);
+    }
+  }
+
+  /// Weg B (2026-12-15): flow.rs rechnet die Bewegungen von Block `h` aus Block, Betrags-Log, Ords Id-Tabelle und
+  /// seiner eigenen Belegung; sie muessen gleich dem Protokoll `V` des Inschriften-Teils sein
+  fn flow_check(&self, b: &Block, h: u32) {
+    let (sinks, senv) = &self.split;
+    let Some(s) = sinks.iter().find(|s| s.part_of() == Some(Part::Inscriptions)) else { return };
+    if h < s.heights().first_inscription {
+      return;
+    }
+    let (_, st) = s.db().unwrap();
+    let r = senv.read_txn().unwrap();
+    let amounts = self.i.amounts(h).unwrap().unwrap_or_else(|| panic!("flow: Betrags-Log von Block {h} fehlt"));
+    let spent = chaind_ltc::ordrun::spent_from_amounts(b, &amounts, h).unwrap();
+    let seq_of = |id: &InscriptionId| -> Result<Option<u32>, String> {
+      Ok(st.get(&r, &super::entry::key::id(id))?.map(|v| u32::from_be_bytes(v[..4].try_into().unwrap())))
+    };
+    struct Occ<'a>(std::cell::RefMut<'a, HashMap<Vec<u8>, Vec<u8>>>);
+    impl super::flow::Occupancy for Occ<'_> {
+      fn take(&mut self, o: &OutPoint) -> Result<Vec<u8>, String> {
+        Ok(self.0.remove(&o.store().to_vec()).unwrap_or_default())
+      }
+      fn put(&mut self, o: &OutPoint, entry: &[u8]) -> Result<(), String> {
+        self.0.insert(o.store().to_vec(), entry.to_vec());
+        Ok(())
+      }
+    }
+    let mut occ = Occ(self.flow_occ.borrow_mut());
+    let got = super::flow::block_moves(b, h, s.heights(), &spent, &seq_of, &mut occ).unwrap_or_else(|e| panic!("flow, Block {h}: {e}"));
+    let mut pre = vec![b'V'];
+    pre.extend_from_slice(&h.to_be_bytes());
+    let want: Vec<super::entry::Move> = st.prefix(&r, &pre).unwrap().into_iter().map(|(_, v)| super::entry::Move::load(&v).unwrap()).collect();
+    assert!(super::flow::same_moves(&want, &got), "flow, Block {h}: Ord {want:?}\n flow {got:?}");
+  }
+
+  /// Ord in Teilen gegen den Ord-Index. Ohne Sat-Index: Inschriften und Runen Eintrag fuer Eintrag. Mit Sat-Index:
+  /// die Sat-Eintraege und die Sat-Nummern der Inschriften (die Orte verlorener Inschriften rechnet ord ohne Sat-Index
+  /// anders, die prueft der Lauf ohne). Was es nur in einem gibt, zaehlt nicht: `H`/`x` (Hoehe), `w` (Betraege),
+  /// `c`/`e` (Sat-Nummern nachtragen), `q` (Rune einer Inschrift: in Teilen verbindet sie die Abfrage)
+  fn split_compare(&self, main: &[(Vec<u8>, Vec<u8>)]) {
+    let (sinks, senv) = &self.split;
+    let r = senv.read_txn().unwrap();
+    let mut union: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = std::collections::BTreeMap::new();
+    for s in sinks {
+      union.extend(s.db().unwrap().1.all(&r).unwrap());
+    }
+    // ... und der Schalter IndexSats (!7): eine Einstellung des Sat-Teils, kein Index-Inhalt
+    let skip = |k: &[u8]| matches!(k[0], b'H' | b'x' | b'w' | b'c' | b'e' | b'q') || (k[0] == b'!' && k.get(8) == Some(&7));
+    let sat_kind = |k: &[u8]| matches!(k[0], b'R' | b'a' | b'z') || (k[0] == b'!' && matches!(k[8], 7 | 10 | 14));
+    let a: std::collections::BTreeMap<_, _> = main.iter().filter(|(k, _)| !skip(k)).cloned().collect();
+    let (a, b): (std::collections::BTreeMap<_, _>, std::collections::BTreeMap<_, _>) = if self.sats_on {
+      let sats = sinks.iter().find(|s| s.part_of() == Some(Part::Sats)).unwrap();
+      let b: std::collections::BTreeMap<_, _> = sats.db().unwrap().1.all(&r).unwrap().into_iter().filter(|(k, _)| !skip(k)).collect();
+      let mut a: std::collections::BTreeMap<_, _> = a.into_iter().filter(|(k, _)| sat_kind(k)).collect();
+      let mut b = b;
+      // die Sat-Nummer jeder Inschrift: im Ord-Index im Eintrag, in Teilen beim Sat-Teil (`e`)
+      for (k, v) in main.iter().filter(|(k, _)| k[0] == b'S') {
+        let e = InscriptionEntry::load(v).unwrap();
+        a.insert([b"#".as_slice(), &k[1..]].concat(), e.sat.map(|s| s.n().to_be_bytes().to_vec()).unwrap_or_default());
+        let got = union.get(&[b"e".as_slice(), &k[1..]].concat()).cloned().unwrap_or_default();
+        b.insert([b"#".as_slice(), &k[1..]].concat(), got);
+      }
+      (a, b)
+    } else {
+      (a, union.into_iter().filter(|(k, _)| !skip(k)).collect())
+    };
+    if a != b {
+      let diff: Vec<_> = a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>().into_iter().filter(|k| a.get(*k) != b.get(*k)).take(5).map(|k| (k.clone(), a.get(k).cloned(), b.get(k).cloned())).collect();
+      panic!("Ord in Teilen (Runen {}, Sats {}) weicht ab: {} gegen {} Eintraege, zuerst {diff:02x?}", self.runes_on, self.sats_on, a.len(), b.len());
+    }
+  }
+
+  /// Ord-Index (Muenzen aus dem chaind-Index) und Schatten-Index (eigene Betraege) Eintrag fuer Eintrag
+  fn shadow_compare(&self) {
+    self.shadow_sync();
+    let (env, store) = self.ord.db().unwrap();
+    let main = store.all(&env.read_txn().unwrap()).unwrap();
+    let (o, senv) = &self.shadow;
+    let own = o.db().unwrap().1.all(&senv.read_txn().unwrap()).unwrap();
+    let own: Vec<_> = own.into_iter().filter(|(k, _)| k[0] != b'w' && k[0] != b'x').collect();
+    self.split_compare(&main);
+    if main != own {
+      let a: std::collections::BTreeMap<_, _> = main.iter().cloned().collect();
+      let b: std::collections::BTreeMap<_, _> = own.iter().cloned().collect();
+      let diff: Vec<_> = a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>().into_iter().filter(|k| a.get(*k) != b.get(*k)).take(5).map(|k| (k.clone(), a.get(k).cloned(), b.get(k).cloned())).collect();
+      panic!("Schatten-Index (eigene Betraege) weicht ab: {} gegen {} Eintraege, zuerst {diff:02x?}", main.len(), own.len());
     }
   }
 
@@ -420,6 +592,9 @@ impl Context {
     self.progress.stored.store(h, Ordering::SeqCst);
     assert!(self.wait_index(h), "der Index kam nicht ueber Block {h}");
     self.state.borrow_mut().blocks.push(b.txs.clone());
+    if !self.tainted.get() {
+      self.shadow_sync();
+    }
     b
   }
 
@@ -430,6 +605,9 @@ impl Context {
     self.progress.stored.store(h, Ordering::SeqCst);
     assert!(self.wait_index(h), "Reorg auf {h}");
     self.state.borrow_mut().blocks.pop();
+    if self.shadow_done.get() > h {
+      self.tainted.set(true);
+    }
   }
 
   fn wait_index(&self, h: u32) -> bool {
@@ -3705,13 +3883,6 @@ impl Chain {
     }
   }
 
-  /// das Netz fuer ord-metaprotocols
-  pub fn meta_network(self) -> crate::meta::config::Network {
-    match self {
-      Chain::Regtest => crate::meta::config::Network::Regtest,
-      Chain::Mainnet => crate::meta::config::Network::Mainnet,
-    }
-  }
 }
 
 impl Context {
@@ -3793,4 +3964,121 @@ impl Context {
       RuneId { block: u64::try_from(block_count + usize::from(Runestone::COMMIT_CONFIRMATIONS) + 1).unwrap(), tx: 1 },
     )
   }
+}
+
+// ------------------------------------------------------------ Ord bis zur Spitze: die RAM-Schicht (2026-12-11)
+
+impl Context {
+  /// Ein eigener Ord-Index wie im Betrieb (ordrun: eigene Betraege, eigene Datenbank), mit den Einstellungen dieses
+  /// Kontexts, ohne Bloecke
+  fn own_ord(&self, name: &str) -> (Arc<OrdSink>, chaind_core::kv::Env) {
+    let o = match self.ord.runes {
+      Some(network) => OrdSink::with_runes(self.ord.heights, network),
+      None => OrdSink::new(self.ord.heights),
+    };
+    let o = Arc::new(if self.ord.sats { o.with_sats() } else { o }.with_move_log());
+    o.set_blocks(Box::new(OwnStoreBlocks(self.store.clone())));
+    let d = self.dir.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    let env = chaind_core::kv::Env::open(&d).unwrap();
+    let mut w = env.write_txn().unwrap();
+    o.open(&env, &mut w).unwrap();
+    w.commit().unwrap();
+    (o, env)
+  }
+
+  /// Bloecke from..=to in `w` des eigenen Ord-Index (wie ordrun auf die Platte und in die Schicht)
+  fn own_blocks(&self, o: &OrdSink, w: &mut chaind_core::kv::RwTxn, from: u32, to: u32) -> Vec<[u8; 32]> {
+    let state = self.state.borrow();
+    let lookup = |txid: &Txid, vout: u32| -> Result<Option<(Vec<u8>, u32)>, String> {
+      Ok(state.blocks.iter().enumerate().find_map(|(h, txs)| {
+        txs.iter().find(|t| &t.txid.0 == txid).and_then(|t| t.outputs.get(vout as usize)).map(|o| (o.script_pubkey.clone(), h as u32))
+      }))
+    };
+    (from..=to)
+      .map(|h| {
+        let id = self.store.id_at(h).unwrap().0;
+        o.connect_own(w, &StoreBlocks(&self.store).block(h).unwrap(), h, id, &lookup).unwrap();
+        id
+      })
+      .collect()
+  }
+
+  /// Auf die Platte bis `to`
+  fn own_commit(&self, o: &OrdSink, env: &chaind_core::kv::Env, from: u32, to: u32) {
+    let mut w = env.write_txn().unwrap();
+    self.own_blocks(o, &mut w, from, to);
+    w.commit().unwrap();
+  }
+
+  /// Die RAM-Schicht from..=to ueber der Platte (from - 1)
+  fn own_layer(&self, o: &OrdSink, env: &chaind_core::kv::Env, from: u32, to: u32) {
+    let mut w = env.write_txn().unwrap();
+    let ids = self.own_blocks(o, &mut w, from, to);
+    o.set_layer(Some(super::OrdLayer { layer: w.into_layer().unwrap(), settled: from - 1, top: to, ids }));
+  }
+}
+
+/// Alle Eintraege, wie die Abfragen sie sehen (Platte + Schicht)
+fn picture(o: &OrdSink) -> Vec<(Vec<u8>, Vec<u8>)> {
+  o.db().unwrap().1.all(&o.read_txn().unwrap()).unwrap()
+}
+
+#[test]
+fn a_ram_layer_shows_the_last_blocks_and_is_what_the_disk_holds_once_it_catches_up() {
+  for context in Context::configurations() {
+    context.mine_blocks(1);
+    let txid = context.broadcast_tx(TransactionTemplate { inputs: &[(1, 0, 0, inscription("text/plain", "hello").to_witness())], ..default() });
+    let id = InscriptionId { txid, index: 0 };
+    context.mine_blocks(1);
+    // moved on in block 3
+    let moved = context.broadcast_tx(TransactionTemplate { inputs: &[(2, 1, 0, Default::default())], ..default() });
+    context.mine_blocks(2);
+    let (o, env) = context.own_ord("own-layer");
+    // on disk up to block 1 (as at tip - LAG), blocks 2..=4 only in RAM
+    context.own_commit(&o, &env, 1, 1);
+    assert!(!o.inscription_exists(id).unwrap(), "not on disk yet");
+    context.own_layer(&o, &env, 2, 4);
+    assert!(o.inscription_exists(id).unwrap(), "seen from its first confirmation");
+    assert_eq!(o.get_inscription_satpoint_by_id(id).unwrap().unwrap().outpoint, OutPoint { txid: moved, vout: 0 });
+    assert_eq!(o.done(&o.read_txn().unwrap()).unwrap(), 4);
+    let in_ram = picture(&o);
+    // nothing of it is on disk
+    assert_eq!(o.done(&env.read_txn().unwrap()).unwrap(), 1);
+    // the disk catches up block by block under the layer: the picture stays the same
+    for h in 2..=4 {
+      context.own_commit(&o, &env, h, h);
+      assert_eq!(picture(&o), in_ram, "disk at {h} under the layer");
+    }
+    // and without the layer the disk alone holds exactly what the layer showed
+    o.set_layer(None);
+    assert_eq!(picture(&o), in_ram);
+  }
+}
+
+#[test]
+fn a_reorg_inside_the_ram_layer_is_built_again_and_never_touches_the_disk() {
+  // the context's own Ord (in the coin index's pass, no undo) stays LAG behind, as on the box
+  let context = Context::builder().arg("--index-sats").lag(super::LAG).build();
+  context.mine_blocks(2);
+  let txid = context.broadcast_tx(TransactionTemplate { inputs: &[(1, 0, 0, inscription("text/plain", "gone").to_witness())], ..default() });
+  let id = InscriptionId { txid, index: 0 };
+  context.mine_blocks(1);
+  let (o, env) = context.own_ord("own-reorg");
+  context.own_commit(&o, &env, 1, 1);
+  context.own_layer(&o, &env, 2, 3);
+  assert!(o.inscription_exists(id).unwrap());
+  let disk = o.db().unwrap().1.all(&env.read_txn().unwrap()).unwrap();
+  // block 3 goes, an empty block 3 comes
+  let pinned = o.layer().unwrap();
+  context.invalidate_tip();
+  context.mine_blocks(1);
+  // a query still holding the old layer: a reference into the replaced block is refused, never a wrong txid
+  o.set_layer(Some(super::OrdLayer { layer: pinned.layer.clone(), settled: pinned.settled, top: pinned.top, ids: pinned.ids.clone() }));
+  let refused = o.pinned(|| o.get_inscription_satpoint_by_id(id));
+  assert!(refused.as_ref().is_err_and(|e| e.contains(super::REORG)), "{refused:?}");
+  // the layer built again from the new chain: the inscription is gone, the disk is as it was
+  context.own_layer(&o, &env, 2, 3);
+  assert!(!o.inscription_exists(id).unwrap());
+  assert_eq!(o.db().unwrap().1.all(&env.read_txn().unwrap()).unwrap(), disk);
 }

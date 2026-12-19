@@ -67,6 +67,8 @@ pub struct RuneUpdater<'a, 'b, 't> {
   pub height: u32,
   pub minimum: Rune,
   pub runes: u64,
+  /// eigener Ord-Index (Schritt 4): Skript und Hoehe einer ausgegebenen Muenze fuer das Commitment, wenn `spent` leer ist
+  pub lookup: Option<super::updater::Lookup<'a>>,
 }
 
 impl RuneUpdater<'_, '_, '_> {
@@ -299,6 +301,11 @@ impl RuneUpdater<'_, '_, '_> {
 
     let inscription_id = InscriptionId { txid, index: 0 };
 
+    // in Teilen kennt der Runen-Teil die Inschriften nicht: die Abfrage verbindet Rune und Inschrift (txid i0)
+    if self.b.part().is_some() {
+      return Ok(());
+    }
+
     if let Some(sequence_number) = self.b.get(&key::id(&inscription_id))? {
       self.b.put(
         &key::sequence_rune(u32::from_be_bytes(sequence_number.as_slice().try_into().map_err(|_| "ord: Sequenz unlesbar")?)),
@@ -386,17 +393,18 @@ impl RuneUpdater<'_, '_, '_> {
         }
 
         // ord: get_raw_transaction_info_ext(previous_output.txid), sonst panic
-        let Some(coin) = spent.get(i) else {
-          return Err(format!("ord: can't get input transaction: {}", crate::inscriptions::inscription_id::txid_hex(&input.previous_output.txid)));
+        let cant = || format!("ord: can't get input transaction: {}", crate::inscriptions::inscription_id::txid_hex(&input.previous_output.txid));
+        let (script, commit_tx_height) = match (spent.get(i), self.lookup) {
+          (Some(coin), _) => (coin.script.clone(), coin.height),
+          (None, Some(lookup)) => lookup(&input.previous_output.txid, input.previous_output.vout)?.ok_or_else(cant)?,
+          (None, None) => return Err(cant()),
         };
 
-        let taproot = is_p2tr(&coin.script);
+        let taproot = is_p2tr(&script);
 
         if !taproot {
           continue;
         }
-
-        let commit_tx_height = coin.height;
 
         let confirmations = self.height.checked_sub(commit_tx_height).ok_or("ord: Commit-Tx hoeher als der Block")? + 1;
 

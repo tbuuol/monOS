@@ -15,7 +15,7 @@ use super::entry::{is_unknown_sat, unknown_sat_ranges,
   is_special_outpoint, key, sat_range_load, sat_range_store, unbound_outpoint, InscriptionEntry, Loc, Move, MoveKind, OutPoint, SatPoint, Statistic,
   VOUT_NULL, VOUT_UNBOUND,
 };
-use super::store::{Batch, Store};
+use super::store::{Batch, Part, Store};
 use crate::inscriptions::inscription_id::Txid;
 use crate::inscriptions::{InscriptionId, ParsedEnvelope};
 use crate::{varint, Charm, Height, Sat};
@@ -23,6 +23,7 @@ use arcade_chain::{Block, Tx};
 use super::rune_updater::RuneUpdater;
 use crate::runes::{Network, Rune, Transaction};
 use chaind_core::mempool::Coin;
+use crate::sat::{coin, with_coin, Coin as SatCoin};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 type R<T> = Result<T, String>;
@@ -159,6 +160,8 @@ pub struct InscriptionUpdater<'a, 'b, 't> {
   pub jubilee_height: u32,
   pub lost_sats: u64,
   pub next_sequence_number: u32,
+  /// Ord in Teilen: neue Inschriften mit Tx und Stelle in den Eingaengen merken (`c`), fuer ihre Sat-Nummer im Sat-Teil
+  pub log_created: bool,
   pub reward: u64,
   pub timestamp: u32,
   pub unbound_inscriptions: u64,
@@ -167,6 +170,8 @@ pub struct InscriptionUpdater<'a, 'b, 't> {
   /// Die Tx, die gerade laeuft (Position im Block), und die Bewegungen dieses Blocks bisher (Bewegungs-Protokoll)
   pub tx_pos: u32,
   pub moves: u32,
+  /// `V` schreiben (Store::move_log: nur Tests und Gegenprobe)
+  pub log_moves: bool,
 }
 
 impl InscriptionUpdater<'_, '_, '_> {
@@ -399,7 +404,7 @@ impl InscriptionUpdater<'_, '_, '_> {
     }
   }
 
-  fn calculate_sat(input_sat_ranges: Option<&Vec<&[u8]>>, input_offset: u64) -> R<Option<Sat>> {
+  pub(crate) fn calculate_sat(input_sat_ranges: Option<&Vec<&[u8]>>, input_offset: u64) -> R<Option<Sat>> {
     let Some(input_sat_ranges) = input_sat_ranges else {
       return Ok(None);
     };
@@ -421,6 +426,9 @@ impl InscriptionUpdater<'_, '_, '_> {
 
   /// Eine Bewegung ins Bewegungs-Protokoll (Schluessel: Block + laufende Nummer, also in ord-Reihenfolge)
   fn log_move(&mut self, m: Move) -> R<()> {
+    if !self.log_moves {
+      return Ok(());
+    }
     self.b.put(&key::moved(self.height, self.moves), &m.store())?;
     self.moves += 1;
     Ok(())
@@ -466,6 +474,11 @@ impl InscriptionUpdater<'_, '_, '_> {
         self.b.put(&key::number(inscription_number), &sequence_number.to_be_bytes())?;
 
         let sat = if unbound { None } else { Self::calculate_sat(input_sat_ranges, flotsam.offset)? };
+
+        // in Teilen: der Sat-Teil rechnet die Sat-Nummer nach (dieselbe Stelle in den Eingaengen dieser Tx)
+        if self.log_created && !unbound {
+          self.b.put(&key::created(self.height, self.tx_pos, sequence_number), &flotsam.offset.to_be_bytes())?;
+        }
 
         let mut charms = 0;
 
@@ -554,8 +567,13 @@ impl InscriptionUpdater<'_, '_, '_> {
           self.b.put(&key::home(sequence_number), &inscription_id.value())?;
 
           if self.home_inscription_count == 100 {
-            // home_inscriptions.pop_first()
-            if let Some((k, _)) = self.b.prefix(b"M")?.into_iter().next() {
+            // home_inscriptions.pop_first(): jetzt sind es 101, der kleinste geht. Von hinten gelesen (hoechstens
+            // 101), denn vorn liegen in RocksDB die Loeschmarken aller frueher entfernten; von vorn liefe jede neue
+            // Inschrift ueber alle (Nutzer 2026-12-12: Ord-Aufbau ltcmain haengt an einem Kern). Sind es nicht genau
+            // 101, wie bisher von vorn.
+            let newest = self.b.prefix_rev(b"M", 101)?;
+            let first = if newest.len() == 101 { newest.into_iter().last() } else { self.b.prefix(b"M")?.into_iter().next() };
+            if let Some((k, _)) = first {
               self.b.delete(&k)?;
             }
           } else {
@@ -606,17 +624,23 @@ impl InscriptionUpdater<'_, '_, '_> {
   }
 }
 
-/// Die Hoehen der Kette (ord Chain::first_inscription_height / jubilee_height)
+/// Die Hoehen der Kette (ord Chain::first_inscription_height / jubilee_height) und ihr Netz (Sats, Genesis-Block:
+/// sat::Coin; seit 2026-12-11, Ord auch auf tBTC)
 #[derive(Debug, Clone, Copy)]
 pub struct Heights {
   pub first_inscription: u32,
   pub jubilee: u32,
+  pub coin: SatCoin,
 }
 
 /// LTC mainnet (ord-litecoin chain.rs)
-pub const LTC_MAINNET: Heights = Heights { first_inscription: 2_424_429, jubilee: 2_608_704 };
+pub const LTC_MAINNET: Heights = Heights { first_inscription: 2_424_429, jubilee: 2_608_704, coin: SatCoin::Litecoin };
+/// LTC testnet (ord-litecoin chain.rs, Chain::Testnet; user 2026-12-11: Ord on tLTC as test bed)
+pub const LTC_TESTNET: Heights = Heights { first_inscription: 2_669_127, jubilee: 3_096_576, coin: SatCoin::Litecoin };
+/// Bitcoin testnet4 (ord chain.rs Chain::Testnet4: first_inscription_height 0, jubilee_height 0; user 2026-12-11)
+pub const BTC_TESTNET4: Heights = Heights { first_inscription: 0, jubilee: 0, coin: SatCoin::Bitcoin };
 /// Regtest (ord's Tests: integration_test -> erste Inscription 0, Jubilee 110)
-pub const REGTEST: Heights = Heights { first_inscription: 0, jubilee: 110 };
+pub const REGTEST: Heights = Heights { first_inscription: 0, jubilee: 110, coin: SatCoin::Litecoin };
 
 /// Ausgang mit seiner Inscriptions-Liste schreiben (ord: utxo_cache.insert + commit: OUTPOINT_TO_UTXO_ENTRY und
 /// SEQUENCE_NUMBER_TO_SATPOINT); leere Listen werden nicht gespeichert
@@ -638,7 +662,7 @@ fn write_output(b: &mut Batch, at: (u32, u32), outpoint: OutPoint, inscriptions:
 #[allow(clippy::too_many_arguments)]
 pub fn index_block(
   store: &Store,
-  w: &mut heed::RwTxn,
+  w: &mut chaind_core::kv::RwTxn,
   heights: Heights,
   sats: bool,
   runes: Option<Network>,
@@ -646,29 +670,140 @@ pub fn index_block(
   height: u32,
   spent: &[Vec<Coin>],
 ) -> R<()> {
+  index_block_with(store, w, heights, sats, runes, block, height, &Inputs::Coins(spent))
+}
+
+/// Skript und Hoehe des Ausgangs (txid, vout), den ein Eingang ausgibt (eigener Ord-Index: ueber den txindex, wie ord
+/// per getrawtransaction); None = unbekannt
+pub type Lookup<'a> = &'a dyn Fn(&Txid, u32) -> R<Option<(Vec<u8>, u32)>>;
+
+/// Woher die Eingaenge eines Blocks kommen
+pub enum Inputs<'a> {
+  /// die Muenzen aus dem chaind-Index (`spent[i]` = Eingaenge von Tx i): der Ord-Sink im Index-Durchgang
+  Coins(&'a [Vec<Coin>]),
+  /// Schritt 4 des Index-Neubaus: der eigene Ord-Index merkt sich die Betraege selbst (Sat-Ranges bzw. `w`, wie ord
+  /// OUTPOINT_TO_UTXO_ENTRY); Skript und Hoehe nur fuer das Runen-Commitment ueber `Lookup`
+  Own(Lookup<'a>),
+}
+
+impl Inputs<'_> {
+  fn own(&self) -> bool {
+    matches!(self, Inputs::Own(_))
+  }
+}
+
+/// Wie index_block, aber mit eigenen Betraegen (der eigene Ord-Index, Schritt 4)
+#[allow(clippy::too_many_arguments)]
+pub fn index_block_own(
+  store: &Store,
+  w: &mut chaind_core::kv::RwTxn,
+  heights: Heights,
+  sats: bool,
+  runes: Option<Network>,
+  block: &Block,
+  height: u32,
+  lookup: Lookup,
+) -> R<()> {
+  index_block_with(store, w, heights, sats, runes, block, height, &Inputs::Own(lookup))
+}
+
+/// Ein Block mit den Sats des Netzes der Kette (Heights::coin): alles darunter rechnet in diesem Thread mit ihnen
+#[allow(clippy::too_many_arguments)]
+fn index_block_with(
+  store: &Store,
+  w: &mut chaind_core::kv::RwTxn,
+  heights: Heights,
+  sats: bool,
+  runes: Option<Network>,
+  block: &Block,
+  height: u32,
+  inputs: &Inputs,
+) -> R<()> {
+  with_coin(heights.coin, || index_block_body(store, w, heights, sats, runes, block, height, inputs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_block_body(
+  store: &Store,
+  w: &mut chaind_core::kv::RwTxn,
+  heights: Heights,
+  sats: bool,
+  runes: Option<Network>,
+  block: &Block,
+  height: u32,
+  inputs: &Inputs,
+) -> R<()> {
   let mut b = store.batch(w, height);
 
-  // ord: index_utxo_entries laeuft, wenn Inscriptions, Adressen oder Sats indiziert werden; mit Sats ab Genesis
-  if sats || height >= heights.first_inscription {
-    index_utxo_entries(store, &mut b, heights, sats, block, height, spent)?;
+  // Ord in Teilen (Nutzer 2026-12-13): jeder Teil nur seine Arbeit. Betraege (eigene, ab 0), Inschriften (Betraege aus
+  // dem Log des Betraege-Teils, ab first_inscription), Sats (eigene Sat-Ranges, ab 0), Runen (nur der Runen-Teil)
+  let (sats, runes) = match store.part() {
+    None => (sats, runes),
+    Some(Part::Sats) => (true, None),
+    Some(Part::Runes) => (false, runes),
+    Some(_) => (false, None),
+  };
+  let utxo = match store.part() {
+    None => sats || height >= heights.first_inscription || inputs.own(),
+    Some(Part::Sats) => true,
+    Some(Part::Inscriptions) => height >= heights.first_inscription,
+    Some(Part::Runes | Part::Query) => false,
+  };
+
+  // ord: index_utxo_entries laeuft, wenn Inscriptions, Adressen oder Sats indiziert werden; mit Sats ab Genesis.
+  // Mit eigenen Betraegen ohne Sat-Index muss es immer laufen: es fuehrt `w`
+  if utxo {
+    index_utxo_entries(store, &mut b, heights, sats, block, height, inputs)?;
   }
 
   if let Some(network) = runes {
     if height >= Rune::first_rune_height(network) {
-      index_runes(&mut b, network, block, height, spent)?;
+      index_runes(&mut b, network, block, height, inputs)?;
     }
   }
 
   Ok(())
 }
 
-/// Der echte Litecoin-Genesis-Block (mainnet; testnet und regtest haben dieselbe Coinbase), wie ord ihn aus
+/// Die neuen Inschriften eines Blocks (Schluessel `c`, vom Inschriften-Teil): je Tx-Position (Sequenznummer, Stelle in
+/// den Eingaengen)
+fn created_of(b: &Batch, height: u32) -> R<BTreeMap<u32, Vec<(u32, u64)>>> {
+  let mut out: BTreeMap<u32, Vec<(u32, u64)>> = BTreeMap::new();
+  for (k, v) in b.prefix(&key::created_prefix(height))? {
+    let pos = u32::from_be_bytes(k.get(5..9).and_then(|x| x.try_into().ok()).ok_or("ord: c-Schluessel unlesbar")?);
+    let seq = u32::from_be_bytes(k.get(9..13).and_then(|x| x.try_into().ok()).ok_or("ord: c-Schluessel unlesbar")?);
+    let offset = u64::from_be_bytes(v.as_slice().try_into().map_err(|_| "ord: c-Wert unlesbar")?);
+    out.entry(pos).or_default().push((seq, offset));
+  }
+  Ok(out)
+}
+
+/// Ein Ausgang, den man ausgeben kann (OP_RETURN nicht)
+fn spendable(script: &[u8]) -> bool {
+  script.first() != Some(&0x6a)
+}
+
+/// Eigene Betraege: `w` fuer einen Ausgang schreiben
+fn put_value(b: &mut Batch, outpoint: &OutPoint, value: u64, pegout: bool) -> R<()> {
+  let mut v = value.to_be_bytes().to_vec();
+  v.push(u8::from(pegout));
+  b.put(&key::value(outpoint), &v)
+}
+
+/// Der echte Litecoin-Genesis-Block (mainnet; testnet und regtest haben dieselbe Coinbase) und der von Bitcoin testnet4
+/// (rust-bitcoin genesis_block(Testnet4), Hash 00000000da84f2ba..f043), wie ord ihn aus
 /// chain.genesis_block() nimmt
 const GENESIS_BLOCK: &str = include_str!("genesis.hex");
+const GENESIS_BLOCK_TESTNET4: &str = include_str!("genesis-testnet4.hex");
 
-/// Der Litecoin-Genesis-Block (ord: Chain::genesis_block), Kopf von mainnet
+/// Der Genesis-Block des Netzes dieses Threads (ord: Chain::genesis_block): Litecoin (Kopf von mainnet) oder, mit Sats
+/// von Bitcoin, testnet4 (die einzige Bitcoin-Kette mit Ord)
 pub fn genesis_block() -> Block {
-  let raw = hex_decode(GENESIS_BLOCK.trim()).expect("genesis.hex");
+  let hex = match coin() {
+    SatCoin::Litecoin => GENESIS_BLOCK,
+    SatCoin::Bitcoin => GENESIS_BLOCK_TESTNET4,
+  };
+  let raw = hex_decode(hex.trim()).expect("genesis.hex");
   let header = arcade_chain::Header::parse(raw[..80].try_into().unwrap());
   // ein Tx-Zaehler-Byte (1), dann die Coinbase
   let coinbase = Tx::parse(&raw[81..]).expect("Genesis-Coinbase");
@@ -684,14 +819,18 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 
 /// ord liest Block 0 mit; chaind traegt ab Block 1 ein. Mit Sat-Index traegt der Sink Block 0 beim Anlegen selbst ein
 /// (Coinbase [0, 50 LTC) an den Genesis-Coinbase-Ausgang; die Inscriptions-Seite ab Hoehe 0 auf Regtest).
-pub fn index_genesis(store: &Store, w: &mut heed::RwTxn, heights: Heights) -> R<()> {
-  index_block(store, w, heights, true, None, &genesis_block(), 0, &[Vec::new()])?;
+pub fn index_genesis(store: &Store, w: &mut chaind_core::kv::RwTxn, heights: Heights) -> R<()> {
+  with_coin(heights.coin, || index_block(store, w, heights, true, None, &genesis_block(), 0, &[Vec::new()]))?;
   Ok(())
 }
 
 
 /// updater.rs: der Runen-Teil eines Blocks (RuneUpdater ueber alle Transaktionen, dann update)
-fn index_runes(b: &mut Batch, network: Network, block: &Block, height: u32, spent: &[Vec<Coin>]) -> R<()> {
+fn index_runes(b: &mut Batch, network: Network, block: &Block, height: u32, inputs: &Inputs) -> R<()> {
+  let (spent, lookup): (&[Vec<Coin>], Option<Lookup>) = match inputs {
+    Inputs::Coins(s) => (s, None),
+    Inputs::Own(l) => (&[], Some(*l)),
+  };
   let runes = get_u64(b, &key::statistic(Statistic::Runes))?.unwrap_or(0);
 
   let mut rune_updater = RuneUpdater {
@@ -701,6 +840,7 @@ fn index_runes(b: &mut Batch, network: Network, block: &Block, height: u32, spen
     height,
     minimum: Rune::minimum_at_height(network, Height(height)),
     runes,
+    lookup,
   };
 
   for (i, tx) in block.txs.iter().enumerate() {
@@ -716,11 +856,16 @@ fn index_runes(b: &mut Batch, network: Network, block: &Block, height: u32, spen
 }
 
 /// Die Sat-Ranges eines Ausgangs schreiben (Sat-Index; Ausgaenge ohne Sats nicht, Nutzer S1)
-fn write_sat_ranges(b: &mut Batch, outpoint: OutPoint, sat_ranges: &[u8]) -> R<()> {
+/// `coinbase`: ihre txid kann es (vor BIP34) schon geben, dann wird ueberschrieben; jede andere ist neu
+fn write_sat_ranges(b: &mut Batch, outpoint: OutPoint, sat_ranges: &[u8], coinbase: bool) -> R<()> {
   if sat_ranges.is_empty() {
     return Ok(());
   }
-  b.put(&key::sat_ranges(&outpoint), sat_ranges)
+  if coinbase {
+    b.put(&key::sat_ranges(&outpoint), sat_ranges)
+  } else {
+    b.put_new(&key::sat_ranges(&outpoint), sat_ranges)
+  }
 }
 
 /// index_utxo_entries (Inscriptions- und Sat-Teil, ohne Adress-Index) + commit fuer einen Block
@@ -732,9 +877,14 @@ fn index_utxo_entries(
   sats: bool,
   block: &Block,
   height: u32,
-  spent: &[Vec<Coin>],
+  inputs: &Inputs,
 ) -> R<()> {
-  let index_inscriptions = height >= heights.first_inscription;
+  let part = store.part();
+  // in Teilen: Inschriften nur im Inschriften-Teil; Betraege `w` nur, wer sie selbst fuehrt (Sats)
+  let index_inscriptions = height >= heights.first_inscription && matches!(part, None | Some(Part::Inscriptions));
+  let own = inputs.own();
+  // der Sat-Teil: die neuen Inschriften dieses Blocks (vom Inschriften-Teil) bekommen ihre Sat-Nummer
+  let created = if part == Some(Part::Sats) && height >= heights.first_inscription { created_of(b, height)? } else { BTreeMap::new() };
 
   let mut lost_sats = get_u64(b, &key::statistic(Statistic::LostSats))?.unwrap_or(0);
   let cursed_inscription_count = get_u64(b, &key::statistic(Statistic::CursedInscriptions))?.unwrap_or(0);
@@ -746,7 +896,9 @@ fn index_utxo_entries(
     None => 0,
   };
 
-  let home_inscription_count = store.count(b.w, b"M")?;
+  // es sind nie mehr als 100 (siehe pop_first oben): von hinten hoechstens 100 lesen statt von vorn ueber alle
+  // Loeschmarken der frueher entfernten
+  let home_inscription_count = store.prefix_rev(b.w, b"M", 100)?.len() as u64;
 
   let mut inscription_updater = InscriptionUpdater {
     b: &mut *b,
@@ -758,12 +910,14 @@ fn index_utxo_entries(
     jubilee_height: heights.jubilee,
     lost_sats,
     next_sequence_number,
+    log_created: part == Some(Part::Inscriptions),
     reward: Height(height).subsidy(),
     timestamp: block.header.time,
     unbound_inscriptions,
     special: BTreeMap::new(),
     tx_pos: 0,
     moves: 0,
+    log_moves: store.move_log(),
   };
 
   // Updater::sat_ranges_since_flush (Statistik SatRanges)
@@ -785,12 +939,62 @@ fn index_utxo_entries(
     // MWEB ist nicht im Ord-Index (Nutzer 2026-12-06): die HogEx-Tx wird uebergangen (ihre Eingaenge, die Peg-ins und
     // der alte HogAddr, bleiben stehen; ihre Ausgaenge gibt es hier nicht)
     if tx.hogex {
+      // eigene Betraege: die Peg-outs (Ausgaenge nach dem ersten) werden spaeter von normalen Tx ausgegeben
+      if own {
+        for (vout, o) in tx.outputs.iter().enumerate().skip(1) {
+          if spendable(&o.script_pubkey) {
+            put_value(inscription_updater.b, &OutPoint { txid, vout: u32::try_from(vout).unwrap() }, o.value, true)?;
+          }
+        }
+      }
       continue;
     }
 
     let input_utxo_entries = if tx_offset == 0 {
       Vec::new()
+    } else if own {
+      let mut entries = Vec::with_capacity(tx.inputs.len());
+      for input in &tx.inputs {
+        let outpoint = OutPoint { txid: input.prevout.txid.0, vout: input.prevout.vout };
+        let inscriptions = if index_inscriptions {
+          let k = key::utxo(&outpoint);
+          let inscriptions = inscription_updater.b.get(&k)?.unwrap_or_default();
+          if !inscriptions.is_empty() {
+            inscription_updater.b.delete(&k)?;
+          }
+          inscriptions
+        } else {
+          Vec::new()
+        };
+        let missing = || {
+          format!(
+            "ord: Betrag fuer {}:{} fehlt (Tx {tx_offset}, Hoehe {height})",
+            crate::inscriptions::inscription_id::txid_hex(&outpoint.txid),
+            outpoint.vout
+          )
+        };
+        let ranges = if sats { inscription_updater.b.take(&key::sat_ranges(&outpoint))? } else { None };
+        let (value, sat_ranges) = match ranges {
+          Some(r) => (r.chunks_exact(11).map(|c| { let (s, e) = sat_range_load(c.try_into().unwrap()); e - s }).sum(), r),
+          None => {
+            let v = inscription_updater.b.take(&key::value(&outpoint))?.ok_or_else(missing)?;
+            let value = u64::from_be_bytes(v.get(..8).and_then(|x| x.try_into().ok()).ok_or_else(missing)?);
+            let pegout = v.get(8) == Some(&1);
+            let r = if !sats || value == 0 {
+              Vec::new()
+            } else if pegout {
+              unknown_sat_ranges(value)
+            } else {
+              return Err(missing());
+            };
+            (value, r)
+          }
+        };
+        entries.push(InputEntry { value, inscriptions, sat_ranges });
+      }
+      entries
     } else {
+      let Inputs::Coins(spent) = inputs else { unreachable!() };
       let values = spent.get(tx_offset).ok_or_else(|| format!("ord: keine Eingaenge fuer Tx {tx_offset}"))?;
       if values.len() != tx.inputs.len() {
         return Err(format!("ord: Tx {tx_offset}: {} Eingaenge, {} Muenzen", tx.inputs.len(), values.len()));
@@ -812,11 +1016,8 @@ fn index_utxo_entries(
         };
         let sat_ranges = if sats {
           let k = key::sat_ranges(&outpoint);
-          match inscription_updater.b.get(&k)? {
-            Some(ranges) => {
-              inscription_updater.b.delete(&k)?;
-              ranges
-            }
+          match inscription_updater.b.take(&k)? {
+            Some(ranges) => ranges,
             None if value == 0 => Vec::new(),
             // ein Peg-out-Ausgang der (uebergangenen) HogEx: Sats aus MWEB, unbekannt
             None if coin.pegout => unknown_sat_ranges(value),
@@ -883,6 +1084,16 @@ fn index_utxo_entries(
       input_sat_ranges = None;
     }
 
+    if let (Some(list), Some(ranges)) = (created.get(&(tx_offset as u32)), input_sat_ranges.as_ref()) {
+      for &(sequence_number, offset) in list {
+        // wie im Inschriften-Teil mit Sat-Index (update_inscription_location): der Sat an der Stelle in den Eingaengen
+        if let Some(Sat(n)) = InscriptionUpdater::calculate_sat(Some(ranges), offset)? {
+          inscription_updater.b.put(&key::insc_sat(sequence_number), &n.to_be_bytes())?;
+          inscription_updater.b.put(&key::sat_sequence(n, sequence_number), &[])?;
+        }
+      }
+    }
+
     if index_inscriptions {
       inscription_updater.index_inscriptions(
         tx,
@@ -897,7 +1108,12 @@ fn index_utxo_entries(
     for (vout, (output_utxo_entry, sat_ranges)) in output_utxo_entries.into_iter().zip(output_sat_ranges).enumerate() {
       let vout = u32::try_from(vout).unwrap();
       write_output(inscription_updater.b, (height, u32::try_from(tx_offset).unwrap()), OutPoint { txid, vout }, &output_utxo_entry)?;
-      write_sat_ranges(inscription_updater.b, OutPoint { txid, vout }, &sat_ranges)?;
+      // eigene Betraege: `w`, wo die Sat-Ranges den Betrag nicht tragen (ohne Sat-Index immer, sonst Betrag 0)
+      let o = &tx.outputs[vout as usize];
+      if own && spendable(&o.script_pubkey) && (!sats || sat_ranges.is_empty()) {
+        put_value(inscription_updater.b, &OutPoint { txid, vout }, o.value, false)?;
+      }
+      write_sat_ranges(inscription_updater.b, OutPoint { txid, vout }, &sat_ranges, tx_offset == 0)?;
     }
   }
 
@@ -940,11 +1156,20 @@ fn index_utxo_entries(
     write_output(b, (u32::MAX, 0), outpoint, &merged)?;
   }
 
+  // eigene Betraege ohne Sat-Index unter der ersten Inscription-Hoehe: der Durchgang lief nur fuer `w`; ord liefe hier
+  // gar nicht und schriebe keine Statistik
+  if own && !sats && !index_inscriptions {
+    return Ok(());
+  }
+
   let lost = if sats { lost_sats } else { inscription_lost_sats };
   b.put(&key::statistic(Statistic::LostSats), &lost.to_be_bytes())?;
-  b.put(&key::statistic(Statistic::CursedInscriptions), &cursed.to_be_bytes())?;
-  b.put(&key::statistic(Statistic::BlessedInscriptions), &blessed.to_be_bytes())?;
-  b.put(&key::statistic(Statistic::UnboundInscriptions), &unbound.to_be_bytes())?;
+  // der Sat-Teil fuehrt keine Inschriften-Zaehler (die gehoeren dem Inschriften-Teil)
+  if part != Some(Part::Sats) {
+    b.put(&key::statistic(Statistic::CursedInscriptions), &cursed.to_be_bytes())?;
+    b.put(&key::statistic(Statistic::BlessedInscriptions), &blessed.to_be_bytes())?;
+    b.put(&key::statistic(Statistic::UnboundInscriptions), &unbound.to_be_bytes())?;
+  }
 
   if sat_ranges_since_flush > 0 {
     // commit(): Index::increment_statistic(SatRanges)
@@ -1015,4 +1240,23 @@ fn index_transaction_sats(
   leftover_sat_ranges.extend(input_sat_ranges_iter.flatten());
 
   Ok(())
+}
+
+/// Der Genesis-Block von Bitcoin testnet4 (tBTC mit Sat-Index, 2026-12-11)
+#[cfg(test)]
+mod genesis_testnet4 {
+  use super::*;
+
+  #[test]
+  fn is_the_one_of_the_chain() {
+    let b = with_coin(SatCoin::Bitcoin, genesis_block);
+    let raw = hex_decode(GENESIS_BLOCK_TESTNET4.trim()).unwrap();
+    let id = arcade_chain::pow::pow_hash(arcade_chain::pow::PowAlgo::Sha256d, raw[..80].try_into().unwrap());
+    assert_eq!(id.to_hex(), "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043");
+    assert_eq!(b.header.time, 1_714_777_860);
+    assert_eq!(b.txs.len(), 1);
+    assert_eq!(b.txs[0].outputs[0].value, 50 * crate::sat::COIN_VALUE);
+    // without with_coin still Litecoin's
+    assert_ne!(genesis_block().header.time, 1_714_777_860);
+  }
 }

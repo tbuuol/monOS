@@ -13,18 +13,50 @@ use chaind_ord::index::store::Store as OrdStore;
 use chaind_ord::index::updater::parse_inscriptions;
 use chaind_ord::inscriptions::inscription_id::txid_hex;
 use chaind_ord::Charm;
-use heed::RoTxn;
+use chaind_core::kv::RoTxn;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
 pub const OPI_REVISION: &str = "7933f5d05d978fc226df8126026ed92f8c45d03b";
 pub const APP_VERSION: &str = "0.1.1";
 pub const RULESET: &str = "litecoin-ord-cf15b1ca/sparse-v2";
+/// Bitcoin (user 2026-12-11): the same port of ord, with Bitcoin's parameters
+pub const BTC_RULESET: &str = "bitcoin-ord-cf15b1ca/sparse-v2";
+
+/// The ruleset of this thread's chain
+pub fn ruleset() -> &'static str {
+  match crate::chain() {
+    crate::Chain::Litecoin => RULESET,
+    crate::Chain::Bitcoin => BTC_RULESET,
+  }
+}
 pub const ENGINE_SCHEMA: &str = "opi-inscription-engine-v1";
 
-/// Plugin identities (spec 9.1): (kind, version, parameters, state schema)
+/// Plugin identities (spec 9.1): (kind, version, parameters, state schema). Bitcoin (user 2026-12-11): its own tag,
+/// ticker bytes, suffixes and Unicode 17 lowercasing (Litecoin unchanged)
 pub fn identity(p: Plugin, cfg: &Config) -> (&'static str, &'static str, Value, &'static str) {
+  let btc = crate::chain() == crate::Chain::Bitcoin;
   match p {
+    Plugin::Litemaps if btc => (
+      "maps",
+      "opi-numbered-claims-v1",
+      json!({"constraint":"canonical_block_height_lte_inscription_height","mime":"opi_text_plain_exact_or_params",
+        "opi_revision":OPI_REVISION,"profile":"opi-classic-v2","suffix":".bitmap"}),
+      "map-ledger-v1",
+    ),
+    Plugin::Ltc20 if btc => (
+      "tokens",
+      "brc20-fixed-point-v1/unicode-17.0.0",
+      json!({"max_decimals":18,"network":cfg.network_report,"opi_revision":OPI_REVISION,"profile":"opi-classic-v2",
+        "protocol_tag":"brc-20","rules":"fixed-point-v1","ticker_bytes":[4,5,6]}),
+      "opi-classic-token-ledger-v1",
+    ),
+    Plugin::Names if btc => (
+      "names",
+      "opi-sns-v2/unicode-(17, 0, 0)",
+      json!({"all_domains":true,"constraint":"opi_sns","opi_revision":OPI_REVISION,"profile":"opi-classic-v2","suffix":null}),
+      "opi-sns-ledger-v1",
+    ),
     Plugin::Litemaps => (
       "maps",
       "opi-numbered-claims-v1",
@@ -49,7 +81,7 @@ pub fn identity(p: Plugin, cfg: &Config) -> (&'static str, &'static str, Value, 
 }
 
 fn context(cfg: &Config, id: &str, schema: &str, parameters: Value) -> Value {
-  json!({"chain":"litecoin","network":cfg.network,"start_height":cfg.start,"id":id,"schema":schema,"parameters":parameters})
+  json!({"chain":crate::chain().name(),"network":cfg.network,"start_height":cfg.start,"id":id,"schema":schema,"parameters":parameters})
 }
 
 /// Every balance (tick, script, available, reserved)
@@ -123,7 +155,37 @@ pub fn ledger_ltc20(r: &RoTxn, db: &Db) -> R<String> {
     rows.push((hex(&script), tick, row));
   }
   rows.sort_by(|x, y| utf16_cmp(&x.0, &y.0).then_with(|| utf16_cmp(&x.1, &y.1)));
-  Ok(rows_hash(&rows.into_iter().map(|x| x.2).collect::<Vec<_>>()))
+  let mut out: Vec<String> = rows.into_iter().map(|x| x.2).collect();
+  // BRC2.0 (Bitcoin): then `prog;<wallet>;<ticker>;<amount>` of every non-zero EVM balance, wallet then ticker in
+  // JavaScript order (OPI api/brc20.rs prog_balance_entries; brc20-spec H4)
+  let mut prog = prog_balances(r, db)?;
+  prog.sort_by(|x, y| utf16_cmp(&x.0, &y.0).then_with(|| utf16_cmp(&x.1, &y.1)));
+  out.extend(prog.into_iter().map(|(w, t, a)| format!("prog;{w};{t};{a}")));
+  Ok(rows_hash(&out))
+}
+
+/// Every non-zero BRC2.0 balance: (wallet, ticker, amount); empty on Litecoin
+pub fn prog_balances(r: &RoTxn, db: &Db) -> R<Vec<(String, String, u128)>> {
+  let mut v = Vec::new();
+  db.prefix(r, b"tM", &mut |k, val| {
+    let rest = &k[2..];
+    if rest.len() >= 42 {
+      let amount: u128 = std::str::from_utf8(val).ok().and_then(|s| s.parse().ok()).ok_or("brc20prog: balance unreadable")?;
+      v.push((String::from_utf8_lossy(&rest[..42]).into_owned(), String::from_utf8_lossy(&rest[42..]).into_owned(), amount));
+    }
+    Ok(true)
+  })?;
+  Ok(v)
+}
+
+/// The number of wallets with a non-zero BRC2.0 balance of `ticker` (OPI prog_holders)
+pub fn prog_holders(r: &RoTxn, db: &Db, ticker: &str) -> R<u64> {
+  let mut n = 0u64;
+  db.prefix(r, &crate::store::k(&[b"tL", &crate::store::be32(ticker.len() as u32), ticker.as_bytes()]), &mut |_, _| {
+    n += 1;
+    Ok(true)
+  })?;
+  Ok(n)
 }
 
 /// current_bitmaps_hash
@@ -362,8 +424,8 @@ pub fn report(cfg: &Config, cp: &Checkpoint, engine: Option<(String, u64)>, plug
   let commitment = canonical_hash(&json!({"domain":"ord-metaprotocol/checkpoint/v1","state_hash":state_hash,
     "height":cp.height,"block_hash":cp.hash}))?;
   Ok(json!({
-    "algorithm":"sha256","encoding":"ord-metaprotocol-state-v1","application_version":APP_VERSION,"index_ruleset":RULESET,
-    "context":{"chain":"litecoin","network":cfg.network_report,"start_height":cfg.start},
+    "algorithm":"sha256","encoding":"ord-metaprotocol-state-v1","application_version":APP_VERSION,"index_ruleset":ruleset(),
+    "context":{"chain":crate::chain().name(),"network":cfg.network_report,"start_height":cfg.start},
     "checkpoint":{"height":cp.height,"hash":cp.hash,"previous_hash":cp.previous_hash,"timestamp":cp.timestamp},
     "engine": engine.map(|(h, n)| json!({"schema": ENGINE_SCHEMA, "hash": h, "records": n})),
     "plugins": list, "state_hash": state_hash, "checkpoint_commitment": commitment,

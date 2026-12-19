@@ -4,6 +4,10 @@
 //! (its index): it hands the core a `CoinSource`. The memory the mempool holds is taken from the process' one pool.
 //!
 //! The checks are those of chaind 0.1's mempool (src/mempool.rs), unchanged.
+//!
+//! A peer's transaction that spends a coin we do not know is set aside for a while and checked again after the next
+//! block (user 2026-12-09): the network may have a block before our index does, and what spends its coins was refused
+//! and forgotten for good (tLTC: 21 of 21 missing transactions spent coins of the block we were late with).
 
 use crate::consensus::{self, Spent};
 use crate::ram::Pool;
@@ -14,8 +18,31 @@ use std::collections::HashMap;
 /// The minimum fee per 1000 bytes: 0.001 coins, as chaind 0.1 had it. A chain's conf may set `min_fee_per_kb` (what the
 /// coin's own nodes relay is the coin's own rule; a fee below theirs only means the transaction waits).
 pub const DEFAULT_MIN_FEE_PER_KB: u64 = 100_000;
-/// The largest transaction taken (Core's standardness limit is 100 kvB).
-pub const MAX_TX_BYTES: usize = 100_000;
+/// The largest transaction taken: Core's MAX_STANDARD_TX_WEIGHT (400,000 weight units = 100 kvB). Weight = size without
+/// witness x 3 + full size, so witness data (inscriptions) counts a quarter (until 2026-12-11 the full size was held
+/// against 100,000 bytes: a reveal over 100 kB was refused with tx-size although Core relays it).
+pub const MAX_TX_WEIGHT: usize = 400_000;
+/// Why a transaction is refused whose coin is not there: unknown (yet) or spent.
+pub const MISSING: &str = "bad-txns-inputs-missingorspent";
+/// Core's DEFAULT_BYTES_PER_SIGOP (policy.h): weight per unit of signature-operation cost for the fee
+pub const BYTES_PER_SIGOP: u64 = 20;
+
+/// GetTransactionSigOpCost: legacy (every scriptSig and output, inexact) x 4, P2SH redeem scripts x 4, witness scripts
+pub fn sigop_cost(tx: &Tx, spent: &[Coin]) -> u64 {
+    use arcade_chain::sigops;
+    let mut cost = 4 * sigops::legacy_sig_ops(tx) as u64;
+    for (inp, c) in tx.inputs.iter().zip(spent) {
+        if sigops::is_p2sh(&c.script) {
+            cost += 4 * sigops::p2sh_sig_op_count(&inp.script_sig) as u64;
+        }
+        cost += sigops::witness_sig_op_count(&inp.script_sig, &c.script, &inp.witness, true) as u64;
+    }
+    cost
+}
+
+/// Transactions set aside at most, and for how long (Core: DEFAULT_MAX_ORPHAN_TRANSACTIONS, ORPHAN_TX_EXPIRE_TIME).
+pub const MAX_WAITING: usize = 100;
+pub const WAIT_FOR: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
 /// A coin as the mempool and the checks need it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +77,16 @@ pub struct MemTx {
     pub time: u64,
 }
 
+/// A peer's transaction whose coins were not there at block `at`.
+struct Waiting {
+    id: Hash256,
+    raw: Vec<u8>,
+    /// the connection it came from
+    from: u64,
+    at: u32,
+    since: std::time::Instant,
+}
+
 pub struct Mempool {
     chain: String,
     pool: std::sync::Arc<Pool>,
@@ -60,11 +97,13 @@ pub struct Mempool {
     pub order: Vec<Hash256>,
     pub bytes: u64,
     pub min_fee_per_kb: u64,
+    /// set aside, oldest first
+    waiting: Vec<Waiting>,
 }
 
 impl Mempool {
     pub fn new(chain: &str, pool: std::sync::Arc<Pool>, min_fee_per_kb: u64) -> Mempool {
-        Mempool { chain: chain.to_string(), pool, txs: HashMap::new(), spent_by: HashMap::new(), order: Vec::new(), bytes: 0, min_fee_per_kb }
+        Mempool { chain: chain.to_string(), pool, txs: HashMap::new(), spent_by: HashMap::new(), order: Vec::new(), bytes: 0, min_fee_per_kb, waiting: Vec::new() }
     }
 
     /// An output of a mempool transaction (an unconfirmed parent).
@@ -129,7 +168,7 @@ impl Mempool {
         if tx.inputs.is_empty() || tx.outputs.is_empty() {
             return Err("bad-txns-vin-empty / vout-empty".into());
         }
-        if raw.len() > MAX_TX_BYTES {
+        if tx.encode_legacy().len() * 3 + raw.len() > MAX_TX_WEIGHT {
             return Err("tx-size".into());
         }
         if self.txs.contains_key(&tx.txid) {
@@ -149,7 +188,7 @@ impl Mempool {
             }
             let c = match self.coin(&k) {
                 Some(c) => c,
-                None => coins.coin(&i.prevout.txid, i.prevout.vout).ok_or("bad-txns-inputs-missingorspent")?,
+                None => coins.coin(&i.prevout.txid, i.prevout.vout).ok_or(MISSING)?,
             };
             spent.push(c);
         }
@@ -173,7 +212,11 @@ impl Mempool {
         let fee = (vin - vout) as u64;
         // per 1000 vbytes, as Core counts them: a SegWit transaction's witness weighs a quarter (BIP141); until 2026-12-01
         // the raw size was taken, so a SegWit payment at the coin's minimum rate was refused
-        let vsize = (tx.encode_legacy().len() * 3 + raw.len()).div_ceil(4) as u64;
+        let weight = (tx.encode_legacy().len() * 3 + raw.len()) as u64;
+        // ... and with the signature operations as Core (GetVirtualTransactionSize, -bytespersigop 20): a transaction
+        // counts at least sigop cost x 20 weight. A bare CHECKMULTISIG output counts 20 sigops (= 400 vbytes): an Omni
+        // Class B transaction at the plain size was taken here but refused by the network (user 2026-12-16)
+        let vsize = weight.max(sigop_cost(&tx, &spent) * BYTES_PER_SIGOP).div_ceil(4);
         let need = self.min_fee_per_kb * vsize / 1000;
         if fee < need {
             return Err(format!("min relay fee not met: {fee} < {need} (66: insufficient priority)"));
@@ -198,6 +241,77 @@ impl Mempool {
         self.order.push(txid);
         self.txs.insert(txid, MemTx { tx, fee, time: now });
         Ok(txid)
+    }
+
+    // ---- set aside until the next block ----
+
+    /// Set a transaction aside that was refused with [`MISSING`] at block `at`. The oldest one makes room.
+    pub fn set_aside(&mut self, id: Hash256, raw: &[u8], from: u64, at: u32) {
+        if self.is_waiting(&id) {
+            return;
+        }
+        if self.waiting.len() >= MAX_WAITING {
+            self.drop_waiting(0);
+        }
+        if self.pool.try_take(&self.chain, raw.len() as u64) {
+            self.waiting.push(Waiting { id, raw: raw.to_vec(), from, at, since: std::time::Instant::now() });
+        }
+    }
+
+    pub fn is_waiting(&self, id: &Hash256) -> bool {
+        self.waiting.iter().any(|w| w.id == *id)
+    }
+
+    fn drop_waiting(&mut self, i: usize) -> Waiting {
+        let w = self.waiting.remove(i);
+        self.pool.give_back(&self.chain, w.raw.len() as u64);
+        w
+    }
+
+    /// Check again what was set aside at another block than the coins are at now (nothing to do while no block came).
+    /// What passes is in the mempool; returned with the connection it came from. What still misses a coin stays until
+    /// WAIT_FOR is over; what fails for any other reason goes.
+    pub fn recheck(&mut self, params: &ChainParams, coins: &dyn CoinSource) -> Vec<(Hash256, u64)> {
+        let mut taken = Vec::new();
+        let mut i = 0;
+        while i < self.waiting.len() {
+            if self.waiting[i].since.elapsed() >= WAIT_FOR || self.txs.contains_key(&self.waiting[i].id) {
+                self.drop_waiting(i);
+            } else {
+                i += 1;
+            }
+        }
+        let tip = coins.height();
+        if self.waiting.iter().all(|w| w.at == tip) {
+            return taken;
+        }
+        // again while one was taken: another may spend its outputs
+        loop {
+            let before = taken.len();
+            let mut i = 0;
+            while i < self.waiting.len() {
+                let raw = std::mem::take(&mut self.waiting[i].raw);
+                let r = self.accept(params, &raw, coins);
+                self.waiting[i].raw = raw;
+                match r {
+                    Err(e) if e == MISSING => i += 1,
+                    Ok(id) => {
+                        let w = self.drop_waiting(i);
+                        taken.push((id, w.from));
+                    }
+                    Err(_) => {
+                        self.drop_waiting(i);
+                    }
+                }
+            }
+            if taken.len() == before {
+                break;
+            }
+        }
+        for w in &mut self.waiting {
+            w.at = tip;
+        }
+        taken
     }
 }
 
@@ -269,6 +383,56 @@ mod tests {
         assert!(!mp.txs.contains_key(&id));
     }
 
+    /// The fee counts the signature operations as Core does: two bare 1-of-3 multisig outputs (Omni Class B) count
+    /// 2 x 20 sigops = 800 vbytes, whatever the size
+    #[test]
+    fn bare_multisig_outputs_count_their_sigops_for_the_fee() {
+        let (_, coins, p) = setup();
+        let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), 1000);
+        let ms: Vec<u8> = [&[0x51u8][..], &[33], &[2; 33], &[33], &[3; 33], &[33], &[2; 33], &[0x53, 0xae]].concat();
+        let size = tx(&[(Hash256([1; 32]), 0)], &[(7_860, ms.clone()), (7_860, ms.clone()), (0, vec![0x51])]).len() as u64;
+        assert!(size < 300);
+        // the plain size paid: refused, it needs 800
+        let low = tx(&[(Hash256([1; 32]), 0)], &[(7_860, ms.clone()), (7_860, ms.clone()), (10_000_000 - 15_720 - size, vec![0x51])]);
+        assert_eq!(mp.accept(p, &low, &coins).unwrap_err(), format!("min relay fee not met: {size} < 800 (66: insufficient priority)"));
+        let ok = tx(&[(Hash256([1; 32]), 0)], &[(7_860, ms.clone()), (7_860, ms), (10_000_000 - 15_720 - 800, vec![0x51])]);
+        assert!(mp.accept(p, &ok, &coins).is_ok());
+    }
+
+    /// Size is weight (Core MAX_STANDARD_TX_WEIGHT): a 150 kB witness (an inscription's reveal) is taken, the same
+    /// bytes without witness are not
+    #[test]
+    fn size_is_weight_witness_counts_a_quarter() {
+        let (mut mp, mut coins, p) = setup();
+        // P2WSH coin whose script drops 300 items and leaves OP_TRUE
+        let script: Vec<u8> = std::iter::repeat_n(0x6d, 150).chain([0x51]).collect();
+        let spk: Vec<u8> = [&[0x00, 0x20][..], &arcade_chain::hash::sha256(&script)].concat();
+        coins.0.insert(outkey(&Hash256([3; 32]), 0), Coin { value: 10_000_000, height: 10, coinbase: false, pegout: false, script: spk });
+        let base = tx(&[(Hash256([3; 32]), 0)], &[(5_000_000, vec![0x51])]);
+        let mut raw = base[..4].to_vec();
+        raw.extend([0x00, 0x01]);
+        raw.extend(&base[4..base.len() - 4]);
+        raw.extend([0xfd, 0x2d, 0x01]); // 301 items
+        for _ in 0..300 {
+            raw.extend([0xfd, 0xf4, 0x01]);
+            raw.extend([7u8; 500]);
+        }
+        raw.push(script.len() as u8);
+        raw.extend(&script);
+        raw.extend(0u32.to_le_bytes());
+        assert!(raw.len() > 150_000);
+        mp.accept(p, &raw, &coins).unwrap();
+        // 110 kB in the base part (an output script that big) weighs 440,000: refused
+        let mut big = tx(&[(Hash256([1; 32]), 0)], &[(9_000_000, vec![0x51])]);
+        let n = big.len();
+        big.truncate(n - 4 - 1 - 1); // drop output script (len + OP_TRUE) and locktime
+        big.extend([0xfe]);
+        big.extend(110_000u32.to_le_bytes());
+        big.extend(vec![0x51; 110_000]);
+        big.extend(0u32.to_le_bytes());
+        assert_eq!(mp.accept(p, &big, &coins).unwrap_err(), "tx-size");
+    }
+
     #[test]
     fn the_checks_refuse_what_they_should() {
         let (mut mp, coins, p) = setup();
@@ -306,5 +470,58 @@ mod tests {
         mp.clear();
         assert_eq!(pool.used_by("t"), 0);
         assert!(mp.txs.is_empty() && mp.order.is_empty());
+    }
+
+    #[test]
+    fn what_misses_a_coin_waits_for_the_next_block() {
+        let (mut mp, mut coins, p) = setup();
+        // a child of a child of a coin that the next block brings
+        let a = tx(&[(Hash256([7; 32]), 0)], &[(9_000_000, vec![0x51])]);
+        let ida = Tx::parse(&a).unwrap().txid;
+        let b = tx(&[(ida, 0)], &[(8_000_000, vec![0x51])]);
+        let idb = Tx::parse(&b).unwrap().txid;
+        // and one whose coin never comes
+        let never = tx(&[(Hash256([8; 32]), 0)], &[(1, vec![0x51])]);
+        let idn = Tx::parse(&never).unwrap().txid;
+        for (raw, id, from) in [(&b, idb, 5), (&never, idn, 6), (&a, ida, 4)] {
+            assert_eq!(mp.accept(p, raw, &coins).unwrap_err(), MISSING);
+            mp.set_aside(id, raw, from, coins.height());
+        }
+        // no new block: nothing is checked, even if the coin were there
+        coins.0.insert(outkey(&Hash256([7; 32]), 0), Coin { value: 10_000_000, height: 201, coinbase: false, pegout: false, script: vec![0x51] });
+        assert!(mp.recheck(p, &coins).is_empty());
+        // the block is there: the parent first, then its child; each with the peer it came from
+        coins.1 += 1;
+        assert_eq!(mp.recheck(p, &coins), vec![(ida, 4), (idb, 5)]);
+        assert!(mp.txs.contains_key(&ida) && mp.txs.contains_key(&idb));
+        assert!(mp.is_waiting(&idn) && !mp.is_waiting(&ida));
+        assert!(mp.recheck(p, &coins).is_empty());
+        // its time is over
+        mp.waiting[0].since = std::time::Instant::now().checked_sub(WAIT_FOR).unwrap();
+        assert!(mp.recheck(p, &coins).is_empty());
+        assert!(!mp.is_waiting(&idn));
+    }
+
+    #[test]
+    fn what_fails_otherwise_after_the_block_goes_and_the_room_is_limited() {
+        let (mut mp, mut coins, p) = setup();
+        // its coin comes, but it pays out more than that
+        let bad = tx(&[(Hash256([7; 32]), 0)], &[(20_000_000, vec![0x51])]);
+        let id = Tx::parse(&bad).unwrap().txid;
+        mp.set_aside(id, &bad, 1, coins.height());
+        coins.0.insert(outkey(&Hash256([7; 32]), 0), Coin { value: 10_000_000, height: 201, coinbase: false, pegout: false, script: vec![0x51] });
+        coins.1 += 1;
+        assert!(mp.recheck(p, &coins).is_empty());
+        assert!(!mp.is_waiting(&id) && mp.txs.is_empty());
+        // at most MAX_WAITING: the oldest makes room
+        for n in 0..=MAX_WAITING as u32 {
+            let mut h = [9u8; 32];
+            h[..4].copy_from_slice(&n.to_le_bytes());
+            mp.set_aside(Hash256(h), &bad, 1, coins.height());
+        }
+        assert_eq!(mp.waiting.len(), MAX_WAITING);
+        let mut first = [9u8; 32];
+        first[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!mp.is_waiting(&Hash256(first)));
     }
 }

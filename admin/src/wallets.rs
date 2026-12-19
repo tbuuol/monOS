@@ -574,7 +574,7 @@ pub fn list(app: &App, _account: &str, addrs: &Value) -> Value {
 /// (Mindestgebuehr je 1000 vByte, Staub) je Kette. Standard beim Senden ist die MINDESTgebuehr (User 2026-12-01: "standard
 /// 1 sat/vByte und ein Feld zum Einstellen"); die Seite kann sie anheben. Mindest-Relay der Knoten: Litecoin/Bells 1 sat/vByte,
 /// DigiByte 100 (0.001 DGB/kB, v1 floor), Dogecoin-Familie 100 (Dogecoin Core 1.14.6: 0.001 DOGE/kB).
-fn fee_policy(net: &str) -> (u64, u64) {
+pub(crate) fn fee_policy(net: &str) -> (u64, u64) {
     match net {
         "ltc" | "ltctest" | "bel" | "btctest" => (1_000, 1_000),
         "dgb" | "dgbtest" => (100_000, 5_460),
@@ -678,6 +678,16 @@ pub fn coins_on(app: &App, net: &str, address: &str) -> Result<Vec<Value>, Strin
                 return Err(if e.status.is_empty() { "being read …".into() } else { e.status });
             }
             Ok(e.list.iter().map(|c| json!({"txid": c.0, "vout": c.1, "sats": c.2, "height": c.3, "confirmations": Value::Null, "coinbase": false})).collect())
+        }
+    }
+}
+
+/// Eine fremde Adresse auf einer geliehenen Kette lesen lassen (Swaps: die Deckung des Makers); der Stand kommt danach
+/// aus coins_on
+pub fn read_borrowed(net: &str, address: &str) {
+    if let Ok((p, Src::Borrowed)) = chain_of(net) {
+        if let Some(s) = script_to(p, address).ok().and_then(|s| hex::decode(s).ok()) {
+            borrowed_state(net, &[(address.to_string(), s)]);
         }
     }
 }

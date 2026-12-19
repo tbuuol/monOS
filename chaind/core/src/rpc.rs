@@ -25,7 +25,7 @@ use std::time::Duration;
 /// What the share port answers of the core's methods: reads of the chain only.
 pub const SHARED: &[&str] = &[
     "getblockchaininfo", "getblockcount", "getbestblockhash", "getblockhash", "getblockheader", "getblock", "getnetworkinfo", "getchainstage",
-    "sendrawtransaction", "getrawmempool", "getmempoolinfo", "getmempoolentry",
+    "sendrawtransaction", "getrawmempool", "getmempoolinfo", "getmempoolentry", "getconnectioncount",
 ];
 
 pub struct RpcCtx {
@@ -34,8 +34,8 @@ pub struct RpcCtx {
     pub slot: Arc<InitSlot>,
     pub pool: Arc<Pool>,
     pub mempool: Arc<std::sync::Mutex<crate::mempool::Mempool>>,
-    /// None: the module gives no coins, the chain takes no transactions
-    pub relay: Option<Arc<crate::relay::Relay>>,
+    /// None: the module gives no coins, the chain takes no transactions; else the chain's connections (net.rs)
+    pub relay: Option<Arc<crate::net::Net>>,
 }
 
 type R = Result<Value, RpcError>;
@@ -376,13 +376,28 @@ fn core_call(ctx: &RpcCtx, m: &str, p: &[Value]) -> R {
             let mp = ctx.mempool.lock().unwrap();
             Ok(json!({"loaded": true, "size": mp.txs.len(), "bytes": mp.bytes, "usage": mp.bytes,
                 "minrelaytxfee": mp.min_fee_per_kb as f64 / 1e8, "mempoolminfee": mp.min_fee_per_kb as f64 / 1e8,
-                "relay_peers": ctx.relay.as_ref().map_or(0, |r| r.peers_connected())}))
+                "relay_peers": ctx.relay.as_ref().map_or(0, |r| r.conns().iter().filter(|c| c.relay_txs).count())}))
         }
         "getmempoolentry" => {
             let id = hash_param(p.first())?;
             let mp = ctx.mempool.lock().unwrap();
             mp.txs.get(&id).map(entry_json).ok_or((-5, "Transaction not in mempool".to_string()))
         }
+        "getconnectioncount" => Ok(json!(c.net.conns().len())),
+        // as Core: one entry per connection (not on the share port: peer addresses)
+        "getpeerinfo" => Ok(json!(c
+            .net
+            .conns()
+            .iter()
+            .map(|p| json!({
+                "id": p.id, "addr": p.addr.to_string(), "inbound": p.kind == crate::net::Kind::Inbound, "connection_type": p.kind.name(),
+                "services": format!("{:016x}", p.version.services), "relaytxes": p.relay_txs, "version": p.version.version,
+                "subver": p.version.user_agent, "startingheight": p.version.start_height,
+                "conntime_s": p.since.elapsed().as_secs(), "bytessent": p.bytes_out.load(std::sync::atomic::Ordering::Relaxed),
+                "bytesrecv": p.bytes_in.load(std::sync::atomic::Ordering::Relaxed),
+                "pingtime_ms": match p.ping_ms.load(std::sync::atomic::Ordering::Relaxed) { u64::MAX => serde_json::Value::Null, ms => json!(ms) },
+            }))
+            .collect::<Vec<_>>())),
         "getnetworkinfo" => Ok(json!({
             "version": 20000, "subversion": format!("/chaind:{}/", env!("CARGO_PKG_VERSION")), "protocolversion": c.params.protocol_version,
             "localservices": "0000000000000000", "networkactive": true, "relayfee": 0.001, "warnings": "",
@@ -407,9 +422,20 @@ fn entry_json(t: &crate::mempool::MemTx) -> Value {
 fn stage_json(ctx: &RpcCtx) -> Value {
     let c = &ctx.chain;
     let p = c.book().stats();
+    let indexes: serde_json::Map<String, Value> = c
+        .progress
+        .indexes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(n, s)| (n.clone(), json!({"height": s.height, "lag": s.lag, "error": s.error})))
+        .collect();
     json!({
+        "indexes": indexes,
         "stage": c.stage().name(), "init_phase": c.init_phase_name(), "headers": c.htip(), "blocks_on_disk": c.stored(),
         "indexed": c.progress.indexed.load(std::sync::atomic::Ordering::SeqCst), "network_height": c.network_height(),
+        // with what the index holds in memory, not written yet (never below `indexed`)
+        "indexed_ram": c.progress.indexed_ram.load(std::sync::atomic::Ordering::SeqCst).max(c.progress.indexed.load(std::sync::atomic::Ordering::SeqCst)),
         "init_slot": ctx.slot.holder(), "memory_mb": ctx.pool.used_by(&c.name) >> 20, "pool_mb": ctx.pool.total() >> 20,
         "peers": {"known": p.known, "connected": p.connected, "resting": p.paused, "connects": p.connects, "drops": p.drops},
     })
@@ -534,6 +560,16 @@ mod http_tests {
         assert_eq!(v["result"]["headers"], json!(3));
         assert_eq!(v["result"]["initialblockdownload"], json!(true));
         assert_eq!(v["result"]["chaind"]["stage"], json!("init"));
+        // indexed_ram: what the index holds in memory, never below what is written
+        assert_eq!((v["result"]["chaind"]["indexed"].clone(), v["result"]["chaind"]["indexed_ram"].clone()), (json!(0), json!(0)));
+        c.progress.indexed_ram.store(2, std::sync::atomic::Ordering::SeqCst);
+        let (_, v) = ask(&a1, Some(&cookie), r#"{"method":"getblockchaininfo","params":[],"id":1}"#);
+        assert_eq!((v["result"]["chaind"]["indexed"].clone(), v["result"]["chaind"]["indexed_ram"].clone()), (json!(0), json!(2)));
+        c.progress.indexed.store(3, std::sync::atomic::Ordering::SeqCst);
+        let (_, v) = ask(&a1, Some(&cookie), r#"{"method":"getblockchaininfo","params":[],"id":1}"#);
+        assert_eq!(v["result"]["chaind"]["indexed_ram"], json!(3));
+        c.progress.indexed.store(0, std::sync::atomic::Ordering::SeqCst);
+        c.progress.indexed_ram.store(0, std::sync::atomic::Ordering::SeqCst);
 
         // the share port: no cookie needed, reads only
         let (code, v) = ask(&a2, None, r#"{"method":"getblockcount","params":[],"id":1}"#);

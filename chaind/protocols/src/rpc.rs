@@ -16,7 +16,7 @@ use chaind_ord::index::entry::key as ordkey;
 use chaind_ord::index::store::Store as OrdStore;
 use chaind_ord::inscriptions::inscription_id::txid_from_hex;
 use chaind_ord::inscriptions::InscriptionId;
-use heed::RoTxn;
+use chaind_core::kv::RoTxn;
 use serde_json::{json, Map, Value};
 use std::ops::Bound;
 
@@ -170,15 +170,23 @@ fn actions(p: Plugin) -> &'static [&'static str] {
 }
 
 fn prefix(p: Plugin) -> &'static str {
-  match p {
-    Plugin::Ltc20 => "ltc20_",
-    Plugin::Names => "ltcnames_",
-    Plugin::Litemaps => "litemaps_",
+  // Bitcoin (OPI's modules brc20, sns, bitmap; brc20-spec A1)
+  match (crate::chain(), p) {
+    (crate::Chain::Litecoin, Plugin::Ltc20) => "ltc20_",
+    (crate::Chain::Litecoin, Plugin::Names) => "ltcnames_",
+    (crate::Chain::Litecoin, Plugin::Litemaps) => "litemaps_",
+    (crate::Chain::Bitcoin, Plugin::Ltc20) => "brc20_",
+    (crate::Chain::Bitcoin, Plugin::Names) => "sns_",
+    (crate::Chain::Bitcoin, Plugin::Litemaps) => "bitmap_",
   }
 }
 
 /// Every method name (for the share port's list)
-pub fn methods() -> Vec<String> {
+pub fn methods(chain: crate::Chain) -> Vec<String> {
+  crate::with_chain(chain, methods_)
+}
+
+fn methods_() -> Vec<String> {
   let mut v = vec!["ordmeta_status".to_string(), "ordmeta_plugins".to_string(), "ordmeta_state_hashes".to_string()];
   for p in PLUGINS {
     for a in actions(p) {
@@ -309,6 +317,19 @@ impl Rd<'_> {
     state::tracked(&self.r, self.db, seq).map_err(internal)
   }
 
+  /// BRC2.0 holders of a ticker (0 on Litecoin)
+  fn prog_holders(&self, ticker: &str) -> Result<u64, RpcErr> {
+    state::prog_holders(&self.r, self.db, ticker).map_err(internal)
+  }
+
+  /// A script's BRC2.0 balance (18-scaled) from the EVM's latest state; "0" without an EVM or when it cannot answer
+  fn prog_balance(&self, script: &[u8], ticker: &str) -> String {
+    match self.sink.prog() {
+      Some(p) => p.balance(&hex(script), ticker).map(|v| v.to_string()).unwrap_or_else(|_| "0".into()),
+      None => "0".into(),
+    }
+  }
+
   fn hash_of(&self, h: u32) -> Option<String> {
     self.chain.block_hash(h)
   }
@@ -337,11 +358,20 @@ fn indexer_version() -> String {
 
 /// Answer a method of the protocols; None = not one of them
 pub fn call(sink: &ProtocolsSink, chain: &dyn ProtoChain, method: &str, p: &[Value]) -> Option<Res> {
+  crate::with_chain(sink.config().chain, || call_(sink, chain, method, p))
+}
+
+fn call_(sink: &ProtocolsSink, chain: &dyn ProtoChain, method: &str, p: &[Value]) -> Option<Res> {
   let fam = [Plugin::Ltc20, Plugin::Names, Plugin::Litemaps].into_iter().find(|f| method.starts_with(prefix(*f)));
   if fam.is_none() && !method.starts_with("ordmeta_") {
     return None;
   }
-  Some(dispatch(sink, chain, fam, method, p))
+  // Ord in parts: a sink of one plugin answers only its own methods (the chain asks the next sink)
+  if fam.is_some_and(|f| !sink.config().has(f)) {
+    return None;
+  }
+  // one picture for the whole call: Ord's RAM layer as it is now (user 2026-12-11: Ord up to the tip)
+  Some(sink.ord().pinned(|| dispatch(sink, chain, fam, method, p)))
 }
 
 fn dispatch(sink: &ProtocolsSink, chain: &dyn ProtoChain, fam: Option<Plugin>, method: &str, p: &[Value]) -> Res {
@@ -363,19 +393,25 @@ fn dispatch(sink: &ProtocolsSink, chain: &dyn ProtoChain, fam: Option<Plugin>, m
     let cfg = sink.config();
     let list: Vec<Value> = PLUGINS
       .iter()
+      .filter(|&&p| cfg.has(p))
       .map(|&p| {
         let (kind, version, params, _) = identity(p, cfg);
-        json!({"id": p.id(), "version": version, "chain": "litecoin", "kind": kind, "parameters": params})
+        json!({"id": p.id(), "version": version, "chain": crate::chain().name(), "kind": kind, "parameters": params})
       })
       .collect();
     return Ok(json!({"plugins": list}));
   }
-  let (env, db) = sink.db().map_err(internal)?;
+  let (_, db) = sink.db().map_err(internal)?;
   let (_, ord) = sink.ord().db().map_err(internal)?;
-  let r = env.read_txn().map_err(|e| internal(e.to_string()))?;
+  // disk + Ord's RAM layer, pinned for the whole call (pinned in `call`)
+  let r = sink.ord().read_txn().map_err(internal)?;
   let done = sink.stored_done(&r).map_err(internal)?;
   if method == "ordmeta_status" {
     return status(sink, chain, &r, db, done);
+  }
+  // OPI's brc20 answers its database version 8 (brc20-spec A2); LTC-20 declares none
+  if fam == Some(Plugin::Ltc20) && action == "db_version" && crate::chain() == crate::Chain::Bitcoin {
+    return Ok(json!(8));
   }
   if fam == Some(Plugin::Ltc20) && action == "db_version" {
     return fail("OPI database version is not declared for this profile");
@@ -450,8 +486,10 @@ fn activity_hash(rd: &Rd, q: &Q, p: Plugin) -> Res {
   let mut v = json!({"block_height": text, "block_event_hash": rec.block, "cumulative_event_hash": rec.cumulative,
     "indexer_version": indexer_version()});
   if p == Plugin::Ltc20 {
-    v["block_trace_hash"] = json!("");
-    v["cumulative_trace_hash"] = json!("");
+    // BRC2.0 (Bitcoin): the EVM's trace hashes as OPI records them (brc20-spec A3); LTC-20 has none
+    let t: crate::brc20::Trace = rd.json(&crate::brc20::key_trace(h))?.unwrap_or_default();
+    v["block_trace_hash"] = json!(t.block);
+    v["cumulative_trace_hash"] = json!(t.cumulative);
   }
   Ok(v)
 }
@@ -728,7 +766,7 @@ fn state_hashes(rd: &Rd, q: &Q, plugin: Option<Plugin>) -> Res {
   rd.at_tip(q, "height", CHANGED)?;
   let cfg = rd.sink.config();
   let mut plugins = Vec::new();
-  for p in PLUGINS {
+  for p in PLUGINS.into_iter().filter(|&p| cfg.has(p)) {
     if plugin.is_none_or(|x| x == p) {
       let (h, n) = state::plugin_hash(&rd.r, rd.db, cfg, p).map_err(internal)?;
       plugins.push((p, h, n));
@@ -882,7 +920,17 @@ fn claim(rd: &Rd, q: &Q, p: Plugin) -> Res {
   let key = q.req("key")?;
   let reg: Option<Registration> = match p {
     Plugin::Names => {
-      let Some(name) = name_of(&key) else { return fail("bad request: invalid .ltc name") };
+      // Bitcoin: a name as OPI's SNS reads it (any one-dot name); Litecoin: a .ltc name
+      let name = match crate::chain() {
+        crate::Chain::Bitcoin => match crate::opi_sns::parse(key.as_bytes()) {
+          Some(crate::opi_sns::SnsOp::Name { name, .. }) => Some(name),
+          _ => None,
+        },
+        crate::Chain::Litecoin => name_of(&key),
+      };
+      let Some(name) = name else {
+        return fail(if crate::chain() == crate::Chain::Bitcoin { "bad request: invalid name" } else { "bad request: invalid .ltc name" });
+      };
       rd.json(&key_name(&name))?
     }
     _ => {
@@ -971,21 +1019,21 @@ fn search(rd: &Rd, q: &Q, p: Plugin) -> Res {
   }
   let next = if more { hits.last().and_then(|r| r.claimed_height).map(|h| h.to_string()) } else { None };
   Ok(json!({"prefix": prefix, "limit": limit, "has_more": more, "next_after": next,
-    "litemaps": hits.iter().map(map_view).collect::<Vec<_>>()}))
+    (Plugin::Litemaps.id()): hits.iter().map(map_view).collect::<Vec<_>>()}))
 }
 
-fn ticker_view(t: &Token, tip: u32) -> Value {
+fn ticker_view(t: &Token, tip: u32, prog_holders: u64) -> Value {
   json!({"tick": t.ticker, "original_tick": t.original, "decimals": 18, "ticker_decimals": t.dec,
     "max_supply": scaled(t.max, t.dec), "minted_supply": scaled(t.minted, t.dec), "remaining_supply": scaled(t.max - t.minted, t.dec),
     "burned_supply": scaled(t.burned, t.dec), "limit_per_mint": scaled(t.lim, t.dec), "is_self_mint": t.self_mint,
-    "deploy_inscription_id": t.deployment, "deploy_block_height": t.deploy_height, "holders": t.holders, "prog_holders": 0,
+    "deploy_inscription_id": t.deployment, "deploy_block_height": t.deploy_height, "holders": t.holders, "prog_holders": prog_holders,
     "prog_contract_address": null, "block_height": tip})
 }
 
 fn ticker(rd: &Rd, q: &Q) -> Res {
   let tick = lower(&q.req("ticker")?);
   match rd.token(&tick)? {
-    Some(t) => Ok(ticker_view(&t, rd.tip)),
+    Some(t) => Ok(ticker_view(&t, rd.tip, rd.prog_holders(&t.ticker)?)),
     None => fail("not found: ticker not found"),
   }
 }
@@ -1011,10 +1059,16 @@ fn tickers(rd: &Rd, q: &Q) -> Res {
   if let Some(s) = &search {
     v.retain(|t| t.ticker.starts_with(s.as_str()));
   }
+  // BRC2.0 holders per ticker (0 on Litecoin), read once
+  let mut prog_h = std::collections::HashMap::new();
+  for t in &v {
+    prog_h.insert(t.ticker.clone(), rd.prog_holders(&t.ticker)?);
+  }
+  let ph = |t: &str| prog_h.get(t).copied().unwrap_or(0);
   let key_cmp = |a: &Token, b: &Token| -> std::cmp::Ordering {
     match sort.as_str() {
       "holders" => a.holders.cmp(&b.holders),
-      "prog_holders" => std::cmp::Ordering::Equal,
+      "prog_holders" => ph(&a.ticker).cmp(&ph(&b.ticker)),
       "max_supply" => scaled_u128(a.max, a.dec).cmp(&scaled_u128(b.max, b.dec)),
       "mint_progress" => {
         // minted/max exactly: a.minted * b.max vs b.minted * a.max (in u256 via two u128 halves)
@@ -1029,7 +1083,7 @@ fn tickers(rd: &Rd, q: &Q) -> Res {
     o.then_with(|| a.ticker.cmp(&b.ticker))
   });
   let (list, more) = page_of(v, offset, limit);
-  Ok(json!({"sort": sort, "order": order, "block_height": rd.tip, "tickers": list.iter().map(|t| ticker_view(t, rd.tip)).collect::<Vec<_>>(),
+  Ok(json!({"sort": sort, "order": order, "block_height": rd.tip, "tickers": list.iter().map(|t| Ok(ticker_view(t, rd.tip, rd.prog_holders(&t.ticker)?))).collect::<Result<Vec<_>, RpcErr>>()?,
     "offset": offset, "limit": limit, "has_more": more}))
 }
 
@@ -1058,7 +1112,9 @@ fn ticker_holders(rd: &Rd, q: &Q) -> Res {
   let mut rows = Vec::new();
   rd.visit_prefix(&k(&[b"tB", tick.as_bytes(), &[0]]), &mut |_, v| {
     let (a, r) = balance_load(v);
-    if a + r > 0 {
+    // BRC-20: the module script is no holder (brc20-spec B22), as in the holders count
+    let module = crate::chain() == crate::Chain::Bitcoin && hex(&v[32..]) == crate::prog::MODULE_SCRIPT;
+    if a + r > 0 && !module {
       let s = v[32..].to_vec();
       let sortkey = standard_address(&s).unwrap_or_else(|| hex(&s));
       rows.push((a + r, a, s, sortkey));
@@ -1071,7 +1127,7 @@ fn ticker_holders(rd: &Rd, q: &Q) -> Res {
     .into_iter()
     .map(|(o, a, s, _)| {
       json!({"address": standard_address(&s), "pkscript": hex(&s), "evm_address": null, "balance": scaled(o, t.dec),
-        "available_balance": scaled(a, t.dec), "prog_balance": "0", "total_balance": scaled(o, t.dec)})
+        "available_balance": scaled(a, t.dec), "prog_balance": rd.prog_balance(&s, &t.ticker), "total_balance": scaled(o, t.dec)})
     })
     .collect();
   Ok(json!({"ticker": t.ticker, "decimals": 18, "ticker_decimals": t.dec, "block_height": rd.tip, "holders": holders,
@@ -1102,7 +1158,7 @@ fn address_balances(rd: &Rd, q: &Q) -> Res {
       continue;
     }
     rows.push(json!({"tick": tick, "decimals": 18, "ticker_decimals": t.dec, "balance": scaled(a + r, t.dec),
-      "available_balance": scaled(a, t.dec), "prog_balance": "0", "total_balance": scaled(a + r, t.dec)}));
+      "available_balance": scaled(a, t.dec), "prog_balance": rd.prog_balance(&script, &tick), "total_balance": scaled(a + r, t.dec)}));
   }
   let (list, more) = page_of(rows, offset, limit);
   Ok(json!({"address": address, "evm_address": null, "block_height": rd.tip, "balances": list, "offset": offset,
@@ -1181,15 +1237,15 @@ fn status(sink: &ProtocolsSink, chain: &dyn ProtoChain, r: &RoTxn, db: &Db, done
   let anchor = chain.block_hash(start.saturating_sub(1));
   let lag = indexed.map_or(source_tip.saturating_sub(start.saturating_sub(1)), |h| source_tip.saturating_sub(h));
   let phase = if lag == 0 { "tip" } else { "indexing" };
-  let rows = db.len(r).map_err(internal)?;
-  let bytes = sink.db().ok().and_then(|(e, _)| e.non_free_pages_size().ok()).unwrap_or(0);
+  let rows = db.rows(r).map_err(internal)?;
+  let bytes = sink.db().ok().map(|(e, _)| e.size_on_disk()).unwrap_or(0);
   let indexed_blocks = indexed.map_or(0, |h| u64::from(h - start + 1));
   let total = u64::from(source_tip.saturating_sub(start) + 1);
   let remaining = total.saturating_sub(indexed_blocks);
   let percent = if total == 0 { 100.0 } else { (indexed_blocks as f64 * 100.0 / total as f64).min(100.0) };
-  let identity_ = json!({"chain": "litecoin", "network": cfg.network_report, "start_height": start, "ruleset": state::RULESET});
+  let identity_ = json!({"chain": crate::chain().name(), "network": cfg.network_report, "start_height": start, "ruleset": state::ruleset()});
   Ok(json!({
-    "app": "ord-metaprotocols", "version": APP_VERSION, "chain": "litecoin", "anchor": anchor, "anchor_kind": "predecessor",
+    "app": "ord-metaprotocols", "version": APP_VERSION, "chain": crate::chain().name(), "anchor": anchor, "anchor_kind": "predecessor",
     "indexed_block_timestamp": ts, "indexed_block_time": time,
     "index": {
       "manifest": {"storage": "chaind-protocols", "table": sink_table(sink)}, "identity": identity_, "indexed_tip": indexed,
@@ -1198,7 +1254,7 @@ fn status(sink: &ProtocolsSink, chain: &dyn ProtoChain, r: &RoTxn, db: &Db, done
       "database_rows": {"state": rows, "blocks": 0, "undo": 0, "metadata": 0, "owners": 0, "owner_ids": 0,
         "activity_events": 0, "activity_lookups": 0, "total": rows},
       "storage_format": "chaind-lmdb",
-      "activity": {"version": 1, "live_from_height": start, "token_backfill_complete": true, "completed_token_plugins": ["ltc20"]},
+      "activity": {"version": 1, "live_from_height": start, "token_backfill_complete": true, "completed_token_plugins": [Plugin::Ltc20.id()]},
       "initial_sync": null,
     },
     "runtime": {"phase": phase, "source_tip": source_tip, "source_online": true, "last_error": null, "last_reorg_depth": 0},

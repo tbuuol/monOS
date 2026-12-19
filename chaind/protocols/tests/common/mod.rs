@@ -119,8 +119,10 @@ impl chaind_core::sink::BlockSource for OwnStoreBlocks {
 }
 
 pub struct Builder_ {
+  bitcoin: bool,
   jubilee: u32,
   late: bool,
+  late_start0: bool,
 }
 
 impl Builder_ {
@@ -136,8 +138,21 @@ impl Builder_ {
     self
   }
 
+  /// The late sink starts at block 0 (as Bitcoin testnet4), where chaind has no raw block (only the genesis header)
+  pub fn late_start0(mut self) -> Self {
+    self.late = true;
+    self.late_start0 = true;
+    self
+  }
+
+  /// BRC-20 / SNS / .bitmap on Bitcoin with a stand-in EVM (Fake)
+  pub fn bitcoin(mut self) -> Self {
+    self.bitcoin = true;
+    self
+  }
+
   pub fn build(self) -> Context {
-    Context::start(self.jubilee, self.late)
+    Context::start(self.jubilee, self.late, self.bitcoin, self.late_start0)
   }
 }
 
@@ -146,6 +161,8 @@ pub struct Context {
   pub ord: Arc<OrdSink>,
   pub proto: Arc<ProtocolsSink>,
   pub late: Option<Arc<ProtocolsSink>>,
+  /// the stand-in EVM (bitcoin())
+  pub fake: Option<Arc<Fake>>,
   dir: std::path::PathBuf,
   pub store: Arc<ChainStore>,
   progress: Arc<Progress>,
@@ -162,38 +179,53 @@ impl Drop for Context {
     if let Some(t) = self.run.take() {
       let _ = t.join();
     }
-    let _ = self.i.env.clone().prepare_for_closing();
     let _ = std::fs::remove_dir_all(&self.dir);
   }
 }
 
 /// The protocol config of the test chain: replay floor 1 (chaind indexes from block 1)
 pub fn config(jubilee: u32) -> Config {
-  Config { start: 1, jubilee, network: "main", network_report: "Mainnet" }
+  Config { start: 1, jubilee, network: "main", network_report: "Mainnet", chain: chaind_protocols::Chain::Litecoin, only: None }
 }
 
 impl Context {
   pub fn builder() -> Builder_ {
-    Builder_ { jubilee: 1_000_000, late: false }
+    Builder_ { jubilee: 1_000_000, late: false, bitcoin: false, late_start0: false }
   }
 
   pub fn new() -> Context {
     Context::builder().build()
   }
 
-  fn start(jubilee: u32, late: bool) -> Context {
+  fn start(jubilee: u32, late: bool, bitcoin: bool, late_start0: bool) -> Context {
     static N: AtomicU32 = AtomicU32::new(0);
     let tag = format!("proto{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-protocols-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee }));
-    let proto = Arc::new(ProtocolsSink::new(config(jubilee), ord.clone()));
+    let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee, coin: chaind_ord::sat::Coin::Litecoin }).with_move_log());
+    let cfg = if bitcoin { btc_config() } else { config(jubilee) };
+    let proto = Arc::new(ProtocolsSink::new(cfg, ord.clone()));
+    let fake = bitcoin.then(|| Arc::new(Fake::default()));
+    if let Some(f) = &fake {
+      proto.set_prog(f.clone());
+    }
     let mut sinks: Vec<Arc<dyn BlockSink>> = vec![ord.clone(), proto.clone()];
-    let late = late.then(|| Arc::new(ProtocolsSink::new(config(jubilee), ord.clone()).with_table("protocols_late").dormant()));
+    let late_cfg = Config { start: if late_start0 { 0 } else { 1 }, ..config(jubilee) };
+    let late = late.then(|| Arc::new(ProtocolsSink::new(late_cfg, ord.clone()).with_table("protocols_late").dormant()));
     if let Some(l) = &late {
       sinks.push(l.clone());
     }
     let i = Arc::new(Index::open_with(&dir, sinks).unwrap());
+    // a sink that catches up on its own (late, or after a reset): the amounts of the spent coins from the coin
+    // index's log (as ordrun)
+    for l in std::iter::once(&proto).chain(late.as_ref()) {
+      let weak = Arc::downgrade(&i);
+      l.set_spent(Box::new(move |b: &Block, h: u32| {
+        let i = weak.upgrade().ok_or("index gone")?;
+        let amounts = i.amounts(h)?.ok_or_else(|| format!("no amount log of block {h}"))?;
+        chaind_ltc::ordrun::spent_from_amounts(b, &amounts, h)
+      }));
+    }
     let store = Arc::new(ChainStore::open(&dir.join("blocks")).unwrap());
     ord.set_blocks(Box::new(OwnStoreBlocks(store.clone())));
     let progress = Arc::new(Progress::default());
@@ -218,6 +250,7 @@ impl Context {
       ord,
       proto,
       late,
+      fake,
       dir,
       store,
       progress,
@@ -390,8 +423,9 @@ impl Context {
     assert_eq!((got.count as usize, got.block), (rows.len(), chaind_protocols::hash::rows_hash(rows)), "rows of {p:?} at {h}: expected {rows:?}");
   }
 
+  /// The table's content (without the occupancy marker a table carries from its creation on)
   pub fn dump(&self, sink: &ProtocolsSink) -> Vec<(Vec<u8>, Vec<u8>)> {
-    sink.read(|r, db| db.dump(r)).unwrap()
+    sink.read(|r, db| db.dump(r)).unwrap().into_iter().filter(|(k, _)| k.as_slice() != b"occupancy-v1").collect()
   }
 }
 
@@ -467,5 +501,285 @@ impl Context {
   pub fn spend(&self, txid: &Txid, vout: u32, outputs: &[(u64, Vec<u8>)]) -> Txid {
     let (h, i) = self.pos(txid);
     self.send(&[(h, i, vout, Vec::new())], outputs)
+  }
+}
+
+/// Ord up to the tip (2026-12-11): an Ord index of its own with its protocols, as on the box (ordrun: own values, own
+/// database), for the RAM layer
+pub struct Own {
+  pub ord: Arc<OrdSink>,
+  pub proto: Arc<ProtocolsSink>,
+  pub env: chaind_core::kv::Env,
+  /// Ord in parts (2026-12-13, ordrun now): Ord alone, the protocols follow it on their own, with a RAM layer of their
+  /// own over Ord's (2026-12-15)
+  pub split: bool,
+}
+
+impl Context {
+  pub fn own(&self, name: &str) -> Own {
+    self.own_with(name, None, false)
+  }
+
+  /// As `own`, on Bitcoin with a stand-in EVM
+  pub fn own_btc(&self, name: &str, fake: Arc<Fake>) -> Own {
+    self.own_with(name, Some(fake), false)
+  }
+
+  /// As `own`, in parts: the protocols on their own with their own RAM layer
+  pub fn own_split(&self, name: &str) -> Own {
+    self.own_with(name, None, true)
+  }
+
+  /// As `own_btc`, in parts
+  pub fn own_btc_split(&self, name: &str, fake: Arc<Fake>) -> Own {
+    self.own_with(name, Some(fake), true)
+  }
+
+  fn own_with(&self, name: &str, fake: Option<Arc<Fake>>, split: bool) -> Own {
+    let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee: 1_000_000, coin: chaind_ord::sat::Coin::Litecoin }).with_move_log());
+    ord.set_blocks(Box::new(OwnStoreBlocks(self.store.clone())));
+    let cfg = if fake.is_some() { btc_config() } else { config(1_000_000) };
+    let proto = Arc::new(ProtocolsSink::new(cfg, ord.clone()));
+    if let Some(f) = fake {
+      proto.set_prog(f);
+    }
+    let d = self.dir.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    let env = chaind_core::kv::Env::open(&d).unwrap();
+    let mut w = env.write_txn().unwrap();
+    ord.open(&env, &mut w).unwrap();
+    proto.open(&env, &mut w).unwrap();
+    w.commit().unwrap();
+    if split {
+      // as ordrun: the amounts of the spent coins from the coin index's log
+      let weak = Arc::downgrade(&self.i);
+      proto.set_spent(Box::new(move |b: &Block, h: u32| {
+        let i = weak.upgrade().ok_or("index gone")?;
+        let amounts = i.amounts(h)?.ok_or_else(|| format!("no amount log of block {h}"))?;
+        chaind_ltc::ordrun::spent_from_amounts(b, &amounts, h)
+      }));
+    }
+    Own { ord, proto, env, split }
+  }
+
+  /// Blocks from..=to into `w`: Ord, then its protocols (as ordrun did before the parts; in parts Ord alone)
+  fn own_blocks(&self, o: &Own, w: &mut chaind_core::kv::RwTxn, from: u32, to: u32) -> Vec<[u8; 32]> {
+    // as ordrun: the EVM back to the table first
+    if !o.split {
+      o.proto.prog_to_table(w).unwrap();
+    }
+    let blocks = self.blocks.borrow();
+    let lookup = |txid: &Txid, vout: u32| -> Result<Option<(Vec<u8>, u32)>, String> {
+      Ok(blocks.iter().enumerate().find_map(|(h, txs)| {
+        txs.iter().find(|t| &t.txid.0 == txid).and_then(|t| t.outputs.get(vout as usize)).map(|o| (o.script_pubkey.clone(), h as u32))
+      }))
+    };
+    (from..=to)
+      .map(|h| {
+        let id = self.store.id_at(h).unwrap().0;
+        let b = Block::parse_with(&self.store.block(h).unwrap(), &test_params().format).unwrap();
+        o.ord.connect_own(w, &b, h, id, &lookup).unwrap();
+        // the amounts of the spent coins (as ordrun gives them from the coin index's log)
+        let spent: Vec<Vec<chaind_core::mempool::Coin>> = b
+          .txs
+          .iter()
+          .enumerate()
+          .map(|(i, tx)| {
+            if i == 0 {
+              return Vec::new();
+            }
+            tx.inputs
+              .iter()
+              .map(|input| {
+                let value = blocks
+                  .iter()
+                  .flat_map(|txs| txs.iter())
+                  .find(|t| t.txid == input.prevout.txid)
+                  .and_then(|t| t.outputs.get(input.prevout.vout as usize))
+                  .map_or(0, |o| o.value);
+                chaind_core::mempool::Coin { value, height: 0, coinbase: false, pegout: false, script: Vec::new() }
+              })
+              .collect()
+          })
+          .collect();
+        if !o.split {
+          o.proto.connect(w, &b, h, &spent).unwrap();
+        }
+        id
+      })
+      .collect()
+  }
+
+  /// On disk (in parts: Ord, then the protocols' catch-up up to Ord's disk, as ordrun's protocol thread)
+  pub fn own_commit(&self, o: &Own, from: u32, to: u32) {
+    let mut w = o.env.write_txn().unwrap();
+    self.own_blocks(o, &mut w, from, to);
+    if o.split {
+      w.commit().unwrap();
+      w = o.env.write_txn().unwrap();
+      while o.proto.pending_work(&mut w, &OwnStoreBlocks(self.store.clone()), 0).unwrap() {}
+    }
+    o.proto.prog_commit().unwrap();
+    w.commit().unwrap();
+  }
+
+  /// In RAM above the disk (from - 1); in parts: Ord's layer, then the protocols' own over it (ordrun), both read
+  /// together
+  pub fn own_layer(&self, o: &Own, from: u32, to: u32) {
+    let mut w = if o.split { o.env.write_txn_lane(1).unwrap() } else { o.env.write_txn().unwrap() };
+    let ids = self.own_blocks(o, &mut w, from, to);
+    let layer = w.into_layer().unwrap();
+    if o.split {
+      o.ord.set_layer(Some(chaind_ord::index::OrdLayer { layer: layer.clone(), settled: from - 1, top: to, ids: ids.clone() }));
+      let (top, own) = o.proto.build_layer(4, &layer, &OwnStoreBlocks(self.store.clone())).unwrap().expect("a layer of the protocols");
+      assert_eq!(top, to, "the protocols' layer reaches Ord's top");
+      o.ord.set_layer(Some(chaind_ord::index::OrdLayer { layer: layer.merge(&own), settled: from - 1, top: to, ids }));
+      return;
+    }
+    o.ord.set_layer(Some(chaind_ord::index::OrdLayer { layer, settled: from - 1, top: to, ids }));
+  }
+
+  /// In parts: Ord's layer alone (the protocols' not built yet)
+  pub fn own_ord_layer_only(&self, o: &Own, from: u32, to: u32) {
+    let mut w = o.env.write_txn_lane(1).unwrap();
+    let ids = self.own_blocks(o, &mut w, from, to);
+    o.ord.set_layer(Some(chaind_ord::index::OrdLayer { layer: w.into_layer().unwrap(), settled: from - 1, top: to, ids }));
+  }
+}
+
+/// The Bitcoin protocol config of the test chain (testnet4 addresses), replay floor 1 as `config`
+pub fn btc_config() -> Config {
+  Config { start: 1, jubilee: 0, network: "testnet4", network_report: "Testnet4", chain: chaind_protocols::Chain::Bitcoin, only: None }
+}
+
+impl Context {
+  /// `funded` on Bitcoin with the stand-in EVM
+  pub fn funded_btc(n: u32) -> Context {
+    let c = Context::builder().bitcoin().build();
+    c.mine_n(n);
+    FUND.with(|f| *f.borrow_mut() = 1);
+    c
+  }
+
+  pub fn fake(&self) -> &Fake {
+    self.fake.as_deref().expect("a Bitcoin context")
+  }
+}
+
+/// A stand-in for brc20-prog: one EVM account per (script, ticker), every call logged. Its EVM blocks: the genesis and
+/// Bitcoin block 0 are there from the start (the tests' chain indexes from block 1), so Bitcoin block h is EVM h+1.
+pub struct Fake {
+  pub calls: Mutex<Vec<String>>,
+  bal: Mutex<std::collections::HashMap<(String, String), u128>>,
+  /// events of the block being built, then per EVM block
+  pending: Mutex<Vec<chaind_protocols::prog::ProgEvent>>,
+  blocks: Mutex<Vec<Vec<chaind_protocols::prog::ProgEvent>>>,
+  /// EVM blocks at the last commit
+  committed: Mutex<usize>,
+  /// a withdraw more than this fails (the EVM's own rules)
+  pub refuse_above: Mutex<u128>,
+}
+
+impl Default for Fake {
+  fn default() -> Fake {
+    Fake {
+      calls: Mutex::new(Vec::new()),
+      bal: Mutex::new(Default::default()),
+      pending: Mutex::new(Vec::new()),
+      blocks: Mutex::new(vec![Vec::new(), Vec::new()]),
+      committed: Mutex::new(2),
+      refuse_above: Mutex::new(u128::MAX),
+    }
+  }
+}
+
+impl Fake {
+  pub fn calls(&self) -> Vec<String> {
+    self.calls.lock().unwrap().clone()
+  }
+
+  /// The EVM wallet of a script (any fixed 20 bytes)
+  pub fn wallet(pk: &str) -> String {
+    format!("0x{}", &chaind_protocols::addr::hex(&chaind_protocols::hash::sha256(pk.as_bytes()))[..40])
+  }
+
+  pub fn contract(ticker: &str) -> String {
+    format!("0x{}", &chaind_protocols::addr::hex(&chaind_protocols::hash::sha256(ticker.as_bytes()))[24..])
+  }
+
+  fn log(&self, s: String) {
+    self.calls.lock().unwrap().push(s);
+  }
+}
+
+impl chaind_protocols::prog::Prog for Fake {
+  fn deposit(&self, to: &str, ticker: &str, amount: u128, b: &chaind_protocols::prog::BlockInfo, tx_idx: u64, id: &str) -> Result<(), String> {
+    self.log(format!("deposit;{to};{ticker};{amount};{};{tx_idx};{id}", b.height));
+    let mut bal = self.bal.lock().unwrap();
+    let mut p = self.pending.lock().unwrap();
+    if !bal.keys().any(|k| k.1 == ticker) {
+      p.push(chaind_protocols::prog::ProgEvent::Created { ticker: ticker.into(), contract: Fake::contract(ticker) });
+    }
+    *bal.entry((to.into(), ticker.into())).or_default() += amount;
+    let t = (chaind_protocols::prog::ZERO_ADDRESS.to_string(), Fake::wallet(to), amount);
+    p.push(chaind_protocols::prog::ProgEvent::Transfer { contract: Fake::contract(ticker), transfer: Ok(t) });
+    Ok(())
+  }
+  fn withdraw(&self, from: &str, ticker: &str, amount: u128, b: &chaind_protocols::prog::BlockInfo, tx_idx: u64, id: &str) -> Result<bool, String> {
+    self.log(format!("withdraw;{from};{ticker};{amount};{};{tx_idx};{id}", b.height));
+    let mut bal = self.bal.lock().unwrap();
+    let have = bal.get(&(from.to_string(), ticker.to_string())).copied().unwrap_or(0);
+    if amount > have || amount > *self.refuse_above.lock().unwrap() {
+      return Ok(false);
+    }
+    bal.insert((from.into(), ticker.into()), have - amount);
+    let t = (Fake::wallet(from), chaind_protocols::prog::ZERO_ADDRESS.to_string(), amount);
+    self.pending.lock().unwrap().push(chaind_protocols::prog::ProgEvent::Transfer { contract: Fake::contract(ticker), transfer: Ok(t) });
+    Ok(true)
+  }
+  fn deploy(&self, from: &str, data: Option<&str>, base64: Option<&str>, b: &chaind_protocols::prog::BlockInfo, tx_idx: u64, id: &str, byte_len: u64, btc_txid: &str) -> Result<(), String> {
+    self.log(format!("deploy;{from};{data:?};{base64:?};{};{tx_idx};{id};{byte_len};{btc_txid}", b.height));
+    Ok(())
+  }
+  fn call(&self, from: &str, contract: Option<&str>, ci: Option<&str>, data: Option<&str>, base64: Option<&str>, b: &chaind_protocols::prog::BlockInfo, tx_idx: u64, id: &str, byte_len: u64, btc_txid: &str) -> Result<(), String> {
+    self.log(format!("call;{from};{contract:?};{ci:?};{data:?};{base64:?};{};{tx_idx};{id};{byte_len};{btc_txid}", b.height));
+    Ok(())
+  }
+  fn transact(&self, data: Option<&str>, base64: Option<&str>, b: &chaind_protocols::prog::BlockInfo, tx_idx: u64, id: &str, byte_len: u64, btc_txid: &str) -> Result<u64, String> {
+    self.log(format!("transact;{data:?};{base64:?};{};{tx_idx};{id};{byte_len};{btc_txid}", b.height));
+    Ok(2)
+  }
+  fn finalise(&self, b: &chaind_protocols::prog::BlockInfo, tx_count: u64) -> Result<(), String> {
+    if tx_count > 0 {
+      self.log(format!("finalise;{};{tx_count}", b.height));
+    }
+    let ev = std::mem::take(&mut *self.pending.lock().unwrap());
+    self.blocks.lock().unwrap().push(ev);
+    Ok(())
+  }
+  fn balance(&self, pkscript: &str, ticker: &str) -> Result<u128, String> {
+    Ok(self.bal.lock().unwrap().get(&(pkscript.to_string(), ticker.to_string())).copied().unwrap_or(0))
+  }
+  fn latest(&self) -> Result<u64, String> {
+    Ok(self.blocks.lock().unwrap().len() as u64 - 1)
+  }
+  fn discard(&self) -> Result<(), String> {
+    let n = *self.committed.lock().unwrap();
+    self.blocks.lock().unwrap().truncate(n);
+    Ok(())
+  }
+  fn reorg(&self, to: u64) -> Result<(), String> {
+    assert!(self.latest()? - to <= 10, "the EVM takes back at most 10 blocks");
+    self.blocks.lock().unwrap().truncate(to as usize + 1);
+    Ok(())
+  }
+  fn block_extras(&self, evm_block: u64) -> Result<(String, Vec<chaind_protocols::prog::ProgEvent>), String> {
+    let b = self.blocks.lock().unwrap();
+    let ev = b.get(evm_block as usize).ok_or_else(|| format!("fake: no EVM block {evm_block}"))?.clone();
+    Ok((format!("{evm_block:064x}"), ev))
+  }
+  fn commit(&self) -> Result<(), String> {
+    *self.committed.lock().unwrap() = self.blocks.lock().unwrap().len();
+    Ok(())
   }
 }

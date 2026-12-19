@@ -75,6 +75,15 @@ impl Stage {
     }
 }
 
+/// Where an index of its own stands. `lag`: how far behind the blocks on disk it stays on purpose when it has caught
+/// up (Ord: its confirmations); `error`: why it stopped, until a piece goes through again.
+#[derive(Clone, Debug, Default)]
+pub struct IndexState {
+    pub height: u32,
+    pub lag: u32,
+    pub error: Option<String>,
+}
+
 /// Progress both sides report and the module waits on.
 #[derive(Default)]
 pub struct Progress {
@@ -82,6 +91,9 @@ pub struct Progress {
     pub stored: AtomicU32,
     /// set by the module: the highest block it has processed
     pub indexed: AtomicU32,
+    /// the highest block the module's index has taken in, also when it is not written yet (a rebuild collects many
+    /// blocks in memory first): for the monitor (plan monitor-ram-index 2026-12-12); never below `indexed`
+    pub indexed_ram: AtomicU32,
     /// The raw stage the core persists: false = Init, true = Live (Synchron is not stored: it is worked out, see `stage`).
     pub live: AtomicBool,
     /// Init only: 0 = headers (until the peers have no more), 1 = blocks up to `phase_target`. They run one after the other.
@@ -95,6 +107,9 @@ pub struct Progress {
     /// The last time a peer answered our getheaders with nothing newer, and the tip it was asked about. A tip no peer
     /// has confirmed lately may be stale (we hear nobody): the staker sends nothing on it (Kotia, 2026-12-01).
     confirmed: Mutex<Option<(std::time::Instant, Hash256)>>,
+    /// The indexes of their own beside the module's (txindex, Omni, Ord ...): where each stands, for
+    /// getblockchaininfo and the monitor's chain tiles (2026-12-11)
+    pub indexes: Mutex<std::collections::BTreeMap<String, IndexState>>,
 }
 
 impl Progress {
@@ -138,21 +153,21 @@ impl Progress {
     }
 }
 
-/// A block the module made (Kotia's staker) going out to the coin's network: the engine wires it to the chain's relay
-/// once that runs. Checked first (it must parse and match its own header), then sent to the relay's peers and to a few
-/// more from the peer book; it enters our own chain the usual way, when the peers announce it back.
+/// A block the module made (Kotia's staker) going out to the coin's network: the engine wires it to the chain's
+/// connections (net.rs). Checked first (it must parse and match its own header), then sent to every connected peer; it
+/// enters our own chain the usual way, when the peers announce it back.
 #[derive(Default)]
 pub struct BlockOut {
-    relay: Mutex<Option<Arc<crate::relay::Relay>>>,
+    relay: Mutex<Option<Arc<crate::net::Net>>>,
 }
 
 impl BlockOut {
-    pub fn set(&self, r: Arc<crate::relay::Relay>) {
+    pub fn set(&self, r: Arc<crate::net::Net>) {
         *self.relay.lock().unwrap() = Some(r);
     }
     /// Send a finished block. Ok(peers it went to) or why not.
     pub fn send(&self, raw: &[u8]) -> Result<usize, String> {
-        let r = self.relay.lock().unwrap().clone().ok_or("no relay runs for this chain")?;
+        let r = self.relay.lock().unwrap().clone().ok_or("this chain sends no blocks (its module gives no coins)")?;
         r.send_block(raw)
     }
 }
@@ -201,6 +216,13 @@ impl ChainView {
         }
         self.store.block(height)
     }
+    /// A raw block of the best chain from byte `off` to its end (the txindex reads one transaction)
+    pub fn block_from(&self, height: u32, off: u32) -> Option<Vec<u8>> {
+        if height > self.stored() {
+            return None;
+        }
+        self.store.block_from(height, off)
+    }
     /// A block id of the best chain, up to the best header only: after a reorg to a shorter branch with more work, the
     /// file still holds old headers above the tip, and a module must not take them for the chain.
     pub fn id_at(&self, height: u32) -> Option<Hash256> {
@@ -215,8 +237,24 @@ impl ChainView {
         }
         self.store.header(height).map(|x| x.1)
     }
+    /// An index of its own reports its height (and the blocks it stays behind on purpose)
+    pub fn index_at(&self, name: &str, height: u32, lag: u32) {
+        let mut m = self.progress.indexes.lock().unwrap();
+        let s = m.entry(name.to_string()).or_default();
+        s.height = height;
+        s.lag = lag;
+    }
+    /// ... that it has stopped (Some: why) or goes on again (None)
+    pub fn index_error(&self, name: &str, error: Option<String>) {
+        self.progress.indexes.lock().unwrap().entry(name.to_string()).or_default().error = error;
+    }
     pub fn set_indexed(&self, height: u32) {
         self.progress.indexed.store(height, Ordering::SeqCst);
+        self.progress.indexed_ram.store(height, Ordering::SeqCst);
+    }
+    /// The index has taken in block `height`, not written yet (getblockchaininfo `indexed_ram`)
+    pub fn set_indexed_ram(&self, height: u32) {
+        self.progress.indexed_ram.store(height, Ordering::SeqCst);
     }
     /// Sleep until the core has stored more blocks, the chain is stopped, or `d` has passed.
     pub fn wait_for_blocks(&self, d: Duration) {
@@ -250,5 +288,16 @@ mod tests {
         p.confirm(b);
         assert!(p.tip_confirmed(b, Duration::from_secs(120)).is_ok());
         assert!(p.tip_confirmed(a, Duration::from_secs(120)).is_err());
+    }
+}
+
+/// Lower the scheduling priority of the calling thread by `n` (nice; Linux: per thread). For work that should give way,
+/// e.g. Ord's optional parts (user 2026-12-13)
+pub fn nice_thread(n: i32) {
+    // SAFETY: plain syscalls on the calling thread
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        let now = libc::getpriority(libc::PRIO_PROCESS, tid);
+        libc::setpriority(libc::PRIO_PROCESS, tid, now + n);
     }
 }

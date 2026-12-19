@@ -1,4 +1,4 @@
-//! The table of the protocols (one LMDB table in the index's environment, name = the sink's table name) and its keys.
+//! The table of the protocols (one table in the index's database, name = the sink's table name) and its keys.
 //!
 //! | key | value |
 //! |---|---|
@@ -21,36 +21,40 @@
 //! p = `m` (litemaps), `t` (ltc20), `n` (ltc_names). len = u16 BE length of the script.
 
 use crate::addr::{address_of, hex, unhex};
-use heed::types::Bytes;
-use heed::{Database, Env, RoTxn, RwTxn};
+use chaind_core::kv::{self, Env, RoTxn, RwTxn, Table};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ops::Bound;
 
 pub type R<T> = Result<T, String>;
 
-fn e(x: heed::Error) -> String {
+fn e(x: kv::Error) -> String {
   x.to_string()
 }
 
-/// LMDB's key size limit (default build)
+/// The longest key stored (the keys below were laid out for it)
 pub const MAX_KEY: usize = 511;
 
 pub struct Db {
-  kv: Database<Bytes, Bytes>,
+  kv: Table,
 }
 
 impl Db {
   pub fn open(env: &Env, w: &mut RwTxn, name: &str) -> R<Db> {
-    Ok(Db { kv: env.create_database(w, Some(name)).map_err(e)? })
+    Ok(Db { kv: env.create_table(w, name).map_err(e)? })
   }
 
-  /// A key longer than LMDB allows (a query with a long text) cannot be stored, so it is not there
+  /// Its table in the database (for a RAM layer of it alone)
+  pub fn table(&self) -> chaind_core::kv::Table {
+    self.kv
+  }
+
+  /// A key longer than that (a query with a long text) cannot be stored, so it is not there
   pub fn get(&self, r: &RoTxn, k: &[u8]) -> R<Option<Vec<u8>>> {
     if k.len() > MAX_KEY {
       return Ok(None);
     }
-    Ok(self.kv.get(r, k).map_err(e)?.map(|v| v.to_vec()))
+    self.kv.get(r, k).map_err(e)
   }
 
   pub fn has(&self, r: &RoTxn, k: &[u8]) -> R<bool> {
@@ -86,16 +90,16 @@ impl Db {
     }
     let b = (lower, upper);
     if rev {
-      for x in self.kv.rev_range(r, &b).map_err(e)? {
+      for x in self.kv.rev_range(r, b).map_err(e)? {
         let (k, v) = x.map_err(e)?;
-        if !f(k, v)? {
+        if !f(&k, &v)? {
           break;
         }
       }
     } else {
-      for x in self.kv.range(r, &b).map_err(e)? {
+      for x in self.kv.range(r, b).map_err(e)? {
         let (k, v) = x.map_err(e)?;
-        if !f(k, v)? {
+        if !f(&k, &v)? {
           break;
         }
       }
@@ -110,7 +114,7 @@ impl Db {
     }
     for x in self.kv.prefix_iter(r, pre).map_err(e)? {
       let (k, v) = x.map_err(e)?;
-      if !f(k, v)? {
+      if !f(&k, &v)? {
         break;
       }
     }
@@ -124,7 +128,7 @@ impl Db {
     }
     for x in self.kv.rev_prefix_iter(r, pre).map_err(e)? {
       let (k, v) = x.map_err(e)?;
-      if !f(k, v)? {
+      if !f(&k, &v)? {
         break;
       }
     }
@@ -136,7 +140,7 @@ impl Db {
     let mut out = Vec::new();
     for x in self.kv.iter(r).map_err(e)? {
       let (k, v) = x.map_err(e)?;
-      out.push((k.to_vec(), v.to_vec()));
+      out.push((k, v));
     }
     Ok(out)
   }
@@ -156,7 +160,7 @@ pub fn k(parts: &[&[u8]]) -> Vec<u8> {
   v
 }
 
-/// Scripts longer than this are keyed by their SHA-256 (LMDB keys are at most 511 bytes)
+/// Scripts longer than this are keyed by their SHA-256 (MAX_KEY)
 pub const KEY_SCRIPT_MAX: usize = 256;
 
 /// A script as a key part: its length in front (so a shorter script is not a prefix of a longer one's key); a
@@ -291,6 +295,12 @@ pub fn key_ignored(seq: u32) -> Vec<u8> {
   k(&[b"X", &be32(seq)])
 }
 
+/// Way B (2026-12-15): the protocols' own occupancy, the inscriptions on an output (Ord's UTXO-entry format), as
+/// ord-metaprotocols keeps it; gone when the output is spent
+pub fn key_occupied(txid: &[u8; 32], vout: u32) -> Vec<u8> {
+  k(&[b"O", txid, &be32(vout)])
+}
+
 /// Per-plugin keys
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plugin {
@@ -310,19 +320,51 @@ impl Plugin {
     }
   }
 
+  /// The plugin's name in entries, event ids and state output. Bitcoin (user 2026-12-11): brc20 / sns / bitmap, as its
+  /// RPC prefixes; Litecoin unchanged
   pub fn id(self) -> &'static str {
-    match self {
-      Plugin::Litemaps => "litemaps",
-      Plugin::Ltc20 => "ltc20",
-      Plugin::Names => "ltc_names",
+    match (crate::chain(), self) {
+      (crate::Chain::Bitcoin, Plugin::Litemaps) => "bitmap",
+      (crate::Chain::Bitcoin, Plugin::Ltc20) => "brc20",
+      (crate::Chain::Bitcoin, Plugin::Names) => "sns",
+      (_, Plugin::Litemaps) => "litemaps",
+      (_, Plugin::Ltc20) => "ltc20",
+      (_, Plugin::Names) => "ltc_names",
     }
   }
 
+  /// Its table (`protocols-<name>`, the name it is switched on with in chain.conf's ord_protocols): on Bitcoin
+  /// brc20 / sns / bitmap, on Litecoin ltc20 / names / litemaps (user 2026-12-15: the names of the chain, not only in
+  /// the display)
+  pub fn table(self, chain: crate::Chain) -> &'static str {
+    match (chain, self) {
+      (crate::Chain::Bitcoin, Plugin::Ltc20) => "protocols-brc20",
+      (crate::Chain::Bitcoin, Plugin::Names) => "protocols-sns",
+      (crate::Chain::Bitcoin, Plugin::Litemaps) => "protocols-bitmap",
+      (_, Plugin::Ltc20) => "protocols-ltc20",
+      (_, Plugin::Names) => "protocols-names",
+      (_, Plugin::Litemaps) => "protocols-litemaps",
+    }
+  }
+
+  /// Tables of a chain from before its own names (Bitcoin until 2026-12-15 had Litecoin's): dropped at the start, the
+  /// protocols build again under their names
+  pub fn old_tables(chain: crate::Chain) -> &'static [&'static str] {
+    match chain {
+      crate::Chain::Bitcoin => &["protocols-ltc20", "protocols-names", "protocols-litemaps"],
+      _ => &[],
+    }
+  }
+
+  /// A plugin by name: this chain's names, and on Bitcoin also the Litecoin ones (asked before the rename)
   pub fn by_id(id: &str) -> Option<Plugin> {
-    match id {
-      "litemaps" => Some(Plugin::Litemaps),
-      "ltc20" => Some(Plugin::Ltc20),
-      "ltc_names" | "ltc-names" => Some(Plugin::Names),
+    match (crate::chain(), id) {
+      (crate::Chain::Bitcoin, "bitmap") => Some(Plugin::Litemaps),
+      (crate::Chain::Bitcoin, "brc20") => Some(Plugin::Ltc20),
+      (crate::Chain::Bitcoin, "sns") => Some(Plugin::Names),
+      (_, "litemaps") => Some(Plugin::Litemaps),
+      (_, "ltc20") => Some(Plugin::Ltc20),
+      (_, "ltc_names" | "ltc-names") => Some(Plugin::Names),
       _ => None,
     }
   }
@@ -377,8 +419,8 @@ impl BlockHash {
 }
 
 impl Db {
-  /// Number of entries (LMDB statistics)
-  pub fn len(&self, r: &RoTxn) -> R<u64> {
-    self.kv.len(r).map_err(e)
+  /// Number of entries for status reports (a large table: an estimate)
+  pub fn rows(&self, r: &RoTxn) -> R<u64> {
+    self.kv.rows(r).map_err(e)
   }
 }

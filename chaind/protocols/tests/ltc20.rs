@@ -490,3 +490,58 @@ fn long_scripts_and_long_names_fit_the_keys() {
   // the ledger hash covers both
   c.ok("ltc20_get_hash_of_all_current_balances", Value::Null);
 }
+
+/// Ord in parts with the protocols' own RAM layer (user 2026-12-15): the mint is seen from its first confirmation, not
+/// only once Ord's disk reaches it; without the protocols' layer Ord's alone does not show it; the disk catches up to
+/// the same
+#[test]
+fn in_parts_the_protocols_own_ram_layer_shows_a_mint_at_once() {
+  let c = Context::funded(4);
+  c.inscribe(T, r#"{"p":"ltc-20","op":"deploy","tick":"TEST","max":"100","lim":"80","dec":"2"}"#, &S(1));
+  let deployed = c.mine();
+  c.inscribe(T, r#"{"p":"ltc-20","op":"mint","tick":"test","amt":"80"}"#, &S(1));
+  let minted = c.mine();
+  c.mine_n(2);
+  let top = c.height();
+  let o = c.own_split("own-split");
+  let tick = |c: &Context| c.rpc_on(&o.proto, "ltc20_ticker", json!({"ticker": "test"})).ok().map(|v| v["minted_supply"].clone());
+  let at = |c: &Context| c.rpc_on(&o.proto, "ltc20_block_height", Value::Null).ok();
+  c.own_commit(&o, 1, deployed);
+  assert_eq!(tick(&c), Some(json!("0")), "deployed, nothing minted on disk");
+  c.own_ord_layer_only(&o, minted, top);
+  assert_eq!(tick(&c), Some(json!("0")), "Ord's layer alone: the protocols stand at their disk");
+  assert_eq!(at(&c), Some(json!(deployed)));
+  c.own_layer(&o, minted, top);
+  assert_eq!(tick(&c), Some(json!(units(8000, 2))), "the mint from its first confirmation, through their own layer");
+  assert_eq!(at(&c), Some(json!(top)), "they answer for the tip");
+  // built again over a new layer of Ord's: the same (nothing of the old one stays, the disk is untouched)
+  c.own_layer(&o, minted, top);
+  assert_eq!(tick(&c), Some(json!(units(8000, 2))));
+  o.ord.set_layer(None);
+  assert_eq!(tick(&c), Some(json!("0")), "the layer was never written");
+  assert_eq!(at(&c), Some(json!(deployed)));
+  c.own_commit(&o, minted, top);
+  assert_eq!(tick(&c), Some(json!(units(8000, 2))));
+  assert_eq!(at(&c), Some(json!(top)));
+}
+
+/// Ord up to the tip (2026-12-11): an LTC-20 mint is seen from its first confirmation (in Ord's RAM layer) and is
+/// exactly what the disk holds once it catches up
+#[test]
+fn a_mint_in_the_ram_layer_is_seen_at_once_and_the_disk_catches_up_to_the_same() {
+  let c = Context::funded(4);
+  c.inscribe(T, r#"{"p":"ltc-20","op":"deploy","tick":"TEST","max":"100","lim":"80","dec":"2"}"#, &S(1));
+  let deployed = c.mine();
+  c.inscribe(T, r#"{"p":"ltc-20","op":"mint","tick":"test","amt":"80"}"#, &S(1));
+  let minted = c.mine();
+  let o = c.own("own-layer");
+  let tick = |c: &Context| c.rpc_on(&o.proto, "ltc20_ticker", json!({"ticker": "test"})).ok().map(|v| v["minted_supply"].clone());
+  c.own_commit(&o, 1, deployed);
+  assert_eq!(tick(&c), Some(json!("0")), "deployed, nothing minted on disk");
+  c.own_layer(&o, minted, minted);
+  assert_eq!(tick(&c), Some(json!(units(8000, 2))), "the mint from its first confirmation");
+  o.ord.set_layer(None);
+  assert_eq!(tick(&c), Some(json!("0")), "the layer was never written");
+  c.own_commit(&o, minted, minted);
+  assert_eq!(tick(&c), Some(json!(units(8000, 2))));
+}

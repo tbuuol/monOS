@@ -144,14 +144,15 @@ impl BlockSource for StoreBlocks<'_> {
 }
 
 /// Eine Kette fuer die Szenarien: die Bloecke gehen in einen ChainStore, und der echte Index-Durchlauf des Ketten-Moduls
-/// (chaind_ltc::run, mit UTXO, Omni, Reorg-Erkennung und Weg 2) traegt sie ein, wie live
+/// (chaind_ltc::run, mit UTXO und der Omni-Liste) traegt sie ein, dahinter der eigene Omni-Index (crate::run,
+/// eigene Datenbank, Reorg mit eigenem Rueckweg, Weg 2 aus der Liste), wie live
 struct Chain {
     i: Arc<Index>,
     omni: Arc<OmniSink>,
     dir: std::path::PathBuf,
     store: Arc<ChainStore>,
     progress: Arc<Progress>,
-    run: Option<std::thread::JoinHandle<()>>,
+    run: Vec<std::thread::JoinHandle<()>>,
     params: &'static ChainParams,
     height: u32,
     time: u32,
@@ -174,7 +175,8 @@ impl Chain {
         let dir = std::env::temp_dir().join(format!("chaind-omni-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let omni = Arc::new(sink);
-        let i = Arc::new(Index::open_with(&dir, vec![omni.clone() as Arc<dyn BlockSink>]).unwrap());
+        let list = Arc::new(crate::list::OmniList::new(omni.net));
+        let i = Arc::new(Index::open_with(&dir, vec![list.clone() as Arc<dyn BlockSink>]).unwrap());
         let store = Arc::new(ChainStore::open(&dir.join("blocks")).unwrap());
         let progress = Arc::new(Progress::default());
         progress.live.store(true, Ordering::SeqCst);
@@ -183,8 +185,11 @@ impl Chain {
         let pool = Arc::new(Pool::new(1 << 30));
         let mempool = Arc::new(Mutex::new(Mempool::new(tag, pool.clone(), 1000)));
         let view = ChainView { chain: tag.into(), params, dir: dir.clone(), store: store.clone(), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
+        crate::run::open(&view, &omni).unwrap();
+        let (v, o, idx) = (view.clone(), omni.clone(), i.clone() as Arc<dyn chaind_core::sink::IndexReader>);
+        let mut run = vec![std::thread::spawn(move || crate::run::run(v, o, list, idx))];
         let idx = i.clone();
-        let run = Some(std::thread::spawn(move || chaind_ltc::run(view, idx)));
+        run.push(std::thread::spawn(move || chaind_ltc::run(view, idx)));
         Chain { i, omni, dir, store, progress, run, params, height: 0, time: T0, utxo: HashMap::new() }
     }
 
@@ -223,6 +228,42 @@ impl Chain {
     /// Den Block in den Store legen (an die Stelle des bisherigen, falls es einen gab) und warten, bis der Index ihn hat
     fn try_block(&mut self, txs: Vec<Tx>) -> Result<u32, String> {
         let h = self.height + 1;
+        let (b, raw) = self.make_block(h, txs);
+        // omni_dryrun: derselbe Block auf Wegwerf-Stand, bevor der Index ihn hat; nachher muss er genau das Verbuchte sein
+        let spent = self.spent_of(&b, h);
+        let dry = spent.as_ref().and_then(|s| self.omni.dry_run(&b, h, s).ok());
+        self.store.put_header(h, &b.id, &b.header).unwrap();
+        self.store.put_block(h, &raw).unwrap();
+        self.progress.htip.store(h, Ordering::SeqCst);
+        self.progress.stored.store(h, Ordering::SeqCst);
+        self.try_block_rest(h, b, spent, dry)
+    }
+
+    /// Eine Reorg ohne kuerzere Kette: die obersten `blocks.len()` Bloecke auf einmal ersetzen (je mit Coinbase); die
+    /// Indexe sehen erst am obersten, dass er nicht mehr der Kette ist (tBTC 2026-12-17: 2 tief, 166854)
+    fn replace_top(&mut self, blocks: Vec<Vec<Tx>>) {
+        let top = self.height;
+        let from = top + 1 - blocks.len() as u32;
+        let mut last = Hash256::ZERO;
+        for (i, txs) in blocks.into_iter().enumerate() {
+            let h = from + i as u32;
+            let mut all = vec![raw_tx(&[(Hash256::ZERO, 0xffff_ffff)], &[(50 * COIN, p2pkh([0xcb; 20]))], h)];
+            all.extend(txs);
+            let (b, raw) = self.make_block(h, all);
+            self.store.put_header(h, &b.id, &b.header).unwrap();
+            self.store.put_block(h, &raw).unwrap();
+            last = b.id;
+        }
+        let t0 = std::time::Instant::now();
+        while !(self.omni.done() == (top, Some(last.0)) && self.wait_index(top)) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(10), "Reorg auf {top} kam nicht an");
+            self.progress.wake();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Ein Block an `h` auf dem, was der Store darunter hat
+    fn make_block(&self, h: u32, txs: Vec<Tx>) -> (Block, Vec<u8>) {
         let prev = if h == 1 { Hash256::ZERO } else { self.store.id_at(h - 1).unwrap() };
         let mut header = arcade_chain::Header::parse(&[0u8; 80]);
         header.version = 4;
@@ -238,16 +279,13 @@ impl Chain {
         for t in &b.txs {
             raw.extend(&t.raw);
         }
-        let b = Block::parse_with(&raw, &self.params.format).unwrap();
-        // omni_dryrun: derselbe Block auf Wegwerf-Stand, bevor der Index ihn hat; nachher muss er genau das Verbuchte sein
-        let dry = self.dry_recs(&b, h);
-        self.store.put_header(h, &b.id, &b.header).unwrap();
-        self.store.put_block(h, &raw).unwrap();
-        self.progress.htip.store(h, Ordering::SeqCst);
-        self.progress.stored.store(h, Ordering::SeqCst);
+        (Block::parse_with(&raw, &self.params.format).unwrap(), raw)
+    }
+
+    fn try_block_rest(&mut self, h: u32, b: Block, spent: Option<Vec<Vec<Coin>>>, dry: Option<Vec<(String, serde_json::Value)>>) -> Result<u32, String> {
         if !self.wait_index(h) {
-            // der Index steht: den Fehler im Trockenlauf holen (ohne Commit)
-            return Err(self.dry_run(h, &b));
+            // der Index oder Omni steht: den Fehler im Trockenlauf holen (ohne Commit)
+            return Err(self.dry_run(h, &b, spent.as_deref()));
         }
         if let Some(dry) = dry {
             let real: Vec<(String, serde_json::Value)> = self.omni.block_txs(h).unwrap().into_iter().map(|t| (t.clone(), self.omni.transaction(&t).unwrap().unwrap())).collect();
@@ -259,10 +297,10 @@ impl Chain {
     }
 
 
-    /// Der Trockenlauf des Blocks `h` (OmniSink::dry_run) mit den Muenzen aus dem Index bzw. aus frueheren Transaktionen
-    /// desselben Blocks; None, wenn ein Neu-Einlesen aussteht oder der Index den Block nicht nimmt
-    fn dry_recs(&self, b: &Block, h: u32) -> Option<Vec<(String, serde_json::Value)>> {
-        if self.i.indexed() != h - 1 {
+    /// Die Muenzen, die der Block `h` ausgibt, aus dem Index bzw. aus frueheren Transaktionen desselben Blocks (vor dem
+    /// Eintragen); None, wenn Index oder Omni nicht an `h - 1` stehen oder eine Muenze fehlt
+    fn spent_of(&self, b: &Block, h: u32) -> Option<Vec<Vec<Coin>>> {
+        if self.i.indexed() != h - 1 || self.omni.done().0 != h - 1 {
             return None;
         }
         let mut spent = Vec::new();
@@ -282,14 +320,14 @@ impl Chain {
             }
             spent.push(coins);
         }
-        self.omni.dry_run(b, h, &spent).ok()
+        Some(spent)
     }
 
     /// Bis der Index an `h` steht und kein Neu-Einlesen mehr laeuft; false nach 5 s ohne das
     fn wait_index(&self, h: u32) -> bool {
         let t0 = std::time::Instant::now();
         while t0.elapsed() < std::time::Duration::from_secs(5) {
-            if self.progress.indexed.load(Ordering::SeqCst) == h && self.i.indexed() == h && !self.omni.reparse_pending().unwrap() {
+            if self.progress.indexed.load(Ordering::SeqCst) == h && self.i.indexed() == h && self.omni.done().0 == h && !self.omni.reparse_pending().unwrap() {
                 return true;
             }
             self.progress.wake();
@@ -298,11 +336,14 @@ impl Chain {
         false
     }
 
-    fn dry_run(&self, h: u32, b: &Block) -> String {
-        match self.i.sink_work(&StoreBlocks(&self.store, h - 1, self.params), h - 1) {
-            Err(e) => return e,
-            Ok(true) => return "Neu-Einlesen nicht fertig".into(),
-            Ok(false) => {}
+    /// Warum Block `h` nicht durchgeht: Omni im Trockenlauf (seit Schritt 3 haelt ein Omni-Fehler nur Omni an), sonst
+    /// der Index selbst
+    fn dry_run(&self, h: u32, b: &Block, spent: Option<&[Vec<Coin>]>) -> String {
+        if let Some(Err(e)) = spent.map(|s| self.omni.dry_run(b, h, s)) {
+            return e;
+        }
+        if self.i.indexed() == h {
+            return format!("Omni kam nicht ueber Block {h} (steht bei {})", self.omni.done().0);
         }
         let mut w = self.i.env.write_txn().unwrap();
         match self.i.apply_block(&mut w, b, h) {
@@ -366,7 +407,7 @@ impl Drop for Chain {
     fn drop(&mut self) {
         self.progress.stop.store(true, Ordering::SeqCst);
         self.progress.wake();
-        if let Some(t) = self.run.take() {
+        for t in self.run.drain(..) {
             let _ = t.join();
         }
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -514,6 +555,46 @@ fn s4_test_ecosystem_needs_no_tomni_and_a_reorg_comes_back_to_the_same_state() {
     c.pop();
     assert!(c.omni.property(2_147_483_651).unwrap().is_none());
     assert_eq!(c.omni.globals().unwrap().next_test, 2_147_483_651);
+    assert_eq!(c.omni.consensus_hash().unwrap(), before);
+}
+
+#[test]
+fn s4b_a_reorg_two_deep_at_the_same_height_takes_back_both_and_reads_both_new() {
+    // tBTC 2026-12-17: 166854 und 166855 auf einmal ersetzt; der Omni-Index nahm nur 166855 zurueck, schrieb fuer 166854
+    // die Kennung des neuen Blocks und behielt den alten – Accept + Zahlung im neuen 166854 fehlten
+    let mut c = Chain::new("s4b", false);
+    let t_ = [0x7e; 20];
+    let e_ = [0xe1; 20];
+    c.fund(t_, 50 * COIN);
+    c.mine_to(101);
+    let mk = c.omni(t_, &p_fixed(0, 2, 2, "TESTTOKEN", 100_000 * COIN), None);
+    c.mine(vec![mk]); // 102
+    let p = 2_147_483_651;
+    let utxo = c.utxo[&t_];
+    let to_d = c.omni(t_, &p_send(p, COIN), Some(D));
+    c.mine(vec![to_d.clone()]); // 103: an D
+    c.mine(vec![]); // 104
+    assert_eq!(c.bal(D, p), 100_000_000);
+    let before = c.omni.consensus_hash().unwrap();
+    // die andere Kette: 103' mit dem Versand an E statt an D, 104'
+    c.utxo.insert(t_, utxo);
+    let to_e = c.omni(t_, &p_send(p, 2 * COIN), Some(e_));
+    c.time += 1;
+    c.replace_top(vec![vec![to_e.clone()], vec![]]);
+    assert_eq!(c.bal(D, p), 0, "der alte 103 muss ganz zurueck");
+    assert_eq!(c.bal(e_, p), 200_000_000, "der neue 103 muss gelesen sein");
+    assert_eq!(c.bal(t_, p), 100_000 * COIN as i64 - 200_000_000);
+    assert!(c.omni.transaction(&to_d.txid.to_hex()).unwrap().is_none());
+    assert_eq!(c.omni.block_txs(103).unwrap(), vec![to_e.txid.to_hex()]);
+    assert_ne!(c.omni.consensus_hash().unwrap(), before);
+    // und wieder eine Kette mit dem Versand an D (wieder 2 tief, 102 bleibt): Omni wie auf der ersten
+    c.utxo.insert(t_, utxo);
+    let to_d2 = c.omni(t_, &p_send(p, COIN), Some(D));
+    assert_eq!(to_d2.txid, to_d.txid);
+    c.time += 1;
+    c.replace_top(vec![vec![to_d2], vec![]]);
+    assert_eq!(c.bal(D, p), 100_000_000);
+    assert_eq!(c.bal(e_, p), 0);
     assert_eq!(c.omni.consensus_hash().unwrap(), before);
 }
 

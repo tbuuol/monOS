@@ -259,7 +259,7 @@ mod tests {
         let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
         let script = crate::wallet::p2pk(&pk);
         let bits = PosState::genesis().expected_bits(true);
-        let b = crate::stake::build(&KOTIA_MAIN, version, Hash256([7; 32]), H, T, bits, &Hash256([9; 32]), 0, 1_000_000_000_000, &script, Some((&sk, &pk))).unwrap();
+        let b = crate::stake::build(&KOTIA_MAIN, version, Hash256([7; 32]), H, T, bits, &Hash256([9; 32]), 0, 1_000_000_000_000, &script, Some((&sk, &pk)), &[], 0).unwrap();
         Block::parse_with(&b.raw, &KOTIA_MAIN.format).unwrap()
     }
 

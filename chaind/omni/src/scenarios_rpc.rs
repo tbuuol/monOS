@@ -175,8 +175,8 @@ fn r2_listtransactions_the_w_key_its_reorg_and_way_2() {
     let wb = c.w_keys();
     assert!(!wb.is_empty());
     {
-        let mut w = c.i.env.write_txn().unwrap();
-        let s = crate::store::Store::open(&c.i.env, &mut w).unwrap();
+        let mut w = c.omni.env().unwrap().write_txn().unwrap();
+        let s = crate::store::Store::open(&c.omni.env().unwrap(), &mut w).unwrap();
         s.put_raw(&mut w, b"!r", &[]).unwrap();
         w.commit().unwrap();
     }
@@ -184,13 +184,13 @@ fn r2_listtransactions_the_w_key_its_reorg_and_way_2() {
     assert_eq!(c.omni.dump().unwrap(), before);
     // ein Stand ohne Schema (vor `w`): beim Oeffnen ein einmaliges Neu-Einlesen, das `w` nachholt
     {
-        let mut w = c.i.env.write_txn().unwrap();
-        let s = crate::store::Store::open(&c.i.env, &mut w).unwrap();
+        let mut w = c.omni.env().unwrap().write_txn().unwrap();
+        let s = crate::store::Store::open(&c.omni.env().unwrap(), &mut w).unwrap();
         for k in &wb {
             s.delete_raw(&mut w, k).unwrap();
         }
         s.delete_raw(&mut w, b"!v").unwrap();
-        OmniSink::new(REG).open(&c.i.env, &mut w).unwrap();
+        OmniSink::new(REG).open(&c.omni.env().unwrap(), &mut w).unwrap();
         assert!(s.get(&w, b"!r").unwrap().is_some());
         assert_eq!(s.get(&w, b"!v").unwrap().as_deref(), Some(&crate::state::SCHEMA.to_be_bytes()[..]));
         w.commit().unwrap();
@@ -339,4 +339,34 @@ fn hex(b: &[u8]) -> String {
 
 fn from_hex(s: &str) -> Vec<u8> {
     crate::rpc::from_hex(s)
+}
+
+/// omni_dryrun einer DEx-Zahlung (tLTC: OP_RETURN "omni" leer, dann der Verkaeufer): populate zeigt sie unbestaetigt
+/// nicht (OmniLite), der Trockenlauf rechnet sie durch und nennt die Kaeufe; ohne passendes Accept: ungueltig
+/// (User 2026-12-17: die Box baute die Zahlung nie)
+#[test]
+fn r6_dryrun_of_a_dex_payment() {
+    let mut c = Chain::rl_on("r6", &crate::params::OMNILITE_LTCTEST);
+    c.one(A, &cp::issuance_fixed(1, 2, 0, &SP, 100 * COIN), None); // #3
+    let (_, code0) = c.one(A, &cp::dex_sell(3, 10 * COIN, COIN, 10, 1000, 1), None);
+    assert_eq!(code0, Some(0));
+    let (_, code1) = c.one(B, &cp::dex_accept(3, 10 * COIN), Some(A));
+    assert_eq!(code1, Some(0));
+    // an den falschen Verkaeufer (derselbe Coin, nicht vermerkt): nichts gekauft
+    let (t0, v0, val) = c.utxo[&B];
+    let wrong = raw_tx(&[(t0, v0)], &[(0, opreturn_omni(&[])), (COIN, p2pkh(C)), (val - COIN - 1000, p2pkh(B))], 7);
+    let d = c.qm(&[wrong.clone()], "omni_dryrun", json!([hex(&wrong.raw)])).unwrap();
+    assert_eq!((d["valid"].as_bool(), d["type"].as_str(), d["purchases"].as_array().map(|a| a.len())), (Some(false), Some("DEx Purchase"), Some(0)));
+    // richtig an A: gekauft
+    let right = c.spend(B, vec![(0, opreturn_omni(&[])), (COIN, p2pkh(A))]);
+    let d = c.qm(&[right.clone()], "omni_dryrun", json!([hex(&right.raw)])).unwrap();
+    assert_eq!((d["valid"].as_bool(), d["sendingaddress"].as_str()), (Some(true), Some(addr(B).as_str())));
+    assert_eq!((d["purchases"][0]["referenceaddress"].as_str(), d["purchases"][0]["amountbought"].as_str(), d["purchases"][0]["amountpaid"].as_str()), (Some(addr(A).as_str()), Some("10.00000000"), Some("1.00000000")));
+    let before = c.omni.dump().unwrap();
+    assert_eq!(c.omni.dump().unwrap(), before, "der Trockenlauf aendert nichts");
+    // der Block bucht genau das
+    c.mine(vec![right.clone()]);
+    let r = c.ok("omni_gettransaction", json!([txh(&right)]));
+    assert_eq!((r["type"].as_str(), r["purchases"][0]["amountbought"].as_str()), (Some("DEx Purchase"), Some("10.00000000")));
+    assert_eq!(c.ok("omni_getbalance", json!([addr(B), 3]))["balance"], "10.00000000");
 }

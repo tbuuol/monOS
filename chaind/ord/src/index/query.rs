@@ -12,23 +12,34 @@ use crate::runes::{Pile, Rune, RuneId, SpacedRune};
 use std::collections::BTreeMap;
 use crate::inscriptions::{Inscription, InscriptionId, ParsedEnvelope};
 use chaind_core::sink::BlockSource;
-use heed::RoTxn;
+use chaind_core::kv::RoTxn;
 
 type R<T> = Result<T, String>;
-
-fn e(x: heed::Error) -> String {
-  x.to_string()
-}
 
 fn be_u32(v: &[u8]) -> R<u32> {
   v.try_into().map(u32::from_be_bytes).map_err(|_| "ord: Zahl unlesbar".to_string())
 }
 
+/// Ord in Teilen: die Sat-Nummer einer Inschrift steht beim Sat-Teil (`e`); mit ihr die Charms des Sats, wie der
+/// Inschriften-Teil sie mit Sat-Index beim Anlegen setzt (Ord in einem Stueck: steht schon im Eintrag)
+pub fn with_sat(r: &RoTxn, s: &super::store::Store, mut e: InscriptionEntry) -> R<InscriptionEntry> {
+  if s.part().is_none() || e.sat.is_some() {
+    return Ok(e);
+  }
+  if let Some(v) = s.get(r, &key::insc_sat(e.sequence_number))? {
+    let sat = crate::Sat(u64::from_be_bytes(v.as_slice().try_into().map_err(|_| "ord: Sat unlesbar")?));
+    e.charms |= sat.charms();
+    e.sat = Some(sat);
+  }
+  Ok(e)
+}
+
 impl OrdSink {
   /// Lesend auf den Tabellen arbeiten
   pub fn read<T>(&self, f: impl FnOnce(&RoTxn, &super::store::Store) -> R<T>) -> R<T> {
-    let (env, store) = self.db()?;
-    let r = env.read_txn().map_err(e)?;
+    let (_, store) = self.db()?;
+    // Platte + RAM-Schicht (die festgehaltene des Aufrufs, sonst die aktuelle)
+    let r = self.read_txn()?;
     f(&r, store)
   }
 
@@ -38,7 +49,8 @@ impl OrdSink {
 
   fn entry_by_sequence_number(r: &RoTxn, s: &super::store::Store, sequence_number: u32) -> R<InscriptionEntry> {
     let v = s.get(r, &key::entry(sequence_number))?.ok_or_else(|| format!("ord: Inscription {sequence_number} fehlt"))?;
-    InscriptionEntry::load(&v).ok_or_else(|| format!("ord: Inscription {sequence_number} unlesbar"))
+    let e = InscriptionEntry::load(&v).ok_or_else(|| format!("ord: Inscription {sequence_number} unlesbar"))?;
+    with_sat(r, s, e)
   }
 
   pub fn get_inscription_entry(&self, inscription_id: InscriptionId) -> R<Option<InscriptionEntry>> {
@@ -47,7 +59,7 @@ impl OrdSink {
         return Ok(None);
       };
       s.get(r, &key::entry(sequence_number))?
-        .map(|v| InscriptionEntry::load(&v).ok_or_else(|| "ord: Eintrag unlesbar".to_string()))
+        .map(|v| InscriptionEntry::load(&v).ok_or_else(|| "ord: Eintrag unlesbar".to_string()).and_then(|e| with_sat(r, s, e)))
         .transpose()
     })
   }
@@ -249,6 +261,14 @@ impl OrdSink {
       }
 
       Ok((children, more))
+    })
+  }
+
+  /// Eine Statistik aus der Tabelle eines anderen Teils (Ord in Teilen; z. B. LostSats des Sat-Index)
+  pub fn statistic_of(&self, part: super::store::Part, statistic: Statistic) -> R<u64> {
+    self.read(|r, s| {
+      let s = s.of(part).ok_or("ord: nicht in Teilen")?;
+      Ok(s.get(r, &key::statistic(statistic))?.and_then(|v| v.as_slice().try_into().ok().map(u64::from_be_bytes)).unwrap_or_default())
     })
   }
 
@@ -524,10 +544,26 @@ impl OrdSink {
   /// SEQUENCE_NUMBER_TO_RUNE_ID: die Rune, die eine Inscription geaetzt hat
   pub fn rune_of_sequence(&self, sequence_number: u32) -> R<Option<SpacedRune>> {
     self.read(|r, s| {
-      let Some(id) = s.get(r, &key::sequence_rune(sequence_number))? else {
-        return Ok(None);
+      let id = match s.get(r, &key::sequence_rune(sequence_number))? {
+        Some(id) => rune_id_load(&id).ok_or("ord: RuneId unlesbar")?,
+        // in Teilen: die Rune, die die Tx dieser Inschrift (Index 0) geaetzt hat (wie ord beim Aetzen verbindet)
+        None if s.part().is_some() => {
+          let entry = Self::entry_by_sequence_number(r, s, sequence_number)?;
+          if entry.index != 0 {
+            return Ok(None);
+          }
+          let txid = self.id_of(&entry)?.txid;
+          let Some(rune) = s.get(r, &key::tx_rune(&txid))? else {
+            return Ok(None);
+          };
+          let rune = u128::from_be_bytes(rune.as_slice().try_into().map_err(|_| "ord: Rune unlesbar")?);
+          let Some(id) = s.get(r, &key::rune_to_id(crate::runes::Rune(rune)))? else {
+            return Ok(None);
+          };
+          rune_id_load(&id).ok_or("ord: RuneId unlesbar")?
+        }
+        None => return Ok(None),
       };
-      let id = rune_id_load(&id).ok_or("ord: RuneId unlesbar")?;
       Ok(s.get(r, &key::rune_entry(id))?.and_then(|v| RuneEntry::load(&v)).map(|e| e.spaced_rune))
     })
   }

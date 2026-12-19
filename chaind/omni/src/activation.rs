@@ -130,6 +130,11 @@ fn default_param(net: &crate::params::OmniNet, r: Rule) -> i64 {
     if net.rules == Rules::OmniLite {
         return omnilite_param(net, r);
     }
+    // Unser tBTC-Omni (testnet4): FREEDEX ab Block 0 wie tLTC, jede Property gegen tBTC auf dem DEx (User 2026-12-17);
+    // Omni-Core-Regtest bleibt beim Wert von Omni Core
+    if net.chain == "btctest" && r == Rule::FreeDex {
+        return 0;
+    }
     if r == Rule::NftIssuer {
         return i32::MAX as i64;
     }
@@ -238,8 +243,11 @@ impl Ctx<'_, '_, '_> {
     /// Ein Parameter, wie er gerade gilt (C++ int)
     pub(crate) fn param(&self, r: Rule) -> R<i64> {
         if let Some(id) = feature_id(self.net.rules, r) {
-            if let Some(v) = self.act()?["params"][id.to_string()].as_i64() {
-                return Ok(v);
+            // without a stored state (no activation yet) nothing is built just to find it empty
+            if self.b.get(K_ACT)?.is_some() {
+                if let Some(v) = self.act()?["params"][id.to_string()].as_i64() {
+                    return Ok(v);
+                }
             }
         }
         Ok(default_param(self.net, r))
@@ -429,5 +437,22 @@ impl Ctx<'_, '_, '_> {
             self.put_act(&a)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod freedex_tests {
+    use super::*;
+    use crate::params::{OMNILITE_LTCTEST, OMNI_BTCREGTEST, OMNI_BTCTEST4};
+
+    /// FREEDEX ab Block 0 auf tLTC und tBTC (User 2026-12-17), Regtest wie Omni Core (999999)
+    #[test]
+    fn freedex_from_block_0_on_both_testnets() {
+        assert_eq!(default_param(&OMNILITE_LTCTEST, Rule::FreeDex), 0);
+        assert_eq!(default_param(&OMNI_BTCTEST4, Rule::FreeDex), 0);
+        assert_eq!(default_param(&OMNI_BTCREGTEST, Rule::FreeDex), 999_999);
+        // der Rest von tBTC bleibt wie Omni Core regtest
+        assert_eq!(default_param(&OMNI_BTCTEST4, Rule::DexMath), 999_999);
+        assert_eq!(default_param(&OMNI_BTCTEST4, Rule::Dex), 0);
     }
 }

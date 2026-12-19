@@ -34,7 +34,7 @@
 //! anders stehen nur ord_runes (next vor prev) und die Runen-Map in ord_output (nach Namen statt nach Rune) - inhaltlich gleich.
 
 use crate::index::entry::{key, unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic};
-use crate::index::store::Store;
+use crate::index::store::{Part, Store};
 use crate::index::OrdSink;
 use crate::inscriptions::inscription_id::{txid_from_hex, txid_hex, Txid};
 use crate::inscriptions::{Inscription, InscriptionId};
@@ -45,7 +45,7 @@ use crate::{Charm, Height, Sat};
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, Tx};
 use chaind_core::sink::BlockSource;
-use heed::RoTxn;
+use chaind_core::kv::RoTxn;
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -121,7 +121,9 @@ pub fn call(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> 
   if !METHODS.contains(&method) {
     return None;
   }
-  Some(chain.ready().and_then(|_| dispatch(sink, chain, method, p)))
+  // die Sats des Netzes der Kette (Litecoin oder, auf tBTC, Bitcoin) fuer alles in diesem Aufruf
+  // and one picture of Ord: its RAM layer as it is now, for every read and reference of the call
+  Some(crate::sat::with_coin(sink.coin(), || sink.pinned(|| chain.ready().and_then(|_| dispatch(sink, chain, method, p)))))
 }
 
 fn dispatch(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> Res {
@@ -544,7 +546,8 @@ fn be_u32(v: &[u8]) -> Result<u32, String> {
 
 fn entry_at(r: &RoTxn, s: &Store, sequence_number: u32) -> Result<InscriptionEntry, String> {
   let v = s.get(r, &key::entry(sequence_number))?.ok_or_else(|| format!("ord: Inscription {sequence_number} fehlt"))?;
-  InscriptionEntry::load(&v).ok_or_else(|| format!("ord: Inscription {sequence_number} unlesbar"))
+  let e = InscriptionEntry::load(&v).ok_or_else(|| format!("ord: Inscription {sequence_number} unlesbar"))?;
+  crate::index::query::with_sat(r, s, e)
 }
 
 impl Q<'_> {
@@ -588,7 +591,21 @@ impl Q<'_> {
     let cursed = stat(Statistic::CursedInscriptions)?;
     let started = self.chain.started();
     let uptime = SystemTime::now().duration_since(started).unwrap_or_default();
-    Ok(json!({
+    // Ord in parts (user 2026-12-13): the lost sats of the sat index when it is on; the height of each part
+    let split = self.sink.part_of().is_some();
+    let lost = if split && self.sink.has_sat_index() { self.sink.statistic_of(Part::Sats, Statistic::LostSats).map_err(internal)? } else { stat(Statistic::LostSats)? };
+    let parts = if split {
+      let r = self.sink.read_txn().map_err(internal)?;
+      let at = |p: Part| self.sink.done_of(&r, p).map_err(internal);
+      json!({
+        "inscriptions": at(Part::Inscriptions)?,
+        "runes": at(Part::Runes)?,
+        "sats": if self.sink.has_sat_index() { json!(at(Part::Sats)?) } else { json!("off") },
+      })
+    } else {
+      Value::Null
+    };
+    let mut v = json!({
       "address_index": self.chain.address_index(),
       "blessed_inscriptions": blessed,
       "chain": self.chain.chain(),
@@ -598,7 +615,7 @@ impl Q<'_> {
       "inscription_index": true,
       "inscriptions": blessed + cursed,
       "json_api": true,
-      "lost_sats": stat(Statistic::LostSats)?,
+      "lost_sats": lost,
       "minimum_rune_for_next_block": Rune::minimum_at_height(network(self.chain.chain()), Height(self.chain.tip() + 1)).to_string(),
       "rune_index": self.sink.has_rune_index(),
       "runes": stat(Statistic::Runes)?,
@@ -607,7 +624,12 @@ impl Q<'_> {
       "transaction_index": false,
       "unrecoverably_reorged": false,
       "uptime": duration_json(uptime),
-    }))
+    });
+    // nur in Teilen: die Hoehe jedes Teils (in einem Stueck bleibt die Antwort die von ord)
+    if !parts.is_null() {
+      v["parts"] = parts;
+    }
+    Ok(v)
   }
 
   /// Index::inscription_info (api::Inscription); fehlt sie: null
