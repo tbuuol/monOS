@@ -6,7 +6,7 @@
 //   Rechts: "Ord actions".
 // Vorschau: Text als Text, Bilder nur als <img> aus einer data:-URL (dort laufen keine Skripte), alles andere als Download.
 
-import * as W from './wallet.js?v=12';
+import * as W from './wallet.js?v=13';
 import * as T from './ordtx.js?v=2';
 
 let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, cw, curType, setType, chain, chainParams, setBusy, txLink)
@@ -269,8 +269,9 @@ function keys() {
 }
 
 /** Prueft das Angebot der Box gegen die eigene Rechnung, signiert Commit und Reveal */
-export function checkAndSign(o, k, ctype, body) {
-  const commit = T.commitFor(k.tap.priv, ctype, body);
+export function checkAndSign(o, k, ctype, body) { return checkAndSignCommit(o, k, T.commitFor(k.tap.priv, ctype, body)); }
+/** Dasselbe fuer jeden Umschlag, den der Taproot-Schluessel des Kontos signiert (z. B. MoonBrix, upload.js) */
+export function checkAndSignCommit(o, k, commit) {
   const spk = T.hex(commit.scriptPubKey);
   const c = o.commit, r = o.reveal;
   const asTx = (t) => ({ version: t.version, locktime: t.locktime, inputs: t.inputs.map((i) => ({ txid: i.txid, vout: i.vout, sequence: i.sequence })), outputs: t.outputs.map((x) => ({ value: x.value, script: T.unhex(x.script) })) });

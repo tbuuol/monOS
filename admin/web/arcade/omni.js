@@ -7,7 +7,7 @@
 //     (Halter / Herausgeber), Property fest eingestellt; ohne Token: Token anlegen, alles senden, auf dem DEx kaufen, Daten.
 //   Senden wie bisher: die Box prueft wie OmniLite, baut die Transaktion und laesst sie im Trockenlauf pruefen, der
 //   Browser signiert (Schluessel bleiben hier), /api/chainsend.
-import * as W from './wallet.js?v=12';
+import * as W from './wallet.js?v=13';
 
 let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, acct, cp, cw, curType, setType, panel, setBusy, txLink)
 export function setup(helpers) { X = helpers; }
@@ -135,9 +135,13 @@ async function drawList(body, addr) {
     hookResv();
     return;
   }
-  body.innerHTML = `${resv}<div class="list log">${toks.map((t) => `<div class="li olink" role="button" tabindex="0" data-id="${e(t.propertyid)}"><div><b>${e(t.name || 'Property')}</b> <span class="muted small mono">#${e(t.propertyid)}</span>
-      <div class="muted small">${num(t.reserved) ? `reserved ${e(t.reserved)} · ` : ''}${num(t.frozen) ? `frozen ${e(t.frozen)} · ` : ''}${num(t.pending_out) ? `<span class="tag wait">−${e(t.pending_out)} pending</span> · ` : ''}balance ${e(t.balance)}</div></div>
-      <div class="amt pos">${e(t.available)}</div></div>`).join('')}</div>
+  // kompakte Kacheln statt Zeilen ueber die ganze Breite; "balance" nur, wenn es vom verfuegbaren Betrag abweicht (User 2026-12-16)
+  body.innerHTML = `${resv}<div class="otoks">${toks.map((t) => {
+    const extra = [num(t.reserved) ? `reserved ${e(t.reserved)}` : '', num(t.frozen) ? `frozen ${e(t.frozen)}` : '',
+      num(t.pending_out) ? `<span class="tag wait">−${e(t.pending_out)} pending</span>` : '', String(t.balance) !== String(t.available) ? `balance ${e(t.balance)}` : ''].filter(Boolean).join(' · ');
+    return `<div class="otk olink" role="button" tabindex="0" data-id="${e(t.propertyid)}"><div class="otn"><b>${e(t.name || 'Property')}</b><span class="muted small mono">#${e(t.propertyid)}</span></div>
+      <div class="amt pos">${e(t.available)}</div>${extra ? `<div class="muted small">${extra}</div>` : ''}</div>`;
+  }).join('')}</div>
     <p class="muted small">Available = balance minus your own unconfirmed sends (as OmniLite shows it). Click a token for its details and actions.</p>`;
   hookResv();
   body.querySelectorAll('.olink').forEach((b) => {
@@ -196,7 +200,7 @@ async function drawDetail(body, addr, id, quiet = false) {
       ['URL', url], ['Description', e(p.data || '')], ['Created in tx', p.creationtxid ? txa(p.creationtxid) : ''],
       ['Freezing', p.managedissuance ? (p.freezingenabled ? 'enabled' : 'disabled') : '']])];
   parts.push('<h4 class="oh">Your balance</h4>', tok
-    ? kvh([['Available', e(tok.available)], ['Balance', e(tok.balance)], ['Reserved', num(tok.reserved) ? e(tok.reserved) : ''], ['Frozen', num(tok.frozen) ? e(tok.frozen) : ''],
+    ? kvh([['Available', e(tok.available)], ['Balance', String(tok.balance) !== String(tok.available) ? e(tok.balance) : ''], ['Reserved', num(tok.reserved) ? e(tok.reserved) : ''], ['Frozen', num(tok.frozen) ? e(tok.frozen) : ''],
       ['Pending', num(tok.pending_out) ? `<span class="tag wait">−${e(tok.pending_out)}</span>` : '']])
     : '<p class="muted small">You hold none of this token.</p>');
   if (info.nft) parts.push(`<h4 class="oh">Your tokens</h4><p class="mono small">${e(info.ranges.map((r) => `#${r.tokenstart}–#${r.tokenend} (${r.amount})`).join(', ') || 'none')}</p>`);
@@ -632,8 +636,10 @@ async function submit(box, addr, act, b, minRate) {
       ['tLTC leaving your addresses', `${(Math.max(0, spent) / 1e8).toFixed(8)} tLTC (fee + reference output${offer.tx.classb ? ' + multisig outputs' : ''})`],
       ...(offer.tx.classb ? [['Multisig outputs', `${multisigSum(offer.tx)} tLTC – reclaimed right after sending (a second transaction, ${NET === 'btctest' ? '0.2' : '1'} sat/vByte)`]] : []),
       ...(auto ? [['Then automatically', `pays at most ${sat8(auto.max)} tLTC to ${auto.seller} as soon as the reservation is in a block (a second transaction, ${rate} sat/vByte, within ${auto.window} blocks). Keep this page open and unlocked – otherwise use “Pay …” in the token details.`]] : [])];
+    if (offer.tx.classb && notes.list().length >= NOTES_MAX) throw new Error(`You have ${NOTES_MAX} Class B transactions whose multisig outputs are not reclaimed yet – reclaim them first (Tools → Reclaim multisig outputs).`);
     if (!await X.confirmCard(box, `${title}?`, lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
     const r = await X.api('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: NET });
+    if (r.reclaim_note) notes.add(r.reclaim_note);
     res.innerHTML = `<p class="msg ok">Sent – waiting for the next block. ${txa(r.txid)}</p>`;
     X.toast(`${title}: sent (${String(r.txid).slice(0, 12)}…) – waiting for the next block.`);
     // Class B (User 2026-12-16): gleich danach die Rueckholung der Multisig-Ausgaenge aus der txid, mit denselben Schluesseln
@@ -642,7 +648,7 @@ async function submit(box, addr, act, b, minRate) {
         const back = await reclaimOne(r.txid, keys);
         res.insertAdjacentHTML('beforeend', `<p class="msg ok">Multisig outputs reclaimed: ${(back.value / 1e8).toFixed(8)} tLTC back to ${e(offer.from)} – ${txa(back.txid)}</p>`);
       } catch (err) {
-        res.insertAdjacentHTML('beforeend', `<p class="msg err">Reclaiming the multisig outputs did not go through: ${e(err.message)} The box keeps the transaction ID – Tools → Reclaim multisig outputs.</p>`);
+        res.insertAdjacentHTML('beforeend', `<p class="msg err">Reclaiming the multisig outputs did not go through: ${e(err.message)} This browser keeps the transaction ID – Tools → Reclaim multisig outputs.</p>`);
       }
     }
     if (auto) autoPay(r.txid, addr, auto, rate, res);
@@ -769,11 +775,31 @@ export function checkReclaim(o, txid, keys) {
   return { ...signed, value: tx.outputs[0].value };
 }
 
+// Notizen der Class-B-Rueckholung (Plan 2026-12-16): nur in diesem Browser, je Konto (Hash, keine Adresse), nur Kette,
+// txid, Funktion, Zeitpunkt; hoechstens NOTES_MAX offen. Absender-Adresse und Schluessel stehen ohnehin in der
+// Transaktion: beim Zurueckholen probiert der Browser seine Legacy- und P2SH-Schluessel dieser Kette.
+const NOTES_MAX = 20;
+const notes = {
+  key: () => `arcade-reclaim:${X.localId()}`,
+  all() { try { return JSON.parse(localStorage.getItem(notes.key()) || '[]'); } catch { return []; } },
+  save(l) { try { localStorage.setItem(notes.key(), JSON.stringify(l)); } catch { /* egal */ } },
+  list: () => notes.all().filter((n) => n.chain === NET),
+  add(n) { const l = notes.all().filter((x) => x.txid !== n.txid); l.push({ chain: n.chain, txid: n.txid, fn: n.fn || '', created: Math.floor(Date.now() / 1000) }); notes.save(l); },
+  drop(txid) { notes.save(notes.all().filter((x) => !(x.chain === NET && x.txid === txid))); },
+};
+
 /** Rueckholung einer eigenen Class-B-Transaktion: Angebot -> pruefen + signieren -> senden. keys: wie in submit(). */
 async function reclaimOne(txid, keys) {
-  const o = await X.api('/api/omni/reclaim', { txid, chain: NET });
+  let o = null, last = null;
+  for (const [address, k] of Object.entries(keys)) {
+    if (!['legacy', 'nested'].includes(k.type)) continue;
+    try { o = await X.api('/api/omni/reclaim', { txid, chain: NET, address, pubkey: k.key.pub }); break; } catch (err) { last = err; }
+  }
+  if (!o) throw last || new Error('No legacy or P2SH address of this account can reclaim it.');
   const s = checkReclaim(o, txid, keys);
-  const r = await X.api('/api/omni/send', { offer: o.offer, hex: s.hex, chain: NET });
+  let r;
+  try { r = await X.api('/api/omni/send', { offer: o.offer, hex: s.hex, chain: NET }); } catch (err) { if (err.status === 410) notes.drop(String(txid).toLowerCase()); throw err; }
+  notes.drop(String(txid).toLowerCase());
   return { txid: r.txid, value: s.value };
 }
 
@@ -786,16 +812,13 @@ function allKeys() {
   return keys;
 }
 
-/** Werkzeug: die offenen Rueckholungen (txid-Notizen der Box), je ein Knopf; nichts geht von selbst noch einmal raus */
+/** Werkzeug: die offenen Rueckholungen (txid-Notizen dieses Browsers), je ein Knopf; nichts geht von selbst noch einmal raus */
 async function drawReclaims(body, out) {
-  out.textContent = 'Loading …';
-  let r;
-  try { r = await X.api('/api/omni/reclaims', { chain: NET }); } catch (err) { out.textContent = err.message; return; }
-  const open = r.open || [];
+  const open = notes.list();
   if (!open.length) { out.textContent = 'Nothing to reclaim – every Class B transaction of this account has its multisig outputs back.'; return; }
   out.textContent = '';
   const list = document.createElement('div');
-  list.innerHTML = open.map((n, i) => `<div class="row"><span class="mono">${e(String(n.txid).slice(0, 16))}…</span> <span class="muted small">${e(n.fn || '')} · ${e(n.address)}</span>
+  list.innerHTML = open.map((n, i) => `<div class="row"><span class="mono">${e(String(n.txid).slice(0, 16))}…</span> <span class="muted small">${e(n.fn || '')}${n.created ? ` · ${e(new Date(n.created * 1000).toLocaleString('en-US'))}` : ''}</span>
     <button type="button" data-r="${i}">Reclaim</button></div>`).join('') + '<p class="omsg"></p>';
   body.appendChild(list);
   const msg = list.querySelector('.omsg');
@@ -804,7 +827,7 @@ async function drawReclaims(body, out) {
       const n = open[Number(b.dataset.r)];
       X.setBusy(true); b.disabled = true;
       try {
-        if (!await X.unlock(list, 'To sign the reclaim, I need your password:')) return;
+        if (!await X.unlock(list)) return;
         const back = await reclaimOne(n.txid, allKeys());
         msg.innerHTML = `<span class="msg ok">Reclaimed ${(back.value / 1e8).toFixed(8)} tLTC – ${txa(back.txid)}</span>`;
         b.closest('.row').remove();
@@ -829,7 +852,7 @@ const TOOLS = [
   { k: 'act', t: 'Feature activations', m: 'omni_getactivations', p: [], h: 'Lists which Omni features are enabled and from which block on (e.g. NFTs, freezing).' },
   { k: 'block', t: 'Omni transactions in a block', m: 'omni_listblocktransactions', p: [['int', 'Block height']], h: 'Lists the IDs of all Omni transactions in one block.' },
   { k: 'blocks', t: 'Omni transactions in a block range', m: 'omni_listblockstransactions', p: [['int', 'First block'], ['int', 'Last block']], h: 'Lists the IDs of all Omni transactions in a range of blocks.' },
-  { k: 'reclaim', t: 'Reclaim multisig outputs (Class B)', own: true, m: '', p: [], h: 'A Class B transaction leaves its data in multisig outputs that hold a little tLTC each. The box reclaims them right after sending; if that did not go through, it keeps the transaction ID here until you reclaim them.' },
+  { k: 'reclaim', t: 'Reclaim multisig outputs (Class B)', own: true, m: '', p: [], h: 'A Class B transaction leaves its data in multisig outputs that hold a little tLTC each. The page reclaims them right after sending; if that did not go through, this browser keeps the transaction ID here until you reclaim them.' },
 ];
 
 function drawTools(body) {

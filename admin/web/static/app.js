@@ -258,13 +258,12 @@ function sw(id, on, disabled = false) {
   return `<label class="sw"><input type="checkbox" id="${esc(id)}" ${on ? 'checked' : ''} ${disabled ? 'disabled' : ''}><span></span></label>`;
 }
 
-// ARCADE: der eigene Knoten (arcnode). Banner ueber allem, wenn er nicht antwortet oder andere Arcades schon neuere
-// Regeln sprechen (dann braucht diese Box ein Update, VOR dem angekuendigten Block)
+// ARCADE (seit MoonBrix S5 geliehen): Banner ueber allem, wenn der Admin den Koepfen nicht folgen kann
 function arcBanner() {
-  const a = S.arcade || {}, n = a.node, u = n && n.rules && n.rules.update;
+  const a = S.arcade || {};
   let h = '';
-  if (u) h = `<div class="box warnbox"><h2>ARCADE: Regel-Update nötig</h2><p>Andere Arcades sprechen Regel-Version ${nf(u.version)} ab Block ${nf(u.from_block)} (noch ${nf(u.blocks_left)} Blöcke). Der Knoten dieser Box kennt bis Version ${nf(n.rules.known)} und bleibt ab diesem Block stehen, bis die Box ein Update hat.</p></div>`;
-  else if (!n) h = `<div class="box warnbox"><p>ARCADE-Knoten nicht erreichbar${a.error ? ': ' + esc(a.error) : ''} – ARCADE-Wallet, Namen und Apps warten auf ihn.</p></div>`;
+  if (a.error) h = `<div class="box warnbox"><p>ARCADE: ${esc(a.error)} – @name, ARCADE-Wallet und Apps warten darauf.</p></div>`;
+  else if (a.headers == null) h = `<div class="box warnbox"><p>ARCADE wird geliehen: Leihen von ARCADE Testnet einschalten (Chains), sonst kennt diese Box den @name nicht.</p></div>`;
   setHtml('arcban', h);
 }
 

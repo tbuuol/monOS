@@ -238,3 +238,12 @@ export function signInputs(tx, keys) {
   const full = C.concatBytes(u32(tx.version), Uint8Array.of(0x00, 0x01), ins, outs, ...witnesses, u32(tx.locktime || 0));
   return { hex: C.bytesToHex(full), vsize: Math.ceil((base.length * 3 + full.length) / 4) };
 }
+
+/** Das Konto auf der Heimat Kotia (Nutzer 2026-12-19): der Schluessel der Kotia-Wallet (m/44'/10'/0'/0/0 wie
+ *  Electrum-Kotia), nicht mehr der fruehere Konto-Pfad m/44'/1'/0'/0/0. Anmeldung, MoonBrix-Absender (IPs, Nachrichten,
+ *  Wallet-Beweise) und Gebuehren laufen ueber diese Adresse; der Anmelde-Schluessel (login) bleibt. */
+export function homeAccount(words, pkh) {
+  const a = C.fullAccount(words);
+  const k = keyFor(words, { chain: 'kot', testnet: false }, 'legacy');
+  return { ...a, priv: k.priv, pub: k.pub, address: C.address(k.pubBytes, pkh) };
+}
