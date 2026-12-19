@@ -257,8 +257,8 @@ struct LtcRpc {
 
 /// The share port's list: getaddresscoins and getrawtransaction (every chain has its txindex), on a chain with Omni every omni_* method (all read only; the createpayload
 /// ones only build bytes, omni_dryrun throws its write away), on a chain with Ordinals every ord_* method (read only)
-fn shared_list(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, swap: bool) -> &'static [&'static str] {
-    fn build(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, swap: bool) -> Vec<&'static str> {
+fn shared_list(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, swap: bool, mb: bool) -> &'static [&'static str] {
+    fn build(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, swap: bool, mb: bool) -> Vec<&'static str> {
         let mut l = vec!["getaddresscoins", "getrawtransaction"];
         if swap {
             // atomic swaps (the admin talks to the share port): the watch set, spenders
@@ -266,6 +266,10 @@ fn shared_list(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, sw
         }
         if omni {
             l.extend(chaind_omni::rpc::METHODS.iter().copied());
+        }
+        if mb {
+            // MoonBrix (chain.conf moonbrix=on): all read only, mb_outputs only says where a payload goes
+            l.extend(chaind_moonbrix::rpc::METHODS.iter().copied());
         }
         if ord {
             l.extend(chaind_ord::rpc::METHODS.iter().copied());
@@ -276,13 +280,13 @@ fn shared_list(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, sw
         }
         l
     }
-    static L: [OnceLock<Vec<&'static str>>; 24] = [const { OnceLock::new() }; 24];
+    static L: [OnceLock<Vec<&'static str>>; 48] = [const { OnceLock::new() }; 48];
     let p = match proto {
         None => 0,
         Some(chaind_protocols::Chain::Litecoin) => 1,
         Some(chaind_protocols::Chain::Bitcoin) => 2,
     };
-    L[usize::from(omni) + 2 * usize::from(ord) + 4 * p + 12 * usize::from(swap)].get_or_init(|| build(omni, ord, proto, swap))
+    L[usize::from(omni) + 2 * usize::from(ord) + 4 * p + 12 * usize::from(swap) + 24 * usize::from(mb)].get_or_init(|| build(omni, ord, proto, swap, mb))
 }
 
 /// The methods of the swapwatch sink (ltctest, btctest), also on the share port
@@ -326,7 +330,7 @@ impl ChainRpc for LtcRpc {
     /// Omni the omni_* methods (the arcade page's token tab, 2026-12-06), on ltcmain the ord_* methods (ordinals plan
     /// step 9). The arcade page shows the balance on this chain with getaddresscoins (2026-12-01).
     fn shared(&self) -> &'static [&'static str] {
-        shared_list(self.omni.is_some(), self.ord.is_some(), self.protos.first().map(|p| p.config().chain), self.swap.is_some())
+        shared_list(self.omni.is_some(), self.ord.is_some(), self.protos.first().map(|p| p.config().chain), self.swap.is_some(), self.mb.is_some())
     }
 }
 

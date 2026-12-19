@@ -115,7 +115,12 @@ impl ChainRpc for KotRpc {
     /// transaction (as on Litecoin; user 2026-12-11).
     /// The arcade page shows the balance on this chain with it (2026-12-01).
     fn shared(&self) -> &'static [&'static str] {
-        &["getaddresscoins", "getrawtransaction"]
+        // with MoonBrix (chain.conf moonbrix=on, plan S4): its mb_* methods too, all read only
+        static WITH_MB: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        match self.mb {
+            None => &["getaddresscoins", "getrawtransaction"],
+            Some(_) => WITH_MB.get_or_init(|| [&["getaddresscoins", "getrawtransaction"][..], chaind_moonbrix::rpc::METHODS].concat()),
+        }
     }
 }
 
