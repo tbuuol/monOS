@@ -9,29 +9,34 @@
 # etc/init.d/S64litecoin), setzt VERSION=<datum.uhrzeit>-<git>+<versions-zusatz>, packt es neu
 # (squashfs wie das Original: zstd, 128 KB Bloecke), nimmt den Kernel des laufenden Slots und signiert
 # das Manifest mit dem Schluessel des Geraets (/state/update/keys/box.key, minisign).
-# Ergebnis: /state/update/build/update.tar; mit --install gleich 'arcadeos-update install' (inaktiver
+# Ergebnis: /state/update/build/update.tar; mit --install gleich 'monos-update install' (inaktiver
 # Slot, Probeboot), mit --reboot danach Neustart. Den Probeboot bestaetigt update-healthcheck selbst.
 #
 # --kernel nimmt statt des laufenden Kernels <bzImage>; --modules ersetzt dann /lib/modules im System komplett
 # durch <dir>/lib/modules (aus 'make modules_install INSTALL_MOD_PATH=<dir>'), damit Module und Kernel passen.
 # Ein neuer Kernel ohne --modules wird abgelehnt, wenn das System Module hat.
 #
+# --hook <skript> laeuft nach dem Darueberlegen mit dem Rootfs-Verzeichnis als Argument (z.B. Umbenennen); bricht
+# es ab, wird nichts gepackt.
+#
 # Braucht die Build-Umgebung /state/build (Alpine-chroot mit squashfs-tools, /state/build/enter.sh).
 #
 
 set -eu
-. /usr/lib/arcadeos/common.sh
+if [ -f /usr/lib/monos/common.sh ]; then . /usr/lib/monos/common.sh; else . /usr/lib/arcadeos/common.sh; fi   # arcadeos: Slots von vor der Umbenennung
+REL=/etc/monos-release; [ -f $REL ] || REL=/etc/arcadeos-release
 
 FILES=${1:?Aufruf: box-update.sh <dateien-dir> <versions-zusatz> [--kernel <bzImage>] [--modules <dir>] [--install] [--reboot]}
 TAG=${2:?Versions-Zusatz fehlt}
 shift 2
-INSTALL=no; REBOOT=no; KERNEL=""; MODULES=""
+INSTALL=no; REBOOT=no; KERNEL=""; MODULES=""; HOOK=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--install) INSTALL=yes;;
 		--reboot) INSTALL=yes; REBOOT=yes;;
 		--kernel) KERNEL=${2:?--kernel braucht eine Datei}; shift;;
 		--modules) MODULES=${2:?--modules braucht ein Verzeichnis}; shift;;
+		--hook) HOOK=${2:?--hook braucht ein Skript}; shift;;
 		*) echo "unbekannt: $1" >&2; exit 2;;
 	esac
 	shift
@@ -51,7 +56,7 @@ OUT=/state/update/build
 
 run=$(running_slot); r=$(echo "$run" | tr AB ab)
 dev=$(find_part "rootfs-$r")
-base=$(sed -n 's/^VERSION=//p' /etc/arcadeos-release)
+base=$(sed -n 's/^VERSION=//p' $REL)
 git=${base#*-}; git=${git%%+*}
 ver="$(date -u +%Y%m%d.%H%M)-$git+$TAG"
 echo "Basis: Slot $run ($base) -> $ver" >&2
@@ -88,7 +93,8 @@ if [ -n "$KERNEL" ]; then
 		echo "neuer Kernel, aber keine Module (--modules): die alten wuerden nicht passen" >&2; exit 2
 	fi
 fi
-sed -i "s/^VERSION=.*/VERSION=$ver/" "$W/root/etc/arcadeos-release"
+if [ -n "$HOOK" ]; then "$HOOK" "$W/root" || { echo "Hook $HOOK abgebrochen" >&2; exit 1; }; fi
+sed -i "s/^VERSION=.*/VERSION=$ver/" "$W/root/etc/monos-release"
 /state/build/enter.sh mksquashfs /work/root /work/rootfs.squashfs -comp zstd -b 131072 -noappend -quiet -no-progress
 rm -rf "$W/root"
 
@@ -101,11 +107,11 @@ umount $mnt; rmdir $mnt
 cd "$OUT"
 printf 'version=%s\narch=%s\nrootfs_sha256=%s\nkernel_sha256=%s\n' "$ver" "$(uname -m)" \
 	"$(sha256sum < rootfs.squashfs | cut -d' ' -f1)" "$(sha256sum < bzImage | cut -d' ' -f1)" > manifest
-minisign -S -q -s "$KEY" -m manifest -x manifest.box-arcadeos.minisig -t "ArcadeOS $ver, gebaut auf $(hostname)"
-tar c -f update.tar manifest manifest.box-arcadeos.minisig rootfs.squashfs bzImage
+minisign -S -q -s "$KEY" -m manifest -x manifest.box-monos.minisig -t "monOS $ver, gebaut auf $(hostname)"
+tar c -f update.tar manifest manifest.box-monos.minisig rootfs.squashfs bzImage
 rm -f rootfs.squashfs bzImage
 echo "$OUT/update.tar ($ver)" >&2
 if [ $INSTALL = yes ]; then
-	arcadeos-update install "$OUT/update.tar"
+	if command -v monos-update >/dev/null; then monos-update install "$OUT/update.tar"; else arcadeos-update install "$OUT/update.tar"; fi
 	if [ $REBOOT = yes ]; then sync; (sleep 3; reboot) >/dev/null 2>&1 & fi
 fi

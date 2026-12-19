@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fragt eine laufende (oder haengende) ArcadeOS-VM ueber QMP ab (run.sh mit DEBUG_DIR).
+"""Fragt eine laufende (oder haengende) monOS-VM ueber QMP ab (run.sh mit DEBUG_DIR).
 
     tools/qmp.py <qmp.sock> dump [stichproben]   Status, CPUs, Register aller Kerne, Befehlszeiger-Stichproben
     tools/qmp.py <qmp.sock> hmp "<befehl>"       beliebiger Monitor-Befehl, z.B. "info registers -a"

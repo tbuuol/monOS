@@ -1,6 +1,6 @@
-# Die ARCADE-Chain: wie sie funktioniert und wie ArcadeOS sie nutzt
+# Die ARCADE-Chain: wie sie funktioniert und wie monOS sie nutzt
 
-Für Menschen und Agents, die an ArcadeOS arbeiten. Stand 2026-12-07. Quellen: arcade-v1 (MIT, lokal unter
+Für Menschen und Agents, die an monOS arbeiten. Stand 2026-12-07. Quellen: arcade-v1 (MIT, lokal unter
 `/root/repos/arcade-v1.20261130`): `docs/ARCADECHAIN.md` (Entwurf + §14 „Regeln wie gebaut“), `docs/HOMECHAIN.md`,
 `docs/FOGSTORE.md`, `crates/arcade-arc` (Konsens), `crates/arcade-ledger` (Ledger), `crates/arcaded` (Dienst).
 Bei Widerspruch gilt der Code von arcade-v1. „Martin“ in den Quellen ist der Entscheider bei arcade-v1.
@@ -86,7 +86,7 @@ Bei Widerspruch gilt der Code von arcade-v1. „Martin“ in den Quellen ist der
 - **Was er glaubt:** dass Transaktionen eines Blocks gültige Coins ausgeben (Schreiber mit Gewicht müsste lügen), dass
   ein Coin-Scan nichts weglässt, dass es keinen besseren Branch gibt, den kein Verleiher zeigt.
 - arcade-v1 als Leiher fragt Ledger-Lesungen (Repos, Profile, …) bei einem Verleiher (`explorer.arc_ledger`), ungeprüft.
-  **ArcadeOS rechnet seinen Ledger selbst** (siehe 7.).
+  **monOS rechnet seinen Ledger selbst** (siehe 7.).
 
 ## 6. Mesh-Rahmen der ARCADE-Chain (`t:"ac"`)
 
@@ -98,7 +98,7 @@ Bei Widerspruch gilt der Code von arcade-v1. „Martin“ in den Quellen ist der
   + bis 48 000 Bytes oder `{err:"not here"}`. Bis 16 Stücke gleichzeitig. Wer einen Blob angesehen hat, behält und
   liefert ihn (auch Arcades, die nur leihen).
 
-## 7. ARCADE in ArcadeOS (Stand 2026-12-07)
+## 7. ARCADE in monOS (Stand 2026-12-07)
 
 | Teil | Wo | Was |
 |---|---|---|

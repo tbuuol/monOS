@@ -2,7 +2,7 @@
 name = "arcnode"
 version = "0.1.0"
 edition = "2021"
-description = "ArcadeOS: eigener ARCADE-Knoten (arctest), folgt der Kette ueber das Mesh, prueft jeden Block voll"
+description = "monOS: eigener ARCADE-Knoten (arctest), folgt der Kette ueber das Mesh, prueft jeden Block voll"
 license = "MIT"
 publish = false
 

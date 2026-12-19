@@ -1,4 +1,4 @@
-//! Gemeinsame Teile von Merge-Mining-Server (arcadeos-mm) und GPU-Miner (mm-gpu): Hashes, Ziele,
+//! Gemeinsame Teile von Merge-Mining-Server (monos-mm) und GPU-Miner (mm-gpu): Hashes, Ziele,
 //! Serialisierung, Merkle-Baeume, AuxPoW-Platzierung, Adressen und JSON-RPC an die Knoten.
 
 use sha2::{Digest, Sha256};

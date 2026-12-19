@@ -2,7 +2,7 @@
 name = "meshd"
 version = "0.1.0"
 edition = "2021"
-description = "ArcadeOS Mesh-Dienst: spricht das Arcade-Mesh-Protokoll v2 (docs/mesh-protocol.md)"
+description = "monOS Mesh-Dienst: spricht das Arcade-Mesh-Protokoll v2 (docs/mesh-protocol.md)"
 license = "MIT"
 publish = false
 

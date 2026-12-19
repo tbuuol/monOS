@@ -1,14 +1,14 @@
-menu "ArcadeOS"
+menu "monOS"
 
-config BR2_ARCADEOS_RELEASE
+config BR2_MONOS_RELEASE
 	bool "Release-Build (nur Release-Keys fuer Updates)"
 	help
-	  Release-Build fuer echte Geraete: arcadeos-update akzeptiert nur Pakete, die mit einem
+	  Release-Build fuer echte Geraete: monos-update akzeptiert nur Pakete, die mit einem
 	  Release-Key (keys/trusted/release/*.pub, Schluessel des Users) signiert sind.
 	  Ohne diese Option (Dev-Build, z.B. fuer QEMU) wird zusaetzlich der Build-Key
 	  (keys/trusted/dev/*.pub) akzeptiert und jedes Paket automatisch damit signiert.
 
 
-source "$BR2_EXTERNAL_ARCADEOS_PATH/package/meshd/Config.in"
+source "$BR2_EXTERNAL_MONOS_PATH/package/meshd/Config.in"
 
 endmenu

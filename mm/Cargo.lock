@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "arcadeos-mm"
+name = "monos-mm"
 version = "0.1.0"
 dependencies = [
  "base64",

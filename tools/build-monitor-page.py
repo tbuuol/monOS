@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Baut aus Syfy-UI die ArcadeOS-Monitoring-Seite.
+"""Baut aus Syfy-UI die monOS-Monitoring-Seite.
 
-    tools/build-monitor-page.py <Syfy-UI-Ordner> br-external/board/arcadeos/overlay/usr/share/arcadeos/monitor
+    tools/build-monitor-page.py <Syfy-UI-Ordner> br-external/board/monos/overlay/usr/share/monos/monitor
 
 Syfy-UI (https://github.com/tbuuol/Syfy-UI) ist seit 2026-12-12 selbst die Monitor-Seite (Englisch, Layout 1920,
 3D-Stadt); es liest status.json wie auf dem Geraet. Nur die Repo-Fassung hat den Demo-Teil (demoTick), der eine feste

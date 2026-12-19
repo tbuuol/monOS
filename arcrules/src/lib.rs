@@ -1,6 +1,6 @@
-//! The arcade's chain rules, one copy for chaind (its index pass) and arcadeos-admin (building transactions):
+//! The arcade's chain rules, one copy for chaind (its index pass) and monos-admin (building transactions):
 //! raw blocks and transactions, @names (tags.py), messages (arcm), inscriptions, app cards, transfers, swaps and
-//! bundles (dogecoin-arcade rules, own code; moved here from arcadeos-admin unchanged).
+//! bundles (dogecoin-arcade rules, own code; moved here from monos-admin unchanged).
 
 pub mod apps;
 pub mod msgs;

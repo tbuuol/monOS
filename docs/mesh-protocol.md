@@ -1,8 +1,8 @@
-# Arcade-Mesh-Protokoll (Version 2) – Spezifikation für ArcadeOS
+# Arcade-Mesh-Protokoll (Version 2) – Spezifikation für monOS
 
-ArcadeOS spricht das Mesh-Protokoll der bestehenden Arcades (DogecoinArcade), damit ArcadeOS-Instanzen
+monOS spricht das Mesh-Protokoll der bestehenden Arcades (DogecoinArcade), damit monOS-Instanzen
 und Live-Arcades ein gemeinsames Netz bilden. Die Arcade-Software selbst ist **nicht** Teil von
-ArcadeOS; diese Beschreibung ist aus dem öffentlichen Arcade-Code abgelesen (Stand 2026-10-26,
+monOS; diese Beschreibung ist aus dem öffentlichen Arcade-Code abgelesen (Stand 2026-10-26,
 `arcade/mesh/link.py`, `node.py`, `service.py`, `announce.py`) und gegen Live-Arcades geprüft.
 
 ## Netz
@@ -74,7 +74,7 @@ XChaCha20-Poly1305 (IETF), ohne zusätzliche Daten. Nonce = Rahmenzähler pro Ri
 
 ## Nachrichtenarten (Feld `t`)
 
-| `t` | Zweck | Status in ArcadeOS |
+| `t` | Zweck | Status in monOS |
 |---|---|---|
 | `ping` `{n}` / `pong` `{n}` | Lebenszeichen, RTT; ping alle 15 s, tot nach 45 s | Link-Schicht |
 | `addrs` `{a:[{h,p,id}]}` | Adressen, die eine Seite tatsächlich erreicht hat | Link-Schicht |
@@ -109,4 +109,4 @@ Nutzlast 512 Byte, 5 Nachrichten/s je Mitglied (Burst 10), Weiterleiter erlauben
 | wss://app.dogecoinarcade.com (Cloudflare) | – | 146 ms | 158 ms | 190 ms |
 
 Die Ausreißer entstehen in den Arcade-Prozessen (Python-GIL, Mesh teilt sich den Prozess mit Web und
-Index), nicht im Netz. Ein eigener, nativer Mesh-Dienst vermeidet sie auf ArcadeOS-Knoten.
+Index), nicht im Netz. Ein eigener, nativer Mesh-Dienst vermeidet sie auf monOS-Knoten.

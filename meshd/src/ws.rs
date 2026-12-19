@@ -84,7 +84,7 @@ pub async fn connect(url: &WsUrl) -> std::io::Result<(WsReader, WsWriter)> {
     rand::rngs::OsRng.fill_bytes(&mut raw);
     let key = base64::engine::general_purpose::STANDARD.encode(raw);
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: arcadeos-meshd\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: monos-meshd\r\n\r\n",
         url.path, url.host, key
     );
     s.write_all(req.as_bytes()).await?;

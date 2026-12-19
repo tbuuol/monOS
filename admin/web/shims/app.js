@@ -1,4 +1,4 @@
-// arcade.app (LiteWorldsQuest ArcadeOS): the app's state in its window (open; minimized/closing when a home screen
+// arcade.app (LiteWorldsQuest monOS): the app's state in its window (open; minimized/closing when a home screen
 // says so) and a way to be told: arcade.app.on(fn), arcade.app.state(). Same messages as the other arcades
 // (arcade: 'app'); events also as the 'arcade:app' DOM event.
 (function () {

@@ -1,4 +1,4 @@
-//! meshd – ArcadeOS Mesh-Dienst (Arcade-Mesh-Protokoll v2).
+//! meshd – monOS Mesh-Dienst (Arcade-Mesh-Protokoll v2).
 //!
 //! Befehle:
 //!   meshd run [--net arcade-main] [--state DIR] [--status DATEI] [--outbound N] [--listen PORT]
@@ -168,7 +168,7 @@ fn cmd_run(args: Vec<String>) {
     }
     dlog::init(state.join("debug.log"));
     let listen = listen_port(listen_arg, &state.join("listen"));
-    // Wer diese Arcade betreibt: von arcadeos-admin (Einrichtung unter http://<box>/admin/)
+    // Wer diese Arcade betreibt: von monos-admin (Einrichtung unter http://<box>/admin/)
     let about = std::path::PathBuf::from(std::env::var("MESHD_ABOUT").unwrap_or_else(|_| "/state/arcade/about.json".into()));
     let cfg = node::Config {
         net,
@@ -309,7 +309,7 @@ fn cmd_ext_probe(args: Vec<String>) {
 /// bei, sagt alle 5 s eine Zeile, gibt jedes Ereignis als JSON-Zeile aus und geht nach SECONDS wieder.
 fn cmd_room_probe(args: Vec<String>) {
     let sock = args.first().cloned().unwrap_or_else(|| "/run/meshd/ext.sock".into());
-    let room = args.get(1).cloned().unwrap_or_else(|| "arcadeos-test/lobby".into());
+    let room = args.get(1).cloned().unwrap_or_else(|| "monos-test/lobby".into());
     let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(60);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     rt.block_on(async move {

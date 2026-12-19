@@ -10,13 +10,13 @@ Geräte installieren nur Update-Pakete mit gültiger Signatur. Auf dem Gerät li
 | Ordner              | Wer signiert                         | Gilt für                       |
 |---------------------|--------------------------------------|--------------------------------|
 | `trusted/release/`  | der User, mit seinem eigenen Schlüssel (liegt nur bei ihm) | alle Builds |
-| `trusted/dev/`      | Build-Key auf der Build-Maschine (`~/.config/arcadeos/dev.key`) | nur Dev-Builds (QEMU/Tests) |
+| `trusted/dev/`      | Build-Key auf der Build-Maschine (`~/.config/monos/dev.key`) | nur Dev-Builds (QEMU/Tests) |
 
-Release-Build (`BR2_ARCADEOS_RELEASE=y`): nur `trusted/release/`; ohne Release-Key bricht der Build ab.
+Release-Build (`BR2_MONOS_RELEASE=y`): nur `trusted/release/`; ohne Release-Key bricht der Build ab.
 
 Eigenen Release-Key anlegen (auf deinem Rechner, Passwort setzen):
 
-    minisign -G -p arcadeos-release.pub -s ~/.minisign/arcadeos-release.key
+    minisign -G -p monos-release.pub -s ~/.minisign/monos-release.key
 
-`arcadeos-release.pub` nach `keys/trusted/release/` legen (Public Key, darf ins Repo).
-Paket signieren: `tools/sign-update.sh output/images/update.tar ~/.minisign/arcadeos-release.key`
+`monos-release.pub` nach `keys/trusted/release/` legen (Public Key, darf ins Repo).
+Paket signieren: `tools/sign-update.sh output/images/update.tar ~/.minisign/monos-release.key`

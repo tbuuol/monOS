@@ -1,9 +1,9 @@
-// ArcadeOS · Arcade einrichten. Schluessel und Woerter bleiben in diesem Browser; zur Box gehen nur
+// monOS · Arcade einrichten. Schluessel und Woerter bleiben in diesem Browser; zur Box gehen nur
 // oeffentlicher Schluessel, Adresse und fertige Signaturen. Assistent wie in den Arcades: Konto -> Guthaben -> @name -> fertig.
 import * as C from './crypto.js';
 
 const API = 'api';
-const VAULT = 'arcadeos-admin-vault';
+const VAULT = 'monos-admin-vault';
 const $ = (s) => document.querySelector(s);
 const view = $('#view');
 let S = null;          // letzter Status der Box
@@ -375,7 +375,7 @@ async function chainsView(quiet = false) {
     ];
     try {
       msg(box, 'Signiere und speichere …', 'wait');
-      await signed('/chains', 'arcadeos-chains', lines, { share: sh, borrow: br, payto: pt });
+      await signed('/chains', 'monos-chains', lines, { share: sh, borrow: br, payto: pt });
       msg(box, 'Gespeichert. Angebote ändern sich innerhalb von 20 Sekunden.', 'ok');
       setTimeout(() => { if (tab === 'chains') chainsView(true); }, 1500);
     } catch (e) { msg(box, e.message); }
@@ -418,7 +418,7 @@ async function appsView() {
     const sorted = Object.fromEntries(keys.map((k) => [k, on[k]]));
     try {
       msg(box, 'Signiere und speichere …', 'wait');
-      await signed('/apps', 'arcadeos-apps', ['apps ' + keys.map((k) => `${k}=${on[k] ? 1 : 0}`).join(' ')], { apps: sorted });
+      await signed('/apps', 'monos-apps', ['apps ' + keys.map((k) => `${k}=${on[k] ? 1 : 0}`).join(' ')], { apps: sorted });
       msg(box, 'Gespeichert.', 'ok');
     } catch (e) { msg(box, e.message); }
   };

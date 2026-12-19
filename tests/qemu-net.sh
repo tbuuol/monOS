@@ -1,6 +1,6 @@
 #!/bin/sh
 # Testet Netztuning und Zeitsynchronisation in QEMU: BBR, fq, tcp_notsent_lowat, NTP-Sync,
-# ntp.servers ueber arcadeos-config, Anzeige in agentd.
+# ntp.servers ueber monos-config, Anzeige in agentd.
 # Aufruf: tests/qemu-net.sh   (KEY=... fuer anderen SSH-Key). Braucht Internet (NTP). Dauer ca. 2–4 min.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tests/lib.sh"
@@ -24,12 +24,12 @@ for i in $(seq 1 120); do SYNC=$($S 'cat /run/ntp.json' 2>/dev/null); echo "$SYN
 echo "$SYNC" | grep -q '"synced":true' && ok "synchronisiert: $SYNC" || bad "nicht synchronisiert: $SYNC"
 HOST_T=$(date -u +%s); VM_T=$($S 'date -u +%s'); D=$(( HOST_T - VM_T )); [ ${D#-} -le 5 ] && ok "Uhr weicht ${D#-} s vom Host ab" || bad "Uhr weicht $D s ab"
 
-echo "== ntp.servers ueber arcadeos-config"
-$S 'arcadeos-config set ntp.servers="time.cloudflare.com pool.ntp.org"' >/dev/null && ok "set" || bad "set"
+echo "== ntp.servers ueber monos-config"
+$S 'monos-config set ntp.servers="time.cloudflare.com pool.ntp.org"' >/dev/null && ok "set" || bad "set"
 sleep 2
 $S 'ps' | grep -q 'ntpd.*time.cloudflare.com' && ok "ntpd mit neuem Server neu gestartet" || bad "ntpd nicht umgestellt: $($S 'ps | grep ntp[d]')"
-$S arcadeos-config confirm >/dev/null && ok "confirm" || bad "confirm"
-$S "arcadeos-config set 'ntp.servers=evil;reboot'" >/dev/null 2>&1 && bad "ungueltiger Server angenommen" || ok "ungueltiger Server abgelehnt"
+$S monos-config confirm >/dev/null && ok "confirm" || bad "confirm"
+$S "monos-config set 'ntp.servers=evil;reboot'" >/dev/null 2>&1 && bad "ungueltiger Server angenommen" || ok "ungueltiger Server abgelehnt"
 
 echo "== agentd zeigt Zeit und Netz"
 R=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"system_status","arguments":{}}}' | $S agentd)

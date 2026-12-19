@@ -1,4 +1,4 @@
-//! arcnode: der eigene ARCADE-Knoten von ArcadeOS (Plan /state/log/arcade-knoten-plan-2026-12-08.md, Stufe 1).
+//! arcnode: der eigene ARCADE-Knoten von monOS (Plan /state/log/arcade-knoten-plan-2026-12-08.md, Stufe 1).
 //!
 //! Ein eigenstaendiges Programm (nicht in chaind, eigene Nutzer-ID): folgt ARCADE Testnet (arctest) ueber das Mesh wie
 //! ein arcade-v1-Knoten, prueft jeden Block voll nach den Regeln aus arcade-arc (dieselben wie v1), speichert Bloecke

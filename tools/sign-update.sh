@@ -1,9 +1,9 @@
 #!/bin/sh
-# Signiert ein ArcadeOS-Update-Paket mit einem minisign-Schluessel (z.B. deinem Release-Key).
+# Signiert ein monOS-Update-Paket mit einem minisign-Schluessel (z.B. deinem Release-Key).
 # Die Signatur kommt als manifest.<name>.minisig ins Paket; das Manifest enthaelt die
 # Pruefsummen von System und Kernel, damit ist das ganze Paket abgedeckt.
 #
-#   tools/sign-update.sh update.tar ~/.minisign/arcadeos-release.key [name]
+#   tools/sign-update.sh update.tar ~/.minisign/monos-release.key [name]
 #
 # Braucht minisign (https://jedisct1.github.io/minisign/). name: Standard = Dateiname des Keys.
 set -eu
@@ -13,8 +13,8 @@ NAME=${3:-$(basename "$KEY" .key)}
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 tar -x -C "$TMP" -f "$PKG" manifest
 VER=$(sed -n 's/^version=//p' "$TMP/manifest")
-echo "Signiere ArcadeOS $VER mit $KEY ..."
-minisign -S -s "$KEY" -m "$TMP/manifest" -x "$TMP/manifest.$NAME.minisig" -t "ArcadeOS $VER $NAME"
+echo "Signiere monOS $VER mit $KEY ..."
+minisign -S -s "$KEY" -m "$TMP/manifest" -x "$TMP/manifest.$NAME.minisig" -t "monOS $VER $NAME"
 # alte Signatur gleichen Namens ersetzen, neue anhaengen
 if tar -tf "$PKG" | grep -qx "manifest.$NAME.minisig"; then
     mkdir "$TMP/all"; tar -x -C "$TMP/all" -f "$PKG"

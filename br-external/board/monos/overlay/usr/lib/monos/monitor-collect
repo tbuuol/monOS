@@ -1,0 +1,563 @@
+#!/usr/bin/lua
+--
+-- Sammler fuer die Monitoring-Seite: schreibt alle 2 s /run/monitor/status.json (oeffentlich lesbar).
+-- Laeuft als root (wpa_cli, Audit-Log), der Webserver (httpd als nobody) liefert nur die fertige Datei aus.
+-- Nur Lesen, nie Steuern. Nichts Geheimes: keine Passwoerter/Keys, kein WLAN-Name, keine Adressen von
+-- SSH-Clients oder Mesh-Gegenstellen.
+--   monitor-collect          Dauerlauf
+--   monitor-collect --once   einmal schreiben (Test)
+--
+
+local json = require("cjson")
+
+local OUT = "/run/monitor/status.json"
+local EVERY = 2
+local HIST = 90                       -- Verlauf: 90 Werte = 3 min
+
+local function read(path)
+	local f = io.open(path, "r")
+	if not f then return nil end
+	local s = f:read("a"); f:close()
+	return s
+end
+
+local function line(path)
+	local s = read(path)
+	return s and s:gsub("%s+$", "") or nil
+end
+
+local function num(path) return tonumber(line(path) or "") end
+
+local function sh(cmd)
+	local p = io.popen(cmd .. " 2>/dev/null")
+	local s = p:read("a"); p:close()
+	return s
+end
+
+local function push(t, v)
+	t[#t + 1] = v
+	if #t > HIST then table.remove(t, 1) end
+end
+
+local function round(x, n) local m = 10 ^ (n or 0); return math.floor(x * m + 0.5) / m end
+
+-- Feste Angaben (aendern sich bis zum Neustart nicht)
+local release = {}
+for k, v in (read("/etc/monos-release") or ""):gmatch("(%w+)=([^\n]*)") do release[k] = v end
+local slot = (read("/proc/cmdline") or ""):match("monos%.slot=([AB])")
+local cpu_model = (read("/proc/cpuinfo") or ""):match("model name%s*:%s*([^\n]+)")
+local cores = 0
+for _ in (read("/proc/cpuinfo") or ""):gmatch("\nprocessor") do cores = cores + 1 end
+if (read("/proc/cpuinfo") or ""):match("^processor") then cores = cores + 1 end
+
+local prev_cpu, prev_net, prev_t = nil, {}, nil
+-- Auslastung der Laufwerke: Millisekunden, in denen das Laufwerk arbeitete (io_ticks), je Zeitspanne (Uptime, genau)
+local prev_io, prev_up = {}, nil
+local hist = { cpu = {}, mem = {}, rx = {}, tx = {}, temp = {}, gpu = {} }
+
+local function cpu_times()
+	local u, n, s, i, w, q, sq, st = (read("/proc/stat") or ""):match("^cpu%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d+)%s+(%d+)")
+	if not u then return nil end
+	local idle = tonumber(i) + tonumber(w)
+	return { idle = idle, total = idle + tonumber(u) + tonumber(n) + tonumber(s) + tonumber(q) + tonumber(sq) + tonumber(st) }
+end
+
+local function meminfo()
+	local m = {}
+	for k, v in (read("/proc/meminfo") or ""):gmatch("(%w+):%s+(%d+)") do m[k] = tonumber(v) end
+	local total, avail = m.MemTotal or 0, m.MemAvailable or m.MemFree or 0
+	return { total_kb = total, used_kb = total - avail }
+end
+
+-- Batterie/Netzteil (Laptop), nur wenn vorhanden
+local function power()
+	local out = {}
+	for _, n in ipairs({ "BAT0", "BAT1" }) do
+		local d = "/sys/class/power_supply/" .. n
+		local cap = num(d .. "/capacity")
+		if cap then
+			out.battery = { pct = cap, status = line(d .. "/status") }
+			break
+		end
+	end
+	for _, n in ipairs({ "AC", "AC0", "ADP0", "ADP1" }) do
+		local v = num("/sys/class/power_supply/" .. n .. "/online")
+		if v then out.ac = (v == 1); break end
+	end
+	return out
+end
+
+-- Ausgabe eines Shell-Aufrufs in Abschnitte "@name" zerlegen (ein Prozess fuer alles)
+local function snapshot()
+	local s = sh([[
+echo @net; for d in /sys/class/net/*; do [ -e "$d/device" ] || continue; n=${d##*/}; w=0; [ -e "$d/phy80211" ] && w=1
+  echo "$n $w $(cat $d/carrier 2>/dev/null || echo 0) $(cat $d/speed 2>/dev/null || echo -1) $(cat $d/statistics/rx_bytes) $(cat $d/statistics/tx_bytes) $(cat $d/address)"; done
+echo @ip; ip -o -4 addr show scope global
+echo @df; df -k / /state /media/* 2>/dev/null
+echo @temp; cat /sys/class/hwmon/hwmon*/temp*_input /sys/class/thermal/thermal_zone*/temp 2>/dev/null
+echo @disk; for b in /sys/block/*; do case ${b##*/} in loop*|ram*|zram*) continue;; esac; echo "${b##*/} $(cat $b/size) $(cat $b/removable) $(cat $b/queue/rotational 2>/dev/null || echo 0) $(cat $b/stat)"; done
+echo @gpu; cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null
+echo @comm; cat /proc/[0-9]*/comm
+echo @end]])
+	local sec, cur = {}, nil
+	for l in s:gmatch("[^\n]+") do
+		local name = l:match("^@(%w+)$")
+		if name then cur = name; sec[cur] = {} elseif cur then table.insert(sec[cur], l) end
+	end
+	return sec
+end
+
+local function wifi(ifname)
+	local st = sh("wpa_cli -p /run/wpa_supplicant -i " .. ifname .. " status")
+	local state = st:match("wpa_state=(%S+)")
+	local w = { state = state or "off" }
+	if state == "COMPLETED" then
+		w.signal_dbm = tonumber(sh("wpa_cli -p /run/wpa_supplicant -i " .. ifname .. " signal_poll"):match("RSSI=(%-?%d+)") or "")
+		w.freq_mhz = tonumber(st:match("freq=(%d+)") or "")
+	end
+	return w
+end
+
+local function gateway()
+	for l in (read("/proc/net/route") or ""):gmatch("[^\n]+") do
+		local dev, dst, gw = l:match("^(%S+)%s+(%x+)%s+(%x+)")
+		if dst == "00000000" and gw then
+			local a, b, c, d = gw:match("(%x%x)(%x%x)(%x%x)(%x%x)")
+			return string.format("%d.%d.%d.%d", tonumber(d, 16), tonumber(c, 16), tonumber(b, 16), tonumber(a, 16)), dev
+		end
+	end
+end
+
+-- Audit-Log: die letzten Eintraege, ohne Herkunft (who) und ohne WLAN-Namen/-Passwort
+local function sanitize(d)
+	d = d:gsub("wifi%.psk=%S*", "wifi.psk=***")
+	-- der WLAN-Name kann Leerzeichen enthalten: bis zum naechsten "schluessel=" oder Zeilenende
+	d = d:gsub("wifi%.ssid=.-( [%w_]+%.?[%w_]*=)", "wifi.ssid=***%1")
+	d = d:gsub("wifi%.ssid=[^=]*$", "wifi.ssid=***")
+	return (d:gsub("[%c]", " "))
+end
+
+local function audit(n)
+	local f = io.open("/state/log/audit.log", "r")
+	if not f then return {} end
+	local size = f:seek("end")
+	f:seek("set", math.max(0, size - 16384))
+	local s = f:read("a"); f:close()
+	local lines = {}
+	for l in s:gmatch("[^\n]+") do lines[#lines + 1] = l end
+	local out = {}
+	for i = math.max(1, #lines - n + 1), #lines do
+		local ok, e = pcall(json.decode, lines[i])
+		if ok and type(e) == "table" and e.action then
+			out[#out + 1] = { t = e.t, action = tostring(e.action), detail = sanitize(tostring(e.detail or "")) }
+		end
+	end
+	return out
+end
+
+local function mesh()
+	local s = read("/run/meshd.json")
+	local ok, m = pcall(json.decode, s or "")
+	if not ok or type(m) ~= "table" then return { running = false } end
+	local links = {}
+	for _, l in ipairs(m.links or {}) do
+		links[#links + 1] = { id = tostring(l.id or ""):sub(1, 8), transport = l.transport,
+			rtt_ms = l.rtt_ms ~= json.null and l.rtt_ms or nil, up_s = l.up_s, frames = l.frames }
+	end
+	return { running = true, node_id = tostring(m.node_id or ""):sub(1, 16), uptime_s = m.uptime_s,
+		links = links, dialing = m.dialing, addrs_known = m.addrs_known, addrs_reached = m.addrs_reached }
+end
+
+-- Systemdienste. Seit 2026-11-30: kein WLAN mehr, dafuer der chaind-Kern (ein Prozess fuer alle Ketten).
+-- Die alten Einzel-Knoten (litecoind, kotiad, pepecoind ...) stehen nicht mehr hier: die Ketten zeigt `chains` (unten).
+local SERVICES = {
+	{ "SSH", "dropbear" }, { "Mesh", "meshd" }, { "Zeit (NTP)", "ntpd" }, { "chaind", "chaind" }, { "ARCADE-Knoten", "arcnode" },
+	{ "Watchdog", "watchdog" }, { "Syslog", "syslogd" }, { "Cron", "crond" }, { "Webserver", "httpd" }, { "Web", "caddy" },
+}
+
+-- Sync-Stand eines laufenden Knotens, alle SYNC_EVERY s per "<cli> getblockchaininfo" (hoechstens 5 s).
+-- Fortschritt = Bloecke / Blockkoepfe: verificationprogress ist bei manchen Chains unbrauchbar (Pepecoin-Testnet
+-- meldet schon bei Block 64 den Wert 1). Waehrend des ersten Syncs nie 100 %. Nur Zahlen, nichts Geheimes.
+local SYNC_EVERY = 5   -- chaind answers from memory (no disk): cheap; the old Core nodes needed 30
+local sync_cache = {}
+local function node_sync(s, up, now)
+	if not s.cli or not up then sync_cache[s[2]] = nil; return nil end
+	local c = sync_cache[s[2]]
+	if c and now - c.t < SYNC_EVERY then return c.v end
+	local ok, d = pcall(json.decode, sh("timeout 5 " .. s.cli .. " getblockchaininfo") or "")
+	local v
+	if ok and type(d) == "table" and tonumber(d.blocks) then
+		local blocks, headers = tonumber(d.blocks), math.max(tonumber(d.headers) or 0, tonumber(d.blocks))
+		local ibd = d.initialblockdownload == true
+		local pct = headers > 0 and 100 * blocks / headers or 0
+		if ibd then pct = math.min(pct, 99.9) end
+		-- chaind: headers = the network's height while its own header checks still trail; the checked ones apart
+		local checked = math.min(tonumber(type(d.chaind) == "table" and d.chaind.headers_checked) or headers, headers)
+		v = { blocks = blocks, headers = headers, checked = checked, pct = round(pct, 1), hpct = round(headers > 0 and 100 * checked / headers or 0, 1), ibd = ibd, chain = tostring(d.chain or "") }
+	elseif c and c.v and c.v.blocks then
+		-- Knoten laeuft, antwortet aber gerade nicht in 5 s (im Sync oft beschaeftigt): letzten Stand behalten
+		v = c.v
+	else
+		v = { starting = true }   -- RPC noch nicht bereit (Knoten laedt seine Datenbank)
+	end
+	sync_cache[s[2]] = { t = now, v = v }
+	return v
+end
+
+-- Ketten des chaind (eine Zeile je Kette: Kuerzel, Kachel Mainnet, Kachel Testnet). Eine Kachel ist
+-- "eingerichtet", wenn ihre Kette in der Kettenliste des chaind steht; ihr Stand kommt alle SYNC_EVERY s per
+-- "chaind cli ... getblockchaininfo" (RPC und Cookie aus der chain.conf der Kette). Nur Zahlen, nichts Geheimes.
+-- Pfade: der Testaufbau unter /state/chaind-ng (bis der neue chaind seinen endgueltigen Platz hat).
+local CHAIND = { bin = "/state/chaind-ng/bin/chaind", list = "/state/chaind-ng/chains.list", data = "/state/chaind-ng/data" }
+local CHAIN_TABS = {
+	{ tab = "LTC", nets = { { label = "Mainnet", name = "ltcmain" }, { label = "Testnet", name = "ltctest" } } },
+	-- 2026-12-01 (Nutzer: "BTC und KOT in den Monitor"): Bitcoin nur testnet4 (btctest; "btcmain" gibt es nicht, Kachel "aus"),
+	-- Kotia nur Mainnet (kotia; kein Testnet: die eine Kachel nimmt die ganze Zeile, Nutzer 2026-12-01)
+	{ tab = "BTC", nets = { { label = "Mainnet", name = "btcmain" }, { label = "Testnet", name = "btctest" } } },
+	{ tab = "KOT", nets = { { label = "Mainnet", name = "kotia" } } },
+}
+
+local function chaind_list()
+	local t = {}
+	for l in (read(CHAIND.list) or ""):gmatch("[^\n]+") do
+		local n, m = l:gsub("#.*", ""):match("^%s*([%w_%-]+)%s*=%s*([%w_%-]+)%s*$")
+		if n then t[n] = m end
+	end
+	return t
+end
+
+local function chain_conf(name)
+	local c = {}
+	for l in (read(CHAIND.data .. "/" .. name .. "/chain.conf") or ""):gmatch("[^\n]+") do
+		local k, v = l:gsub("#.*", ""):match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+		if k then c[k:lower()] = v end
+	end
+	return c
+end
+
+local chain_cache = {}
+local function chain_state(name, up, now)
+	if not up then chain_cache[name] = nil; return nil end
+	local c = chain_cache[name]
+	if c and now - c.t < SYNC_EVERY then return c.v end
+	local conf = chain_conf(name)
+	local v
+	if not conf.rpc or not conf.rpc:match("^[%w%.:%[%]]+$") then
+		v = { norpc = true }
+	else
+		local cookie = conf.cookie or ((conf.dir or (CHAIND.data .. "/" .. name .. "/data")) .. "/.cookie")
+		local ok, d = pcall(json.decode, sh("timeout 5 " .. CHAIND.bin .. " cli --rpc " .. conf.rpc .. " --cookie '" .. cookie:gsub("'", "") .. "' getblockchaininfo 2>/dev/null") or "")
+		if ok and type(d) == "table" and type(d.chaind) == "table" then
+			local x = d.chaind
+			local headers, blocks, idx = tonumber(x.headers) or 0, tonumber(x.blocks_on_disk) or 0, tonumber(x.indexed) or 0
+			-- what the index holds in memory, not written yet (a rebuild collects many blocks first; chaind since
+			-- 2026-12-13, plan monitor-ram-index): never below the disk; an older chaind without it: the disk
+			local ram = math.max(tonumber(x.indexed_ram) or idx, idx)
+			-- the network's height only when chaind knows it (it needs several peers' word); never our own headers in its
+			-- place, or the tile would show 100 % while the headers are still coming
+			local known = x.network_height ~= json.null and tonumber(x.network_height) or nil
+			local net = known and math.max(known, headers) or nil
+			v = { stage = tostring(x.stage or "?"), phase = x.init_phase ~= json.null and x.init_phase or nil,
+				headers = headers, net = net, blocks = blocks, indexed = idx, ram = ram,
+				hpct = net and net > 0 and round(100 * headers / net, 1) or nil, bpct = round(math.max(net or 0, headers) > 0 and 100 * blocks / math.max(net or 0, headers) or 0, 1),
+				ipct = round(blocks > 0 and 100 * idx / blocks or 0, 1), rpct = round(blocks > 0 and 100 * ram / blocks or 0, 1), slot = x.init_slot ~= json.null and x.init_slot or nil,
+				mem_mb = tonumber(x.memory_mb) }
+			-- the indexes of their own beside the coin index (txindex, Omni, Ord; chaind since 2026-12-11): height, the
+			-- blocks each stays behind on purpose (Ord: its confirmations), and why it stopped. Done = at blocks - lag, give or
+			-- take 2 blocks (asked right after a new block, the indexes follow a moment later: no flicker on every block).
+			if type(x.indexes) == "table" then
+				local list = {}
+				for name, s in pairs(x.indexes) do
+					if type(s) == "table" then
+						local h, lag = tonumber(s.height) or 0, tonumber(s.lag) or 0
+						local target = math.max(blocks - lag, 0)
+						list[#list + 1] = { name = tostring(name), height = h, target = target,
+							pct = round(target > 0 and math.min(100, 100 * h / target) or 100, 1),
+							done = h + 2 >= target, error = s.error ~= json.null and s.error or nil }
+					end
+				end
+				table.sort(list, function(a, b) return a.name < b.name end)
+				if #list > 0 then v.indexes = list end
+			end
+		elseif c and c.v and c.v.stage then
+			v = c.v   -- antwortet gerade nicht in 5 s: letzten Stand behalten
+		else
+			v = { starting = true }
+		end
+	end
+	chain_cache[name] = { t = now, v = v }
+	return v
+end
+
+local function chains(now, running)
+	local list = chaind_list()
+	local core_up = running["chaind"] == true
+	local out = {}
+	for _, t in ipairs(CHAIN_TABS) do
+		local nets = {}
+		for _, n in ipairs(t.nets) do
+			local configured = list[n.name] ~= nil
+			nets[#nets + 1] = { label = n.label, name = n.name, configured = configured, up = configured and core_up,
+				state = configured and chain_state(n.name, core_up, now) or nil }
+		end
+		out[#out + 1] = { tab = t.tab, nets = nets }
+	end
+	return out
+end
+
+-- ARCADE-Knoten (arcnode, eigenes Programm, Knoten-Plan 2026-12-08 Schritt 9b). "Eingerichtet", wenn sein Startskript
+-- da ist; sein Stand alle SYNC_EVERY s per RPC "status" an 127.0.0.1:47710 (nur lokal, ohne Passwort; liest nur).
+-- Nur Zahlen und die Regel-Warnung, nichts Geheimes.
+local ARCNODE = { start = "/state/arcnode/start", disabled = "/state/arcnode/disabled",
+	ask = "timeout 5 curl -s --max-time 4 -H 'Content-Type: application/json' --data '{\"jsonrpc\":\"1.0\",\"id\":0,\"method\":\"status\",\"params\":[]}' http://127.0.0.1:47710/" }
+local arc_cache
+local function exists(p) local f = io.open(p, "r"); if f then f:close() end; return f ~= nil end
+local function val(x) if x == json.null then return nil end; return x end
+local function arcnode(now, running)
+	if not exists(ARCNODE.start) then arc_cache = nil; return { configured = false } end
+	local up = running["arcnode"] == true
+	if not up then arc_cache = nil; return { configured = true, up = false, disabled = exists(ARCNODE.disabled) } end
+	if arc_cache and now - arc_cache.t < SYNC_EVERY then return arc_cache.v end
+	local ok, d = pcall(json.decode, sh(ARCNODE.ask) or "")
+	local r = ok and type(d) == "table" and type(d.result) == "table" and d.result or nil
+	local v
+	if r and tonumber(r.height) then
+		local rules = type(r.rules) == "table" and r.rules or {}
+		local u = type(val(rules.update)) == "table" and rules.update or nil
+		local mp = type(r.mempool) == "table" and r.mempool or {}
+		v = { configured = true, up = true, height = tonumber(r.height), net = tonumber(r.net_height) or tonumber(r.height),
+			synced = r.synced == true, stage = type(r.stage) == "string" and r.stage:sub(1, 12) or nil, pct = tonumber(r.percent) or 0, meshd = r.meshd == true,
+			linked = tonumber(r.linked) or 0, peers = tonumber(r.peers) or 0, outdated = tonumber(val(r.outdated_peers)) or 0,
+			mempool = tonumber(mp.txs) or 0, mempool_kb = round((tonumber(mp.bytes) or 0) / 1024, 1), disk_mb = round((tonumber(r.disk_bytes) or 0) / 1048576, 1),
+			tip_age_s = tonumber(val(r.tip_age_s)), rules_known = tonumber(rules.known), rules_active = tonumber(val(rules.active)),
+			update = u and { version = tonumber(u.version), from_block = tonumber(u.from_block), blocks_left = tonumber(u.blocks_left) } or nil,
+			waiting = val(r.waiting) and tostring(r.waiting):sub(1, 200) or nil }
+	elseif arc_cache and arc_cache.v.height then
+		v = arc_cache.v   -- antwortet gerade nicht in 5 s: letzten Stand behalten
+	else
+		v = { configured = true, up = true, starting = true }
+	end
+	-- Verleihen an/aus: der Schalter des Admins (chains.json "share", nur dieser eine Wert wird gelesen)
+	local okc, c = pcall(json.decode, read("/state/arcade/chains.json") or "")
+	v.share = okc and type(c) == "table" and type(c.share) == "table" and c.share.arctest == true
+	arc_cache = { t = now, v = v }
+	return v
+end
+
+-- Kotia-Staking (nur wenn der Knoten laeuft), alle STAKE_EVERY s: Status aus getstakinginfo und die Stakes der
+-- letzten 24 h aus den Wallet-Buchungen (generated mit fee > 0 = Stake-Ertrag; pro Stake mehrere Eintraege, nach
+-- txid zusammengefasst). Nur Zahlen: keine Adressen, keine txids, kein Guthaben.
+local STAKE_EVERY = 60
+local stake_cache
+local function staking(now)
+	-- seit 2026-11-30: Kotia laeuft im neuen chaind (Kette "kotia" in /state/chaind-ng/chains.list, Modul kot), nicht mehr
+	-- als eigener Dienst "kotiad"; kotia-cli spricht ihn an (RPC 44883)
+	local active = false
+	for l in (read("/state/chaind-ng/chains.list") or ""):gmatch("[^\n]+") do
+		if l:match("^%s*kotia%s*=") then active = true end
+	end
+	if not active then return nil end
+	if stake_cache and now - stake_cache.t < STAKE_EVERY then return stake_cache.v end
+	local v
+	-- Seit 2026-12-01 direkt beim chaind-ng (Kette "kotia"): RPC und Cookie aus ihrer chain.conf, wie die Ketten-Kacheln
+	-- (der Cookie liegt im Kettenverzeichnis "dir", seit 2026-12-01 auf der SSD). Vorher ueber /state/chaind/kotia-chaind-cli
+	-- und /state/kotia/kotia-cli, deren fester Cookie-Pfad beim Umzug auf die SSD ins Leere zeigte.
+	local conf = chain_conf("kotia")
+	if not conf.rpc or not conf.rpc:match("^[%w%.:%[%]]+$") then stake_cache = { t = now, v = nil }; return nil end
+	local cookie = (conf.cookie or ((conf.dir or (CHAIND.data .. "/kotia/data")) .. "/.cookie")):gsub("'", "")
+	local function kotia(args, secs)
+		return sh("timeout " .. secs .. " " .. CHAIND.bin .. " cli --rpc " .. conf.rpc .. " --cookie '" .. cookie .. "' " .. args .. " 2>/dev/null") or ""
+	end
+	local ok, info = pcall(json.decode, kotia("getstakinginfo", 5))
+	-- stakt chaind (Modus live), stehen seine Stakes in info.chaind.stakes; sie ergaenzen die Wallet-Buchungen
+	local cd = ok and type(info) == "table" and type(info.chaind) == "table" and info.chaind.mode == "live" and info.chaind or nil
+	if ok and type(info) == "table" and info.enabled ~= nil then
+		local ok2, txs = pcall(json.decode, kotia("listtransactions '*' 2000", 15))
+		local seen, hours, n, sum, last = {}, {}, 0, 0, nil
+		for i = 1, 24 do hours[i] = 0 end
+		if ok2 and type(txs) == "table" then
+			for _, x in ipairs(txs) do
+				local t, fee = tonumber(x.time), tonumber(x.fee)
+				if x.generated == true and fee and fee > 0 and t and now - t < 86400 and not seen[x.txid] then
+					seen[x.txid] = true
+					n, sum = n + 1, sum + fee
+					local h = math.floor(math.max(0, now - t) / 3600) + 1
+					hours[h] = hours[h] + 1
+					if not last or t > last then last = t end
+				end
+			end
+		end
+		-- chaind's own stakes (time, reward), unless the wallet already booked a stake at that time
+		if cd and type(cd.stakes) == "table" then
+			local at = {}
+			for _, x in ipairs(type(txs) == "table" and txs or {}) do if x.generated == true then at[tonumber(x.time) or 0] = true end end
+			for _, x in ipairs(cd.stakes) do
+				local t, r = tonumber(x.time), tonumber(x.reward)
+				if t and r and now - t < 86400 and not at[t] then
+					n, sum = n + 1, sum + r
+					local h = math.floor(math.max(0, now - t) / 3600) + 1
+					hours[h] = hours[h] + 1
+					if not last or t > last then last = t end
+				end
+			end
+		end
+		local w, nw = tonumber(info.weight) or 0, tonumber(info.netstakeweight) or 0
+		v = { enabled = info.enabled == true, staking = info.staking == true,
+			share_pct = nw > 0 and round(100 * w / nw, 1) or nil, expected_s = tonumber(info.expectedtime),
+			count_24h = n, reward_24h = round(sum, 2), last_t = last, per_hour = hours }
+	end
+	stake_cache = { t = now, v = v }
+	return v
+end
+
+local function collect()
+	local now = os.time()
+	local sec = snapshot()
+	local dt = prev_t and (now - prev_t) or 0
+
+	local cpu_pct
+	local ct = cpu_times()
+	if ct and prev_cpu and ct.total > prev_cpu.total then
+		cpu_pct = round(100 * (1 - (ct.idle - prev_cpu.idle) / (ct.total - prev_cpu.total)), 1)
+	end
+	prev_cpu = ct
+
+	local mem = meminfo()
+
+	local ipv4 = {}
+	for _, l in ipairs(sec.ip or {}) do
+		local dev, a = l:match("^%d+:%s+(%S+)%s+inet%s+(%S+)")
+		if dev then ipv4[dev] = ipv4[dev] or {}; table.insert(ipv4[dev], a) end
+	end
+	local gw, gwdev = gateway()
+
+	local net, rx_rate, tx_rate = {}, 0, 0
+	for _, l in ipairs(sec.net or {}) do
+		local n, w, car, spd, rx, tx, mac = l:match("^(%S+) (%d) (%d+) (%-?%d+) (%d+) (%d+) (%S+)")
+		if n then
+			rx, tx = tonumber(rx), tonumber(tx)
+			local p = prev_net[n]
+			local r, t = 0, 0
+			if p and dt > 0 then r = math.max(0, (rx - p.rx) / dt); t = math.max(0, (tx - p.tx) / dt) end
+			prev_net[n] = { rx = rx, tx = tx }
+			rx_rate, tx_rate = rx_rate + r, tx_rate + t
+			local e = { name = n, type = w == "1" and "wifi" or "ethernet", mac = mac, ipv4 = ipv4[n] or {},
+				rx_bytes = rx, tx_bytes = tx, rx_bps = round(r), tx_bps = round(t), default_route = (gwdev == n) }
+			if w == "1" then
+				e.wifi = wifi(n); e.up = e.wifi.state == "COMPLETED"
+			else
+				e.up = car == "1"; local sp = tonumber(spd); e.speed_mbit = (sp and sp > 0) and sp or nil
+			end
+			net[#net + 1] = e
+		end
+	end
+
+	local disks = {}
+	for _, l in ipairs(sec.df or {}) do
+		local size, used, mnt = l:match("^%S+%s+(%d+)%s+(%d+)%s+%d+%s+%d+%%%s+(%S+)")
+		local extra = mnt and mnt:match("^/media/([%w_-]+)$")   -- eingebundene Platten (S12mounts)
+		if size and (mnt == "/" or mnt == "/state" or extra) then
+			disks[#disks + 1] = { name = mnt == "/" and "System" or extra or "Daten", mount = mnt,
+				total_kb = tonumber(size), used_kb = tonumber(used) }
+		end
+	end
+	local drives = {}
+	local up = tonumber((read("/proc/uptime") or ""):match("^(%S+)"))
+	local span = (up and prev_up) and (up - prev_up) or 0
+	for _, l in ipairs(sec.disk or {}) do
+		local n, sz, rm, rot, rest = l:match("^(%S+) (%d+) (%d) (%d)%s*(.*)$")
+		if n and tonumber(sz) > 0 then
+			local f = {}
+			for v in (rest or ""):gmatch("%d+") do f[#f + 1] = tonumber(v) end
+			-- /sys/block/<n>/stat: 3 gelesene Sektoren, 7 geschriebene, 10 io_ticks (ms)
+			local d = { name = n, size_gb = round(tonumber(sz) * 512 / 1e9, 1), removable = rm == "1", rotational = rot == "1" }
+			local p = prev_io[n]
+			if f[10] and p and span > 0 then
+				d.busy = round(math.min(100, math.max(0, (f[10] - p.ticks) / (span * 10))), 1)
+				d.read_bps = round(math.max(0, (f[3] - p.rd) * 512 / span))
+				d.write_bps = round(math.max(0, (f[7] - p.wr) * 512 / span))
+			end
+			if f[10] then prev_io[n] = { ticks = f[10], rd = f[3], wr = f[7] } end
+			drives[#drives + 1] = d
+		end
+	end
+	prev_up = up
+	local gpu
+	for _, l in ipairs(sec.gpu or {}) do local v = tonumber(l); if v then gpu = math.max(gpu or 0, v) end end
+	local st = read("/run/state.json") or ""
+	local state_mode = st:match('"mode":"(%w+)"')
+
+	local temp
+	for _, l in ipairs(sec.temp or {}) do
+		local v = tonumber(l)
+		if v and v > 0 and v < 150000 then temp = math.max(temp or 0, v / 1000) end
+	end
+
+	-- Fortschritt der Coin-Indizes von monos-admin (/state/arcade/index-progress.json, je Knoten-Prozess: h, tip)
+	local idx = {}
+	do
+		local okj, d = pcall(json.decode, read("/state/arcade/index-progress.json") or "")
+		if okj and type(d) == "table" and tonumber(d.t) and now - tonumber(d.t) < 600 then
+			for k, v in pairs(d) do
+				if type(v) == "table" and tonumber(v.h) and tonumber(v.tip) and tonumber(v.tip) > 0 then
+					idx[k] = { pct = round(math.min(100, 100 * tonumber(v.h) / tonumber(v.tip)), 1), done = tonumber(v.h) >= tonumber(v.tip) }
+				end
+			end
+		end
+	end
+
+	local running = {}
+	for _, c in ipairs(sec.comm or {}) do running[c] = true end
+	local services = {}
+	for _, s in ipairs(SERVICES) do if s[2] ~= "arcnode" or exists(ARCNODE.start) then   -- arcnode erst, wenn eingerichtet
+		local up = running[s[2]] == true
+		services[#services + 1] = { name = s[1], proc = s[2], up = up, sync = node_sync(s, up, now), index = up and idx[s[2]] or nil }
+	end
+	end
+
+	local procs = #(sec.comm or {})
+	local la1, la5, la15 = (read("/proc/loadavg") or ""):match("^(%S+) (%S+) (%S+)")
+
+	if cpu_pct then push(hist.cpu, cpu_pct) end
+	push(hist.mem, mem.total_kb > 0 and round(100 * mem.used_kb / mem.total_kb, 1) or 0)
+	if dt > 0 then push(hist.rx, round(rx_rate)); push(hist.tx, round(tx_rate)) end
+	if temp then push(hist.temp, round(temp, 1)) end
+	if gpu then push(hist.gpu, gpu) end
+	prev_t = now
+
+	local ntp = read("/run/ntp.json") or ""
+	return {
+		t = now, interval_s = EVERY,
+		host = line("/proc/sys/kernel/hostname"), version = release.VERSION, channel = release.CHANNEL,
+		arch = release.ARCH, slot = slot, kernel = (line("/proc/sys/kernel/osrelease")),
+		uptime_s = math.floor(tonumber((read("/proc/uptime") or "0"):match("^(%S+)")) or 0),
+		time_synced = ntp:match('"synced":true') ~= nil,
+		config_pending = io.open("/state/config/.pending", "r") ~= nil,
+		installed = io.open("/state/installed.json", "r") ~= nil,
+		cpu = { pct = cpu_pct, cores = cores, model = cpu_model, load = { tonumber(la1), tonumber(la5), tonumber(la15) }, procs = procs },
+		gpu = gpu and { pct = gpu } or nil,
+		mem = mem, disks = disks, drives = drives, state_mode = state_mode or "?",
+		temp_c = temp and round(temp, 1) or nil, power = power(),
+		net = net, gateway = gw, rx_bps = round(rx_rate), tx_bps = round(tx_rate),
+		services = services, chains = chains(now, running), arcnode = arcnode(now, running), stake = staking(now), mesh = mesh(), audit = audit(14), hist = hist,
+	}
+end
+
+local function write(data)
+	local tmp = OUT .. ".new"
+	local f = io.open(tmp, "w")
+	if not f then return end
+	f:write(json.encode(data), "\n"); f:close()
+	os.rename(tmp, OUT)
+end
+
+os.execute("mkdir -p /run/monitor && chmod 755 /run/monitor")
+if arg[1] == "--once" then
+	collect(); os.execute("sleep 1"); write(collect())  -- zweiter Durchlauf: CPU-Last braucht einen Vergleichswert
+	return
+end
+while true do
+	local ok, data = pcall(collect)
+	if ok then write(data) else io.stderr:write("monitor-collect: ", tostring(data), "\n") end
+	os.execute("sleep " .. EVERY)
+end

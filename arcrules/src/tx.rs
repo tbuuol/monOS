@@ -1,4 +1,4 @@
-//! Raw blocks and transactions of the arcade's chains (from arcadeos-admin utxo.rs).
+//! Raw blocks and transactions of the arcade's chains (from monos-admin utxo.rs).
 use crate::dsha;
 
 pub type Txid = [u8; 32]; // internal order (as in the block)

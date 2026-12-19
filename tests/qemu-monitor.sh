@@ -26,7 +26,7 @@ check "$($S 'ls -l /run/monitor/status.json' | cut -c1-10)" "-rw-r--r--" "status
 
 echo "== Seite"
 H=$($CURL -D $SP/h.txt "$URL/")
-echo "$H" | grep -q '<title>ArcadeOS Monitor</title>' && ok "Startseite (index.html)" || bad "Startseite: $(head -c 200 $SP/h.txt)"
+echo "$H" | grep -q '<title>monOS Monitor</title>' && ok "Startseite (index.html)" || bad "Startseite: $(head -c 200 $SP/h.txt)"
 $CURL -D - -o /dev/null -H 'Accept-Encoding: gzip' "$URL/" | grep -qi '^Content-Encoding: gzip' \
     && ok "gepackt ausgeliefert, wenn der Browser gzip kann" || bad "kein gzip"
 G=$($CURL -H 'Accept-Encoding: gzip' "$URL/" | gzip -dc 2>/dev/null | wc -c)
@@ -41,7 +41,7 @@ done
 J=$($CURL "$URL/status.json")
 echo "$J" > $SP/status1.json
 [ -n "$(echo "$J" | jq_ 'd["host"]')" ] && ok "gueltiges JSON" || bad "kein JSON: $(echo "$J" | head -c 300)"
-check "$(echo "$J" | jq_ 'd["host"]')" "arcadeos" "Hostname"
+check "$(echo "$J" | jq_ 'd["host"]')" "monos" "Hostname"
 check "$(echo "$J" | jq_ 'd["slot"] in ("A","B")')" "True" "Slot"
 check "$(echo "$J" | jq_ 'isinstance(d["cpu"]["pct"],(int,float)) and 0<=d["cpu"]["pct"]<=100')" "True" "CPU-Last in %"
 check "$(echo "$J" | jq_ 'd["cpu"]["cores"]')" "2" "CPU-Kerne"
@@ -73,12 +73,12 @@ for p in /../etc/shadow /..%2f..%2fetc/shadow /%2e%2e/%2e%2e/etc/passwd /cgi-bin
 done
 c=$($CURL -o $SP/body -w '%{http_code}' "$URL/nichtda/")
 grep -qi 'index of' $SP/body && bad "Verzeichnisliste" || ok "keine Verzeichnisliste ($c)"
-$S 'ls /usr/share/arcadeos/monitor' | tr '\n' ' ' | grep -qx 'index.html index.html.gz status.json ' \
-    && ok "Webverzeichnis: nur index.html(.gz) + status.json" || bad "Webverzeichnis: $($S 'ls -la /usr/share/arcadeos/monitor')"
+$S 'ls /usr/share/monos/monitor' | tr '\n' ' ' | grep -qx 'index.html index.html.gz status.json ' \
+    && ok "Webverzeichnis: nur index.html(.gz) + status.json" || bad "Webverzeichnis: $($S 'ls -la /usr/share/monos/monitor')"
 
 echo "== Nichts Geheimes"
-printf '%s\n%s\n' 'Geheim Netz' 'geheim-passwort-123' | $SQ 'IFS= read -r s; IFS= read -r p; arcadeos-config set "wifi.ssid=$s" "wifi.psk=$p" hostname=mon-test' >/dev/null 2>&1
-sleep 3; wait_ssh 120 >/dev/null; $S 'arcadeos-config confirm' >/dev/null
+printf '%s\n%s\n' 'Geheim Netz' 'geheim-passwort-123' | $SQ 'IFS= read -r s; IFS= read -r p; monos-config set "wifi.ssid=$s" "wifi.psk=$p" hostname=mon-test' >/dev/null 2>&1
+sleep 3; wait_ssh 120 >/dev/null; $S 'monos-config confirm' >/dev/null
 sleep 4
 J=$($CURL "$URL/status.json")
 echo "$J" > $SP/status2.json
@@ -88,35 +88,35 @@ echo "$J" | jq_ '[e["detail"] for e in d["audit"] if e["action"]=="config-change
 check "$(echo "$J" | jq_ 'all("who" not in e for e in d["audit"])')" "True" "keine Herkunft (who) im Protokoll"
 check "$(echo "$J" | jq_ 'all("addr" not in l for l in d["mesh"]["links"])')" "True" "keine Adressen der Mesh-Gegenstellen"
 check "$(echo "$J" | jq_ 'd["host"]')" "mon-test" "neuer Hostname sichtbar"
-$SQ 'arcadeos-config set wifi.ssid= hostname=arcadeos' >/dev/null 2>&1; sleep 3; wait_ssh 120 >/dev/null; $S 'arcadeos-config confirm' >/dev/null
+$SQ 'monos-config set wifi.ssid= hostname=monos' >/dev/null 2>&1; sleep 3; wait_ssh 120 >/dev/null; $S 'monos-config confirm' >/dev/null
 
 echo "== Statusseite"
-$S '/usr/lib/arcadeos/status-screen --once' | grep -q 'Web:   http://10.0.2.15/  (Monitoring, nur lesen)' \
-    && ok "Statusseite nennt die Adresse" || bad "Statusseite: $($S '/usr/lib/arcadeos/status-screen --once' | grep -i web)"
+$S '/usr/lib/monos/status-screen --once' | grep -q 'Web:   http://10.0.2.15/  (Monitoring, nur lesen)' \
+    && ok "Statusseite nennt die Adresse" || bad "Statusseite: $($S '/usr/lib/monos/status-screen --once' | grep -i web)"
 
 echo "== monitor.port"
-$S 'arcadeos-config set monitor.port=22' >/dev/null 2>&1 && bad "Port 22 angenommen" || ok "Port 22 abgelehnt"
-$S 'arcadeos-config set monitor.port=abc' >/dev/null 2>&1 && bad "Port abc angenommen" || ok "ungueltiger Port abgelehnt"
-$S 'arcadeos-config set monitor.port=8080' >/dev/null && $S 'arcadeos-config confirm' >/dev/null
+$S 'monos-config set monitor.port=22' >/dev/null 2>&1 && bad "Port 22 angenommen" || ok "Port 22 abgelehnt"
+$S 'monos-config set monitor.port=abc' >/dev/null 2>&1 && bad "Port abc angenommen" || ok "ungueltiger Port abgelehnt"
+$S 'monos-config set monitor.port=8080' >/dev/null && $S 'monos-config confirm' >/dev/null
 sleep 3
 # Neustart aus der SSH-Sitzung (umask 077) darf status.json nicht unlesbar machen
 check "$($S 'ls -l /run/monitor/status.json' | cut -c1-10)" "-rw-r--r--" "status.json nach Neustart aus SSH lesbar"
 $S 'wget -q -O - http://127.0.0.1:8080/status.json' | grep -q '"host"' && ok "Port 8080 liefert" || bad "Port 8080 liefert nicht"
 $S 'wget -q -T 3 -O - http://127.0.0.1/status.json' >/dev/null 2>&1 && bad "Port 80 noch offen" || ok "Port 80 zu"
-$S '/usr/lib/arcadeos/status-screen --once' | grep -q 'http://10.0.2.15:8080/' && ok "Statusseite mit Port 8080" || bad "Statusseite ohne :8080"
-$S 'arcadeos-config set monitor.port=0' >/dev/null && $S 'arcadeos-config confirm' >/dev/null
+$S '/usr/lib/monos/status-screen --once' | grep -q 'http://10.0.2.15:8080/' && ok "Statusseite mit Port 8080" || bad "Statusseite ohne :8080"
+$S 'monos-config set monitor.port=0' >/dev/null && $S 'monos-config confirm' >/dev/null
 sleep 2
 $S 'ps | grep -qE "[h]ttpd -f|[m]onitor-collect"' && bad "monitor.port=0: laeuft noch" || ok "monitor.port=0: Webserver und Sammler aus"
-$S '/usr/lib/arcadeos/status-screen --once' | grep -q '^Web:' && bad "Statusseite nennt Web trotz aus" || ok "Statusseite ohne Web-Zeile"
-$S 'arcadeos-config set monitor.port=' >/dev/null && $S 'arcadeos-config confirm' >/dev/null
+$S '/usr/lib/monos/status-screen --once' | grep -q '^Web:' && bad "Statusseite nennt Web trotz aus" || ok "Statusseite ohne Web-Zeile"
+$S 'monos-config set monitor.port=' >/dev/null && $S 'monos-config confirm' >/dev/null
 for i in $(seq 1 15); do $CURL -o /dev/null "$URL/status.json" && break; sleep 1; done
 check "$($CURL -o /dev/null -w '%{http_code}' "$URL/status.json")" "200" "Standard (Port 80) wieder an"
-$S 'arcadeos-config show' | grep -q '"monitor_port":""' && ok "show: monitor_port" || bad "show: $($S 'arcadeos-config show')"
+$S 'monos-config show' | grep -q '"monitor_port":""' && ok "show: monitor_port" || bad "show: $($S 'monos-config show')"
 
 echo "== Neustart"
 reboot_vm && wait_ssh >/dev/null
 for i in $(seq 1 30); do $CURL -o /dev/null "$URL/status.json" && break; sleep 1; done
-check "$($CURL "$URL/status.json" | jq_ 'd["host"]')" "arcadeos" "nach Neustart wieder da"
+check "$($CURL "$URL/status.json" | jq_ 'd["host"]')" "monos" "nach Neustart wieder da"
 
 # Bildschirmfoto mit echten Daten (Startbildschirm ausgeblendet), wenn Playwrights Chrome vorhanden ist
 CH=$(ls "$HOME"/.cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell 2>/dev/null | tail -1)

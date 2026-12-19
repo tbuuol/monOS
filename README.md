@@ -1,4 +1,4 @@
-# ArcadeOS
+# monOS
 
 Schlankes Linux für einen KI-Betreiber: Linux-Kernel, musl, busybox und dropbear, gebaut mit
 [Buildroot](https://buildroot.org). Kein GUI, Zugang nur per SSH-Key. Ziele und Phasen stehen in
@@ -20,7 +20,7 @@ make -C output-tools host-qemu       # einmalig, ca. 40 min
 wget https://buildroot.org/downloads/buildroot-2026.02.3.tar.xz
 tar xf buildroot-2026.02.3.tar.xz
 cat ~/.ssh/<dein-key>.pub > keys/authorized_keys
-make -C buildroot-2026.02.3 O=$PWD/output BR2_EXTERNAL=$PWD/br-external arcadeos_x86_64_defconfig
+make -C buildroot-2026.02.3 O=$PWD/output BR2_EXTERNAL=$PWD/br-external monos_x86_64_defconfig
 make -C output          # ca. 30 min beim ersten Mal
 ```
 
@@ -48,7 +48,7 @@ Ein Image für alle x86_64-PCs, Laptops und Mini-PCs – mit UEFI und mit altem 
 
 1. `output/images/disk.img` mit **balenaEtcher**, **Rufus** (DD-Modus) oder `dd` auf den Stick schreiben.
 2. Eigenen SSH-Public-Key als `authorized_keys.txt` (oder `authorized_keys`) ins Laufwerk
-   **ARCADEOS** des Sticks legen – Windows, Mac und Linux zeigen es nach dem Schreiben sofort an
+   **MONOS** des Sticks legen – Windows, Mac und Linux zeigen es nach dem Schreiben sofort an
    (siehe `LIESMICH.txt` dort).
    Für WLAN zusätzlich `wifi.txt` mit `ssid=…`, `password=…`, `country=DE` (mehrere Netze: weitere
    Paare darunter).
@@ -65,13 +65,13 @@ Der Stick ist zum Installieren da: vom Stick gestartet ist das Gerät per SSH er
 Installation läuft dann aus der Ferne. Die Zielplatte wird dabei **gelöscht**:
 
 ```sh
-ssh root@<IP> arcadeos-install list                        # Platten (ohne den Stick), als JSON
-ssh root@<IP> arcadeos-install to nvme0n1 --wipe nvme0n1   # Name zweimal = Bestätigung
+ssh root@<IP> monos-install list                        # Platten (ohne den Stick), als JSON
+ssh root@<IP> monos-install to nvme0n1 --wipe nvme0n1   # Name zweimal = Bestätigung
 ```
 
-Kopiert werden Startcode, Boot-Partition, System A und B, ARCADEOS (SSH-Keys, `wifi.txt`) und `/state`
+Kopiert werden Startcode, Boot-Partition, System A und B, MONOS (SSH-Keys, `wifi.txt`) und `/state`
 (Host-Key, Konfiguration, Mesh-Identität) – das Gerät bleibt dasselbe. Die Datenpartition bekommt den
-ganzen Rest der Platte (ext4). Unter UEFI legt der Installer den Starteintrag „ArcadeOS“ an die erste
+ganzen Rest der Platte (ext4). Unter UEFI legt der Installer den Starteintrag „monOS“ an die erste
 Stelle. Danach Stick abziehen und neu starten. Steckt der Stick weiter, startet trotzdem jedes Medium
 nur sein eigenes System und seinen eigenen Zustand (GRUB startet per Partitions-UUID der eigenen
 Platte, `/state` wird nur auf der Startplatte gesucht).
@@ -86,14 +86,14 @@ Noch nicht: Raspberry Pi (eigenes Image). DHCP läuft auf jeder Kabel-Netzwerkka
 ## Kernel
 
 Eigene, schlanke Config: `make tinyconfig` plus
-[linux-fragment.config](br-external/board/arcadeos/linux-fragment.config) (PC-Treiber für Platten,
+[linux-fragment.config](br-external/board/monos/linux-fragment.config) (PC-Treiber für Platten,
 Netzwerk und Bildschirm, virtio, serielle Konsole, ext4, IPv4/IPv6). Fest eingebaut bis auf WLAN:
 dessen Treiber laden ihre Firmware schon beim Erkennen der Karte, also vor dem Root-Dateisystem –
 darum Module, geladen von `S05modules` über den modalias der Geräte. Nach einer Änderung am Fragment neu erzeugen:
 
 ```sh
 tar xf buildroot-2026.02.3/dl/linux/linux-6.18.7.tar.xz -C /tmp
-PATH=$PWD/output/host/bin:$PATH br-external/board/arcadeos/gen-linux-config.sh /tmp/linux-6.18.7
+PATH=$PWD/output/host/bin:$PATH br-external/board/monos/gen-linux-config.sh /tmp/linux-6.18.7
 ```
 
 Das Skript prüft, dass jede Option aus dem Fragment wirklich gesetzt ist (fehlende Abhängigkeiten
@@ -110,7 +110,7 @@ fallen sonst still weg), und schreibt `linux.config`.
 | `boot`     | FAT32/EFI: GRUB, `grub.cfg`, `grubenv` (A/B-Auswahl), Kernel pro Slot in `a/` und `b/` |
 | `rootfs-a` | System A, squashfs, read-only            |
 | `rootfs-b` | System B für Updates, anfangs leer       |
-| `arcadeos` | FAT, Laufwerk „ARCADEOS“ (Basic Data, 16 MB): `authorized_keys.txt`, `wifi.txt`, `LIESMICH.txt` |
+| `monos` | FAT, Laufwerk „MONOS“ (Basic Data, 16 MB): `authorized_keys.txt`, `wifi.txt`, `LIESMICH.txt` |
 | `state`    | ext4, unter `/state`: Host-Keys, Konfiguration, Daten, `/root`; auf dem Stick beim ersten Start bis ans Ende vergrößert |
 
 A/B: `grubenv` enthält `slot=A|B` (fest) und `try_slot` (einmaliger Probeboot, wird vor dem Start
@@ -124,13 +124,13 @@ Lässt sich `state` nicht einbinden, läuft das System mit tmpfs weiter (Status 
 Jeder Build erzeugt `output/images/update.tar`. Einspielen (System + Kernel in den inaktiven Slot):
 
 ```sh
-ssh root@host arcadeos-update install - < output/images/update.tar
+ssh root@host monos-update install - < output/images/update.tar
 ssh root@host reboot                      # startet einmalig in den neuen Slot
-ssh root@host arcadeos-update confirm     # innerhalb von 10 min, sonst zurück zum alten Slot
+ssh root@host monos-update confirm     # innerhalb von 10 min, sonst zurück zum alten Slot
 ```
 
-`arcadeos-update status` zeigt laufenden und festen Slot, Probeboot, Restzeit und Versionen als JSON;
-`arcadeos-update rollback` macht den anderen Slot wieder fest. Hängt oder stürzt das neue System ab,
+`monos-update status` zeigt laufenden und festen Slot, Probeboot, Restzeit und Versionen als JSON;
+`monos-update rollback` macht den anderen Slot wieder fest. Hängt oder stürzt das neue System ab,
 startet der Watchdog bzw. `panic=10` neu und es landet im alten Slot.
 
 Update-Pakete müssen signiert sein (minisign). Dev-Builds signiert die Build-Maschine automatisch;
@@ -139,7 +139,7 @@ für echte Geräte (Release-Build) signierst du mit deinem eigenen Schlüssel �
 
 **Selbst bestätigen:** Im Probeboot prüft `update-healthcheck` alle 15 s, ob das neue System gesund ist
 (`/state` persistent, SSH lauscht, `meshd` läuft mit frischem Status und – mit Netz – mindestens einer
-Verbindung). Dreimal hintereinander gesund → es ruft selbst `arcadeos-update confirm` auf (typisch nach
+Verbindung). Dreimal hintereinander gesund → es ruft selbst `monos-update confirm` auf (typisch nach
 ~50 s). Sonst greift die Frist wie oben. Nur noch von Hand bestätigen: `echo 0 > /state/update/autoconfirm`.
 
 **Updates auf dem Gerät bauen** (ohne Buildroot, z.B. für einen Agenten auf dem Gerät): `tools/box-update.sh
@@ -154,11 +154,11 @@ Braucht die Build-Umgebung unter `/state/build` (Alpine-chroot mit Rust und squa
 ## Konfiguration
 
 ```sh
-ssh root@host arcadeos-config set hostname=pi-wohnzimmer
-ssh root@host arcadeos-config set net.mode=static net.address=192.168.1.50/24 net.gateway=192.168.1.1 net.dns=1.1.1.1
-ssh root@host arcadeos-config add-key "ssh-ed25519 AAAA... laptop"
-ssh root@host arcadeos-config set "wifi.ssid=Mein WLAN" "wifi.psk=geheim123" wifi.country=DE
-ssh root@host arcadeos-config confirm     # über eine neue Verbindung, sonst nach 120 s zurück
+ssh root@host monos-config set hostname=pi-wohnzimmer
+ssh root@host monos-config set net.mode=static net.address=192.168.1.50/24 net.gateway=192.168.1.1 net.dns=1.1.1.1
+ssh root@host monos-config add-key "ssh-ed25519 AAAA... laptop"
+ssh root@host monos-config set "wifi.ssid=Mein WLAN" "wifi.psk=geheim123" wifi.country=DE
+ssh root@host monos-config confirm     # über eine neue Verbindung, sonst nach 120 s zurück
 ```
 
 Jede Änderung ist sofort aktiv und wird ohne `confirm` automatisch zurückgenommen – auch wenn die
@@ -194,7 +194,7 @@ schon das RPC-Binden an 127.0.0.1), startet den Knoten nach einem Absturz neu un
 sauber per SIGTERM, bevor die Platten ausgehängt werden. Abschalten: `touch /state/<name>/disabled`. Die
 Monitoring-Seite zeigt die eingerichteten Knoten als Dienste.
 
-Die veröffentlichten Programme sind für glibc gebaut, ArcadeOS nutzt musl: die Startskripte rufen sie über einen
+Die veröffentlichten Programme sind für glibc gebaut, monOS nutzt musl: die Startskripte rufen sie über einen
 glibc-Lader aus `/state/glibc` auf (libc6, libstdc++6, libgcc-s1 aus Debian), als eigener Nutzer statt als root.
 Für Pepecoin dieselbe Version, Prüfsumme, Signatur und Konfiguration wie der Arcade-Installer
 (`dogecoin-arcade/installer/install.py`: v1.1.0, `testnet=1`, `txindex=1`, RPC lokal mit Cookie, ZMQ 28432…).
@@ -202,8 +202,8 @@ Für Pepecoin dieselbe Version, Prüfsumme, Signatur und Konfiguration wie der A
 ## Webserver (optional)
 
 `S71web` betreibt Caddy (`/usr/sbin/caddy`) über `web-supervise` als eigener Nutzer (1002) mit nur
-`CAP_NET_BIND_SERVICE` (`/usr/lib/arcadeos/runas -b`, Quelle `tools/runas.c`). Konfiguration `/state/web/Caddyfile`
-(beim ersten Start aus `/usr/share/arcadeos/web/Caddyfile`), Websites unter `/state/web/sites/<domain>/`, Zertifikate
+`CAP_NET_BIND_SERVICE` (`/usr/lib/monos/runas -b`, Quelle `tools/runas.c`). Konfiguration `/state/web/Caddyfile`
+(beim ersten Start aus `/usr/share/monos/web/Caddyfile`), Websites unter `/state/web/sites/<domain>/`, Zertifikate
 automatisch (Let's Encrypt) in `/state/web/caddy`. Die Monitoring-Seite und `/admin/` gibt Caddy auf Port 80 nur an
 Anfragen aus dem LAN weiter (`@lan`: private Adressen und das aktuelle IPv6-Präfix, `/run/web/lan.caddy`); httpd
 lauscht dann nur auf 127.0.0.1:8080. Abschalten: `touch /state/web/disabled`.
@@ -215,7 +215,7 @@ beanspruchen, fertig. Wie in den Arcades (dogecoin-arcade) bleiben die Schlüsse
 entstehen im Browser (BIP39, `m/44'/1'/0'/0/0` – dasselbe Konto wie in den Arcade-Wallets) und werden nur dort,
 mit einem Passwort verschlüsselt, abgelegt. Das Gerät kennt nur öffentlichen Schlüssel und Adresse.
 
-- `arcadeos-admin` (Quelle `admin/`, Dienst `S67admin`, nur 127.0.0.1:8090) nimmt den Betreiber einmal an (Signatur
+- `monos-admin` (Quelle `admin/`, Dienst `S67admin`, nur 127.0.0.1:8090) nimmt den Betreiber einmal an (Signatur
   über eine Zufallszahl), beobachtet seine Adresse im Pepecoin-Testnet-Knoten, führt den @name-Index aus der eigenen
   Chain (Regeln wie die Arcades, ab Block 1.496.133), baut die unsignierte Claim-Transaktion und sendet nur genau
   diese, wenn sie signiert zurückkommt. Eingerichtet über `/state/arcade/config` (`DATADIR=<Testnet-Datenverzeichnis>`).
@@ -239,8 +239,8 @@ Netzwerk (Kabel/WLAN-Signal, Verkehr), Dienste, Mesh-Verbindungen und das Audit-
 - **Öffentlich lesbar:** ohne Passwort. Deshalb enthält sie keine Passwörter/Keys, keinen WLAN-Namen
   (auch im Protokoll maskiert), keine Adressen von SSH-Clients oder Mesh-Gegenstellen.
 - **Von außen:** Portfreigabe im Router auf Port 80 des Geräts (wie für SSH).
-- **Port:** `arcadeos-config set monitor.port=8080`, `monitor.port=0` schaltet sie ab.
-- Quelle der Seite: `br-external/board/arcadeos/overlay/usr/share/arcadeos/monitor/index.html`,
+- **Port:** `monos-config set monitor.port=8080`, `monitor.port=0` schaltet sie ab.
+- Quelle der Seite: `br-external/board/monos/overlay/usr/share/monos/monitor/index.html`,
   erzeugt aus dem Repo [Syfy-UI](https://github.com/tbuuol/Syfy-UI) mit `tools/build-monitor-page.py`.
 
 ## Agenten-Zugang (MCP)
@@ -248,7 +248,7 @@ Netzwerk (Kabel/WLAN-Signal, Verkehr), Dienste, Mesh-Verbindungen und das Audit-
 `agentd` ist ein MCP-Server über SSH. Für Claude Code (`.mcp.json`):
 
 ```json
-{"mcpServers": {"arcadeos": {"command": "ssh",
+{"mcpServers": {"monos": {"command": "ssh",
   "args": ["-i", "~/.ssh/<key>", "root@<geraet>", "agentd"]}}}
 ```
 
@@ -285,10 +285,10 @@ tests/qemu-net.sh        # Netztuning (BBR, fq, notsent_lowat) und NTP
 tests/qemu-mesh.sh       # meshd: Live-Verbindungen, Key bleibt, Neustart nach Absturz (braucht Internet)
 tests/qemu-hw.sh         # echte Hardware: UEFI/BIOS × USB/UAS/SATA/NVMe/SCSI × Netzwerkkarten,
                          # Statusseite + Bildschirmfotos, SSH-Key vom Stick
-tests/qemu-wifi.sh       # WLAN mit simulierten Funkkarten: wifi.txt, arcadeos-config, Rollback
+tests/qemu-wifi.sh       # WLAN mit simulierten Funkkarten: wifi.txt, monos-config, Rollback
 tests/qemu-monitor.sh    # Monitoring-Seite: nur lesen, Werte, nichts Geheimes, monitor.port
 tests/qemu-install.sh    # Installer: Stick -> NVMe, Start von der Platte (UEFI/BIOS), Stick + Platte
-tests/qemu-claude.sh     # Plug and Play fuer Agenten: Key aus ARCADEOS, state waechst, bash, /root,
+tests/qemu-claude.sh     # Plug and Play fuer Agenten: Key aus MONOS, state waechst, bash, /root,
                          # Claude-App-Server und Claude Code (musl) vom Stick und von der Platte
 tests/reboot-soak.sh     # Neustart-Dauerlauf mit Diagnose (QMP-Abfrage bei Hänger)
 ```

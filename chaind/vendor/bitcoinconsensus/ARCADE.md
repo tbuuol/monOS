@@ -11,7 +11,7 @@ marked `ARCADE PATCH`:
 With no prefix set every hash is Bitcoin's own. Wired in by `[patch.crates-io]` in the workspace
 Cargo.toml.
 
-## chaind additions (ArcadeOS)
+## chaind additions (monOS)
 
 - `interpreter.cpp`: `arcade_set_tx_time`, a per-thread transaction time written after `nVersion` in the legacy
   signature hash (Kotia, PPCoin-style transactions); `ARCADE_VERIFY_DERKEY` (1 << 29), Kotia's pubkey encoding rule.

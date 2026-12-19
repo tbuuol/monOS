@@ -1,8 +1,8 @@
 #!/bin/sh
 # Testet WLAN in QEMU mit simulierten Funkkarten (mac80211_hwsim): wlan1 spielt den Router
-# (wpa_supplicant im AP-Modus + udhcpd), wlan0 ist die WLAN-Karte von ArcadeOS.
+# (wpa_supplicant im AP-Modus + udhcpd), wlan0 ist die WLAN-Karte von monOS.
 # Geprueft: Module/Regulierungsdatenbank, wifi.txt vom Stick (BOM, CRLF, mehrere Netze),
-# wifi.ssid/wifi.psk ueber arcadeos-config (Sonderzeichen), falsches Passwort + Rollback,
+# wifi.ssid/wifi.psk ueber monos-config (Sonderzeichen), falsches Passwort + Rollback,
 # Passwort nirgends im Klartext, Statusseite.
 # Aufruf: tests/qemu-wifi.sh   (KEY=... fuer anderen SSH-Key). Dauer ca. 3–5 min.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,11 +30,11 @@ $S 'test -e /sys/class/net/wlan0/phy80211 && test -e /sys/class/net/wlan1/phy802
     || bad "keine WLAN-Geraete: $($S 'ls /sys/class/net')"
 $S 'dmesg | grep -i regulatory' | grep -qi 'failed' && bad "Regulierungsdatenbank: $($S 'dmesg | grep -i regulatory')" \
     || ok "Regulierungsdatenbank ohne Fehler geladen"
-$S '/usr/lib/arcadeos/status-screen --once' | grep -q 'wlan0.*WLAN aus - kein Netz eingetragen' \
-    && ok "Statusseite: WLAN ohne Netz" || bad "Statusseite: $($S '/usr/lib/arcadeos/status-screen --once' | grep wlan)"
+$S '/usr/lib/monos/status-screen --once' | grep -q 'wlan0.*WLAN aus - kein Netz eingetragen' \
+    && ok "Statusseite: WLAN ohne Netz" || bad "Statusseite: $($S '/usr/lib/monos/status-screen --once' | grep wlan)"
 
-# nur wlan0 fuer ArcadeOS, wlan1 gehoert dem Test-Router
-$S 'arcadeos-config set wifi.interface=wlan0' >/dev/null && $S 'arcadeos-config confirm' >/dev/null \
+# nur wlan0 fuer monOS, wlan1 gehoert dem Test-Router
+$S 'monos-config set wifi.interface=wlan0' >/dev/null && $S 'monos-config confirm' >/dev/null \
     && ok "wifi.interface=wlan0" || bad "wifi.interface setzen"
 
 echo "== Test-Router auf wlan1"
@@ -86,21 +86,21 @@ wait_wifi() {
 echo "== wifi.txt vom Stick (BOM, Windows-Zeilenenden, zwei Netze, das erste falsch)"
 $S sh -s <<EOF
 mkdir -p /tmp/bootrw
-mount -t vfat /dev/\$(. /usr/lib/arcadeos/common.sh; find_part arcadeos) /tmp/bootrw
+mount -t vfat /dev/\$(. /usr/lib/monos/common.sh; find_part monos) /tmp/bootrw
 printf '\357\273\277ssid=Gibt-es-nicht\r\npassword=irgendwas1\r\n\r\nssid=%s\r\npassword=%s\r\ncountry=DE\r\n' '$SSID' '$PSK' > /tmp/bootrw/wifi.txt
 umount /tmp/bootrw
-/usr/lib/arcadeos/apply-config boot >/dev/null
+/usr/lib/monos/apply-config boot >/dev/null
 ifup -a >/dev/null 2>&1
 EOF
 $S 'tail -1 /state/log/audit.log' | grep -q '"action":"boot-wifi","detail":"2 Netz' && ok "Audit: 2 Netze vom Stick" \
     || bad "Audit: $($S 'tail -1 /state/log/audit.log')"
-check "$($S 'grep -c ^network= /run/arcadeos/wpa_supplicant.conf; grep -c ^country=DE /run/arcadeos/wpa_supplicant.conf' | tr '\n' ' ')" "2 1 " "wpa_supplicant.conf: 2 Netze, Land DE"
+check "$($S 'grep -c ^network= /run/monos/wpa_supplicant.conf; grep -c ^country=DE /run/monos/wpa_supplicant.conf' | tr '\n' ' ')" "2 1 " "wpa_supplicant.conf: 2 Netze, Land DE"
 R=$(wait_wifi)
 case "$R" in "COMPLETED 10.77.0."*) ok "verbunden ueber wifi.txt: $R" ;; *) bad "nicht verbunden: $R"; $S 'grep -i wpa /var/log/messages | tail -20' ;; esac
 # (ein Ping ginge nicht: beide Funkkarten sitzen im selben System, der Kernel antwortet lokal)
 $S 'wpa_cli -p /run/wpa_ap -i wlan1 all_sta' | grep -q '^02:00:00:00:00:00' \
     && ok "Test-Router fuehrt wlan0 als verbundene Station" || bad "Test-Router: $($S 'wpa_cli -p /run/wpa_ap -i wlan1 all_sta')"
-SCR=$($S '/usr/lib/arcadeos/status-screen --once')
+SCR=$($S '/usr/lib/monos/status-screen --once')
 echo "$SCR" | grep -qF "WLAN \"$SSID\"" && echo "$SCR" | grep -q 'IPv4 10.77.0.' && echo "$SCR" | grep -q 'ssh root@10.77.0.' \
     && ok "Statusseite: Netzname, IP und SSH-Befehl" || bad "Statusseite: $SCR"
 echo "$SCR" | grep -q 'Signal -[0-9]* dBm' && ok "Statusseite: Signalstaerke" || bad "keine Signalstaerke: $(echo "$SCR" | grep wlan0)"
@@ -109,41 +109,41 @@ $S '! test -f /run/wpa_supplicant.wlan0.pid && ! ps | grep -q "[w]pa_supplicant 
     || bad "wpa_supplicant laeuft nach ifdown weiter"
 # Stick wieder ohne WLAN, sonst verbindet er unten trotz falschem Passwort in der Konfiguration
 $S sh -s <<'EOF'
-mount -t vfat /dev/$(. /usr/lib/arcadeos/common.sh; find_part arcadeos) /tmp/bootrw && rm -f /tmp/bootrw/wifi.txt && umount /tmp/bootrw
-/usr/lib/arcadeos/apply-config boot >/dev/null
+mount -t vfat /dev/$(. /usr/lib/monos/common.sh; find_part monos) /tmp/bootrw && rm -f /tmp/bootrw/wifi.txt && umount /tmp/bootrw
+/usr/lib/monos/apply-config boot >/dev/null
 EOF
-check "$($S 'grep -c ^network= /run/arcadeos/wpa_supplicant.conf')" "0" "ohne wifi.txt kein Netz"
+check "$($S 'grep -c ^network= /run/monos/wpa_supplicant.conf')" "0" "ohne wifi.txt kein Netz"
 
-echo "== wifi.ssid / wifi.psk ueber arcadeos-config"
+echo "== wifi.ssid / wifi.psk ueber monos-config"
 # Werte per stdin an ein Skript in der VM, damit Anfuehrungszeichen und \$ unveraendert ankommen
-printf '%s\n%s\n' "$SSID" "$PSK" | $SQ 'IFS= read -r s; IFS= read -r p; arcadeos-config set "wifi.ssid=$s" "wifi.psk=$p" wifi.country=DE' >/dev/null 2>&1
+printf '%s\n%s\n' "$SSID" "$PSK" | $SQ 'IFS= read -r s; IFS= read -r p; monos-config set "wifi.ssid=$s" "wifi.psk=$p" wifi.country=DE' >/dev/null 2>&1
 sleep 3; wait_ssh 120 >/dev/null
 R=$(wait_wifi)
-case "$R" in "COMPLETED 10.77.0."*) ok "verbunden ueber arcadeos-config: $R" ;; *) bad "nicht verbunden: $R" ;; esac
-$S 'arcadeos-config confirm' | grep -q '"confirmed":true' && ok "confirm" || bad "confirm"
-SHOW=$($S 'arcadeos-config show')
+case "$R" in "COMPLETED 10.77.0."*) ok "verbunden ueber monos-config: $R" ;; *) bad "nicht verbunden: $R" ;; esac
+$S 'monos-config confirm' | grep -q '"confirmed":true' && ok "confirm" || bad "confirm"
+SHOW=$($S 'monos-config show')
 echo "$SHOW" | grep -q '"psk_set":true' && ok "show: psk_set=true" || bad "show: $SHOW"
-LEAK=$($S "grep -rlF 'wört' /state /run /var/log 2>/dev/null | grep -vxE '/state/config/system.conf|/run/arcadeos/wpa_supplicant.conf'")
+LEAK=$($S "grep -rlF 'wört' /state /run /var/log 2>/dev/null | grep -vxE '/state/config/system.conf|/run/monos/wpa_supplicant.conf'")
 [ -z "$LEAK" ] && ok "Passwort nur in system.conf und wpa_supplicant.conf (nicht im Audit-Log, Syslog, show)" || bad "Passwort im Klartext in: $LEAK"
 echo "$SHOW" | grep -qF 'wört' && bad "show gibt das Passwort aus" || ok "show gibt das Passwort nicht aus"
-check "$($S 'ls -l /run/arcadeos/wpa_supplicant.conf /state/config/system.conf' | cut -c1-10 | sort -u)" "-rw-------" "wpa_supplicant.conf und system.conf nur fuer root lesbar"
+check "$($S 'ls -l /run/monos/wpa_supplicant.conf /state/config/system.conf' | cut -c1-10 | sort -u)" "-rw-------" "wpa_supplicant.conf und system.conf nur fuer root lesbar"
 
 echo "== Falsches Passwort, dann Rollback"
-$SQ 'arcadeos-config set wifi.psk=falsch-falsch' >/dev/null 2>&1
+$SQ 'monos-config set wifi.psk=falsch-falsch' >/dev/null 2>&1
 sleep 3; wait_ssh 120 >/dev/null
 R=$(wait_wifi 25)
 case "$R" in "COMPLETED 10.77.0."*) bad "trotz falschem Passwort verbunden: $R" ;; *) ok "falsches Passwort: keine Verbindung ($R)" ;; esac
-$SQ 'arcadeos-config rollback' >/dev/null 2>&1
+$SQ 'monos-config rollback' >/dev/null 2>&1
 sleep 3; wait_ssh 120 >/dev/null
 R=$(wait_wifi)
 case "$R" in "COMPLETED 10.77.0."*) ok "nach Rollback wieder verbunden: $R" ;; *) bad "nach Rollback nicht verbunden: $R" ;; esac
-$S "arcadeos-config set wifi.psk=kurz" >/dev/null 2>&1 && bad "zu kurzes Passwort angenommen" || ok "zu kurzes Passwort abgelehnt"
-$S "arcadeos-config set wifi.country=de" >/dev/null 2>&1 && bad "ungueltiges Land angenommen" || ok "ungueltiges Land abgelehnt"
+$S "monos-config set wifi.psk=kurz" >/dev/null 2>&1 && bad "zu kurzes Passwort angenommen" || ok "zu kurzes Passwort abgelehnt"
+$S "monos-config set wifi.country=de" >/dev/null 2>&1 && bad "ungueltiges Land angenommen" || ok "ungueltiges Land abgelehnt"
 
 echo "== WLAN aus der Konfiguration entfernen"
-$SQ 'arcadeos-config set wifi.ssid=' >/dev/null 2>&1
+$SQ 'monos-config set wifi.ssid=' >/dev/null 2>&1
 sleep 3; wait_ssh 120 >/dev/null
-$S 'arcadeos-config confirm' >/dev/null
+$S 'monos-config confirm' >/dev/null
 $S 'ps | grep -q "[w]pa_supplicant -B -s -i wlan0"' && bad "wpa_supplicant laeuft noch" || ok "wpa_supplicant beendet, wlan0 aus"
 $S 'ping -c 1 -W 3 10.0.2.2' >/dev/null && ok "Kabelnetz laeuft weiter" || bad "Kabelnetz weg"
 

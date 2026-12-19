@@ -1,4 +1,4 @@
-# ArcadeOS – schlankes OS für einen KI-Betreiber
+# monOS – schlankes OS für einen KI-Betreiber
 
 Linux-Kernel + eigenes, minimales Userland (Buildroot). Kein GUI, Zugang nur per SSH-Key.
 
@@ -20,11 +20,11 @@ Linux-Kernel + eigenes, minimales Userland (Buildroot). Kein GUI, Zugang nur per
 - Läuft in QEMU (`./run.sh`, SSH auf localhost:2222)
 - Ergebnis: bzImage 6,6 MB, Rootfs belegt 5,2 MB, 11 MB RAM nach dem Boot,
   SSH nach 14 s (ohne KVM), Build ca. 30 min
-- Kernel abgespeckt: tinyconfig + `board/arcadeos/linux-fragment.config` (nur virtio, serielle
+- Kernel abgespeckt: tinyconfig + `board/monos/linux-fragment.config` (nur virtio, serielle
   Konsole, ext4, IPv4/6, keine Module/USB/VT/Input). Vergleich mit gleichem Rootfs, ohne KVM,
   Median aus 5 Boots:
 
-  |                     | QEMU-Standard | ArcadeOS |
+  |                     | QEMU-Standard | monOS |
   |---------------------|---------------|----------|
   | bzImage             | 6,6 MB        | 3,5 MB   |
   | RAM belegt / frei   | 11 / 235 MB   | 9 / 240 MB |
@@ -62,9 +62,9 @@ Linux-Kernel + eigenes, minimales Userland (Buildroot). Kein GUI, Zugang nur per
   - Tests: 19 Prüfungen, u.a. Probeboot auf leeren Slot B → Fallback auf A, `try_slot` verbraucht
   - Boot bis SSH unter Emulation jetzt ~16 s (UEFI-Firmware kostet ~5 s)
 - ✅ **A/B-Updates** (2026-10-25)
-  - `arcadeos-update status|install|confirm|rollback`, Ausgabe als JSON
+  - `monos-update status|install|confirm|rollback`, Ausgabe als JSON
   - Paket `update.tar` (manifest + rootfs.squashfs + bzImage) entsteht bei jedem Build; Version
-    = Datum + Git-Stand. Install auch gestreamt: `ssh root@host arcadeos-update install - < update.tar`
+    = Datum + Git-Stand. Install auch gestreamt: `ssh root@host monos-update install - < update.tar`
   - Install prüft Prüfsummen, Architektur, Platz; schreibt nur den inaktiven Slot, liest zurück,
     setzt den einmaligen Probeboot. Verweigert, solange ein Probeboot unbestätigt läuft
   - Probeboot: Frist (`/state/update/confirm_timeout`, Standard 600 s), danach Neustart → alter Slot.
@@ -74,17 +74,17 @@ Linux-Kernel + eigenes, minimales Userland (Buildroot). Kein GUI, Zugang nur per
   - Tests: `tests/qemu-update.sh`, 35 Prüfungen (kaputte Pakete, Frist, confirm, Watchdog, rollback)
   - Noch offen: Pi-Weg (tryboot) ungetestet
 - ✅ **Signierte Update-Pakete** (2026-10-26) – minisign (Ed25519, libsodium)
-  - Prüfung vor jedem Schreibzugriff gegen `/etc/arcadeos/update-keys/*.pub`; Signatur deckt das
+  - Prüfung vor jedem Schreibzugriff gegen `/etc/monos/update-keys/*.pub`; Signatur deckt das
     Manifest und damit (über die Prüfsummen) System und Kernel ab
   - Zwei Schlüsselarten: **Release-Key des Users** (`keys/trusted/release/`, privat nur beim User,
     signiert mit `tools/sign-update.sh`) und **Build-Key** dieser Maschine (`keys/trusted/dev/`,
-    privat in `~/.config/arcadeos/dev.key`, signiert jeden Dev-Build automatisch)
-  - `BR2_ARCADEOS_RELEASE=y`: Gerät vertraut nur Release-Keys; ohne Release-Key bricht der Build ab.
+    privat in `~/.config/monos/dev.key`, signiert jeden Dev-Build automatisch)
+  - `BR2_MONOS_RELEASE=y`: Gerät vertraut nur Release-Keys; ohne Release-Key bricht der Build ab.
     Dev-Build (QEMU): zusätzlich Build-Key
 - ✅ **Zentrale Konfiguration + „commit confirmed“** (2026-10-26)
   - `/state/config/system.conf` (hostname, net.mode dhcp|static, net.address, net.gateway, net.dns,
     config.confirm_timeout) und `/state/config/authorized_keys`
-  - `arcadeos-config show|set|add-key|remove-key|confirm|rollback`; jede Änderung sofort aktiv, ohne
+  - `monos-config show|set|add-key|remove-key|confirm|rollback`; jede Änderung sofort aktiv, ohne
     `confirm` nach der Frist (Standard 120 s) zurück – auch nach Neustart während der Frist
   - Immer zuerst sichere Vorgaben (DHCP, Recovery-SSH-Keys aus dem Image), Konfiguration darüber:
     eine kaputte Konfiguration sperrt nie aus
@@ -100,30 +100,30 @@ Linux-Kernel + eigenes, minimales Userland (Buildroot). Kein GUI, Zugang nur per
 - BBR-Staukontrolle, fq als Warteschlange, `tcp_notsent_lowat=16384`: kleine Nachrichten warten nicht
   hinter Megabytes im Sendepuffer; BBR hält den Puffer im Router/Modem kurz (langsamer Upload zu Hause)
 - Kernel zusätzlich mit fq_codel und cake (für spätere Bandbreitenbegrenzung)
-- Zeit: busybox-ntpd (Pool-Server, `arcadeos-config set ntp.servers=…`), Status `/run/ntp.json`
+- Zeit: busybox-ntpd (Pool-Server, `monos-config set ntp.servers=…`), Status `/run/ntp.json`
 - agentd `system_status` zeigt Uhrzeit/NTP und Netz; Test `tests/qemu-net.sh` (14 Prüfungen)
 
-### Befund: Neustart-Fehler in QEMU 8.2.2 (Test-Umgebung, nicht ArcadeOS)  *(2026-10-26)*
+### Befund: Neustart-Fehler in QEMU 8.2.2 (Test-Umgebung, nicht monOS)  *(2026-10-26)*
 Ohne KVM (reine Emulation, ein Host-Thread pro virtuellem Kern) fiel bei ~3 % der Neustarts die VM aus.
 Mit Logs eingegrenzt (`run.sh` DEBUG_DIR: QEMU-Reset-Log, QMP-Abfrage der hängenden VM, Kernel-Log):
 - **Absturz:** Segfault von qemu-system-x86 beim Kernel-Start der VM, in
   `address_space_translate_internal` (Speicherkarte von QEMU; Symbole aus Ubuntus ddebs) – Lesezugriff
   auf ungültigen Speicher, passt zu einem Thread-Wettlauf beim Umbau der Speicherkarte
-- **Hänger beim Reset:** ArcadeOS fährt sauber herunter, die UEFI-Firmware läuft danach in der DXE-Phase;
+- **Hänger beim Reset:** monOS fährt sauber herunter, die UEFI-Firmware läuft danach in der DXE-Phase;
   Kern 0 kreist in einem 3,9-KB-Modul mit Sprüngen in die CPU-Verwaltung, Kern 1 schläft (HLT) an der
   normalen Parkadresse für Nebenkerne → Weck-Interrupt zwischen den Kernen verloren. Genaues EDK2-Modul
   nicht bestimmt (Ubuntus OVMF ohne Modulnamen)
 - **Vergleich:** QEMU 8.2.2 (Ubuntu): 4 Fehler in ~120 Neustarts. QEMU 10.2.0 (eigener Build,
   `tools_qemu_defconfig` → `output-tools/`): 0 Fehler in 150 Neustarts (Dauerlauf) plus alle Testreihen
-- **Folge:** `run.sh` nimmt QEMU 10.2 aus `output-tools/`, falls vorhanden. Kein Workaround in ArcadeOS.
+- **Folge:** `run.sh` nimmt QEMU 10.2 aus `output-tools/`, falls vorhanden. Kein Workaround in monOS.
 - Ein dritter „Hänger“ war ein Fehlalarm des Testwerkzeugs (reboot-Befehl unter Last nicht angekommen);
   `reboot_vm`/`reboot-soak.sh` wiederholen ihn jetzt
 - Werkzeuge: `tests/reboot-soak.sh`, `tools/qmp.py dump` (Register, Befehlszeiger-Stichproben, Modul am
   Befehlszeiger), Tests sichern bei Fehlschlag alle Logs in `test-logs/`
 
 ### Phase 2a – Mesh  *(in Arbeit)*
-**Entscheidung (tbuuol, 2026-10-26):** Arcade-Software und ArcadeOS bleiben getrennt, nichts wird
-zusammengeführt. ArcadeOS bekommt einen **eigenen Mesh-Dienst `meshd`**, der das Mesh-Protokoll der
+**Entscheidung (tbuuol, 2026-10-26):** Arcade-Software und monOS bleiben getrennt, nichts wird
+zusammengeführt. monOS bekommt einen **eigenen Mesh-Dienst `meshd`**, der das Mesh-Protokoll der
 Arcades spricht (Spezifikation: [docs/mesh-protocol.md](docs/mesh-protocol.md)) und so mit den
 Live-Arcades ein gemeinsames Netz bildet.
 
@@ -146,9 +146,9 @@ Meilensteine:
    Verbindungen, Fehlschläge mit Grund, neue Adressen, erste Nachricht je Art, Minutenstatistik;
    rotiert bei 2 MB). Init `S60meshd` mit Neustart nach Absturz. Test `tests/qemu-mesh.sh` (15 Prüfungen,
    4 Live-Verbindungen). Live-VM auf diesem Server: `tools/live-vm.sh install` (systemd-User-Dienst,
-   SSH-Port 2223, eigene Platte `~/arcadeos/live/`) – Einrichtung bestätigt der User selbst
+   SSH-Port 2223, eigene Platte `~/monos/live/`) – Einrichtung bestätigt der User selbst
 3b. Weiterleiten von `sub`/`pub` (kanonisches JSON wie Python, Signaturprüfung, Duplikat-Cache,
-   Grenzen) – erst dann ist ArcadeOS mehr als ein Blatt
+   Grenzen) – erst dann ist monOS mehr als ein Blatt
 4. Räume für lokale Anwendungen (Schnittstelle über Unix-Socket), Grenzen wie die Arcades
 5. ~~Peers aus Chain-Ankündigungen~~ – **entfällt** (tbuuol 2026-10-26: kein Blockchain-Node, weder
    auf dem Server noch in der VM). Peers kommen aus einer Startliste (`/state/mesh/seeds`, Vorgabe:
@@ -157,7 +157,7 @@ Meilensteine:
 7. Buildroot-Paket, Init-Skript, Watchdog, agentd-Werkzeuge (Peers, Räume, RTT), Tests in QEMU
 
 Nebenbefund: auf diesem Server liefen 18 verwaiste Worker-Prozesse der Arcade (475 MB) von früheren
-Neustarts – gehört nicht zu ArcadeOS, Hinweis an den Betreiber.
+Neustarts – gehört nicht zu monOS, Hinweis an den Betreiber.
 
 ### Phase 2b – Node + Indexer
 - Node(s) als Dienst (Arcade-Chain, optional Kotia)
@@ -210,7 +210,7 @@ Getestet mit `tests/qemu-hw.sh`. Offen: WLAN, Installer auf interne Platte, mDNS
 **Stand 2026-10-28 – WLAN** (für Martins ThinkPad E570: QCA9377 oder Intel 8265): Treiber als Module
 (ath10k, iwlwifi, dazu mac80211_hwsim für den Test), Firmware + regulatory.db, wpa_supplicant (WPA2,
 AP-Modus für Test und späteren Einrichtungs-Hotspot), `wifi.txt` auf dem Stick oder `wifi.*` über
-arcadeos-config, Statusseite mit Netzname/Signal. Getestet mit `tests/qemu-wifi.sh` (simulierte
+monos-config, Statusseite mit Netzname/Signal. Getestet mit `tests/qemu-wifi.sh` (simulierte
 Funkkarten); echte Karte erst auf dem Gerät. Offen: Installer auf interne Platte, mDNS, WPA3-only.
 
 **Stand 2026-10-29 – Monitoring-Seite:** `http://<IP>/` zeigt live CPU, RAM, Belegung, Laufwerke,
@@ -220,7 +220,7 @@ CGI). Keine Geheimnisse, kein WLAN-Name, keine Client-/Peer-Adressen. `monitor.p
 ACPI-Akku/Thermal + coretemp. Getestet mit `tests/qemu-monitor.sh` (55 Prüfungen).
 
 **Stand 2026-11-11 – Installer:** Der Stick ist zum Installieren (SSH bleibt, damit der Operator nur
-einsteckt): `arcadeos-install list` / `to <platte> --wipe <platte>` kopiert Startcode, boot, System A/B
+einsteckt): `monos-install list` / `to <platte> --wipe <platte>` kopiert Startcode, boot, System A/B
 und /state auf die Platte, neue GPT-IDs (sgdisk), state über den Rest (ext4, e2fsprogs), UEFI-Eintrag
 (efibootmgr). GRUB startet per PARTUUID der eigenen Platte, `find_part` sucht nur auf der Startplatte
 → Stick + Platte gleichzeitig sind unproblematisch. Getestet mit `tests/qemu-install.sh`.
@@ -229,7 +229,7 @@ Image aber aus, bis der Besitzer eine Chain hinzufügt; standardmäßig nur der 
 optional; immer Self-Custody. Test-Hardware: tbuuols Server zu Hause.
 
 - **Plug and Play für Agenten (2026-11-12, fertig):** erster Live-Test auf tbuuols Server zeigte, dass die
-  Claude-App per SSH nur mit Handarbeit lief. Jetzt im Image: eigenes Laufwerk ARCADEOS (FAT, Basic
+  Claude-App per SSH nur mit Handarbeit lief. Jetzt im Image: eigenes Laufwerk MONOS (FAT, Basic
   Data – Windows/Mac/Linux zeigen es sofort; die ESP „boot" verstecken sie) für `authorized_keys.txt`
   und `wifi.txt`; `state` wächst beim ersten Start auf den ganzen Stick (sgdisk + resizepart + resize2fs);
   `/root` = `/state/root`; Login-Shell bash; busybox mit stat/timeout/pgrep/…, wget mit HTTPS; zstd;
@@ -240,7 +240,7 @@ optional; immer Self-Custody. Test-Hardware: tbuuols Server zu Hause.
   arm64-Kernel) und `EFI/BOOT/BOOTX64.EFI` (x86-Kernel) enthalten – derselbe Stick bootet auf
   Pi und PC, jeder zieht sich seinen Teil. (Zu prüfen: Pi 5 / Pi 4 USB-Boot, UEFI mit MBR.)
 - Auf der FAT-Partition liegt `authorized_keys` – der User legt seinen Key dort ab, nicht im Image.
-- Gebootet: DHCP, SSH, meldet sich als `arcadeos.local` (mDNS) und zeigt die IP auf dem Bildschirm.
+- Gebootet: DHCP, SSH, meldet sich als `monos.local` (mDNS) und zeigt die IP auf dem Bildschirm.
 - **Installer erkennt die Plattform selbst** und wählt das passende Build:
   Architektur (`uname -m`), Pi-Modell (`/proc/device-tree/model`), x86-Hersteller/Modell (DMI),
   UEFI vs. BIOS, CPU-Features, Netzwerkkarten/Platten (PCI/USB-IDs) → Profil + ggf. Module/Firmware.

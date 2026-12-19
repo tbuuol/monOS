@@ -1,4 +1,4 @@
-//! arcadeos-admin – Einrichtung der Arcade auf ArcadeOS.
+//! monos-admin – Einrichtung der Arcade auf monOS.
 //!
 //! Der Betreiber hat ein Konto, dessen Schluessel nur in seinem Browser liegen (12 Woerter, wie in den
 //! Arcade-Wallets). Diese Box kennt davon nur den oeffentlichen Schluessel und die Adresse. Die Heimat ist ARCADE
@@ -98,7 +98,7 @@ fn now() -> u64 {
 }
 
 fn log(msg: &str) {
-    eprintln!("arcadeos-admin: {msg}");
+    eprintln!("monos-admin: {msg}");
 }
 
 // ------------------------------------------------------------------ Hashes, Adressen, Signaturen
@@ -263,7 +263,7 @@ impl App {
     fn version(&self) -> String {
         let r = std::fs::read_to_string(&self.cfg.release).unwrap_or_default();
         let v = r.lines().find_map(|l| l.strip_prefix("VERSION=")).unwrap_or("?");
-        format!("ArcadeOS {v}")
+        format!("monOS {v}")
     }
     fn operator_addr(&self) -> Option<String> {
         // in der Form der Heimat (derselbe Schluessel, home.rs): admin.json kann noch die Pepecoin-Testnet-Form haben
@@ -333,7 +333,7 @@ fn challenge(app: &App) -> Resp {
     let mut n = app.nonces.lock().unwrap();
     n.retain(|_, t| now() < *t);
     n.insert(nonce.clone(), now() + 600);
-    (200, json!({"nonce": nonce, "message": format!("arcadeos-admin\n{node}\n{nonce}")}))
+    (200, json!({"nonce": nonce, "message": format!("monos-admin\n{node}\n{nonce}")}))
 }
 
 fn setup(app: &App, b: &Value) -> Resp {
@@ -355,7 +355,7 @@ fn setup(app: &App, b: &Value) -> Resp {
         return err(400, "Zufallszahl unbekannt oder abgelaufen, bitte neu laden");
     }
     let Some(node) = app.node_id() else { return err(503, "meshd laeuft nicht") };
-    if !verify_message(sig, &format!("arcadeos-admin\n{node}\n{nonce}"), address) {
+    if !verify_message(sig, &format!("monos-admin\n{node}\n{nonce}"), address) {
         return err(400, "Signatur passt nicht");
     }
     let mut admin = app.admin.lock().unwrap();
@@ -522,7 +522,7 @@ fn owner(app: &App, b: &Value) -> Resp {
 }
 
 /// Was der Betreiber fuer eine Aenderung der Freigaben signiert:
-/// "arcadeos-chains\n<Knoten>\n<Zufallszahl>\nshare <net>=1|0 ...\nborrow <net> <net> ...|-\npayto <net>=<Adresse>|- ..."
+/// "monos-chains\n<Knoten>\n<Zufallszahl>\nshare <net>=1|0 ...\nborrow <net> <net> ...|-\npayto <net>=<Adresse>|- ..."
 /// (share/payto in der Reihenfolge von share::chains(), also nur die Chains, die hier laufen, fehlende = 0; borrow: NUR die eingeschalteten Chains, deren Regeln wir haben,
 /// nach Namen sortiert, "-" wenn keine. So haengt die Nachricht nicht davon ab, welche Chains die Seite gerade zeigt: die
 /// Leihen-Liste entsteht aus den Angeboten und aendert sich, Wunsch Nutzer 2026-11-30).
@@ -533,7 +533,7 @@ fn chains_message(node: &str, nonce: &str, share: &serde_json::Map<String, Value
     b.sort_unstable();
     let b = if b.is_empty() { vec!["-"] } else { b };
     let p: Vec<String> = share::chains().into_iter().map(|c| format!("{}={}", c.net, payto.get(c.net).and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("-"))).collect();
-    format!("arcadeos-chains\n{node}\n{nonce}\nshare {}\nborrow {}\npayto {}", s.join(" "), b.join(" "), p.join(" "))
+    format!("monos-chains\n{node}\n{nonce}\nshare {}\nborrow {}\npayto {}", s.join(" "), b.join(" "), p.join(" "))
 }
 
 /// Lokaler Zugang zu geliehenen Chains (nur 127.0.0.1, fuer Dienste dieser Box und Tests): POST /<net> mit einem
@@ -637,7 +637,7 @@ fn main() {
         listen: env("ADMIN_LISTEN", "127.0.0.1:8090"),
         state: env("ADMIN_STATE", "/state/arcade").into(),
         meshd_status: env("ADMIN_MESHD", "/run/meshd.json").into(),
-        release: env("ADMIN_RELEASE", "/etc/arcadeos-release").into(),
+        release: env("ADMIN_RELEASE", "/etc/monos-release").into(),
     };
     if std::env::args().nth(1).as_deref() == Some("--selftest") {
         return selftest();

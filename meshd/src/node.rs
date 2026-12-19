@@ -72,7 +72,7 @@ pub struct Config {
     pub listen: Option<u16>,
     pub max_inbound: usize,
     /// Wer diese Arcade betreibt (op/me-Rahmen wie die Arcades, dogecoin-arcade mesh/operators.py):
-    /// JSON {tag, name, version, owner}, geschrieben von arcadeos-admin; fehlt sie, sagt meshd nichts
+    /// JSON {tag, name, version, owner}, geschrieben von monos-admin; fehlt sie, sagt meshd nichts
     pub about_file: Option<PathBuf>,
     /// lokale Schnittstelle fuer Erweiterungen der Arcade (ext.rs); None = keine
     pub ext: Option<crate::ext::ExtConfig>,
@@ -923,7 +923,7 @@ impl Node {
         loop {
             let tmp = self.cfg.status_file.with_extension("new");
             if std::fs::write(&tmp, format!("{}\n", self.status())).is_ok() {
-                // lesbar fuer die Gruppe (arcadeos-admin: Knoten-Kennung fuer signierte Einstellungen), nicht fuer alle
+                // lesbar fuer die Gruppe (monos-admin: Knoten-Kennung fuer signierte Einstellungen), nicht fuer alle
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o640));
@@ -1079,7 +1079,7 @@ mod tests {
 
     #[test]
     fn about_frame_like_the_arcades() {
-        let f = about_to_frame(&json!({"tag": "liteworlds", "name": "LiteWorlds Arcade", "version": "ArcadeOS x",
+        let f = about_to_frame(&json!({"tag": "liteworlds", "name": "LiteWorlds Arcade", "version": "monOS x",
             "owner": {"a": "nZVm", "x": 1800000000u64, "s": "sig"}}));
         assert_eq!(f["t"], "op");
         assert_eq!(f["op"], "me");

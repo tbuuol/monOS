@@ -2,7 +2,7 @@
 name = "arcrules"
 version = "0.1.0"
 edition = "2021"
-description = "ArcadeOS: the arcade's chain rules (raw tx, @names, arcm, inscriptions/apps/swaps), shared by chaind and arcadeos-admin"
+description = "monOS: the arcade's chain rules (raw tx, @names, arcm, inscriptions/apps/swaps), shared by chaind and monos-admin"
 license = "MIT"
 publish = false
 

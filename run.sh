@@ -1,5 +1,5 @@
 #!/bin/sh
-# Startet ArcadeOS in QEMU mit UEFI (OVMF) wie einen echten PC. SSH: ssh -p 2222 -i ~/.ssh/aios_ed25519 root@localhost
+# Startet monOS in QEMU mit UEFI (OVMF) wie einen echten PC. SSH: ssh -p 2222 -i ~/.ssh/aios_ed25519 root@localhost
 # Serielle Konsole im Terminal, beenden mit Ctrl-A X.
 # disk.img behaelt den Zustand (/state) zwischen Boots; ein neuer Build setzt ihn zurueck.
 IMG="$(dirname "$0")/output/images"
@@ -42,7 +42,7 @@ case "$DISK_BUS" in
     usb)    DISK_ARGS="-device qemu-xhci,id=xhci -drive file=$DISK,if=none,id=d0,format=raw -device usb-storage,bus=xhci.0,drive=d0$BI" ;;
     uas)    DISK_ARGS="-device qemu-xhci,id=xhci -device usb-uas,id=uas,bus=xhci.0 -drive file=$DISK,if=none,id=d0,format=raw -device scsi-hd,bus=uas.0,scsi-id=0,lun=0,drive=d0$BI" ;;
     ahci)   DISK_ARGS="-device ich9-ahci,id=ahci -drive file=$DISK,if=none,id=d0,format=raw -device ide-hd,bus=ahci.0,drive=d0$BI" ;;
-    nvme)   DISK_ARGS="-drive file=$DISK,if=none,id=d0,format=raw -device nvme,drive=d0,serial=arcadeos0$BI" ;;
+    nvme)   DISK_ARGS="-drive file=$DISK,if=none,id=d0,format=raw -device nvme,drive=d0,serial=monos0$BI" ;;
     scsi)   DISK_ARGS="-device virtio-scsi-pci,id=scsi -drive file=$DISK,if=none,id=d0,format=raw -device scsi-hd,bus=scsi.0,drive=d0$BI" ;;
     *) echo "DISK_BUS=$DISK_BUS unbekannt" >&2; exit 2 ;;
 esac

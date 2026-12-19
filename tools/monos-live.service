@@ -1,0 +1,18 @@
+[Unit]
+Description=monOS Live-VM: meshd nimmt dauerhaft am Arcade-Mesh teil (nur ausgehend)
+After=network-online.target
+
+[Service]
+Environment=DISK=%h/monos/live/disk.img
+Environment=VARS=%h/monos/live/ovmf-vars.fd
+Environment=SSH_PORT=2223
+ExecStart=%h/monos/run.sh -serial file:%h/monos/live/serial.log -monitor none -display none
+Restart=on-failure
+RestartSec=30
+# Vorrang fuer die Arcade und die Nodes auf diesem Server
+Nice=10
+CPUQuota=50%
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

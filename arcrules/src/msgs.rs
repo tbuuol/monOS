@@ -1,4 +1,4 @@
-//! Messenger rules (arcm, from arcadeos-admin msgs.rs): payloads from Class C and Class B, X25519 key directory.
+//! Messenger rules (arcm, from monos-admin msgs.rs): payloads from Class C and Class B, X25519 key directory.
 use crate::tx::{internal, shown, Tx, Txid};
 use crate::*;
 use serde_json::{json, Value};
@@ -28,7 +28,7 @@ pub struct Msgs {
     pub items: Vec<Item>,
     /// Adresse -> (pubkey, Hoehe, txid, Name, selbst angekuendigt?)
     pub keys: HashMap<String, (String, u32, String, String, bool)>,
-    /// chaind: what this block changed (old values first); None in arcadeos-admin
+    /// chaind: what this block changed (old values first); None in monos-admin
     pub journal: Option<Journal>,
 }
 

@@ -1,5 +1,5 @@
 //! Lokale Schnittstelle fuer Erweiterungen der Arcade (zuerst `cr`, geteilte und geliehene Chain-Knoten):
-//! ein Dienst auf dieser Box (arcadeos-admin) bekommt die Mesh-Rahmen der Arten, die er bestellt, und darf
+//! ein Dienst auf dieser Box (monos-admin) bekommt die Mesh-Rahmen der Arten, die er bestellt, und darf
 //! Rahmen genau dieser Arten an einzelne verbundene Knoten schicken. Sonst nichts: keine Raeume, kein
 //! Adressbuch, keine anderen Arten.
 //!

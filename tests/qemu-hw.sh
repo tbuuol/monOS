@@ -56,7 +56,7 @@ X
     ip=$($S "ip -o -4 addr show scope global" | awk '{print $4}' | head -1)
     [ -n "$ip" ] && ok "DHCP-Adresse $ip" || bad "keine IPv4-Adresse"
     # Statusseite: als Text und auf dem (virtuellen) Bildschirm
-    txt=$($S /usr/lib/arcadeos/status-screen --once)
+    txt=$($S /usr/lib/monos/status-screen --once)
     echo "$txt" | grep -q "ssh root@${ip%/*}" && ok "Statusseite nennt SSH-Befehl" || bad "Statusseite ohne SSH-Befehl: $txt"
     echo "$txt" | grep -q "Key:   SHA256:" && ok "Statusseite nennt Fingerabdruck" || bad "kein Fingerabdruck auf der Statusseite"
     hk=$($S "dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key" | sed -n 's/^Fingerprint: *//p')
@@ -77,13 +77,13 @@ X
 done
 
 # SSH-Key vom Stick: wie ein User unter Windows - authorized_keys.txt mit CRLF und BOM in die
-# Laufwerk ARCADEOS (FAT, Partition "arcadeos") legen, starten, mit genau diesem Key einloggen
-echo "== SSH-Key vom Stick (ARCADEOS/authorized_keys.txt)"
+# Laufwerk MONOS (FAT, Partition "monos") legen, starten, mit genau diesem Key einloggen
+echo "== SSH-Key vom Stick (MONOS/authorized_keys.txt)"
 rm -f $SP/disk.img $SP/vars.fd $SP/userkey $SP/userkey.pub
 cp "$IMG/disk.img" $SP/disk.img
 ssh-keygen -q -t ed25519 -N "" -C stick-user -f $SP/userkey
 printf '\357\273\277%s\r\n' "$(cat $SP/userkey.pub)" > $SP/authorized_keys.txt
-BOOTOFF=$(/sbin/sfdisk -d $SP/disk.img | awk -F'[=,]' '/name="arcadeos"/{gsub(/ /,"",$2); print $2*512}')
+BOOTOFF=$(/sbin/sfdisk -d $SP/disk.img | awk -F'[=,]' '/name="monos"/{gsub(/ /,"",$2); print $2*512}')
 "$ROOT/output/host/bin/mtype" -i "$SP/disk.img@@$BOOTOFF" ::LIESMICH.txt | grep -q authorized_keys \
     && ok "LIESMICH.txt auf dem Stick" || bad "LIESMICH.txt fehlt"
 "$ROOT/output/host/bin/mcopy" -i "$SP/disk.img@@$BOOTOFF" $SP/authorized_keys.txt ::authorized_keys.txt \

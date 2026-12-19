@@ -1,8 +1,8 @@
 [package]
-name = "arcadeos-mm"
+name = "monos-mm"
 version = "0.1.0"
 edition = "2021"
-description = "ArcadeOS Merge-Mining: Solo-Stratum fuer Litecoin mit Dogecoin/Pepecoin (AuxPoW) und ein GPU-Miner (OpenCL)"
+description = "monOS Merge-Mining: Solo-Stratum fuer Litecoin mit Dogecoin/Pepecoin (AuxPoW) und ein GPU-Miner (OpenCL)"
 license = "MIT"
 publish = false
 
@@ -11,7 +11,7 @@ name = "mm"
 path = "src/lib.rs"
 
 [[bin]]
-name = "arcadeos-mm"
+name = "monos-mm"
 path = "src/main.rs"
 
 # GPU-Miner: braucht libOpenCL (laeuft in der Build-Umgebung mit Mesa/rusticl)

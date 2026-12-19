@@ -1,4 +1,4 @@
-// arcade.storage (LiteWorldsQuest ArcadeOS): what this arcade keeps for this page. The page runs in a sandbox
+// arcade.storage (LiteWorldsQuest monOS): what this arcade keeps for this page. The page runs in a sandbox
 // without a storage of its own; the app window around it keeps it (per account and page), in the same shape as
 // localStorage: getItem, setItem, removeItem, clear, key, length, all(), history(key). Reads are synchronous once
 // `ready` has resolved; writes return promises. Same messages as the other arcades (arcade: 'storage').

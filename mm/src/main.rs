@@ -1,4 +1,4 @@
-//! arcadeos-mm: Solo-Stratum-Server fuer Merged Mining. Parent ist Litecoin (getblocktemplate mit segwit+mweb),
+//! monos-mm: Solo-Stratum-Server fuer Merged Mining. Parent ist Litecoin (getblocktemplate mit segwit+mweb),
 //! Aux-Chains (Dogecoin, Pepecoin, ...) kommen per createauxblock/submitauxblock dazu. Jeder Share wird hier mit
 //! scrypt geprueft; reicht er fuer eine Chain, geht der Block bzw. AuxPoW sofort an deren Knoten.
 //!
@@ -789,7 +789,7 @@ fn main() {
         }
     };
     log(&format!(
-        "arcadeos-mm: Stratum auf {}, Parent {}, Aux {}",
+        "monos-mm: Stratum auf {}, Parent {}, Aux {}",
         cfg.bind,
         cfg.parent.name,
         cfg.aux.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")

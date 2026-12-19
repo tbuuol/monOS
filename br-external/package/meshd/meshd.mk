@@ -1,11 +1,11 @@
 ################################################################################
 #
-# meshd – ArcadeOS Mesh-Dienst (Quelle: meshd/ im Repo)
+# meshd – monOS Mesh-Dienst (Quelle: meshd/ im Repo)
 #
 ################################################################################
 
 MESHD_VERSION = 0.1.0
-MESHD_SITE = $(BR2_EXTERNAL_ARCADEOS_PATH)/../meshd
+MESHD_SITE = $(BR2_EXTERNAL_MONOS_PATH)/../meshd
 MESHD_SITE_METHOD = local
 MESHD_LICENSE = MIT
 MESHD_DEPENDENCIES = host-rustc
@@ -18,7 +18,7 @@ MESHD_TARGET_CC_ENV = $(subst -,_,$(RUSTC_TARGET_NAME))
 # Crates kommen aus dem Cargo.lock (--locked); Cache ausserhalb des Build-Ordners
 define MESHD_BUILD_CMDS
 	cd $(@D) && $(TARGET_MAKE_ENV) \
-		CARGO_HOME=$(HOME)/.cargo-arcadeos \
+		CARGO_HOME=$(HOME)/.cargo-monos \
 		CARGO_TARGET_$(MESHD_TARGET_ENV)_LINKER="$(TARGET_CC)" \
 		CC_$(MESHD_TARGET_CC_ENV)="$(TARGET_CC)" \
 		AR_$(MESHD_TARGET_CC_ENV)="$(TARGET_AR)" \

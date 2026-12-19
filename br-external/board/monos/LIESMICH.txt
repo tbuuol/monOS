@@ -1,0 +1,37 @@
+monOS - SSH-Zugang und WLAN
+==============================
+
+Dieses Laufwerk (MONOS) ist nur fuer deine Einstellungen da.
+
+1) SSH-Key (Pflicht, sonst kommt niemand per SSH aufs Geraet)
+
+  1. Datei "authorized_keys.txt" in diesem Ordner anlegen.
+  2. Den Public Key hineinkopieren, eine Zeile pro Key, z.B.:
+       ssh-ed25519 AAAAC3Nza... name@rechner
+     (Inhalt von ~/.ssh/id_ed25519.pub - NIE den privaten Key!)
+
+2) WLAN (optional, sonst Netzwerkkabel)
+
+  Datei "wifi.txt" in diesem Ordner anlegen:
+       ssid=Name-des-WLANs
+       password=WLAN-Passwort
+       country=DE
+  Weitere Netze: einfach weitere ssid=/password=-Zeilen darunter.
+  Offenes Netz: password= leer lassen. WPA2 (und WPA2/WPA3-Mischbetrieb).
+
+Danach Stick sicher auswerfen und das Geraet davon starten.
+Der Bildschirm zeigt IP-Adresse, SSH-Befehl und den Fingerabdruck
+des Geraete-Keys (beim ersten Verbinden vergleichen):
+
+  ssh root@<IP>
+
+Live-Status im Browser (nur lesen): http://<IP>/
+
+Der Stick ist zum Installieren auf eine Platte (die Platte wird geloescht):
+  monos-install list
+  monos-install to <platte> --wipe <platte>
+Danach Stick abziehen und neu starten.
+
+Agenten wie die Claude-App koennen sich direkt per SSH verbinden (bash,
+beschreibbares Home-Verzeichnis). Beim ersten Start waechst der Datenbereich
+auf den ganzen Stick.

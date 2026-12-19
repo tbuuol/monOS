@@ -10,7 +10,7 @@ pub struct Index {
     pub hash: String,
     pub tags: BTreeMap<String, (String, String, u64)>, // tag -> (address, txid, height)
     pub by_addr: HashMap<String, String>,
-    /// chaind: what this block changed (old values first); None in arcadeos-admin
+    /// chaind: what this block changed (old values first); None in monos-admin
     pub journal: Option<Journal>,
 }
 

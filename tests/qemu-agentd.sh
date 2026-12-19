@@ -43,7 +43,7 @@ PY
 R=$(cat $SP/mcp.out)
 [ -n "$R" ] && ok "Sitzung lief durch" || { bad "keine Antwort"; finish; exit 1; }
 q() { python3 -I -c "import json,sys; d=json.loads(sys.argv[1]); print(eval(sys.argv[2]))" "$R" "$1" 2>&1; }
-check "$(q 'd["init"]["result"]["serverInfo"]["name"]')" "arcadeos-agentd" "initialize: Server meldet sich"
+check "$(q 'd["init"]["result"]["serverInfo"]["name"]')" "monos-agentd" "initialize: Server meldet sich"
 check "$(q 'd["init"]["result"]["protocolVersion"]')" "2025-06-18" "Protokollversion"
 check "$(q 'd["ping"]["result"]')" "{}" "ping"
 check "$(q 'len(d["list"]["result"]["tools"])')" "8" "tools/list: 8 Werkzeuge"

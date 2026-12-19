@@ -1,4 +1,4 @@
-// LiteWorldsQuest ArcadeOS: die Nutzer-Seite (Wallet, Nachrichten, Apps, Deine Arcade). Konten wie in den Arcades: 12 Woerter, im Browser mit dem Passwort verschluesselt;
+// LiteWorldsQuest monOS: die Nutzer-Seite (Wallet, Nachrichten, Apps, Deine Arcade). Konten wie in den Arcades: 12 Woerter, im Browser mit dem Passwort verschluesselt;
 // die Box bewahrt nur dieses verschluesselte Wallet unter dem @name auf und kann es nicht oeffnen. Anmelden mit
 // @name + Passwort, auch fuer Konten anderer Arcades (die Box holt das Wallet dort, wenn sie es nicht hat).
 //
@@ -1116,7 +1116,7 @@ async function arcadeArea() {
   P.M.innerHTML = `<div class="box" id="accbox"><h2>Wallet access</h2><p class="muted">Apps you show your wallet to (address, balance, inscriptions). Sending still asks every time.</p><div id="acc"><p class="muted">Loading …</p></div></div>
     <div class="box"><h2>This arcade</h2>
       <div class="kv"><b>Address</b><span class="mono">${esc(location.host)}</span>
-      <b>System</b><span>ArcadeOS</span>
+      <b>System</b><span>monOS</span>
       <b>Network</b><span>${HN} · own node, every block checked here</span>
       <b>Apps</b><span id="arcapps">…</span></div></div>`;
   P.R.innerHTML = `<div class="box" id="pwbox"><h2>Change password</h2>

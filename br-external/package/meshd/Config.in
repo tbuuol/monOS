@@ -3,5 +3,5 @@ config BR2_PACKAGE_MESHD
 	depends on BR2_PACKAGE_HOST_RUSTC_TARGET_ARCH_SUPPORTS
 	select BR2_PACKAGE_HOST_RUSTC
 	help
-	  ArcadeOS Mesh-Dienst: spricht das Mesh-Protokoll der Arcades
+	  monOS Mesh-Dienst: spricht das Mesh-Protokoll der Arcades
 	  (docs/mesh-protocol.md) und haelt Verbindungen zu Live-Arcades.

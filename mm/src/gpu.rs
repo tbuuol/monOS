@@ -1,5 +1,5 @@
 //! mm-gpu: scrypt-Miner fuer die GPU (OpenCL, z. B. Mesa rusticl auf der Carrizo-APU), spricht Stratum v1 wie
-//! ein ASIC, normalerweise mit arcadeos-mm auf derselben Maschine.
+//! ein ASIC, normalerweise mit monos-mm auf derselben Maschine.
 //!
 //!   mm-gpu [stratum-adresse (127.0.0.1:3333)] [worker (gpu)]
 //!   Umgebung: MM_GPU_ITEMS (Hashes pro Kernel-Aufruf, Vorgabe 1536), RUSTICL_ENABLE=radeonsi fuer rusticl.

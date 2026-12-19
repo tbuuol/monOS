@@ -49,7 +49,7 @@ cp "$IMG/disk.img" $SP/disk-test.img
 
 echo "== Boot 1 (frisches Image)"
 boot $SP/disk-test.img && ok "SSH nach ${BOOT}s" || { bad "kein SSH"; tail -20 $SP/serial.log; exit 1; }
-$S 'cat /proc/cmdline' | grep -q 'arcadeos.slot=A' && ok "UEFI -> GRUB -> Slot A" || bad "cmdline: $($S 'cat /proc/cmdline')"
+$S 'cat /proc/cmdline' | grep -q 'monos.slot=A' && ok "UEFI -> GRUB -> Slot A" || bad "cmdline: $($S 'cat /proc/cmdline')"
 $S 'grep " / " /proc/mounts' | grep -q 'squashfs ro' && ok "/ ist squashfs ro" || bad "/ nicht ro: $($S 'grep " / " /proc/mounts')"
 $S 'touch /probe 2>/dev/null' && bad "Schreiben auf / moeglich" || ok "Schreiben auf / abgelehnt"
 $S 'grep " /state " /proc/mounts' | grep -q ext4 && ok "/state ist ext4" || bad "/state: $($S 'grep " /state " /proc/mounts')"
@@ -92,7 +92,7 @@ echo "== Boot 4 (Probeboot auf leeren Slot B -> Fallback auf A)"
 cp "$IMG/disk.img" $SP/disk-try.img
 echo "  grubenv vorher:  $(grubenv $SP/disk-try.img 'slot=A\ntry_slot=B\n')"
 boot $SP/disk-try.img && ok "SSH nach ${BOOT}s" || bad "kein SSH nach Probeboot"
-$S 'cat /proc/cmdline' | grep -q 'arcadeos.slot=A' && ok "laeuft auf Slot A (Fallback)" || bad "cmdline: $($S 'cat /proc/cmdline')"
+$S 'cat /proc/cmdline' | grep -q 'monos.slot=A' && ok "laeuft auf Slot A (Fallback)" || bad "cmdline: $($S 'cat /proc/cmdline')"
 halt_vm
 ENV=$(grubenv $SP/disk-try.img); echo "  grubenv nachher: $ENV"
 echo "$ENV" | grep -q 'try_slot=B' && bad "try_slot nicht geloescht" || ok "Probeboot verbraucht (try_slot geloescht)"

@@ -1,4 +1,4 @@
-// arcade.access (LiteWorldsQuest ArcadeOS): what this app may use. status(); wallet() asks the player for wallet
+// arcade.access (LiteWorldsQuest monOS): what this app may use. status(); wallet() asks the player for wallet
 // access; nodes() and move() (playing on another arcade). Same messages as the other arcades (arcade: 'access').
 (function () {
   var seq = 0, waiting = {};

@@ -1,4 +1,4 @@
-//! App index rules (from arcadeos-admin appindex.rs): inscriptions in pieces, app cards, transfers, swaps, bundles.
+//! App index rules (from monos-admin appindex.rs): inscriptions in pieces, app cards, transfers, swaps, bundles.
 use crate::tx::{internal, shown, Txid};
 use crate::*;
 use serde_json::{json, Value};
@@ -58,7 +58,7 @@ pub struct Idx {
     pub inscriptions: u64,
     /// jede fertige Inschrift: txid -> wo ihre Stuecke liegen (fuer /content, content.rs)
     pub insc: HashMap<String, Insc>,
-    /// chaind: what this block changed (old values first), for writing the rows and for undo; None in arcadeos-admin
+    /// chaind: what this block changed (old values first), for writing the rows and for undo; None in monos-admin
     pub journal: Option<Journal>,
 }
 
