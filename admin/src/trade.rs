@@ -478,7 +478,7 @@ pub fn api(app: &App, me: &str, tag: Option<&str>, coinpub: Option<Vec<u8>>, op:
             let raw_b = hexbytes(b, "raw_b")?;
             let whole = merge(&t, &raw, &raw_b, &a_coins).map_err(|e| (400, e))?;
             verify(&t, &whole, &a_coins, &b_coins, &owners, h, true).map_err(|e| (400, e))?;
-            let txid = crate::arcwrite::broadcast(&hex::encode(&whole)).map_err(|e| (502, format!("the node refused it: {e}")))?;
+            let txid = crate::arc::broadcast(&hex::encode(&whole)).map_err(|e| (502, format!("the node refused it: {e}")))?;
             crate::log(&format!("Tausch {} gesendet: {txid} ({} <-> {})", if t.bundle { "Buendel" } else { "eins gegen eins" }, t.a, t.b));
             Ok(json!({"ok": true, "txid": txid}))
         }

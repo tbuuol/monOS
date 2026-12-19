@@ -543,7 +543,7 @@ fn rawtx(net: &str, txid: &str, h: Option<u64>) -> Result<Vec<u8>, String> {
 
 fn broadcast(net: &str, hexs: &str) -> Result<String, String> {
     if net == crate::arc::NET {
-        return crate::arcwrite::broadcast(hexs);
+        return crate::arc::broadcast(hexs);
     }
     if crate::wallets::own_port(net).is_none() {
         return crate::borrow::send_all(net, hexs);

@@ -2,7 +2,7 @@
 //! Adresse, Uebertragungen von Inschriften, @name-Claims, Nachrichten, Schluessel-Ankuendigungen. Die Box baut die
 //! UNSIGNIERTE Transaktion (Coins nur von der ARCADE-Adresse des Kontos), der Browser signiert (crypto.js signTx), die
 //! Box prueft, dass genau das Angebot zurueckkommt, und reicht nur diese Transaktion beim eigenen Knoten ein
-//! (arcwrite.rs broadcast). Die Box hat keine Schluessel und behaelt keine Kopie einer Nachricht.
+//! (arc.rs broadcast). Die Box hat keine Schluessel und behaelt keine Kopie einer Nachricht.
 //!
 //! Alles wie arcade-v1 (Stand 2026-11-30) auf ARCADE baut (arcade-wallet tx.rs plan_spend/plan_send/build_claim,
 //! arcaded msgsvc.rs send_payloads_arc, walletsvc.rs, claims.rs fees_of): Gebuehr das Doppelte des Mindestsatzes je kB
@@ -183,7 +183,7 @@ fn data_output(data: &[u8], max: usize) -> Result<String, (u16, String)> {
     if crate::MARKER.len() + data.len() > max {
         return Err((400, format!("too long for one ARCADE transaction ({} bytes, at most {})", data.len(), max - crate::MARKER.len())));
     }
-    Ok(hex::encode(crate::arcwrite::op_return(&[crate::MARKER, data].concat())))
+    Ok(hex::encode(op_return(&[crate::MARKER, data].concat())))
 }
 
 /// Ein @name-Claim auf ARCADE (Plan names-nur-arcade): `data` = AnyData-Kopf + "INSC" 01 03 + Name, ohne "arcd".
@@ -262,7 +262,7 @@ pub fn send(tx: &Value, hexs: &str) -> Result<String, (u16, String)> {
     if !crate::is_offered(tx, &got) {
         return Err((400, "That is not the offered transaction - nothing sent.".into()));
     }
-    let txid = crate::arcwrite::broadcast(hexs.trim()).map_err(|e| (502, format!("the ARCADE chain refused it: {e}")))?;
+    let txid = crate::arc::broadcast(hexs.trim()).map_err(|e| (502, format!("the ARCADE chain refused it: {e}")))?;
     let txid = if txid.is_empty() { t.txid.to_hex() } else { txid };
     // die Coins des Kontos: sein P2PKH-Skript (die Eingaben); das Wechselgeld steht im Angebot
     let script = tx["inputs"][0]["script"].as_str().unwrap_or("").to_string();
@@ -280,6 +280,21 @@ pub fn tx_heights(txids: &[String]) -> std::collections::HashMap<String, Option<
         let r = a.get("r")?;
         (!r.is_null()).then(|| (t.clone(), r["height"].as_u64()))
     }).collect()
+}
+
+/// OP_RETURN mit einer Nutzlast (kuerzester Push bis 65535 Bytes)
+fn op_return(d: &[u8]) -> Vec<u8> {
+    let mut s = vec![0x6a];
+    match d.len() {
+        0..=75 => s.push(d.len() as u8),
+        76..=255 => s.extend_from_slice(&[0x4c, d.len() as u8]),
+        _ => {
+            s.push(0x4d);
+            s.extend_from_slice(&(d.len() as u16).to_le_bytes());
+        }
+    }
+    s.extend_from_slice(d);
+    s
 }
 
 #[cfg(test)]

@@ -891,7 +891,7 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
             let (_, a) = crate::borrow::call(&net, &[("sendrawtransaction".into(), json!([hexs]))])?;
             answer(a.first().ok_or("no answer")?)?.as_str().unwrap_or("").to_string()
         }
-        Src::Account => crate::arcwrite::broadcast(hexs)?,
+        Src::Account => crate::arc::broadcast(hexs)?,
     };
     app.offers.lock().unwrap().remove(id);
     for (k, e) in cache().lock().unwrap().iter_mut() {

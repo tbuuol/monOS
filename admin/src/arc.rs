@@ -301,3 +301,9 @@ mod tests {
         assert!(rules_update().is_none());
     }
 }
+
+/// Eine signierte Transaktion an den eigenen Knoten (arcnode): er prueft sie gegen seine Coins, nimmt sie in seinen
+/// Mempool und gibt sie an die verbundenen Arcades weiter (frueher arcwrite.rs, bis S5)
+pub(crate) fn broadcast(hexs: &str) -> Result<String, String> {
+    one("sendrawtransaction", serde_json::json!([hexs])).map(|r| r.as_str().unwrap_or("").to_string())
+}

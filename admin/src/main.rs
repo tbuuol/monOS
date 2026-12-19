@@ -43,10 +43,8 @@ mod ord;
 mod arc;
 mod appnets;
 mod arcpay;
-mod arcblob;
 mod arcgit;
 mod arcl;
-mod arcwrite;
 mod home;
 mod names;
 mod chainwatch;
@@ -614,7 +612,6 @@ fn main() {
         let a = app.clone();
         std::thread::spawn(move || appnets::run(a));
         arcgit::run();
-        arcwrite::init(app.clone());
         // Inschriften ausliefern (Sandbox; Caddy: /content/* der Arcade-Seite)
         let a = app.clone();
         let cl = env("ADMIN_CONTENT_LISTEN", "127.0.0.1:8098");

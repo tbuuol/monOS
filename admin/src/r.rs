@@ -88,14 +88,8 @@ fn signed_in_viewer(app: &App, query: &str, pass: &str, origin: Option<&str>) ->
     Ok(t)
 }
 
-/// POST /r/send (sendreq.rs), POST /r/repo/<op> (arcwrite.rs): eine Bitte, nie eine Aktion
+/// POST /r/send (sendreq.rs): eine Bitte, nie eine Aktion
 pub fn post(app: &App, path: &str, query: &str, pass: &str, origin: Option<&str>, body: &Value) -> Option<(u16, Value)> {
-    if let Some(op) = path.strip_prefix("/r/repo/") {
-        return Some(match signed_in_viewer(app, query, pass, origin) {
-            Ok(t) => crate::arcwrite::file(app, &t, op, body),
-            Err(e) => e,
-        });
-    }
     if path != "/r/send" {
         return None;
     }
@@ -126,10 +120,6 @@ fn wallet(app: &App, query: &str, pass: &str, origin: Option<&str>) -> (u16, Val
 
 /// (HTTP-Status, Antwort) fuer GET /r/...; None: keine dieser Schnittstellen
 pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&str>) -> Option<(u16, Value)> {
-    // Repositories der ARCADE-Chain (arcgit.rs: /r/git/repos, repo, items)
-    if let Some(r) = crate::arcgit::page_read(path, query) {
-        return Some(r);
-    }
     // Explorer fuer Apps (explorer.rs: /r/explorer/<name>?args=<json>)
     if let Some(r) = crate::explorer::page_read(app, path, query) {
         return Some(r);
@@ -172,15 +162,6 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
         }
         ["wallet"] => wallet(app, query, pass, origin),
         ["send", id] => crate::sendreq::status(app, id),
-        // Arcade Git schreiben (arcwrite.rs): der eigene @tag auf ARCADE, der Stand einer Bitte
-        ["repo", "me"] => match signed_in_viewer(app, query, pass, origin) {
-            Ok(t) => crate::arcwrite::me(&t),
-            Err(e) => e,
-        },
-        ["repo", "req", id] => {
-            let page = crate::viewer::viewer_of(app, query, pass, origin).map(|t| t.page);
-            crate::arcwrite::status(app, page.as_deref(), id)
-        }
         // Ist eine Transaktion im Block? (fuer Tausche: settled erst nach dem Block) - beim eigenen ARCADE-Knoten
         ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) => {
             let t = txid.to_ascii_lowercase();
