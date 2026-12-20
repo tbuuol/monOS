@@ -35,6 +35,9 @@ pub enum P2pError {
 
 pub type Result<T> = std::result::Result<T, P2pError>;
 
+/// Most headers one `headers` message may carry (Core MAX_HEADERS_RESULTS)
+pub const MAX_HEADERS: usize = 2000;
+
 #[derive(Debug, Clone)]
 pub struct Message {
     pub command: String,
@@ -219,6 +222,11 @@ pub struct HeaderEntry {
 pub fn parse_headers(payload: &[u8], fmt: &Format) -> Result<Vec<HeaderEntry>> {
     let mut r = Reader::new(payload);
     let n = r.len()?;
+    // Sicherheits-Fix 2026-12-20 (B-02): Core schickt hoechstens 2000 Header je Nachricht (MAX_HEADERS_RESULTS); mehr ist
+    // Fehlverhalten (32 MiB = ~400.000 Header, jeder mit PoW-Pruefung) und trennt die Verbindung
+    if n > MAX_HEADERS {
+        return Err(P2pError::Protocol(format!("headers with {n} entries (at most {MAX_HEADERS})")));
+    }
     let mut v = Vec::with_capacity(n.min(2000));
     for _ in 0..n {
         let header = Header::decode(&mut r)?;
@@ -466,6 +474,17 @@ impl Peer {
 mod tests {
     use super::*;
     use crate::params::PEPECOIN_TEST;
+
+    #[test]
+    fn headers_with_more_than_2000_entries_are_refused() {
+        // only the count: no entry has to be read for the refusal
+        let mut p = Vec::new();
+        crate::encode::write_varint(&mut p, (MAX_HEADERS + 1) as u64);
+        assert!(parse_headers(&p, &PEPECOIN_TEST.format).is_err());
+        let mut q = Vec::new();
+        crate::encode::write_varint(&mut q, 0);
+        assert!(parse_headers(&q, &PEPECOIN_TEST.format).unwrap().is_empty());
+    }
 
     #[test]
     fn own_version_is_recognised_as_self_another_is_not() {

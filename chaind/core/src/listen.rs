@@ -28,7 +28,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_IN: usize = 48;
 const PER_IP: usize = 4;
@@ -36,6 +36,9 @@ const HANDSHAKE: Duration = Duration::from_secs(30);
 const WRITE: Duration = Duration::from_secs(60);
 const MAX_PAYLOAD: usize = 128 * 1024;
 const MAX_GETDATA: usize = 500;
+/// Security fix 2026-12-20 (B-02): the blocks of one getdata answer together at most this many bytes; what is over
+/// it is answered notfound (the peer asks again or elsewhere). Before, 500 times the same 1 MB block was 500 MB
+const GETDATA_BYTES: usize = 32 << 20;
 const MAX_HEADERS: u32 = 2000;
 const MAX_INV: u32 = 500;
 const NODE_NETWORK: u64 = 1;
@@ -122,14 +125,17 @@ fn accept(c: Arc<Chain>, l: Arc<Listen>, listener: TcpListener) {
         if !keep {
             // the limits count only the others: a kept peer has its own place
             let ps = l.peers.lock().unwrap();
-            if ps.iter().filter(|p| !p.keep).count() >= MAX_IN || ps.iter().filter(|p| p.ip == ip).count() >= PER_IP {
+            // security fix 2026-12-20 (B-02): a connection counts from here on, not only after its handshake (before, any
+            // number of half-open ones each had a thread and a file descriptor); IPv6 per /64
+            if ps.iter().filter(|p| !p.keep).count() >= MAX_IN || ps.iter().filter(|p| !p.keep && same_group(p.ip, ip)).count() >= PER_IP {
                 l.refused.fetch_add(1, Ordering::Relaxed);
                 continue; // dropped: closes it
             }
         }
+        let id = l.next.fetch_add(1, Ordering::Relaxed);
+        l.peers.lock().unwrap().push(In { id, ip, keep });
         let (c, l) = (c.clone(), l.clone());
         std::thread::spawn(move || {
-            let id = l.next.fetch_add(1, Ordering::Relaxed);
             let r = serve(&c, &l, s, addr, ip, id, keep);
             l.peers.lock().unwrap().retain(|p| p.id != id);
             if keep {
@@ -149,7 +155,34 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn read(s: &mut TcpStream, magic: [u8; 4]) -> Result<(String, Vec<u8>), String> {
+/// Reads from `s` until `until` at the latest (security fix 2026-12-20, B-02): the version must come within HANDSHAKE
+/// in all, not within HANDSHAKE per read (one byte every 29 s held a connection for ever)
+struct ByDeadline<'a> {
+    s: &'a mut TcpStream,
+    until: Instant,
+}
+
+impl Read for ByDeadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no version in time"));
+        }
+        self.s.set_read_timeout(Some(left))?;
+        self.s.read(buf)
+    }
+}
+
+/// Same address, or for IPv6 the same /64 (one host has many addresses there)
+fn same_group(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V6(x), IpAddr::V6(y)) => x.segments()[..4] == y.segments()[..4],
+        _ => a == b,
+    }
+}
+
+fn read(s: &mut TcpStream, magic: [u8; 4], until: Instant) -> Result<(String, Vec<u8>), String> {
+    let mut s = ByDeadline { s, until };
     let mut head = [0u8; 24];
     s.read_exact(&mut head).map_err(|e| e.to_string())?;
     if head[..4] != magic {
@@ -163,7 +196,7 @@ fn read(s: &mut TcpStream, magic: [u8; 4]) -> Result<(String, Vec<u8>), String> 
         if REQUESTS.contains(&cmd.as_str()) || len > SKIP_MAX {
             return Err(format!("{cmd}: {len} bytes, too large"));
         }
-        let n = std::io::copy(&mut (&mut *s).take(len as u64), &mut std::io::sink()).map_err(|e| e.to_string())?;
+        let n = std::io::copy(&mut (&mut s).take(len as u64), &mut std::io::sink()).map_err(|e| e.to_string())?;
         if n as usize != len {
             return Err("closed".into());
         }
@@ -360,13 +393,26 @@ pub(crate) fn answer(c: &Chain, cmd: &str, p: &[u8], tip: u32) -> Result<Vec<(&'
                 return Err(format!("getdata of {n} items"));
             }
             let mut missing = Vec::new();
+            // security fix 2026-12-20 (B-02): each block once, and all together at most GETDATA_BYTES
+            let mut seen = std::collections::HashSet::new();
+            let mut bytes = 0usize;
             for _ in 0..n {
                 let kind = u32::from_le_bytes(r.take(4).ok_or("bad getdata")?.try_into().unwrap());
                 let h = r.hash().ok_or("bad getdata")?;
                 // blocks only (MSG_BLOCK; the witness flag bit ignored), and only those of our chain on disk
+                if !seen.insert((kind, h)) {
+                    continue;
+                }
+                if bytes >= GETDATA_BYTES {
+                    missing.push((kind, h));
+                    continue;
+                }
                 let raw = (kind & 0xffff == MSG_BLOCK).then(|| on_chain(c, &h, tip)).flatten().and_then(|height| c.store.block(height));
                 match raw.map(|r| without_mweb_unless_asked(&c.params.format, kind, r)) {
-                    Some(raw) => msgs.push(("block", raw)),
+                    Some(raw) => {
+                        bytes += raw.len();
+                        msgs.push(("block", raw));
+                    }
                     None => missing.push((kind, h)),
                 }
             }
@@ -401,7 +447,7 @@ fn serve(c: &Arc<Chain>, l: &Listen, mut s: TcpStream, addr: SocketAddr, ip: IpA
     s.set_write_timeout(Some(WRITE)).ok();
     s.set_nodelay(true).ok();
     // the peer speaks first: its version
-    let (cmd, p) = read(&mut s, magic)?;
+    let (cmd, p) = read(&mut s, magic, Instant::now() + HANDSHAKE)?;
     if cmd != "version" {
         return Err("no version".into());
     }
@@ -413,7 +459,6 @@ fn serve(c: &Arc<Chain>, l: &Listen, mut s: TcpStream, addr: SocketAddr, ip: IpA
     let w = Arc::new(Mutex::new(s.try_clone().map_err(|e| e.to_string())?));
     send(&w, magic, "version", &version(c, addr, c.net.takes_txs()))?;
     send(&w, magic, "verack", &[])?;
-    l.peers.lock().unwrap().push(In { id, ip, keep });
     let n = l.taken.fetch_add(1, Ordering::Relaxed) + 1;
     if keep || n <= 20 || n % 100 == 0 {
         log(&c.name, &format!("incoming peer {addr} ({}, height {}); {} connected, {} so far, {} turned away",
@@ -553,5 +598,17 @@ mod tests {
     fn mapped_v4_counts_as_v4() {
         let a: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
         assert_eq!(canonical(a), "192.0.2.1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn ipv6_counts_per_64() {
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert!(same_group(a, b));
+        assert!(!same_group(a, c));
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        assert!(same_group(v4, v4));
+        assert!(!same_group(v4, "192.0.2.2".parse().unwrap()));
     }
 }
