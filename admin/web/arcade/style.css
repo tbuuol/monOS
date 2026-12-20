@@ -919,3 +919,6 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
   .nf-btn .nf-last { display:none; }
 }
 @media (prefers-reduced-motion:reduce) { .notif.ping .nf-btn { animation:none; } }
+/* Blockbild einer .litemap / .bitmap (blockmap.js) und Runenbild in den Listen (2026-12-20): Canvas fuellt die feste Box, Bild links vom Namen */
+.drpic canvas { width:100%; height:100%; display:block; }
+.picrow { display:flex; align-items:center; gap:.6em; min-width:0; }

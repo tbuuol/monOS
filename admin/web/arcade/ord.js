@@ -8,6 +8,7 @@
 
 import * as W from './wallet.js?v=13';
 import * as T from './ordtx.js?v=2';
+import * as M from './blockmap.js?v=1';
 
 let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, cw, curType, setType, chain, chainParams, setBusy, txLink)
 export function setup(helpers) {
@@ -177,7 +178,9 @@ function drawTokens(body, d) {
 function drawRunes(body, d) {
   const list = d.runes || [];
   if (!list.length) { body.innerHTML = '<div class="empty"><p>No runes on this address yet.</p></div>'; return; }
-  body.innerHTML = `<div class="list log">${list.map((r) => `<div class="li"><div><b>${e(r[0])}</b></div><div class="small">${e(r[1])} ${e(r[2] || '')}</div></div>`).join('')}</div>`;
+  const pics = d.rune_pictures || {};   // rune -> inscription of its etching (its picture, or its name as text)
+  body.innerHTML = `<div class="list log">${list.map((r) => `<div class="li"><div class="picrow">${pics[r[0]] ? `<div class="drpic sm" data-pic="${e(pics[r[0]])}"></div>` : ''}<b>${e(r[0])}</b></div><div class="small">${e(r[1])} ${e(r[2] || '')}</div></div>`).join('')}</div>`;
+  body.querySelectorAll('[data-pic]').forEach((p) => preview(p, p.dataset.pic, false));
 }
 
 function drawNames(body, d) {
@@ -185,8 +188,28 @@ function drawNames(body, d) {
   const maps = d.maps || [];
   if (!names.length && !maps.length) { body.innerHTML = '<div class="empty"><p>No names and no block claims on this address yet.</p></div>'; return; }
   const nm = (n) => (typeof n === 'string' ? n : n?.name || '');
+  // the index gives the claimed block as litemap_number (for .bitmap too), not as a name
+  const h = (m) => String(m.claim?.litemap_number ?? m.claim?.bitmap_number ?? '');
+  const suffix = d.map_suffix || '.litemap';
   body.innerHTML = `<div class="list log">${names.map((n) => `<div class="li"><div><b>${e(nm(n.name))}</b></div><div class="muted small mono brk">${e(n.inscription_id)}</div></div>`).join('')}
-    ${maps.map((m) => `<div class="li"><div><b>${e(m.claim?.name || '')}</b></div><div class="muted small mono brk">${e(m.inscription_id)}</div></div>`).join('')}</div>`;
+    ${maps.map((m) => `<div class="li"><div class="picrow">${/^\d+$/.test(h(m)) ? `<div class="drpic sm bmap" data-h="${e(h(m))}"></div>` : ''}<b>${e(h(m) ? `${h(m)}${suffix}` : '?')}</b></div><div class="muted small mono brk">${e(m.inscription_id)}</div></div>`).join('')}</div>`;
+  // the block pictures one after the other (each is a block read on the box)
+  (async () => { for (const el of body.querySelectorAll('.bmap')) await blockPicture(el, el.dataset.h).catch(() => {}); })();
+}
+
+// ------------------------------------------------------------------ Block pictures (.litemap / .bitmap, blockmap.js)
+const blockAmounts = new Map();   // chain:height -> Promise of the amounts per transaction
+
+/** Draws block `height` of this chain into `el` (a .drpic box); returns the number of transactions */
+async function blockPicture(el, height) {
+  const key = `${X.chain()}:${height}`;
+  if (!blockAmounts.has(key)) blockAmounts.set(key, api('mapblock', { height: String(height) }).catch((err) => { blockAmounts.delete(key); throw err; }));
+  const r = await blockAmounts.get(key);
+  const c = document.createElement('canvas');
+  M.draw(c, r.values, M.COLOUR[X.chain()] || M.COLOUR.ltc);
+  c.setAttribute('aria-label', `Block ${height}: ${r.values.length} transactions`);
+  el.replaceChildren(c);
+  return r.values.length;
 }
 
 // ------------------------------------------------------------------ Aktionen (rechts)
@@ -547,12 +570,18 @@ function drawNameAct(box, addr) {
     : 'A <b>.ltc</b> name or a block (<b>N.litemap</b>): the first inscription of it wins. Free names and blocks are checked before you sign.',
   `<label class="ocheck"><input type="radio" name="dnk" value="name"${act.nameKind === 'name' ? ' checked' : ''}> Name</label>
     <label class="ocheck"><input type="radio" name="dnk" value="map"${act.nameKind === 'map' ? ' checked' : ''}> Block (${e(suffix)})</label>
-    <label for="dnkey" id="dnlabel"></label><input id="dnkey" autocapitalize="none" spellcheck="false">`, 'Check and inscribe …');
+    <label for="dnkey" id="dnlabel"></label><input id="dnkey" autocapitalize="none" spellcheck="false">
+    <div id="dnmap" class="hidden"><div id="dnmappic" class="drpic hidden"></div><p class="muted small" id="dnmapst"></p></div>`, 'Check and inscribe …');
+  let wait = null;
   const sync = () => {
     act.nameKind = box.querySelector('input[name="dnk"]:checked').value;
     box.querySelector('#dnlabel').textContent = act.nameKind === 'map' ? 'Block height' : (btc ? 'Name (e.g. alice.sats)' : 'Name (e.g. alice.ltc)');
+    box.querySelector('#dnmap').classList.toggle('hidden', act.nameKind !== 'map');
+    clearTimeout(wait); wait = setTimeout(() => mapPreview(box), 350);
   };
-  box.querySelectorAll('input[name="dnk"]').forEach((r) => { r.onchange = sync; }); sync();
+  box.querySelectorAll('input[name="dnk"]').forEach((r) => { r.onchange = sync; });
+  box.querySelector('#dnkey').oninput = () => { if (act.nameKind === 'map') { clearTimeout(wait); wait = setTimeout(() => mapPreview(box), 350); } };
+  sync();
   box.querySelector('#dgo').onclick = async () => {
     try {
       let key = box.querySelector('#dnkey').value.trim().toLowerCase();
@@ -575,6 +604,21 @@ function drawNameAct(box, addr) {
       await inscribe(box, box.querySelector('#dres'), addr, TEXT, new TextEncoder().encode(text), rate, st.data?.unit || '');
     } catch (err) { X.msg(box, err.message); }
   };
+}
+
+/** While typing a block height: the picture of that block, in a box of fixed size */
+function mapPreview(box) {
+  const key = box.querySelector('#dnkey')?.value.trim() || '', pic = box.querySelector('#dnmappic'), stt = box.querySelector('#dnmapst');
+  if (!pic || act.nameKind !== 'map') return;
+  const off = (text, cls = 'muted small') => { pic.classList.add('hidden'); pic.replaceChildren(); stt.className = cls; stt.textContent = text; };
+  if (!key) return off('Type a block height to see its picture.');
+  if (!/^(0|[1-9]\d{0,9})$/.test(key)) return off('A block height (digits only).', 'msg err small');
+  stt.className = 'muted small'; stt.textContent = 'Reading the block …';
+  blockPicture(pic, key).then((n) => {
+    if (box.querySelector('#dnkey')?.value.trim() !== key) return;
+    pic.classList.remove('hidden');
+    stt.className = 'muted small'; stt.textContent = `Block ${Number(key).toLocaleString('en-GB')}: ${n.toLocaleString('en-GB')} transaction${n === 1 ? '' : 's'}, one square each (bigger = more paid out).`;
+  }).catch((err) => { if (box.querySelector('#dnkey')?.value.trim() === key) off(err.message, 'msg err small'); });
 }
 
 // ------------------------------------------------------------------ Runes: mint and send (one transaction each)

@@ -106,8 +106,16 @@ pub fn view(node: &dyn Node, n: &Net, address: &str) -> Result<Value, String> {
             "name": names.get(id), "map": map.is_some()}));
     }
     let tokens = node.call(&format!("{}address_balances", n.tokens), json!([{"address": address}])).map(|r| r["balances"].clone()).unwrap_or(json!([]));
+    // a rune's picture (2026-12-20): the inscription of its etching, ord's "parent" (with a picture, a delegate to it)
+    let mut rune_pictures = serde_json::Map::new();
+    for r in a["runes_balances"].as_array().map(|l| &l[..]).unwrap_or(&[]).iter().take(MAX_LIST) {
+        let Some(name) = r[0].as_str() else { continue };
+        if let Some(p) = node.call("ord_rune", json!([name])).ok().and_then(|e| e["parent"].as_str().map(String::from)) {
+            rune_pictures.insert(name.to_string(), json!(p));
+        }
+    }
     Ok(json!({"chain": n.net, "address": address, "tip": status["height"], "inscriptions": list, "total": total,
-        "more": total > MAX_LIST, "tokens": tokens, "token_name": n.token_name, "runes": a["runes_balances"],
+        "more": total > MAX_LIST, "tokens": tokens, "token_name": n.token_name, "runes": a["runes_balances"], "rune_pictures": rune_pictures,
         "names": names.iter().map(|(id, v)| json!({"inscription_id": id, "name": v})).collect::<Vec<_>>(), "maps": maps,
         "map_suffix": n.map_suffix, "unit": n.unit}))
 }
@@ -666,6 +674,29 @@ pub fn check(node: &dyn Node, n: &Net, kind: &str, key: &str) -> Result<Value, S
         }
         _ => Err("unknown check".into()),
     }
+}
+
+/// The picture of a block (.litemap / .bitmap, 2026-12-20, as the Bitmap standard and chikun.market draw it): what every
+/// transaction of the block pays out (the sum of its outputs, in the chain's smallest unit), in block order: the coinbase
+/// first, on Litecoin the HogEx last as in Core's getblock. The page sizes, packs and draws them (blockmap.js). chaind's
+/// getblock gives no amounts, so the block is read here from its raw bytes.
+pub fn map_block(node: &dyn Node, n: &Net, height: &str) -> Result<Value, String> {
+    let h: u32 = height.trim().parse().map_err(|_| "A block height (digits only).".to_string())?;
+    let tip = node.call("getblockcount", json!([]))?.as_u64().unwrap_or(0);
+    if u64::from(h) > tip {
+        return Err(format!("Block {h} does not exist yet (the chain is at {tip})."));
+    }
+    let id = node.call("getblockhash", json!([h]))?;
+    let want = id.as_str().and_then(|s| arcade_chain::Hash256::from_hex(s).ok()).ok_or("block id unreadable")?;
+    let raw = node.call("getblock", json!([id, 0]))?;
+    let raw = raw.as_str().and_then(|s| hex::decode(s).ok()).ok_or("block is not hex")?;
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let b = arcade_chain::Block::parse_with(&raw, &p.format).map_err(|e| format!("block {h}: {e}"))?;
+    if b.id != want {
+        return Err(format!("block {h} is not the one asked for"));
+    }
+    let values: Vec<u64> = b.txs.iter().map(|t| t.outputs.iter().map(|o| o.value).sum()).collect();
+    Ok(json!({"height": h, "values": values}))
 }
 
 // ------------------------------------------------------------------ Runes: mint and transfer (one transaction each)
@@ -1498,6 +1529,7 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
         }
         ("POST", "content") => content(&node, body["id"].as_str().unwrap_or("")).map_err(|e| (400, e)),
         ("POST", "check") => check(&node, n, body["kind"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or("")).map_err(|e| (400, e)),
+        ("POST", "mapblock") => map_block(&node, n, body["height"].as_str().unwrap_or("")).map_err(|e| (400, e)),
         ("POST", "rune_mint") => {
             let mut v = mint_offer(&node, n, body["address"].as_str().unwrap_or(""), body["rune"].as_str().unwrap_or(""), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
             v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
@@ -1599,12 +1631,16 @@ mod tests {
         m.insert("ord_inscription".into(), json!({"number": 7, "height": 90, "content_type": "text/plain", "content_length": 5}));
         m.insert("bitmap_by_inscription".into(), Value::Null);
         m.insert("brc20_address_balances".into(), json!({"balances": [{"tick": "ordi"}]}));
-        let v = view(&Fake(m), n, &a.to_ascii_uppercase()).unwrap();
+        let v = view(&Fake(m.clone()), n, &a.to_ascii_uppercase()).unwrap();
         assert_eq!(v["address"], a);
         assert_eq!(v["inscriptions"][0]["number"], 7);
         assert_eq!(v["inscriptions"][0]["name"], "x.btc");
         assert_eq!(v["tokens"][0]["tick"], "ordi");
         assert_eq!(v["runes"][0][0], "RUNE");
+        // a rune without an answer from ord_rune has no picture; with one, its etching inscription ("parent")
+        assert_eq!(v["rune_pictures"], json!({}));
+        m.insert("ord_rune [\"RUNE\"]".into(), json!({"id": "5:1", "parent": id}));
+        assert_eq!(view(&Fake(m), n, a).unwrap()["rune_pictures"], json!({"RUNE": id}));
         assert_eq!(v["token_name"], "BRC-20");
         // Ord works on native SegWit only
         let legacy = "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn";
@@ -1864,6 +1900,28 @@ mod tests {
         fn call(&self, method: &str, _: Value) -> Result<Value, String> {
             self.0.get(method).cloned().unwrap_or(Err("no answer".into()))
         }
+    }
+
+    /// tLTC block 5,158,830 (722d36f6…, 6 transactions, the last a HogEx, then the MWEB extension block): what every
+    /// transaction pays out, counted by hand from the raw bytes (tmp/lmap/vals.py, 2026-12-20)
+    #[test]
+    fn a_block_picture_is_the_payout_of_every_transaction_in_block_order() {
+        let n = net("ltctest").unwrap();
+        let id = "722d36f655cb9d34ae77c42543a2a778644b11b78968616acd443276bd082fd1";
+        let raw = include_str!("../testdata/ltctest-5158830.hex").trim().to_string();
+        let mut m = HashMap::new();
+        m.insert("getblockcount".to_string(), json!(5158835));
+        m.insert("getblockhash [5158830]".to_string(), json!(id));
+        m.insert(format!("getblock [\"{id}\",0]"), json!(raw));
+        let v = map_block(&Fake(m.clone()), n, "5158830").unwrap();
+        assert_eq!(v["height"], json!(5158830));
+        assert_eq!(v["values"], json!([78125599u64, 99843472u64, 10000u64, 68070u64, 164277u64, 179295985696440u64]));
+        // above the tip, not a height, a block that is not the one asked for
+        assert!(map_block(&Fake(m.clone()), n, "5158836").unwrap_err().contains("does not exist yet"));
+        assert!(map_block(&Fake(m.clone()), n, "12a").is_err());
+        m.insert("getblockhash [5158830]".to_string(), json!("00".repeat(32)));
+        m.insert(format!("getblock [\"{}\",0]", "00".repeat(32)), json!(raw));
+        assert!(map_block(&Fake(m), n, "5158830").unwrap_err().contains("not the one asked for"));
     }
 
     #[test]
