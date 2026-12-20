@@ -8,4 +8,5 @@ export LWQ_BIND=127.0.0.1:8097 LWQ_CONTENT=$L/content LWQ_STATE=$L/data LWQ_ARCA
 	LWQ_ORIGINS=https://liteworlds.quest
 # monOS (seit 2026-12-19: /usr/lib/monos; aeltere Slots: /usr/lib/arcadeos)
 R=/usr/lib/monos; [ -x $R/runas ] || R=/usr/lib/arcadeos
-exec $R/runas 1020 1020 $L/bin/lwq-house >>/state/lwq/data/house.log 2>&1
+# Sicherheits-Fix 2026-12-20 (C-02): das Log oeffnet erst das Haus selbst (uid 1020), nicht root - der Ordner gehoert 1020
+exec $R/runas 1020 1020 /bin/sh -c 'exec "$0" >>/state/lwq/data/house.log 2>&1' $L/bin/lwq-house

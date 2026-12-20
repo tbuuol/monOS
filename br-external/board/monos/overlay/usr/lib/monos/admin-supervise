@@ -7,12 +7,16 @@ DATADIR=$(sed -n 's/^DATADIR=//p' $CONF 2>/dev/null)
 [ -d "$DATADIR" ] || { logger -t admin "DATADIR fehlt in $CONF"; exit 1; }
 U=$(stat -c %u "$DATADIR"); G=$(stat -c %g "$DATADIR")
 [ "$U" -gt 0 ] || { logger -t admin "$DATADIR gehoert root - der Dienst laeuft nicht als root"; exit 1; }
+# Sicherheits-Fix 2026-12-20 (C-05): /state/arcade/config gehoert dem Dienst selbst; er darf darueber nicht
+# eine fremde uid waehlen (z.B. die von chaind). Nur die Admin-uid 1001:1001 ist erlaubt.
+[ "$U" = 1001 ] && [ "$G" = 1001 ] || { logger -t admin "$DATADIR gehoert $U:$G, erwartet 1001:1001 - Start verweigert"; exit 1; }
 install -d -m 750 -o "$U" -g "$G" /state/arcade
 # Nur der Dienst selbst liest seine Dateien (Konten, Sessions, Schluessel-Index). Ausnahme about.json: die liest
 # meshd ueber die Gruppe (op/me). umask gilt auch fuer alles, was monos-admin neu schreibt.
 umask 077
-for f in /state/arcade/*; do [ -f "$f" ] && [ "${f##*/}" != about.json ] && chmod go-rwx "$f"; done
-[ -f /state/arcade/about.json ] && chmod 640 /state/arcade/about.json
+# (C-05) keinen Symlinks folgen: der Ordner gehoert dem Dienst
+for f in /state/arcade/*; do [ -f "$f" ] && [ ! -L "$f" ] && [ "${f##*/}" != about.json ] && chmod go-rwx "$f"; done
+[ -f /state/arcade/about.json ] && [ ! -L /state/arcade/about.json ] && chmod 640 /state/arcade/about.json
 export ADMIN_COOKIE="$DATADIR/testnet3/.cookie"
 child=""
 trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; exit 0' TERM INT

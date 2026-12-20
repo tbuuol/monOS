@@ -209,6 +209,9 @@ end
 -- "chaind cli ... getblockchaininfo" (RPC und Cookie aus der chain.conf der Kette). Nur Zahlen, nichts Geheimes.
 -- Pfade: der Testaufbau unter /state/chaind-ng (bis der neue chaind seinen endgueltigen Platz hat).
 local CHAIND = { bin = "/state/chaind-ng/bin/chaind", list = "/state/chaind-ng/chains.list", data = "/state/chaind-ng/data" }
+-- Sicherheits-Fix 2026-12-20 (B-03/C-01): "chaind cli" laeuft als chaind-uid 1014, nicht als root. So liest es den
+-- Cookie (Pfad aus der chain.conf von 1014) nur mit den Rechten von 1014 und kann root-Dateien nicht weiterreichen.
+CHAIND.run = "/usr/lib/monos/runas 1014 1014 " .. CHAIND.bin
 local CHAIN_TABS = {
 	{ tab = "LTC", nets = { { label = "Mainnet", name = "ltcmain" }, { label = "Testnet", name = "ltctest" } } },
 	-- 2026-12-01 (Nutzer: "BTC und KOT in den Monitor"): Bitcoin nur testnet4 (btctest; "btcmain" gibt es nicht, Kachel "aus"),
@@ -246,7 +249,7 @@ local function chain_state(name, up, now)
 		v = { norpc = true }
 	else
 		local cookie = conf.cookie or ((conf.dir or (CHAIND.data .. "/" .. name .. "/data")) .. "/.cookie")
-		local ok, d = pcall(json.decode, sh("timeout 5 " .. CHAIND.bin .. " cli --rpc " .. conf.rpc .. " --cookie '" .. cookie:gsub("'", "") .. "' getblockchaininfo 2>/dev/null") or "")
+		local ok, d = pcall(json.decode, sh("timeout 5 " .. CHAIND.run .. " cli --rpc " .. conf.rpc .. " --cookie '" .. cookie:gsub("'", "") .. "' getblockchaininfo 2>/dev/null") or "")
 		if ok and type(d) == "table" and type(d.chaind) == "table" then
 			local x = d.chaind
 			local headers, blocks, idx = tonumber(x.headers) or 0, tonumber(x.blocks_on_disk) or 0, tonumber(x.indexed) or 0
@@ -366,7 +369,7 @@ local function staking(now)
 	if not conf.rpc or not conf.rpc:match("^[%w%.:%[%]]+$") then stake_cache = { t = now, v = nil }; return nil end
 	local cookie = (conf.cookie or ((conf.dir or (CHAIND.data .. "/kotia/data")) .. "/.cookie")):gsub("'", "")
 	local function kotia(args, secs)
-		return sh("timeout " .. secs .. " " .. CHAIND.bin .. " cli --rpc " .. conf.rpc .. " --cookie '" .. cookie .. "' " .. args .. " 2>/dev/null") or ""
+		return sh("timeout " .. secs .. " " .. CHAIND.run .. " cli --rpc " .. conf.rpc .. " --cookie '" .. cookie .. "' " .. args .. " 2>/dev/null") or ""
 	end
 	local ok, info = pcall(json.decode, kotia("getstakinginfo", 5))
 	-- stakt chaind (Modus live), stehen seine Stakes in info.chaind.stakes; sie ergaenzen die Wallet-Buchungen

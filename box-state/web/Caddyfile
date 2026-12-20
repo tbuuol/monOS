@@ -56,6 +56,11 @@ liteworlds.quest {
 		reverse_proxy 127.0.0.1:8098
 	}
 	handle /content/* {
+		# Sicherheits-Fix 2026-12-20 (A-W02): eine Inschrift ist nie Skript der Arcade selbst. Laedt eine eigene Seite
+		# /content/ als Skript oder Worker (Sec-Fetch-Site same-origin/same-site), gibt es 403. Inschriften in ihren
+		# Sandbox-Iframes (eigener, undurchsichtiger Ursprung = cross-site) und Iframes selbst sind nicht betroffen.
+		@ownscript expression `{http.request.header.Sec-Fetch-Site} in ["same-origin", "same-site"] && {http.request.header.Sec-Fetch-Dest} in ["script", "worker", "sharedworker", "serviceworker"]`
+		respond @ownscript 403
 		header Content-Security-Policy "sandbox allow-scripts allow-pointer-lock; default-src 'self' https://liteworlds.quest data: blob:; script-src 'self' https://liteworlds.quest 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'self' https://liteworlds.quest 'unsafe-inline' data:; img-src 'self' https://liteworlds.quest data: blob:; media-src 'self' https://liteworlds.quest data: blob:; font-src 'self' https://liteworlds.quest data:; connect-src 'self' https://liteworlds.quest; frame-src 'self' https://liteworlds.quest; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://liteworlds.quest"
 		# Betrachter-Ticket (?v=) steht in der Adresse: nie als Referer hinaus, die Seite schickt es als Kopfzeile X-Arcade-Page (admin viewer.rs)
 		header Referrer-Policy no-referrer
