@@ -271,7 +271,7 @@ impl ProtocolsSink {
   /// One block: its moves (flow.rs, with this table's occupancy), then the protocols. `spent`: the coins the block
   /// spends, if the caller has them (the index pass); else from `set_spent`
   fn process(&self, w: &mut RwTxn, h: u32, block: Option<&Block>, blocks: Option<&dyn BlockSource>, spent: Option<&[Vec<Coin>]>) -> R<()> {
-    crate::with_chain(self.cfg.chain, || self.process_(w, h, block, blocks, spent))
+    crate::with_config(&self.cfg, || self.process_(w, h, block, blocks, spent))
   }
 
   /// The moves of block `h` (way B): from Ord's first inscription height on; with Ord's log switched on, compared

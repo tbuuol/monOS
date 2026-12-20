@@ -1,6 +1,7 @@
 //! Addresses of output scripts (spec 1.1.4, display only) and the way the queries read an address or a script (spec
-//! 6.3). Litecoin mainnet, or on Bitcoin (this thread's `chain()`) testnet4 as rust-bitcoin's
-//! `Address::from_script(.., Testnet4)` that OPI uses (brc20-spec E10): versions 111/196, hrp "tb", v0 only 20/32 bytes.
+//! 6.3). Litecoin mainnet; Litecoin testnet (this thread's `ltc_testnet()`, 2026-12-20) with its own versions 111/58
+//! and hrp "tltc"; or on Bitcoin (this thread's `chain()`) testnet4 as rust-bitcoin's `Address::from_script(..,
+//! Testnet4)` that OPI uses (brc20-spec E10): versions 111/196, hrp "tb", v0 only 20/32 bytes.
 
 use chaind_core::addr::{base58check_decode, base58check_encode, segwit_decode, segwit_encode};
 
@@ -9,6 +10,11 @@ pub const P2SH: u8 = 50;
 /// The old P2SH version, accepted as input
 pub const P2SH_OLD: u8 = 5;
 pub const HRP: &str = "ltc";
+/// Litecoin testnet (Litecoin Core chainparams: PUBKEY_ADDRESS 111, SCRIPT_ADDRESS 58, SCRIPT_ADDRESS2 196, hrp "tltc")
+pub const LTC_TEST_P2PKH: u8 = 111;
+pub const LTC_TEST_P2SH: u8 = 58;
+pub const LTC_TEST_P2SH_OLD: u8 = 196;
+pub const LTC_TEST_HRP: &str = "tltc";
 /// Bitcoin testnet4
 pub const BTC_P2PKH: u8 = 111;
 pub const BTC_P2SH: u8 = 196;
@@ -21,8 +27,21 @@ fn btc() -> bool {
 fn hrp() -> &'static str {
   if btc() {
     BTC_HRP
+  } else if crate::ltc_testnet() {
+    LTC_TEST_HRP
   } else {
     HRP
+  }
+}
+
+/// The base58 versions of this thread's network: P2PKH, P2SH, the P2SH version also accepted as input
+fn versions() -> (u8, u8, u8) {
+  if btc() {
+    (BTC_P2PKH, BTC_P2SH, BTC_P2SH)
+  } else if crate::ltc_testnet() {
+    (LTC_TEST_P2PKH, LTC_TEST_P2SH, LTC_TEST_P2SH_OLD)
+  } else {
+    (P2PKH, P2SH, P2SH_OLD)
   }
 }
 
@@ -39,8 +58,8 @@ pub fn is_unspendable(s: &[u8]) -> bool {
 /// The address of a script: P2PKH, P2SH, any witness program (v0..v16, 2..40 bytes) except the MWEB boundary scripts
 pub fn address_of(s: &[u8]) -> Option<String> {
   match s {
-    [0x76, 0xa9, 20, .., 0x88, 0xac] if s.len() == 25 => Some(base58check_encode(if btc() { BTC_P2PKH } else { P2PKH }, &s[3..23])),
-    [0xa9, 20, .., 0x87] if s.len() == 23 => Some(base58check_encode(if btc() { BTC_P2SH } else { P2SH }, &s[2..22])),
+    [0x76, 0xa9, 20, .., 0x88, 0xac] if s.len() == 25 => Some(base58check_encode(versions().0, &s[3..23])),
+    [0xa9, 20, .., 0x87] if s.len() == 23 => Some(base58check_encode(versions().1, &s[2..22])),
     _ if is_boundary(s) => None,
     // Bitcoin: a v0 program is 20 or 32 bytes (rust-bitcoin)
     [0, n, ..] if btc() && *n != 20 && *n != 32 => None,
@@ -71,7 +90,7 @@ pub fn standard_address(s: &[u8]) -> Option<String> {
 }
 
 /// The script of an address: base58 P2PKH/P2SH (incl. version 5 on Litecoin), bech32/bech32m with hrp "ltc"
-/// (Bitcoin testnet4: 111/196, "tb")
+/// (Litecoin testnet: 111, 58 and 196, "tltc"; Bitcoin testnet4: 111/196, "tb")
 pub fn script_of_address(a: &str) -> Option<Vec<u8>> {
   if let Some((h, ver, prog)) = segwit_decode(a) {
     if h != hrp() {
@@ -85,7 +104,7 @@ pub fn script_of_address(a: &str) -> Option<Vec<u8>> {
   if pl.len() != 20 {
     return None;
   }
-  let (pkh, sh, sh_old) = if btc() { (BTC_P2PKH, BTC_P2SH, BTC_P2SH) } else { (P2PKH, P2SH, P2SH_OLD) };
+  let (pkh, sh, sh_old) = versions();
   match v {
     v if v == pkh => {
       let mut s = vec![0x76, 0xa9, 20];
@@ -183,5 +202,40 @@ mod bitcoin_tests {
       // a Litecoin address is not one here
       assert!(script_of_address("ltc1q").is_none());
     });
+  }
+}
+
+#[cfg(test)]
+mod litecoin_testnet_tests {
+  use super::*;
+  use crate::{with_config, LTC_MAINNET, LTC_TESTNET};
+
+  /// The owner of tbuuol.ltc on tLTC (inscription 8e1ae3e1…i0, 2026-12-20): ord gives tltc1q…tx3fu, the names index
+  /// gave the same program with the mainnet hrp (ltc1q…u5rc6k) before this fix
+  #[test]
+  fn testnet_addresses_have_their_own_prefixes() {
+    let own = "tltc1qnt2ya07afcxu2c7hpzs0zvdh2z67utjrtxq3fu";
+    let script = with_config(&LTC_TESTNET, || script_of_address(own)).expect("a testnet address reads on testnet");
+    assert_eq!(&script[..2], &[0, 20]);
+    with_config(&LTC_TESTNET, || {
+      assert_eq!(address_of(&script).as_deref(), Some(own));
+      // a mainnet address is not one here
+      assert!(script_of_address("ltc1qnt2ya07afcxu2c7hpzs0zvdh2z67utjru5rc6k").is_none());
+      let pkh = [vec![0x76, 0xa9, 20], vec![1; 20], vec![0x88, 0xac]].concat();
+      let a = address_of(&pkh).unwrap();
+      assert!(a.starts_with('m') || a.starts_with('n'), "{a}");
+      assert_eq!(script_of_address(&a).unwrap(), pkh);
+      let sh = [vec![0xa9, 20], vec![3; 20], vec![0x87]].concat();
+      let a = address_of(&sh).unwrap();
+      assert!(a.starts_with('Q'), "{a}");
+      assert_eq!(script_of_address(&a).unwrap(), sh);
+      // the old P2SH version (196, "2…") is read too
+      assert_eq!(script_of_address(&base58check_encode(196, &[3; 20])).unwrap(), sh);
+      assert!(address_of(&[vec![0x51, 32], vec![9; 32]].concat()).unwrap().starts_with("tltc1p"));
+    });
+    // the same program on mainnet: the address the index showed before
+    assert_eq!(with_config(&LTC_MAINNET, || address_of(&script)).as_deref(), Some("ltc1qnt2ya07afcxu2c7hpzs0zvdh2z67utjru5rc6k"));
+    // and the flag does not stay behind
+    assert!(!crate::ltc_testnet());
   }
 }

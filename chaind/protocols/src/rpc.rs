@@ -358,7 +358,7 @@ fn indexer_version() -> String {
 
 /// Answer a method of the protocols; None = not one of them
 pub fn call(sink: &ProtocolsSink, chain: &dyn ProtoChain, method: &str, p: &[Value]) -> Option<Res> {
-  crate::with_chain(sink.config().chain, || call_(sink, chain, method, p))
+  crate::with_config(sink.config(), || call_(sink, chain, method, p))
 }
 
 fn call_(sink: &ProtocolsSink, chain: &dyn ProtoChain, method: &str, p: &[Value]) -> Option<Res> {
