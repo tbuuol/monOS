@@ -31,6 +31,7 @@ let timer = null;
 const draft = { to: '', tx: '' };   // halb geschriebene Nachricht ueberlebt das Auffrischen
 let inbox = { next: 0, mine: [], keys: {}, seen: new Set() };   // entschluesselte Nachrichten (nur in diesem Tab)
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+N.setup({ esc });   // Sicherheits-Fix 2026-12-20 (A-W01): Meldungstexte escapen
 const pep = (s) => (Number(s || 0) / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 });
 const clean = (t) => String(t || '').trim().replace(/^@/, '').toLowerCase();
 const looksAddr = (t) => /^[1-9A-HJ-NP-Za-km-z]{26,35}$/.test(String(t || '').trim());
