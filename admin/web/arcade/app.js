@@ -11,8 +11,9 @@ import * as W from './wallet.js?v=13';
 import * as O from './omni.js?v=14';
 import * as S from './swap.js?v=4';
 import * as D from './ord.js?v=7';
-import * as U from './upload.js?v=2';
-import * as MT from './mbtools.js?v=3';
+import * as U from './upload.js?v=4';
+import * as MBL from './mbltc.js?v=5';
+import * as MT from './mbtools.js?v=5';
 import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=2';
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
@@ -641,7 +642,7 @@ let kotTab = store.get('arcade-kot-tab', 'coins');
 function mbTabs() {
   if (!mtReady) {
     mtReady = true;
-    MT.setup({ mb, mbSend, esc, msg, toast, pep, HU, me: () => me, kotAddress, feeFields, readFees, priceLines,
+    MT.setup({ mb, mbSend, esc, msg, toast, pep, HU, me: () => me, kotAddress, feeFields, readFees, priceLines, dustFor, checkDust, ACC,
       uploadDraw: async (el) => { U.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, chainParams: () => chainParams }); try { await loadParams(); } catch (e) { return toast(e.message, 'err'); } U.draw(el); } });
   }
   if (!['coins', 'mb'].includes(kotTab)) kotTab = 'coins';
@@ -692,7 +693,7 @@ function walletArea() {
   const acc = isAccount();
   accMode = acc;
   layout('wallet', ['Account', 'Coins', 'Send'], 'L');
-  P.L.innerHTML = `<div id="mbact"></div><div class="box" id="acctbox"><h2>Account</h2>
+  P.L.innerHTML = `<div id="mbact"></div><div id="mbltc"></div><div class="box" id="acctbox"><h2>Account</h2>
       <label id="chainlbl">Chain</label><div id="chainsel" class="csel"></div>
       <div class="chips" id="types"></div>
       <div id="kbody"></div><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
@@ -721,6 +722,7 @@ function walletArea() {
   }
   namesBox();
   actCard();
+  ltcActCard();
 }
 
 // Wallet nach einem neuen Block auffrischen, ohne die Bereiche neu aufzubauen: Konto, Verlauf/Sammlung bzw. Muenzen und die
@@ -730,6 +732,7 @@ function walletRefresh() {
   if ($('#coins')) loadCoins();
   if (!$('#names')?.contains(document.activeElement)) namesBox();
   if (!$('#mbact')?.contains(document.activeElement)) actCard();
+  if (!$('#mbltc')?.contains(document.activeElement)) ltcActCard();
   firstSteps();
   swapSection();
   loadWallets();
@@ -1417,6 +1420,20 @@ function feeFields(fee, prices) {
     <label for="mbpr">Prices: one line each, “from length: price in ${HU}”</label>
     <textarea id="mbpr" rows="4" spellcheck="false">${esc(prices.map(([l, v]) => `${l}: ${(v / 1e8).toFixed(8).replace(/\.?0+$/, '')}`).join('\n'))}</textarea>`;
 }
+/** Die echte Staubgrenze fuer `addr` auf `chain` (/api/dust, Admin wallets::dust_of; Nutzer 2026-12-20) */
+async function dustFor(chain, addr) {
+  const r = await api(`/api/dust?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(addr)}`);
+  if (r.error || !Number.isFinite(r.dust)) throw new Error(`Dust limit of ${addr} not readable${r.error ? `: ${r.error}` : ''}.`);
+  return r.dust;
+}
+const fmtCoin = (v, unit) => `${(v / 1e8).toFixed(8).replace(/\.?0+$/, '')} ${unit}`;
+/** Preise zwischen 0 und der Staubgrenze der Gebuehren-Adresse sperren (0 = frei bleibt erlaubt; Nutzer 2026-12-20) */
+async function checkDust(chain, fee, prices, unit) {
+  const dust = await dustFor(chain, fee);
+  const bad = prices.find(([, v]) => v > 0 && v < dust);
+  if (bad) throw new Error(`Price ${fmtCoin(bad[1], unit)} (from ${bad[0]} characters) is below the dust limit of the fee address ${fee}: ${fmtCoin(dust, unit)} (${dust} sat). Use 0 (free) or at least ${fmtCoin(dust, unit)}.`);
+  return dust;
+}
 function readFees() {
   const fee = $('#mbfee').value.trim();
   if (!fee) throw new Error('The fee address is missing.');
@@ -1430,6 +1447,16 @@ function readFees() {
   return { fee, prices };
 }
 /** Oben im Wallet, unabhaengig von Kette und Entsperren (Nutzer 2026-12-19): solange Kotia nicht aktiviert ist */
+/** MoonBrix auf Litecoin main aktivieren: nur fuer tbuuol.lwq sichtbar (Nutzer 2026-12-20, mbltc.js) */
+let mblReady = false;
+function ltcActCard() {
+  if (!me) { const el = $('#mbltc'); if (el) el.innerHTML = ''; return; }
+  if (!mblReady) {
+    MBL.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, mb, loadMine, loadParams, dustFor, checkDust, chain: () => curChain, acct: () => acct, chainParams: () => chainParams });
+    mblReady = true;
+  }
+  MBL.draw($('#mbltc')).catch(() => {});
+}
 async function actCard() {
   const el = $('#mbact');
   if (!el) return;
@@ -1452,6 +1479,7 @@ function activateBox(el) {
   $('#actgo').onclick = async () => {
     try {
       const { fee, prices } = readFees();
+      await checkDust(ACC, fee, prices, HU);
       const message = $('#mbmsg').value;
       const c = { cmd: 'activate', text: `MoonBrix on ${HN} activated`, genesis: KOT_GENESIS, fee, prices, mono: MONO_TXID, message };
       const r = await mbSend(box, c, { what: `Activate MoonBrix on ${HN}?`, lines: [['Protocol owner', me.address], ['Fee address', fee], ...priceLines(prices), ...(message ? [['Message', message]] : [])] });

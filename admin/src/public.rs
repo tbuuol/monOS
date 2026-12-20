@@ -446,6 +446,14 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     }
                 }
                 // name.tld auf jeder Coin (wallets.rs pay_to: Kotia = IP-Besitzer, sonst sein Wallet-Beweis)
+                // die echte Staubgrenze fuer eine Adresse (wallets::dust_of), fuer die Preis-Pruefung der Seite (Nutzer 2026-12-20)
+                ("GET", "/api/dust") => {
+                    let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or_default().to_string();
+                    match crate::wallets::dust_for(&q("chain="), &q("address=")) {
+                        Ok(d) => ok(json!({"dust": d})),
+                        Err(e) => ok(json!({"error": e})),
+                    }
+                }
                 ("GET", "/api/payto") => {
                     let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or_default().to_string();
                     match crate::wallets::pay_to(app, &q("chain="), &q("to=")) {

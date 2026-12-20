@@ -35,7 +35,8 @@ pub fn call(method: &str, params: Value) -> Result<Value, String> {
 }
 
 /// Die Ketten mit MoonBrix in dieser Reihenfolge (Apps: Kotia zuerst; Upload nur hierhin, Nutzer 2026-12-19 H1)
-pub const NETS: [&str; 3] = [NET, "ltctest", "btctest"];
+// "ltc" = Litecoin main (Nutzer 2026-12-20: MoonBrix-Index auf ltcmain, Aktivierung sendet er selbst)
+pub const NETS: [&str; 4] = [NET, "ltctest", "btctest", "ltc"];
 
 /// Eine mb_*-Methode von chaind auf `net` (eine der NETS, eigener Knoten)
 pub fn call_on(net: &str, method: &str, params: Value) -> Result<Value, String> {
@@ -65,7 +66,16 @@ pub fn read(net: Option<&str>, method: &str, params: Value) -> Result<Value, Str
     if !READ.contains(&method) {
         return Err("unknown MoonBrix method".into());
     }
-    call_on(net.unwrap_or(NET), method, params)
+    let net = net.unwrap_or(NET);
+    let mut v = call_on(net, method, params)?;
+    // mb_status: dazu die Spitze der Kette, damit die Seite sieht, ob MoonBrix schon bis oben gelesen hat (eine
+    // Aktivierung zaehlt nur, wenn vorher keine andere stand - erst nach dem Aufholen sicher zu sagen)
+    if method == "mb_status" && v.is_object() {
+        if let Some(port) = crate::wallets::own_port(net) {
+            v["tip"] = crate::wallets::share_rpc(port, "getblockcount", json!([])).unwrap_or(Value::Null);
+        }
+    }
+    Ok(v)
 }
 
 /// Eine Nutzlast pruefen: "MB" + Befehl, hex
@@ -80,7 +90,6 @@ fn payload_of(hex_s: &str) -> Result<Vec<u8>, String> {
 /// Das Angebot fuer einen MoonBrix-Befehl: `b` = {"payload": hex, "target": Adresse?, "pay": [{"to", "value"}],
 /// "fee": sat}. Absender ist immer die Kotia-Adresse des Kontos (P2PKH; P2PK zaehlt in MoonBrix nicht, Spec 2.3).
 pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
-    let h = crate::home::home();
     let from = crate::home::home_address(account).ok_or("this account has no Kotia address")?;
     let payload = payload_of(b["payload"].as_str().unwrap_or(""))?;
     let fee = b["fee"].as_u64().unwrap_or(0);
@@ -96,15 +105,16 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
             return Err("The target is your own address.".into());
         }
         let s = crate::home::script_of(t).ok_or("The target is not a Kotia address.")?;
-        outputs.push(json!({"value": h.dust, "script": s}));
+        outputs.push(json!({"value": crate::wallets::dust_hex(NET, &s), "script": s}));
     }
     for p in b["pay"].as_array().cloned().unwrap_or_default() {
         let to = p["to"].as_str().unwrap_or("");
         let v = p["value"].as_u64().ok_or("pay: value missing")?;
-        if v < h.dust {
-            return Err(format!("A payment below the dust limit ({} KOT) cannot be sent.", h.dust as f64 / 1e8));
-        }
         let s = crate::home::script_of(to).ok_or_else(|| format!("{to} is not a Kotia address."))?;
+        let dust = crate::wallets::dust_hex(NET, &s);
+        if v < dust {
+            return Err(format!("A payment below the dust limit for {to} ({} KOT) cannot be sent.", crate::fmt_pep(dust)));
+        }
         outputs.push(json!({"value": v, "script": s}));
     }
     // `parent`: eine eigene, noch unbestaetigte MoonBrix-Transaktion, deren Wechselgeld diese ausgibt -> sie steht im
@@ -127,6 +137,16 @@ pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, p
     let h = crate::home::home();
     let from = crate::home::home_address(account).ok_or("this account has no Kotia address")?;
     let mine = crate::home::script_of(&from).ok_or("this account has no Kotia address")?;
+    let dust = crate::wallets::dust_hex(NET, &mine);
+    // Kotia-Relay (qKotia policy/policy.cpp IsStandardTx, "multi-op-return"): mehr als ein OP_RETURN nur, wenn sie
+    // hoechstens die Haelfte der Ausgaben sind -> mit Ausgaben an die eigene Adresse (je genau Staub) auffuellen; sie
+    // bleiben dem Konto. Ohne Wechselgeld gezaehlt, das wegfallen kann (Nutzer 2026-12-20).
+    let data = outputs.iter().filter(|o| o["script"].as_str().is_some_and(|s| s.starts_with("6a"))).count();
+    if data > 1 {
+        while outputs.len() < 2 * data {
+            outputs.push(json!({"value": dust, "script": mine}));
+        }
+    }
     let need: u64 = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum();
     let mut coins = crate::wallets::coins_on(app, NET, &from)?;
     let from_parent = |c: &Value| parent.is_some_and(|p| c["txid"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(p)));
@@ -139,7 +159,7 @@ pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, p
     for c in &coins {
         inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]}));
         total += c["sats"].as_u64().unwrap_or(0);
-        if total >= need + fee + h.dust || total == need + fee {
+        if total >= need + fee + dust || total == need + fee {
             break;
         }
     }
@@ -148,7 +168,7 @@ pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, p
             crate::fmt_pep(need + fee)));
     }
     let change = total - need - fee;
-    if change >= h.dust {
+    if change >= dust {
         outputs.push(json!({"value": change, "script": mine}));
     }
     let fee = total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>();
