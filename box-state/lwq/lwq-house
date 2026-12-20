@@ -1,0 +1,11 @@
+#!/bin/sh
+# LiteWorldsQuest beta: the house (game server), run by /usr/lib/monos/node-supervise from S68lwq.
+# Binary /state/lwq/bin, content /state/lwq/content (the game's content modules), player data /state/lwq/data (uid 1020).
+# Behind Caddy: https://liteworlds.quest/lwq/ws -> 127.0.0.1:8097. Sign-in through the arcade's /api/me.
+L=/state/lwq
+[ -d "$L/content/core/world" ] || { echo "lwq: content fehlt unter $L/content" >&2; exit 3; }
+export LWQ_BIND=127.0.0.1:8097 LWQ_CONTENT=$L/content LWQ_STATE=$L/data LWQ_ARCADE=127.0.0.1:8091 \
+	LWQ_ORIGINS=https://liteworlds.quest
+# monOS (seit 2026-12-19: /usr/lib/monos; aeltere Slots: /usr/lib/arcadeos)
+R=/usr/lib/monos; [ -x $R/runas ] || R=/usr/lib/arcadeos
+exec $R/runas 1020 1020 $L/bin/lwq-house >>/state/lwq/data/house.log 2>&1

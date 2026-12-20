@@ -1,4 +1,4 @@
-// arcade.realtime (LiteWorldsQuest monOS): rooms with players on any arcade of the mesh. Same messages as the
+// arcade.realtime (LiteWorldsQuest ArcadeOS): rooms with players on any arcade of the mesh. Same messages as the
 // other arcades (arcade: 'realtime'): the app window around the page joins the room for it, as "<this app>/<room>".
 //
 //   arcade.realtime.join('lobby').then(function (room) {

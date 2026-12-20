@@ -1,0 +1,10 @@
+#!/bin/sh
+# Startskript von arcnode (eigener ARCADE-Knoten) fuer /etc/init.d/S62arcnode (ueber node-supervise). Laeuft im
+# Vordergrund; 3 = Programm oder Daten fehlen. Kerne 0-2 (taskset 7) und nice 10 (Knoten-Plan K4).
+# Nutzer 1031, Gruppe 1001 (nur fuer /run/meshd/ext.sock: 0660, Gruppe 1001). Argumente von node-supervise
+# (-printtoconsole=0) werden ignoriert. Daten: /state/arcnode/data (NVMe), Log: /state/arcnode/arcnode.log
+D=/state/arcnode
+[ -x $D/bin/arcnode ] && [ -d $D/data ] || exit 3
+# monOS (seit 2026-12-19: /usr/lib/monos; aeltere Slots: /usr/lib/arcadeos)
+R=/usr/lib/monos; [ -x $R/runas ] || R=/usr/lib/arcadeos
+exec nice -n 10 taskset 7 $R/runas 1031 1001 env ARCNODE_DIR=$D/data $D/bin/arcnode >> $D/arcnode.log 2>&1

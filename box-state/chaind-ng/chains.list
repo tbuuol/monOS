@@ -1,0 +1,8 @@
+# name = module
+# 2026-12-11: alle Ketten auf dem neuen Index (RocksDB, chaind.rocks-e066b7d). Reihenfolge Nutzer: KOT, tLTC, tBTC.
+# Zurueck: bin/chaind.cache-mempool + chains.list.bak-vor-rocks (alte index.lmdb liegen unveraendert daneben)
+kotia = kot   # wieder an 2026-12-12 16:2x, Indizes auf NVMe /state/ssd
+ltctest = ltc   # wieder an 2026-12-12 16:2x, Indizes auf NVMe /state/ssd
+btctest = btc   # wieder an 2026-12-12 16:2x, Indizes auf NVMe /state/ssd
+ltcmain = ltc   # wieder an 2026-12-15 04:1x: chaind.wayb-dcbb614 (Ord ohne Bewegungs-Log V), Ord neu ab 0 (Nutzer OK)
+# btcmain = btc   # aus 2026-12-07 (User: Bitcoin-Sync aus, entlastet Leihen/Ledger)

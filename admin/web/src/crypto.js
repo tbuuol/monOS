@@ -1,4 +1,4 @@
-// monOS-Admin: alles, was im Browser mit Schluesseln zu tun hat. Die 12 Woerter und der private Schluessel
+// ArcadeOS-Admin: alles, was im Browser mit Schluesseln zu tun hat. Die 12 Woerter und der private Schluessel
 // verlassen den Browser nie; die Box bekommt nur oeffentliche Schluessel, Adressen und fertige Signaturen.
 //
 // Gleich wie die Arcade-Wallets (dogecoin-arcade coins.js), damit dieselben Woerter dort dasselbe Konto sind:

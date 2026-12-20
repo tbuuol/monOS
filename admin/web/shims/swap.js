@@ -1,4 +1,4 @@
-// arcade.swap (LiteWorldsQuest monOS): trades between two players of a game. Same messages as the other arcades
+// arcade.swap (LiteWorldsQuest ArcadeOS): trades between two players of a game. Same messages as the other arcades
 // (arcade: 'swap'); the app window around the page does all of it: it asks each player in their own window, signs
 // in their browser and sends one transaction that moves both sides or neither. The page never sees a key.
 //

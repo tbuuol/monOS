@@ -1,0 +1,130 @@
+# Webserver der Box (Caddy) – Vorlage. Die echte Konfiguration ist /state/web/Caddyfile
+# (beim ersten Start von hier kopiert). Nach dem Bearbeiten: /etc/init.d/S71web restart
+# (die Datei wird vorher geprueft; ist sie fehlerhaft, laeuft die alte weiter).
+#
+# Websites:     /state/web/sites/<domain>/            (statische Dateien, root gehoert alles)
+# Zertifikate:  /state/web/caddy                      (Let's Encrypt, automatisch)
+# Neue Domain:  A-Record auf die Box (siehe /state/ddns/config), Block wie unten anlegen, restart.
+
+{
+	admin off
+	storage file_system /state/web/caddy
+}
+
+(site) {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		?Referrer-Policy strict-origin-when-cross-origin
+		# ? = nur wenn noch keiner gesetzt ist: /content/* setzt no-referrer (Betrachter-Ticket in der Adresse)
+		-Server
+	}
+}
+
+
+# Die alte Omnilite-Wallet-Seite (liteworlds.quest -> Genesis.html + omniproxy) ist seit 2026-12-03 abgeschaltet;
+# Dateien bleiben in /state/web/sites/liteworlds.quest. Die Arcade-Dateien liegen weiter unter sites/arcade.liteworlds.quest.
+# Arcade fuer Nutzer (monos-admin, oeffentlicher Teil auf 127.0.0.1:8091): Konten, @name, Startguthaben.
+# Schluessel bleiben im Browser; daher strenge CSP (nur eigene Skripte, keine fremden Verbindungen).
+# Alte Adresse: arcade.liteworlds.quest leitet seit 2026-12-03 auf die Hauptdomain um (308 behaelt POST).
+# CORS-Kopf, damit fetch-Aufrufe anderer Arcades (Packs, /r) der Umleitung folgen duerfen.
+arcade.liteworlds.quest {
+	header Access-Control-Allow-Origin *
+	redir https://liteworlds.quest{uri} 308
+}
+
+liteworlds.quest {
+	import site
+	header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	header Cross-Origin-Opener-Policy same-origin
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8091
+	}
+	# Inschriften (monos-admin content.rs): sandboxed, eigene Sicherheits-Kopfzeilen vom Dienst
+	# Lese-Schnittstellen fuer Apps (monos-admin r.rs)
+	# Raeume fuer App-Fenster (monos-admin rt.rs)
+	handle /rt/* {
+		reverse_proxy 127.0.0.1:8099
+	}
+	handle /r/* {
+		reverse_proxy 127.0.0.1:8098
+	}
+	# git clone https://liteworlds.quest/git/@owner/name (monos-admin arcgit.rs): Gits einfaches HTTP-Protokoll, nur Lesen
+	handle /git/* {
+		reverse_proxy 127.0.0.1:8098
+	}
+	handle /content/* {
+		header Content-Security-Policy "sandbox allow-scripts allow-pointer-lock; default-src 'self' https://liteworlds.quest data: blob:; script-src 'self' https://liteworlds.quest 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'self' https://liteworlds.quest 'unsafe-inline' data:; img-src 'self' https://liteworlds.quest data: blob:; media-src 'self' https://liteworlds.quest data: blob:; font-src 'self' https://liteworlds.quest data:; connect-src 'self' https://liteworlds.quest; frame-src 'self' https://liteworlds.quest; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://liteworlds.quest"
+		# Betrachter-Ticket (?v=) steht in der Adresse: nie als Referer hinaus, die Seite schickt es als Kopfzeile X-Arcade-Page (admin viewer.rs)
+		header Referrer-Policy no-referrer
+		reverse_proxy 127.0.0.1:8098 {
+			header_down -Content-Security-Policy
+			header_down -Referrer-Policy
+		}
+	}
+	handle /signin/* {
+		reverse_proxy 127.0.0.1:8091
+	}
+	# LiteWorldsQuest beta: the house (WebSocket, sign-in through the arcade cookie) and the game page
+	handle /lwq/ws {
+		reverse_proxy 127.0.0.1:8097
+	}
+	handle /lwq-beta/* {
+		# the game's data (ground, figures, models) goes out packed too: the files themselves stay as they are
+		encode {
+			zstd
+			gzip
+			match {
+				header Content-Type application/octet-stream*
+				header Content-Type model/gltf*
+			}
+		}
+		root * /state/web/sites/arcade.liteworlds.quest
+		header Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-xWtmUPvg1/wYZs/ZavvoeZeskRBAEsAuFlYyjiAlhIw='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		header Cache-Control no-cache
+		file_server
+	}
+	# LiteWorldsQuest rebuild (lwq2), beside the beta. /lwq2/a/ holds files named by their hash: cached for good and
+	# readable from other arcades. Everything else is asked for again each time. No COEP here (other arcades embed).
+	handle /lwq2/* {
+		root * /state/web/sites/arcade.liteworlds.quest
+		header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		@lwq2packs path /lwq2/a/*
+		@lwq2rest not path /lwq2/a/*
+		header @lwq2packs Cache-Control "public, max-age=31536000, immutable"
+		header @lwq2packs Access-Control-Allow-Origin *
+		header @lwq2packs Cross-Origin-Resource-Policy cross-origin
+		header @lwq2rest Cache-Control no-cache
+		header /lwq2/manifest.json Access-Control-Allow-Origin *
+		file_server {
+			precompressed zstd br gzip
+		}
+	}
+	handle {
+		root * /state/web/sites/arcade.liteworlds.quest
+		header Cache-Control no-cache
+		file_server
+	}
+}
+# Alles andere auf Port 80 (Aufruf ueber IP oder Geraetenamen): die Monitor-Seite, nur aus dem LAN.
+# @lan (private Adressen + aktuelles IPv6-Praefix des LANs) schreibt S71web nach /run/web/lan.caddy.
+http:// {
+	import /run/web/lan.caddy
+	handle @lan {
+		# Arcade einrichten (monos-admin): Seite + API, nur aus dem LAN
+		redir /admin /admin/
+		handle /admin/api/* {
+			reverse_proxy 127.0.0.1:8090
+		}
+		handle_path /admin/* {
+			# Seite aus /state (Aenderungen ohne OS-Update), wie Monitor und Arcade
+			root * /state/web/admin
+			header Cache-Control no-store
+			file_server
+		}
+		reverse_proxy 127.0.0.1:8080
+	}
+	respond 404
+}
