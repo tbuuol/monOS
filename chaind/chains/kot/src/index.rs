@@ -487,7 +487,21 @@ fn not_older_than_inputs(txs: &[Tx], coins: &[Vec<SpentCoin>]) -> Result<(), Str
 }
 
 pub fn index_block(idx: &Index, w: &mut RwTxn, view_params: &'static arcade_chain::params::ChainParams, rules: &arcade_chain::params::ChainParams, b: &Block, height: u32, state: &mut PosState, full: bool, mtp: &dyn Fn(u32) -> Option<u32>) -> Result<(), String> {
-    let coins = idx.apply_block(w, b, height)?;
+    index_block_why(idx, w, view_params, rules, b, height, state, full, mtp).map_err(|e| e.why)
+}
+
+/// Why a block did not go into the index. Security fix 2026-12-20 (B-01): `rule` = the block breaks Kotia's rules
+/// (kernel, signature, bits, inputs' times, the transaction rules): the core may drop its branch. Not for what the
+/// store says (a coin not found, a write that failed): that may be our own fault, and the branch stays.
+pub struct BlockFail {
+    pub rule: bool,
+    pub why: String,
+}
+
+pub fn index_block_why(idx: &Index, w: &mut RwTxn, view_params: &'static arcade_chain::params::ChainParams, rules: &arcade_chain::params::ChainParams, b: &Block, height: u32, state: &mut PosState, full: bool, mtp: &dyn Fn(u32) -> Option<u32>) -> Result<(), BlockFail> {
+    let store = |why: String| BlockFail { rule: false, why };
+    let rule = |why: String| BlockFail { rule: true, why };
+    let coins = idx.apply_block(w, b, height).map_err(store)?;
     if full {
         // Kotia's rules before the state moves (the kernel is the coin the coinstake's first input spent)
         let kernel = if b.is_proof_of_stake() {
@@ -497,18 +511,18 @@ pub fn index_block(idx: &Index, w: &mut RwTxn, view_params: &'static arcade_chai
         };
         // the parent's median time past decides whether Scrypt is back (only asked above the last PoW height)
         let reactivated = height > crate::kotia::LAST_POW_BLOCK
-            && crate::kotia::scrypt_reactivated(height, mtp(height - 1).ok_or_else(|| format!("no median time past at {}", height - 1))?);
-        state.check(view_params, b, height, kernel, reactivated)?;
-        not_older_than_inputs(&b.txs, &coins)?;
+            && crate::kotia::scrypt_reactivated(height, mtp(height - 1).ok_or_else(|| store(format!("no median time past at {}", height - 1)))?);
+        state.check(view_params, b, height, kernel, reactivated).map_err(rule)?;
+        not_older_than_inputs(&b.txs, &coins).map_err(rule)?;
     }
     let spent: Vec<Vec<Spent>> = coins
         .iter()
         .map(|v| v.iter().map(|c| Spent { value: c.coin.value, script: &c.coin.script, height: c.coin.height, coinbase: c.coin.coinbase, pegout: false }).collect())
         .collect();
     let flags = if full { Some(crate::kotia::script_flags(b.header.time)) } else { None };
-    consensus::check(rules, b, height, &spent, flags, mtp).map_err(|e| format!("tx {}: {}", e.tx.to_hex(), e.why))?;
+    consensus::check(rules, b, height, &spent, flags, mtp).map_err(|e| rule(format!("tx {}: {}", e.tx.to_hex(), e.why)))?;
     let staked = state.step(b);
-    idx.put_pos(w, height, &state.modifier, staked)
+    idx.put_pos(w, height, &state.modifier, staked).map_err(store)
 }
 
 /// The index thread: follows what the core has stored, from stage Live on. Ends when the chain stops.
@@ -589,6 +603,8 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
         let t0 = Instant::now();
         let mut confirmed: Vec<Block> = Vec::new();
         let mut st = state.clone().unwrap();
+        // security fix 2026-12-20 (B-01): the block that broke Kotia's rules, for the core (it drops its branch)
+        let mut broke: Option<u32> = None;
         let result = (|| -> Result<u32, String> {
             let mut w = idx.env.write_txn().map_err(|e| e.to_string())?;
             let mut h = indexed;
@@ -597,8 +613,13 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                 let next = h + 1;
                 let Some(raw) = view.block(next) else { break };
                 let b = Block::parse_with(&raw, &view.params.format).map_err(|e| format!("block {next} on disk does not parse: {e}"))?;
-                index_block(&idx, &mut w, view.params, &rules, &b, next, &mut st, next > live_at, &|x| mtp(&view, x))
-                    .map_err(|e| format!("block {next} breaks the rules: {e}"))?;
+                index_block_why(&idx, &mut w, view.params, &rules, &b, next, &mut st, next > live_at, &|x| mtp(&view, x))
+                    .map_err(|e| {
+                        if e.rule {
+                            broke = Some(next);
+                        }
+                        format!("block {next} breaks the rules: {}", e.why)
+                    })?;
                 if next > live_at {
                     confirmed.push(b);
                 }
@@ -634,6 +655,9 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
             Err(e) => {
                 // the state stays as it was before the batch (the batch was not written)
                 say(&format!("stopped at block {}: {e}; trying again in a minute", indexed + 1));
+                if let Some(h) = broke {
+                    view.block_unusable(h, &e);
+                }
                 view.wait_for_blocks(Duration::from_secs(60));
             }
         }

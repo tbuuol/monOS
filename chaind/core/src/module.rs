@@ -110,9 +110,17 @@ pub struct Progress {
     /// The indexes of their own beside the module's (txindex, Omni, Ord ...): where each stands, for
     /// getblockchaininfo and the monitor's chain tiles (2026-12-11)
     pub indexes: Mutex<std::collections::BTreeMap<String, IndexState>>,
+    /// Security fix 2026-12-20 (B-01): the height of a stored block the module found breaking the chain's rules, and
+    /// why; the core drops its branch (sync.rs heal / discard_from)
+    pub(crate) unusable: Mutex<Option<(u32, String)>>,
 }
 
 impl Progress {
+    /// The block the module reported unusable, once (sync.rs takes it)
+    pub fn take_unusable(&self) -> Option<(u32, String)> {
+        self.unusable.lock().unwrap().take()
+    }
+
     /// The stage now: Init until the core says Live; Live becomes Synchron while the module's index has caught up
     /// with every block on disk and the blocks with every header.
     pub fn stage(&self) -> Stage {
@@ -255,6 +263,12 @@ impl ChainView {
     /// The index has taken in block `height`, not written yet (getblockchaininfo `indexed_ram`)
     pub fn set_indexed_ram(&self, height: u32) {
         self.progress.indexed_ram.store(height, Ordering::SeqCst);
+    }
+    /// Security fix 2026-12-20 (B-01): the block at `height` (above what the module has indexed) breaks the chain's
+    /// rules. The core drops the branch from there and does not take that header again for a while; the module
+    /// then waits for the blocks of another branch as usual.
+    pub fn block_unusable(&self, height: u32, why: &str) {
+        *self.progress.unusable.lock().unwrap() = Some((height, why.to_string()));
     }
     /// Sleep until the core has stored more blocks, the chain is stopped, or `d` has passed.
     pub fn wait_for_blocks(&self, d: Duration) {
