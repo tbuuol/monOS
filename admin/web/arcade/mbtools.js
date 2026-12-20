@@ -8,7 +8,7 @@
 // Einfacher Name (Nutzer 2026-12-19): Name eingeben -> auf der oeffentlichen TLD "lwq" die naechste freie IP
 // ab 1.0.0.1 claimen (9), nach dem Block der IP den Namen geben (11). Grenze 1 IP je Adresse (MoonBrix-Vorgabe).
 
-import * as U from './upload.js?v=9';
+import * as U from './upload.js?v=10';
 import * as T from './ordtx.js?v=2';
 
 let X = null;
