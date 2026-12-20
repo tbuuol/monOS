@@ -875,3 +875,47 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 .otn b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--head); letter-spacing:.04em; }
 .otk .amt { display:block; margin-top:.15em; font-size:1.15rem; overflow:hidden; text-overflow:ellipsis; }
 #tokens .kv, #tokens .list, #tokens .omore { max-width:46rem; }
+/* Etch: Bild (Delegate, tLTC) – feste Groesse, damit das Formular nicht waechst */
+.drpic { width:8rem; height:8rem; margin:.4em 0 .2em; overflow:hidden; display:grid; place-items:center; background:#01070d; box-shadow:inset 0 0 0 1px var(--edge-soft); }
+.drpic .dimg { width:100%; height:100%; object-fit:contain; display:block; }
+.drpic .dtext { margin:0; padding:4px; width:100%; height:100%; overflow:hidden; white-space:pre-wrap; word-break:break-all; font:.6rem/1.25 var(--mono); color:var(--muted); }
+.drpic > .muted.small { font-size:.65rem; padding:4px; overflow:hidden; word-break:break-all; text-align:center; }
+/* Etch: offene Etchings (aus den Commit-Notizen) mit Stand + Finish */
+.etchopen:empty { display:none; }
+.etchopen { margin:.2em 0 .8em; }
+.etchrow { display:flex; align-items:center; gap:.7em; padding:.45em .55em; margin:.3em 0; box-shadow:inset 0 0 0 1px var(--edge-soft); }
+.etchrow .etchtxt { flex:1; min-width:0; overflow-wrap:anywhere; }
+.etchrow button { flex:none; }
+.drpic.sm { width:3rem; height:3rem; margin:0; flex:none; }
+
+/* Bleibende Meldungen: Feld oben in der Mitte (nur sichtbar, solange eine offen ist), Zahl rechts, Liste beim Darueberfahren */
+.top { position:relative; }
+.notif { position:absolute; left:50%; top:50%; transform:translate(-50%, -50%); z-index:70; }
+.notif.hidden { display:none; }
+.nf-btn { display:flex; align-items:center; gap:.55em; max-width:min(34vw, 30rem); padding:.32em .5em .32em .7em; background:var(--bg0); color:var(--text);
+  box-shadow:inset 0 0 0 1px var(--edge-soft); font:.78rem/1.2 var(--body); letter-spacing:.02em; text-transform:none; clip-path:polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px); }
+.nf-btn .nf-dot { flex:none; width:.55em; height:.55em; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok); }
+.notif.wait .nf-dot { background:var(--acc); box-shadow:0 0 8px var(--acc); } .notif.err .nf-dot { background:var(--warn); box-shadow:0 0 8px var(--warn); }
+.nf-btn .nf-last { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; min-width:0; }
+.nf-btn .nf-n { flex:none; min-width:1.45em; padding:.05em .35em; border-radius:.8em; background:var(--warn); color:#fff; font:700 .7rem/1.35 var(--mono); text-align:center; }
+.notif.wait .nf-n { background:var(--acc); color:#001018; } .notif.ok .nf-n { background:var(--ok); color:#001018; }
+.notif.ping .nf-btn { animation:nfping .9s ease-out 1; }
+@keyframes nfping { 0% { box-shadow:inset 0 0 0 1px var(--edge-soft), 0 0 0 0 rgba(var(--pri-rgb), .7); } 100% { box-shadow:inset 0 0 0 1px var(--edge-soft), 0 0 0 14px rgba(var(--pri-rgb), 0); } }
+.nf-list { display:none; position:fixed; z-index:80; max-height:min(60vh, 32rem); overflow:auto;
+  padding:6px; background:linear-gradient(160deg, rgba(var(--pri-rgb), .14), var(--panel) 70%), var(--bg0); border:1px solid var(--edge-soft);
+  -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px); box-shadow:0 8px 30px rgba(0,0,0,.5); clip-path:polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px); }
+.nf-list.show { display:block; }
+.nf-item { display:flex; gap:8px; align-items:flex-start; padding:8px 8px 8px 10px; margin:4px 0; border-left:3px solid var(--ok); background:rgba(0,0,0,.18); font-size:.9rem; }
+.nf-item.err { border-left-color:var(--warn); } .nf-item.wait { border-left-color:var(--acc); }
+.nf-item .nf-main { flex:1; min-width:0; overflow-wrap:anywhere; }
+.nf-item .nf-t { display:block; margin-top:.25em; color:var(--muted); font:.68rem/1 var(--mono); }
+.nf-item .nf-rep { color:var(--muted); font-weight:400; }
+.nf-item .x { padding:0 .3em; background:none; color:var(--muted); box-shadow:none; clip-path:none; font:700 1.15rem/1 var(--body); }
+.nf-item .nf-acts { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; } .nf-item .nf-acts button { padding:.25em .6em; font-size:.75rem; }
+.nf-foot { text-align:right; padding:2px 4px 0; } .nf-foot .link { font-size:.75rem; }
+@media (max-width:700px), (orientation:portrait) {
+  .notif { position:static; transform:none; order:2; }
+  .nf-btn { max-width:none; padding:.3em .45em; }
+  .nf-btn .nf-last { display:none; }
+}
+@media (prefers-reduced-motion:reduce) { .notif.ping .nf-btn { animation:none; } }

@@ -10,12 +10,13 @@ import * as C from './crypto.js?v=15';
 import * as W from './wallet.js?v=13';
 import * as O from './omni.js?v=14';
 import * as S from './swap.js?v=4';
-import * as D from './ord.js?v=7';
-import * as U from './upload.js?v=4';
-import * as MBL from './mbltc.js?v=5';
-import * as MT from './mbtools.js?v=5';
+import * as D from './ord.js?v=11';
+import * as U from './upload.js?v=7';
+import * as MBL from './mbltc.js?v=8';
+import * as MT from './mbtools.js?v=8';
 import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=2';
+import * as N from './notify.js?v=3';
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 C.setHome(HOME);
@@ -101,6 +102,8 @@ function busy(btn, on) { btn.disabled = on; }
 const events = [];   // die letzten Meldungen fuers Laufband
 function toast(text, kind = 'ok') {
   events.unshift({ text, kind }); events.length = Math.min(events.length, 3);
+  // entsperrt: ein Fehler bleibt im Feld oben in der Mitte stehen (dort wegklicken); hier nur kurz
+  const kept = kind === 'err' && N.ready() && !!N.add({ kind: 'err', text });
   ticker();
   const t = document.createElement('div');
   t.className = `toast ${kind}`;
@@ -109,7 +112,7 @@ function toast(text, kind = 'ok') {
   $('#toasts').prepend(t);
   const go = () => { t.classList.add('out'); setTimeout(() => t.remove(), 300); };
   t.querySelector('.x').onclick = go;
-  if (kind !== 'err') setTimeout(go, 5000);   // Fehler bleiben stehen, bis man sie wegklickt
+  if (kind !== 'err' || kept) setTimeout(go, 5000);   // Fehler bleiben stehen (gesperrt hier, entsperrt im Feld oben)
 }
 // A4: Statuslaempchen in der Kopfleiste
 let lampKnown = false;   // hat schon ein kettenabhaengiger Aufruf etwas gesagt?
@@ -538,6 +541,7 @@ function words(w) {
 async function home() {
   clearInterval(timer);
   if (!acct) return boot();
+  if (!N.ready()) await N.open(acct.words, localId()).catch(() => {});
   try { me = await api('/api/me'); } catch (e) {
     // Sitzung weg (z. B. Neustart der Box, sie haelt Sitzungen nur im RAM): mit den entsperrten Woertern neu anmelden
     if (e.status === 401) { try { await signIn(acct); return home(); } catch { me = null; acct = null; return boot(); } }
@@ -599,52 +603,61 @@ let accMode = null;       // mit welcher Ansicht walletArea zuletzt gebaut hat (
 // Reiter der Muenzliste auf den Testnetzen mit Ord/Omni (Nutzer 2026-12-11): "Coins | Omnilayer | Ordinals".
 // Omnilayer = omni.js (tLTC und tBTC), Ordinals = ord.js. Die Box rechts folgt dem Reiter: Send / Omni actions / Ord actions.
 const hasTokens = () => curChain === 'ltctest' || curChain === 'btctest';
-const hasTabs = () => hasTokens() || curChain === ACC;   // Kotia: Coins | MoonBrix (Nutzer 2026-12-19)
+// Ordinals: dazu Litecoin main (Nutzer 2026-12-20; Omnilite auf LTC main erst nach eigenem Plan: Exodus-Regeln)
+const hasOrd = () => hasTokens() || curChain === 'ltc';
+// MoonBrix-Reiter: Kotia (2026-12-19), Litecoin Testnet4 + Litecoin (Nutzer 2026-12-20: fuer alle, folgt der Wallet-Kette)
+const hasMb = () => curChain === ACC || curChain === 'ltctest' || curChain === 'ltc';
+const hasTabs = () => hasTokens() || hasOrd() || hasMb();
 const tabKey = () => (curChain === ACC ? 'arcade-kot-tab' : 'arcade-ltctest-tab');
 let coinTab = store.get('arcade-ltctest-tab', 'coins');
-if (!['coins', 'tokens', 'ord'].includes(coinTab)) coinTab = 'coins';
+if (!['coins', 'tokens', 'ord', 'mb'].includes(coinTab)) coinTab = 'coins';
 let omniReady = false;
 let ordReady = false;
 let mtReady = false;
 function coinTabs() {
   if (curChain === ACC) return mbTabs();
-  if (!['coins', 'tokens', 'ord'].includes(coinTab)) coinTab = 'coins';
+  mtSetup();
+  if (!['coins', 'tokens', 'ord', 'mb'].includes(coinTab) || (!hasTokens() && coinTab === 'tokens') || (!hasOrd() && coinTab === 'ord') || (!hasMb() && coinTab === 'mb')) coinTab = 'coins';
   if (!omniReady) {
     omniReady = true;
     O.setup({ api, localId: () => localId(), esc, msg, toast, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, chain: () => curChain, setBusy: (on) => { busyNow = on; } });
   }
   if (!ordReady) {
     ordReady = true;
-    D.setup({ api, esc, msg, toast, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; } });
+    D.setup({ api, esc, msg, toast, note: N, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; } });
   }
   const show = () => {
     const tok = coinTab === 'tokens';
     const ord = coinTab === 'ord';
+    const mbt = coinTab === 'mb';
+    const tg = (sel, on) => { const x = $(sel); if (x) x.classList.toggle('hidden', !on); };
     $('#ct').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.t === coinTab));
-    $('#coinspane').classList.toggle('hidden', tok || ord);
-    $('#tokens').classList.toggle('hidden', !tok);
-    $('#ordpane').classList.toggle('hidden', !ord);
-    $('#sendh').textContent = tok ? 'Omni actions' : ord ? 'Ord actions' : 'Send';
-    $('#sendform').classList.toggle('hidden', tok || ord);
-    $('#tokact').classList.toggle('hidden', !tok);
-    $('#ordact').classList.toggle('hidden', !ord);
+    $('#coinspane').classList.toggle('hidden', tok || ord || mbt);
+    tg('#tokens', tok); tg('#ordpane', ord); tg('#mbpane', mbt);
+    $('#sendh').textContent = tok ? 'Omni actions' : ord ? 'Ord actions' : mbt ? 'MoonBrix actions' : 'Send';
+    $('#sendform').classList.toggle('hidden', tok || ord || mbt);
+    tg('#tokact', tok); tg('#ordact', ord); tg('#mbtact', mbt);
     $('#sendbox').querySelector(':scope > .msg')?.remove();
     const pt = (k, t) => { const b = $('#ptabs').querySelector(`[data-p="${k}"]`); if (b) b.textContent = t; };
-    pt('M', tok ? 'Omnilayer' : ord ? 'Ordinals' : 'Coins'); pt('R', tok || ord ? 'Actions' : 'Send');
+    pt('M', tok ? 'Omnilayer' : ord ? 'Ordinals' : mbt ? 'MoonBrix' : 'Coins'); pt('R', tok || ord || mbt ? 'Actions' : 'Send');
     if (tok) { O.tokensPane($('#tokens')); O.actionsPane($('#tokact')); }
     if (ord) { D.ordPane($('#ordpane')); D.actionsPane($('#ordact')); }
+    if (mbt) MT.draw($('#mbpane'), $('#mbtact'));
   };
   $('#ct').querySelectorAll('button').forEach((b) => { b.onclick = () => { coinTab = b.dataset.t; store.set('arcade-ltctest-tab', coinTab); show(); }; });
   show();
 }
 /** Kotia: Coins | MoonBrix (mbtools.js) */
 let kotTab = store.get('arcade-kot-tab', 'coins');
+function mtSetup() {
+  if (mtReady) return;
+  mtReady = true;
+  MT.setup({ mb, mbSend, esc, msg, toast, pep, HU, me: () => me, kotAddress, feeFields, readFees, priceLines, dustFor, checkDust, ACC,
+    api, confirmCard, unlock, loadParams, acct: () => acct, chainParams: () => chainParams, chain: () => curChain,
+    uploadDraw: async (el, pick) => { U.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, chainParams: () => chainParams }); try { await loadParams(); } catch (e) { return toast(e.message, 'err'); } U.draw(el, pick); } });
+}
 function mbTabs() {
-  if (!mtReady) {
-    mtReady = true;
-    MT.setup({ mb, mbSend, esc, msg, toast, pep, HU, me: () => me, kotAddress, feeFields, readFees, priceLines, dustFor, checkDust, ACC,
-      uploadDraw: async (el) => { U.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, chainParams: () => chainParams }); try { await loadParams(); } catch (e) { return toast(e.message, 'err'); } U.draw(el); } });
-  }
+  mtSetup();
   if (!['coins', 'mb'].includes(kotTab)) kotTab = 'coins';
   const show = () => {
     const on = kotTab === 'mb';
@@ -666,7 +679,7 @@ function mbTabs() {
 function openMbTab() { kotTab = 'mb'; store.set('arcade-kot-tab', 'mb'); if ($('#ct')) mbTabs(); showPanel('M'); }
 /** Nach neuem Block / neuen Muenzen: den offenen Reiter auffrischen */
 function coinTabsRefresh() {
-  if (!hasTokens()) return;
+  if (!hasTokens() && !hasOrd()) return;
   if (coinTab === 'tokens' && $('#tokens')) O.tokensRefresh($('#tokens'));
   if (coinTab === 'ord' && $('#ordpane')) D.ordRefresh($('#ordpane'));
 }
@@ -698,12 +711,11 @@ function walletArea() {
       <div class="chips" id="types"></div>
       <div id="kbody"></div><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
     <div id="names"></div><div id="steps"></div>`;
-  P.M.innerHTML = `<div class="box">${hasTokens() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button><button type="button" data-t="tokens">Omnilayer</button><button type="button" data-t="ord">Ordinals</button></div>`
-      : curChain === ACC ? '<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button><button type="button" data-t="mb">MoonBrix</button></div>' : ''}
+  P.M.innerHTML = `<div class="box">${hasTabs() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button>${hasTokens() ? '<button type="button" data-t="tokens">Omnilayer</button>' : ''}${hasOrd() ? '<button type="button" data-t="ord">Ordinals</button>' : ''}${hasMb() ? '<button type="button" data-t="mb">MoonBrix</button>' : ''}</div>` : ''}
       <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coins"><p class="muted">Loading …</p></div>
       <p class="muted small">The unspent coins of the selected address. History and collection exist only for the account address so far.</p></div>
-      ${hasTokens() ? '<div id="tokens" class="hidden"></div><div id="ordpane" class="hidden"></div>' : ''}${curChain === ACC ? '<div id="mbpane" class="hidden"></div>' : ''}</div>`;
-  P.R.innerHTML = `<div class="box" id="sendbox"><h2 id="sendh">Send</h2><div id="sendform"></div>${hasTokens() ? '<div id="tokact" class="hidden"></div><div id="ordact" class="hidden"></div>' : ''}${curChain === ACC ? '<div id="mbtact" class="hidden"></div>' : ''}</div>
+      ${hasTokens() ? '<div id="tokens" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordpane" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbpane" class="hidden"></div>' : ''}</div>`;
+  P.R.innerHTML = `<div class="box" id="sendbox"><h2 id="sendh">Send</h2><div id="sendform"></div>${hasTokens() ? '<div id="tokact" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordact" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbtact" class="hidden"></div>' : ''}</div>
     <div class="box"><h2>Receive</h2><div id="recv"></div></div>`;
   drawChainSelect();
   drawTypes();
@@ -1255,7 +1267,7 @@ async function access() {
 async function logout() {
   await api('/api/logout', {}).catch(() => {});
   await sealed.forget();
-  acct = null; me = null; forgetKeys(); inbox = { next: 0, mine: [], keys: {}, seen: new Set() };
+  acct = null; me = null; N.close(); forgetKeys(); inbox = { next: 0, mine: [], keys: {}, seen: new Set() };
   sentMem.length = 0; unread = 0; conv = null; unseen.clear();
   try { window.history.replaceState(null, '', location.pathname); } catch { /* egal */ }
   toast('Signed out.');
@@ -1401,7 +1413,7 @@ async function namesBox() {
       } catch (e) { out.className = 'msg err small'; out.textContent = e.message; }
     }, 350);
   };
-  $('#ipgo').onclick = () => MT.claimName(box, $('#ipc').value).catch((e) => msg(box, e.message));
+  $('#ipgo').onclick = () => MT.claimName(box, $('#ipc').value, ACC).catch((e) => msg(box, e.message));
   el.querySelectorAll('[data-n]').forEach((b) => { b.onclick = () => ipNameAsk(box, ips[Number(b.dataset.n)]); });
   el.querySelectorAll('[data-g]').forEach((b) => { b.onclick = () => ipGiveAsk(box, ips[Number(b.dataset.g)]); });
   proofsBox();
@@ -1414,10 +1426,10 @@ async function namesBox() {
 const KOT_GENESIS = '000008e4586479cd9dc5832b262414a60f152381e371cf7940ffe9f5aa4b80a0';
 const MONO_TXID = '21a47040f5b7410a93d76c6c877da8725678c50c434344d22b5d1357ec88fd2f';
 const KOT_PRICES = [[1, 10000e8], [4, 1000e8], [5, 100e8], [7, 10e8]];
-const priceLines = (p) => p.map(([l, v], i) => [i + 1 < p.length ? `${l}–${p[i + 1][0] - 1} characters` : `from ${l} characters`, `${pep(v)} ${HU}`]);
-function feeFields(fee, prices) {
+const priceLines = (p, u = HU) => p.map(([l, v], i) => [i + 1 < p.length ? `${l}–${p[i + 1][0] - 1} characters` : `from ${l} characters`, `${pep(v)} ${u}`]);
+function feeFields(fee, prices, u = HU) {
   return `<label for="mbfee">Fee address (TLD prices are paid here)</label><input id="mbfee" spellcheck="false" value="${esc(fee)}">
-    <label for="mbpr">Prices: one line each, “from length: price in ${HU}”</label>
+    <label for="mbpr">Prices: one line each, “from length: price in ${u}”</label>
     <textarea id="mbpr" rows="4" spellcheck="false">${esc(prices.map(([l, v]) => `${l}: ${(v / 1e8).toFixed(8).replace(/\.?0+$/, '')}`).join('\n'))}</textarea>`;
 }
 /** Die echte Staubgrenze fuer `addr` auf `chain` (/api/dust, Admin wallets::dust_of; Nutzer 2026-12-20) */
