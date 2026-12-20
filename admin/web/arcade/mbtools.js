@@ -1,4 +1,6 @@
-// MoonBrix-Werkzeuge im Wallet (Nutzer 2026-12-19: "aehnlich den Omni- und Ord-Tools"), nur Kotia.
+// MoonBrix-Werkzeuge im Wallet (Nutzer 2026-12-19: "aehnlich den Omni- und Ord-Tools"). Seit 2026-12-20 auch auf
+// Litecoin Testnet4 und Litecoin (Nutzer: fuer alle, die Kette folgt der Wallet-Kette): dort ist der Absender die
+// Native-SegWit-Adresse des Kontos, gesendet ueber upload.js sendCmd (OP_RETURN oder Taproot-Umschlag).
 // Mitte = Ansicht (Names, TLDs, Tokens, Files, Apps, Protocol), rechts = Aktionen des Reiters. Jede Aktion ist EIN
 // MoonBrix-Befehl in einer Transaktion (Spec: ein Befehl je Transaktion), gesendet ueber mbSend aus app.js (bauen,
 // pruefen, Gebuehr in zwei Durchlaeufen, Bestaetigung, signieren). Gesendet wird nur auf Klick.
@@ -6,8 +8,29 @@
 // Einfacher Name (Nutzer 2026-12-19): Name eingeben -> auf der oeffentlichen TLD "lwq" die naechste freie IP
 // ab 1.0.0.1 claimen (9), nach dem Block der IP den Namen geben (11). Grenze 1 IP je Adresse (MoonBrix-Vorgabe).
 
+import * as U from './upload.js?v=7';
+import * as T from './ordtx.js?v=2';
+
 let X = null;
 export function setup(ctx) { X = ctx; }
+
+/** Die MoonBrix-Kette der Werkzeuge: die Wallet-Kette, wenn MoonBrix dort laeuft, sonst Kotia */
+export const NETS = { kot: 'Kotia', ltctest: 'Litecoin Testnet4', ltc: 'Litecoin' };
+const net = () => (NETS[X.chain()] ? X.chain() : 'kot');
+const kot = () => net() === 'kot';
+const cpOf = (n) => (X.chainParams()?.chains || []).find((c) => c.chain === n) || null;
+const unit = () => (kot() ? X.HU : cpOf(net())?.unit || net());
+const coin = (v) => (kot() ? X.pep(v) : `${(v / 1e8).toFixed(8).replace(/\.?0+$/, '')}`);
+function ready() {
+  U.setup({ api: X.api, esc: X.esc, msg: X.msg, toast: X.toast, confirmCard: X.confirmCard, unlock: X.unlock, mbSend: X.mbSend, acct: X.acct, chainParams: X.chainParams });
+}
+/** Die eigene Adresse auf der Kette: Kotia = das Konto; sonst die SegWit-Adresse (nur entsperrt bekannt) oder null */
+function myAddr() {
+  if (kot()) return X.me().address;
+  if (!X.acct() || !cpOf(net())) return null;
+  ready();
+  return U.senderOn(net());
+}
 
 export const PUBLIC_TLD = 'lwq';   // Nutzer 2026-12-19: die oeffentliche TLD von LiteWorlds ist .lwq
 const SUBS = [['names', 'Names'], ['tlds', 'TLDs'], ['tok', 'Tokens'], ['files', 'Files'], ['apps', 'Apps'], ['proto', 'Protocol']];
@@ -17,7 +40,7 @@ let selTld = PUBLIC_TLD;
 let selIp = '';   // "tld ip" fuer Files
 
 const e = (s) => X.esc(s);
-const mb = (m, p = []) => X.mb(m, p);
+const mb = (m, p = []) => X.mb(m, p, kot() ? undefined : net());
 const ipNum = (s) => s.split('.').reduce((a, x) => a * 256 + Number(x), 0);
 const ipText = (n) => [24, 16, 8, 0].map((b) => Math.floor(n / 2 ** b) % 256).join('.');
 const okName = (s) => /^[a-z0-9_-]{1,32}$/.test(s);
@@ -26,13 +49,41 @@ const field = (id, label, attrs = '') => `<label for="${id}">${e(label)}</label>
 const btn = (id, t, cls = '') => `<div class="row"><button type="button" class="${cls}" id="${id}">${e(t)}</button></div>`;
 const val = (box, id) => box.querySelector(`#${id}`).value.trim();
 
-/** Ziel (name.tld oder Adresse) -> Kotia-Adresse */
-const target = (s) => X.kotAddress(s);
+/** Ziel (name.tld oder Adresse) -> Adresse auf der Kette; ein Name gilt auf DIESER Kette (MoonBrix dort) */
+async function target(raw) {
+  if (kot()) return X.kotAddress(raw);
+  const t = String(raw || '').trim();
+  if (!t) throw new Error(`Please enter a name.tld or a ${NETS[net()]} address.`);
+  const m = /^(.+)\.([a-z0-9-]+)$/.exec(t.toLowerCase());
+  if (m) {   // eine Adresse hat keinen Punkt
+    const ip = await mb('mb_ip', [m[2], m[1]]);
+    if (!ip?.owner) throw new Error(`${t} does not exist on ${NETS[net()]}.`);
+    return ip.owner;
+  }
+  T.scriptOf(cpOf(net()), t);
+  return t;
+}
+
+/** tLTC/LTC: einen Befehl ohne Toast senden (zweiter Schritt des Name-Claims) -> {txid} oder null */
+async function sendRaw(box, c, opts) {
+  await X.loadParams();
+  ready();
+  const txid = await U.sendCmd(net(), box, c, '', [], opts);
+  return txid ? { txid } : null;
+}
 
 /** Einen Befehl senden; ok -> Toast + neu zeichnen */
 async function send(box, c, what, lines, opts = {}) {
   try {
-    const r = await X.mbSend(box, c, { what, lines, ...opts });
+    let r;
+    if (kot()) r = await X.mbSend(box, c, { what, lines, ...opts });
+    else {
+      if (!await X.unlock(box)) return null;
+      await X.loadParams();
+      ready();
+      const txid = await U.sendCmd(net(), box, c, what, lines, { target: opts.target, pay: opts.pay });
+      r = txid ? { txid } : null;
+    }
     if (r) { X.toast(`${what.replace(/\?$/, '')} – sent, counts with the next block.`); }
     return r;
   } catch (err) { X.msg(box, err.message); return null; }
@@ -50,11 +101,17 @@ export async function nextFreeIp(tld) {
 }
 
 /** Name eingeben -> freie IP auf .liteworlds claimen, nach dem Block benennen. `box` bekommt die Meldungen. */
-export async function claimName(box, raw) {
+export async function claimName(box, raw, onNet) {
+  const was = X.chain;
+  if (onNet !== undefined) X.chain = () => onNet;   // die Namen-Box links meint immer Kotia
+  try { return await claimOn(box, raw); } finally { X.chain = was; }
+}
+async function claimOn(box, raw) {
   const name = String(raw || '').trim().toLowerCase();
   if (!okName(name)) return X.msg(box, 'A name has 1–32 of a–z, 0–9, - and _.');
-  const me = X.me();
-  const [t, taken, mine] = await Promise.all([mb('mb_tld', [PUBLIC_TLD]), mb('mb_ip', [PUBLIC_TLD, name]), mb('mb_owner', [me.address])]);
+  const me = myAddr();
+  if (!me) return X.msg(box, `Unlock the page first: your ${NETS[net()]} address comes from your keys.`);
+  const [t, taken, mine] = await Promise.all([mb('mb_tld', [PUBLIC_TLD]), mb('mb_ip', [PUBLIC_TLD, name]), mb('mb_owner', [me])]);
   if (!t) return X.msg(box, `.${PUBLIC_TLD} does not exist yet – the TLD must be claimed first (tab TLDs).`);
   if (taken) return X.msg(box, `${name}.${PUBLIC_TLD} is taken.`);
   const have = (mine?.ips || []).find((x) => x.tld === PUBLIC_TLD);
@@ -72,7 +129,9 @@ export async function claimName(box, raw) {
       [['Transaction 1', `claim the free IP ${ip}.${PUBLIC_TLD}`], ['Transaction 2', `name it “${name}” – sent right after this one without asking again (about the same fee), both in the same block`]]);
     if (!r || !r.txid) return;
     try {
-      const r2 = await X.mbSend(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, { parent: r.txid, ask: false });
+      // auf tLTC/LTC genauso (Nutzer 2026-12-20): das Benennen gibt das Wechselgeld des Claims aus
+      const r2 = kot() ? await X.mbSend(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, { parent: r.txid, ask: false })
+        : await sendRaw(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, { parent: r.txid, ask: false });
       if (r2) X.msg(box, `${name}.${PUBLIC_TLD} – yours with the next block (IP ${ip}).`, 'ok');
     } catch (err) {
       X.msg(box, `${ip}.${PUBLIC_TLD} is being claimed, but naming it failed (${err.message}). After the next block enter the name again: only the name is sent then.`);
@@ -87,18 +146,24 @@ export async function claimName(box, raw) {
 
 // ------------------------------------------------------------------ Reiter
 export function draw(view, act) {
+  if (!kot() && !myAddr()) {
+    view.innerHTML = `<h2>MoonBrix on ${e(NETS[net()])}</h2><p class="muted">Unlock the page: your ${e(NETS[net()])} address comes from your keys.</p>`;
+    act.innerHTML = '';
+    return;
+  }
   view.innerHTML = `<div class="chips" id="mbsub">${SUBS.map(([k, t]) => `<button type="button" data-s="${k}" class="${k === sub ? 'on' : ''}">${t}</button>`).join('')}</div><div id="mbview"><p class="muted">Loading …</p></div>`;
   view.querySelectorAll('[data-s]').forEach((b) => { b.onclick = () => { sub = b.dataset.s; draw(view, act); }; });
   const v = view.querySelector('#mbview');
   const fn = { names: names, tlds: tlds, tok: tokens, files: files, apps: apps, proto: proto }[sub];
+  if (!kot()) X.loadParams().catch(() => {});
   fn(v, act).catch((err) => { v.innerHTML = `<p class="msg err">${e(err.message)}</p>`; });
 }
 
 // ---- Names
 async function names(v, act) {
-  const m = await mb('mb_owner', [X.me().address]) || {};
+  const m = await mb('mb_owner', [myAddr()]) || {};
   const ips = m.ips || [];
-  v.innerHTML = `<h2>Your names</h2>${m.shown ? `<p class="name">${e(m.shown)}</p><p class="muted small">Shown name: the IP you have held the longest.</p>` : '<p class="muted">No IP yet.</p>'}
+  v.innerHTML = `<h2>Your names <span class="hx">${e(NETS[net()])}</span></h2>${m.shown ? `<p class="name">${e(m.shown)}</p><p class="muted small">Shown name: the IP you have held the longest.</p>` : '<p class="muted">No IP yet.</p>'}
     ${ips.length ? `<table class="tbl"><tr><th>Name</th><th>IP</th></tr>${ips.map((x) => `<tr><td><b>${e(x.name ? `${x.name}.${x.tld}` : '–')}</b></td><td class="mono">${e(x.ip)}.${e(x.tld)}</td></tr>`).join('')}</table>` : ''}`;
   const own = ips.map((x) => `<option value="${e(x.tld)} ${e(x.ip)}">${e(x.name ? `${x.name}.${x.tld}` : `${x.ip}.${x.tld}`)}</option>`).join('');
   act.innerHTML = `<div class="box" id="mbn1"><h2>Get a name</h2><p class="muted small">Just your name: a free IP on .${PUBLIC_TLD} is claimed for you and named – two transactions, one confirmation, the same block.</p>
@@ -124,7 +189,7 @@ async function names(v, act) {
       } catch (err) { nnm.className = 'msg err small'; nnm.textContent = err.message; }
     }, 350);
   };
-  act.querySelector('#nngo').onclick = () => claimName(act.querySelector('#mbn1'), nn.value).catch((err) => X.msg(act.querySelector('#mbn1'), err.message));
+  act.querySelector('#nngo').onclick = () => claimOn(act.querySelector('#mbn1'), nn.value).catch((err) => X.msg(act.querySelector('#mbn1'), err.message));
   act.querySelector('#ipxgo').onclick = async () => {
     const box = act.querySelector('#mbn2'), s = val(box, 'ipx').toLowerCase();
     const m2 = /^(\d{1,3}(?:\.\d{1,3}){3})\.([a-z0-9-]+)$/.exec(s);
@@ -153,7 +218,7 @@ async function names(v, act) {
 // ---- TLDs
 async function tlds(v, act) {
   const [all, st] = await Promise.all([mb('mb_tlds'), mb('mb_status')]);
-  const me = X.me().address;
+  const me = myAddr();
   if (!all.some((t) => t.tld === selTld)) selTld = all[0]?.tld || PUBLIC_TLD;
   const t = all.length ? await mb('mb_tld', [selTld]) : null;
   v.innerHTML = `<h2>TLDs <span class="hx">${all.length}</span></h2>
@@ -184,7 +249,7 @@ async function tlds(v, act) {
     if (!okTld(s)) { tnm.className = 'msg err small'; tnm.textContent = '1–32 of a–z, 0–9, - (not at the start or end)'; return; }
     const p = priceOf(s), taken = all.some((x) => x.tld === s);
     tnm.className = `msg ${taken || p == null ? 'err' : 'ok'} small`;
-    tnm.textContent = taken ? `.${s} is taken` : p == null ? 'no price for this length' : (p > 0 ? `.${s} is free ✓ – ${X.pep(p)} ${X.HU} to the MoonBrix fee address` : `.${s} is free ✓ – no price`);
+    tnm.textContent = taken ? `.${s} is taken` : p == null ? 'no price for this length' : (p > 0 ? `.${s} is free ✓ – ${coin(p)} ${unit()} to the MoonBrix fee address` : `.${s} is free ✓ – no price`);
   };
   act.querySelector('#tngo').onclick = async () => {
     const s = val(b1, 'tn').toLowerCase(), p = priceOf(s);
@@ -195,10 +260,10 @@ async function tlds(v, act) {
     const fa = st.activation.fee;
     let pay = p;
     if (p > 0) {
-      try { pay = Math.max(p, await X.dustFor(X.ACC, fa)); } catch (err) { return X.msg(b1, err.message); }
+      try { pay = Math.max(p, await X.dustFor(net(), fa)); } catch (err) { return X.msg(b1, err.message); }
     }
     send(b1, { cmd: 'tldClaim', tld: s, mode: Number(val(b1, 'tm')), message: val(b1, 'tmsg') }, `Claim .${s}?`,
-      [['TLD', `.${s}`], ['Price', p > 0 ? `${X.pep(p)} ${X.HU} → ${fa}` : 'free'], ...(pay > p ? [['Paid', `${X.pep(pay)} ${X.HU} (dust limit of the fee address)`]] : [])],
+      [['TLD', `.${s}`], ['Price', p > 0 ? `${coin(p)} ${unit()} → ${fa}` : 'free'], ...(pay > p ? [['Paid', `${coin(pay)} ${unit()} (dust limit of the fee address)`]] : [])],
       { pay: p > 0 ? [{ to: fa, value: pay }] : [] });
   };
   if (mine) {
@@ -223,7 +288,7 @@ async function tlds(v, act) {
 
 // ---- Tokens
 async function tokens(v, act) {
-  const me = X.me().address;
+  const me = myAddr();
   const [bal, mine] = await Promise.all([mb('mb_balances', [me]), mb('mb_owner', [me])]);
   const props = await Promise.all((bal || []).map((b) => mb('mb_property', [b.ticker]).catch(() => null)));
   v.innerHTML = `<h2>Tokens</h2>${(bal || []).length ? `<table class="tbl"><tr><th>Ticker</th><th>Name</th><th>Balance</th><th>Kind</th></tr>${bal.map((b, i) => `<tr><td><b>${e(b.ticker)}</b></td><td>${e(props[i]?.name || '')}</td><td>${e(b.balance)}</td><td class="small">${e(KINDS.find((k) => k[0] === props[i]?.kind)?.[1] || '')}</td></tr>`).join('')}</table>` : '<p class="muted">No tokens on this address.</p>'}
@@ -261,7 +326,7 @@ async function tokens(v, act) {
 
 // ---- Files
 async function files(v, act) {
-  const mine = await mb('mb_owner', [X.me().address]);
+  const mine = await mb('mb_owner', [myAddr()]);
   const ips = mine?.ips || [];
   if (!ips.length) { v.innerHTML = '<h2>Files</h2><p class="muted">Files live on an IP: get one first (tab Names).</p>'; act.innerHTML = ''; return; }
   if (!ips.some((x) => `${x.tld} ${x.ip}` === selIp)) selIp = `${ips[0].tld} ${ips[0].ip}`;
@@ -270,7 +335,7 @@ async function files(v, act) {
   v.innerHTML = `<h2>Files</h2><label for="fip">IP</label><select id="fip">${ips.map((x) => `<option value="${e(x.tld)} ${e(x.ip)}" ${`${x.tld} ${x.ip}` === selIp ? 'selected' : ''}>${e(x.name ? `${x.name}.${x.tld}` : `${x.ip}.${x.tld}`)}</option>`).join('')}</select>
     ${(list || []).length ? `<table class="tbl"><tr><th>Path</th><th>Points at</th></tr>${list.map((f) => `<tr><td class="mono">${e(f.path)}${f.file ? "" : "/"}</td><td class="mono small">${e(f.file ? `${String(f.file).slice(0, 16)}…` : "folder")}</td></tr>`).join('')}</table>` : '<p class="muted">No folders or files on this IP.</p>'}`;
   v.querySelector('#fip').onchange = (ev) => { selIp = ev.target.value; files(v, act); };
-  act.innerHTML = `<div class="box" id="mbf1"><h2>Inscribe a file</h2><p class="muted small">One transaction: on Kotia up to about 89,000 bytes for now. The id is the txid.</p>
+  act.innerHTML = `<div class="box" id="mbf1"><h2>Inscribe a file</h2><p class="muted small">One transaction: up to about 89,000 bytes for now. The id is the txid.</p>
       <input id="ff" type="file">${btn('ffgo', 'Inscribe')}<p class="msg muted small mono brk" id="ffid"></p></div>
     <div class="box" id="mbf2"><h2>On ${e(`${ip}.${tld}`)}</h2>${field('fp', 'Path, e.g. games/run')}
       <div class="row"><button type="button" class="alt" id="fdir">New folder</button><button type="button" class="alt" id="fdel">Delete file</button></div>
@@ -298,30 +363,30 @@ async function files(v, act) {
 
 // ---- Apps
 async function apps(v, act) {
-  const mine = await mb('mb_owner', [X.me().address]);
+  const mine = await mb('mb_owner', [myAddr()]);
   const lists = await Promise.all((mine?.ips || []).map((x) => mb('mb_apps', [x.tld, x.ip]).catch(() => [])));
   const all = lists.flat();
-  v.innerHTML = `<h2>Your apps on Kotia</h2>${all.length ? `<table class="tbl"><tr><th>Name</th><th>On</th><th>Version</th></tr>${all.map((a) => `<tr><td><b>${e(a.name)}</b></td><td class="mono">${e(a.ip)}.${e(a.tld)}</td><td>${e(a.version || '')}</td></tr>`).join('')}</table>` : '<p class="muted">No app yet.</p>'}
-    <p class="muted small">Apps on Litecoin and Bitcoin Testnet: publish them from the apps page.</p>`;
+  v.innerHTML = `<h2>Your apps on ${e(NETS[net()])}</h2>${all.length ? `<table class="tbl"><tr><th>Name</th><th>On</th><th>Version</th></tr>${all.map((a) => `<tr><td><b>${e(a.name)}</b></td><td class="mono">${e(a.ip)}.${e(a.tld)}</td><td>${e(a.version || '')}</td></tr>`).join('')}</table>` : '<p class="muted">No app yet.</p>'}
+`;
   act.innerHTML = '<div class="box" id="mba1"></div>';
-  X.uploadDraw(act.querySelector('#mba1'));
+  X.uploadDraw(act.querySelector('#mba1'), net());
 }
 
 // ---- Protokoll
 async function proto(v, act) {
   const st = await mb('mb_status');
   const a = st?.activation;
-  v.innerHTML = `<h2>MoonBrix on Kotia</h2>${a ? `<div class="kv"><span>Active since</span><span>block ${e(a.h)}</span><span>Protocol owner</span><span class="mono brk">${e(a.owner)}</span>
-    <span>Fee address</span><span class="mono brk">${e(a.fee)}</span>${(a.prices || []).map(([l, p], i, arr) => `<span>${i + 1 < arr.length ? `${l}–${arr[i + 1][0] - 1} characters` : `from ${l} characters`}</span><span>${X.pep(p)} ${X.HU}</span>`).join('')}
+  v.innerHTML = `<h2>MoonBrix on ${e(NETS[net()])}</h2>${a ? `<div class="kv"><span>Active since</span><span>block ${e(a.h)}</span><span>Protocol owner</span><span class="mono brk">${e(a.owner)}</span>
+    <span>Fee address</span><span class="mono brk">${e(a.fee)}</span>${(a.prices || []).map(([l, p], i, arr) => `<span>${i + 1 < arr.length ? `${l}–${arr[i + 1][0] - 1} characters` : `from ${l} characters`}</span><span>${coin(p)} ${unit()}</span>`).join('')}
     ${a.message ? `<span>Message</span><span>${e(a.message)}</span>` : ''}<span>Activation</span><span class="mono brk">${e(a.txid)}</span></div>` : '<p class="muted">Not activated yet (see the top of the wallet).</p>'}
-    <p class="muted small">Kotia: up to ${e(st?.build?.opreturn_max)} bytes per OP_RETURN, ${e(st?.build?.opreturn_count)} per transaction. Height ${e(st?.height)}.</p>`;
-  act.innerHTML = a && a.owner === X.me().address ? `<div class="box" id="mbp1"><h2>Change the fees</h2>${X.feeFields(a.fee, a.prices)}${btn('feego', 'Set fees', 'alt')}</div>` : '<div class="box"><p class="muted">Only the protocol owner changes the fees.</p></div>';
+    <p class="muted small">${e(NETS[net()])}: up to ${e(st?.build?.opreturn_max)} bytes per OP_RETURN, ${e(st?.build?.opreturn_count)} per transaction${st?.build?.taproot ? ', larger commands in a Taproot envelope' : ''}. Height ${e(st?.height)}.</p>`;
+  act.innerHTML = a && a.owner === myAddr() ? `<div class="box" id="mbp1"><h2>Change the fees</h2>${X.feeFields(a.fee, a.prices, unit())}${btn('feego', 'Set fees', 'alt')}</div>` : '<div class="box"><p class="muted">Only the protocol owner changes the fees.</p></div>';
   const b = act.querySelector('#mbp1');
   if (b) b.querySelector('#feego').onclick = async () => {
     try {
       const { fee, prices } = X.readFees();
-      await X.checkDust(X.ACC, fee, prices, X.HU);
-      send(b, { cmd: 'setFees', fee, prices }, 'Set the MoonBrix fees on Kotia?', [['Fee address', fee], ...X.priceLines(prices)]);
+      await X.checkDust(net(), fee, prices, unit());
+      send(b, { cmd: 'setFees', fee, prices }, `Set the MoonBrix fees on ${NETS[net()]}?`, [['Fee address', fee], ...X.priceLines(prices, unit())]);
     } catch (err) { X.msg(b, err.message); }
   };
 }

@@ -1,5 +1,5 @@
 // Ordinals (Plan /state/log/ord-tool-plan-2026-12-11.md, Nutzer 2026-12-11 "Ja, so bauen"): dritter Reiter
-// "Ordinals" in der Muenzliste von tLTC und tBTC.
+// "Ordinals" in der Muenzliste von tLTC und tBTC, seit 2026-12-20 auch Litecoin main (Nutzer, fuer alle).
 //   Adresse: nur die Native-SegWit-Adresse des Kontos (Ord ist auf SegWit beschraenkt; Taproot nur im Hintergrund fuer
 //     Commit/Reveal, nie waehlbar). Bei einem anderen Typ ein Hinweis mit Knopf "Switch to Native SegWit".
 //   Mitte: Inscriptions (mit Vorschau) | Tokens (LTC-20 / BRC-20) | Runes | Names.
@@ -10,7 +10,13 @@ import * as W from './wallet.js?v=13';
 import * as T from './ordtx.js?v=2';
 
 let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, cw, curType, setType, chain, chainParams, setBusy, txLink)
-export function setup(helpers) { X = helpers; }
+export function setup(helpers) {
+  X = helpers;
+  if (X.note && !revealTimer) {
+    X.note.register('reveal', REVEAL);
+    revealTimer = setInterval(revealTick, 60_000);
+  }
+}
 
 const st = {
   sub: 'insc',      // insc | tok | runes | names
@@ -118,7 +124,7 @@ function drawDetail(body, d, id) {
   body.innerHTML = `<div class="row"><button type="button" class="link dback">← All inscriptions</button></div>
     <div class="dbig" data-p="${e(id)}"><p class="muted">Loading …</p></div>
     <dl class="kv"><dt>Number</dt><dd>#${e(i.number)}</dd><dt>ID</dt><dd class="mono brk">${e(id)}</dd>
-    <dt>Type</dt><dd>${e(i.content_type || '?')}${i.content_length != null ? ` · ${e(i.content_length)} bytes` : ''}</dd>
+    <dt>Type</dt><dd>${e(i.content_type || '?')}${i.delegate ? ' · delegate' : i.content_length != null ? ` · ${e(i.content_length)} bytes` : ''}</dd>${i.rune ? `<dt>Rune</dt><dd>${e(i.rune)}</dd>` : ''}
     <dt>Block</dt><dd>${e(i.height)}</dd><dt>Location</dt><dd class="mono brk">${e(i.satpoint || '')}</dd>
     ${i.name ? `<dt>Name</dt><dd>${e(typeof i.name === 'string' ? i.name : i.name.name || '')}</dd>` : ''}</dl>
     <div class="row"><button type="button" class="alt dsend">Send this inscription …</button></div>`;
@@ -210,7 +216,7 @@ function b64(bytes) {
 }
 
 function drawInscribe(box, addr) {
-  const unit = X.chain() === 'btctest' ? 'tBTC' : 'tLTC';
+  const unit = X.cp?.()?.unit || (X.chain() === 'btctest' ? 'tBTC' : 'tLTC');
   box.innerHTML = `<div class="obox">
     <p class="ohelp">Writes a text or a file into the chain as an inscription. It arrives at your SegWit address <span class="mono brk">${e(addr)}</span>. Two transactions: a commit (pays) and a reveal (writes); both are built by the box and checked and signed here.</p>
     <label class="ocheck"><input type="radio" name="dkind" value="text" checked> Text</label>
@@ -614,17 +620,23 @@ function drawRuneAct(box, addr) {
     <label class="ocheck"><input type="radio" name="drop" value="etch"${act.runeOp === 'etch' ? ' checked' : ''}> Etch (create a rune)</label>
     <label for="drname">Rune (name or id)</label><input id="drname" autocapitalize="characters" spellcheck="false" list="drlist"><datalist id="drlist">${mine.map((r) => `<option value="${e(r[0])}">`).join('')}</datalist>
     <div id="drsend"><label for="dramt">Amount</label><input id="dramt" inputmode="decimal"><label for="drto">To (address)</label><input id="drto" autocapitalize="none" spellcheck="false"></div>
-    <div id="dretch"><p class="muted small">Name: letters A–Z, • or . between words. Etching takes two steps: a commit now, the reveal after 6 blocks (this form finds the commit again by the name – nothing is stored).</p>
+    <div id="dretch"><div id="dretchopen" class="etchopen"></div><p class="muted small">Name: letters A–Z, • or . between words. Etching takes two steps: a commit now, the reveal after 6 blocks (this form finds the commit again by the name – nothing is stored).</p>
     <label for="drdiv">Decimals (0–38)</label><input id="drdiv" inputmode="numeric" value="0"><label for="drsym">Symbol (one character, optional)</label><input id="drsym" maxlength="2">
-    <label for="drpre">Premine (to you)</label><input id="drpre" inputmode="decimal"><label for="drper">Open minting: amount per mint</label><input id="drper" inputmode="decimal"><label for="drcap">Open minting: number of mints (cap)</label><input id="drcap" inputmode="numeric"></div>`,
+    <label for="drpre">Premine (to you)</label><input id="drpre" inputmode="decimal"><label for="drper">Open minting: amount per mint</label><input id="drper" inputmode="decimal"><label for="drcap">Open minting: number of mints (cap)</label><input id="drcap" inputmode="numeric">${X.chain() === 'ltctest' ? `
+    <label for="drpic">Picture (optional): id of an inscription there is</label><input id="drpic" autocapitalize="none" spellcheck="false" placeholder="…i0">
+    <div id="drpicst" class="muted small">Empty: the rune gets its name as text. With an id: the rune shows that inscription (a delegate, as ord does – nothing is copied). Step 2 needs the same id again.</div>
+    <div id="drpicprev" class="drpic hidden"></div>` : ''}</div>`,
   'Check …');
   const sync = () => {
     act.runeOp = box.querySelector('input[name="drop"]:checked').value;
     box.querySelector('#drsend').classList.toggle('hidden', act.runeOp !== 'send');
     box.querySelector('#dretch').classList.toggle('hidden', act.runeOp !== 'etch');
     box.querySelector('#dgo').textContent = act.runeOp === 'etch' ? 'Check / continue …' : 'Check …';
+    if (act.runeOp === 'etch') loadEtchings(box, addr, min);
   };
   box.querySelectorAll('input[name="drop"]').forEach((r) => { r.onchange = sync; }); sync();
+  const pic = box.querySelector('#drpic');
+  if (pic) { let t; pic.oninput = () => { clearTimeout(t); t = setTimeout(() => checkPicture(box), 400); }; }
   box.querySelector('#dgo').onclick = () => (act.runeOp === 'etch' ? etchGo(box, addr, min) : runeGo(box, addr, min));
 }
 
@@ -711,12 +723,43 @@ export function etchPlan(f) {
   if ((amount > 0n) !== (cap > 0n)) throw new Error('Open minting needs both: an amount per mint and a number of mints (cap).');
   if (premine === 0n && amount === 0n) throw new Error('Without premine and without open minting there would be nothing of this rune.');
   const etching = { rune: s.rune, spacers: s.spacers, divisibility: div, symbol: sym || undefined, premine, ...(amount > 0n ? { terms: { amount, cap } } : {}) };
-  return { spaced, rune: s.rune, body: new TextEncoder().encode(spaced), commitment: T.runeCommitment(s.rune), stone: T.hex(T.runestone({ etching })) };
+  const commitment = T.runeCommitment(s.rune), picture = String(f.picture || '').trim();
+  const plan = { spaced, rune: s.rune, picture, stone: T.hex(T.runestone({ etching })) };
+  // a picture: i0 has no content type and no body, only the delegate (tag 11) and the commitment (tag 13)
+  if (picture) Object.assign(plan, { ct: '', body: new Uint8Array(0), tags: [[11, delegateValue(picture)], [13, commitment]] });
+  else Object.assign(plan, { ct: 'text/plain;charset=utf-8', body: new TextEncoder().encode(spaced), tags: [[13, commitment]] });
+  return plan;
+}
+
+const PIC_ID = /^[0-9a-f]{64}i\d+$/;
+/** ord's InscriptionId::value: the txid in its own byte order (the reverse of the hex), the index little endian without trailing zeros */
+export function delegateValue(id) {
+  if (!PIC_ID.test(id) || Number(id.slice(65)) > 0xffffffff) throw new Error('Picture: an inscription id is 64 hex characters, i and a number.');
+  const txid = T.unhex(id.slice(0, 64)).reverse(), le = [];
+  for (let n = Number(id.slice(65)); n > 0; n = Math.floor(n / 256)) le.push(n % 256);
+  return Uint8Array.from([...txid, ...le]);
+}
+
+/** While typing the picture id: does the inscription exist here? Then show it, in a box of fixed size */
+function checkPicture(box) {
+  const id = box.querySelector('#drpic').value.trim(), st2 = box.querySelector('#drpicst'), pv = box.querySelector('#drpicprev');
+  if (!id) { st2.className = 'muted small'; st2.textContent = 'Empty: the rune gets its name as text.'; pv.classList.add('hidden'); pv.replaceChildren(); return; }
+  if (!PIC_ID.test(id)) { st2.className = 'msg err small'; st2.textContent = 'Not an inscription id (64 hex characters, i, a number).'; pv.classList.add('hidden'); pv.replaceChildren(); return; }
+  st2.className = 'muted small'; st2.textContent = 'Looking …';
+  api('content', { id }).then((c) => {
+    if (box.querySelector('#drpic')?.value.trim() !== id) return;
+    st2.className = 'msg ok small'; st2.textContent = `Found: ${c.content_type || '?'} · ${Number(c.size || 0).toLocaleString('en-GB')} bytes`;
+    pv.classList.remove('hidden'); preview(pv, id, false);
+  }).catch((err) => {
+    if (box.querySelector('#drpic')?.value.trim() !== id) return;
+    st2.className = 'msg err small'; st2.textContent = /no such/.test(err.message) ? 'There is no such inscription on this chain.' : err.message;
+    pv.classList.add('hidden'); pv.replaceChildren();
+  });
 }
 
 /** Commit: own inputs, output 0 = our own commit script for this name, rest own. Reveal: that commit -> own POSTAGE + our runestone */
 export function checkEtch(o, k, plan) {
-  const commit = T.commitFor(k.tap.priv, 'text/plain;charset=utf-8', plan.body, [[13, plan.commitment]]);
+  const commit = T.commitFor(k.tap.priv, plan.ct, plan.body, plan.tags);
   const spk = T.hex(commit.scriptPubKey);
   if (o.commit_script !== spk || o.runestone !== plan.stone || o.rune !== plan.spaced) throw new Error('The box computed another commit or runestone – nothing signed.');
   const tx = o.tx;
@@ -727,7 +770,13 @@ export function checkEtch(o, k, plan) {
   }
   if (tx.inputs.length !== 1 || tx.inputs[0].script !== spk) throw new Error('The reveal does not spend this commit – nothing signed.');
   if (tx.outputs.length !== 2 || tx.outputs[0].script !== k.segScript || tx.outputs[1].script !== plan.stone || tx.outputs[1].value !== 0) throw new Error('The reveal does not pay to you with this runestone – nothing signed.');
-  const rtx = { version: tx.version, locktime: tx.locktime, inputs: [{ txid: tx.inputs[0].txid, vout: tx.inputs[0].vout, sequence: tx.inputs[0].sequence }], outputs: tx.outputs.map((x) => ({ value: x.value, script: T.unhex(x.script) })) };
+  return signReveal(k, commit, tx);
+}
+
+/** The reveal as the page signs it: script path of the commit; tx = {version, locktime, inputs: [{txid, vout, sequence, amount}], outputs: [{value, script hex}]} */
+const revealTx = (tx) => ({ version: tx.version, locktime: tx.locktime, inputs: [{ txid: tx.inputs[0].txid, vout: tx.inputs[0].vout, sequence: tx.inputs[0].sequence }], outputs: tx.outputs.map((x) => ({ value: x.value, script: T.unhex(x.script) })) });
+function signReveal(k, commit, tx) {
+  const rtx = revealTx(tx);
   const msg = T.sighash(rtx, 0, [{ value: tx.inputs[0].amount, script: commit.scriptPubKey }], 0, commit.leaf);
   rtx.inputs[0].witness = [T.signSchnorr(msg, k.tap.priv), commit.script, commit.control];
   const w = T.weight(rtx);
@@ -735,9 +784,113 @@ export function checkEtch(o, k, plan) {
   return { hex: T.hex(T.serialize(rtx)), vsize: Math.ceil(w / 4), txid: T.txid(rtx) };
 }
 
+// ------------------------------------------------------------------ Etch: reveal signed in advance (only in this browser)
+// With the commit the page also signs the reveal, locked by BIP68 to 5 blocks (as ord: it can not get into a block before
+// the commit has 6 confirmations). It waits in the notifications (encrypted with a key from the words); while this
+// account is unlocked in a tab, the page sends it itself once the box says the commit is old enough - and only if the
+// box offers exactly this transaction (same txid). The box never holds it and never sends it on its own.
+const REVEAL_SEQ = 5;
+let revealTimer = null, revealBusy = false;
+const revealId = (chain, commit) => `reveal:${chain}:${commit}`;
+
+function presignReveal(o, k, plan, form, addr, rate, commitTxid) {
+  if (!X.note?.ready()) return;
+  try {
+    const commit = T.commitFor(k.tap.priv, plan.ct, plan.body, plan.tags);
+    const value = o.tx.outputs[0].value;
+    const tx = { version: 2, locktime: 0, inputs: [{ txid: commitTxid, vout: 0, sequence: REVEAL_SEQ, amount: value }], outputs: [{ value: o.postage, script: k.segScript }, { value: 0, script: plan.stone }] };
+    const s = signReveal(k, commit, tx);
+    X.note.add({ id: revealId(X.chain(), commitTxid), kind: 'wait', type: 'reveal', text: `${o.rune}: reveal signed, sends itself after 6 blocks`,
+      data: { chain: X.chain(), rune: o.rune, commit: commitTxid, hex: s.hex, txid: s.txid, form, address: addr, x: T.hex(T.xonly(k.tap.priv).x), rate, state: 'pending' } });
+  } catch (err) { X.toast(`The reveal could not be signed in advance (${err.message}) – “Finish etching” does it by hand.`, 'err'); }
+}
+
+function revealDone(chain, commit, txid, how) {
+  const i = X.note?.get(revealId(chain, commit));
+  if (i) X.note.update(i.id, { kind: 'ok', text: `${i.data.rune}: etching sent`, data: { ...i.data, state: 'sent', sent: txid, how } });
+}
+
+const REVEAL = {
+  short(i) { const d = i.data; return d.state === 'pending' ? `${d.rune} · ${d.left != null ? `${d.left} block${d.left === 1 ? '' : 's'} left` : 'waiting'}` : `${d.rune} · ${d.state}`; },
+  html(i) {
+    const d = i.data, esc2 = X.esc;
+    let s;
+    if (d.state === 'pending') s = `reveal signed in advance – it sends itself when the commit is 6 blocks old${d.left != null ? ` (about ${d.left} more)` : ''}, while you are signed in here.${d.error ? ` <span class="msg err small">Last try: ${esc2(d.error)}</span>` : ''}`;
+    else if (d.state === 'sent') {
+      const link = X.txLink(d.chain, d.sent);
+      s = `etching sent${d.how === 'hand' ? ' (Finish etching)' : ' by itself'} – the rune exists after the next block. ${link ? `<a href="${esc2(link)}" target="_blank" rel="noopener noreferrer" class="mono">${esc2(String(d.sent).slice(0, 16))}…</a>` : ''}`;
+    } else if (d.state === 'gone') s = 'the commit was spent elsewhere (finished or brought back) – nothing sent.';
+    else s = esc2(d.error || d.state);
+    return `<span class="nf-txt"><b>${esc2(d.rune)}</b> · ${s}</span>${d.state === 'pending' ? '<div class="nf-acts"><button type="button" class="alt" data-act="cancel">Do not send</button></div>' : ''}`;
+  },
+  act(i, a) { if (a === 'cancel') { X.note.remove(i.id); X.toast(`${i.data.rune}: the signed reveal is gone – “Finish etching” still works by hand.`); } },
+  // × on a waiting one = do not send; "Close all" leaves waiting ones alone
+  closing(i, all) { return !(all && i.data.state === 'pending'); },
+  opened() { setTimeout(revealTick, 1500); },
+};
+
+async function revealTick() {
+  if (revealBusy || !X?.note?.ready()) return;
+  revealBusy = true;
+  try {
+    for (const i of X.note.all('reveal')) {
+      const d = i.data;
+      if (d.state !== 'pending') continue;
+      try {
+        const et = await api('etchings', { chain: d.chain });
+        const c = (et.etchings || []).find((x) => x.id === `${d.commit}:0`);
+        if (!c) { if (Date.now() - i.t > 10 * 60_000) X.note.update(i.id, { kind: 'info', data: { ...d, state: 'gone' } }); continue; }
+        if (c.name_taken) { X.note.update(i.id, { kind: 'err', data: { ...d, state: 'stopped', error: `${d.rune} was etched by someone else meanwhile – nothing sent. Bring the commit back with “Check Taproot”.` } }); continue; }
+        const left = Number(c.blocks_left ?? et.needed);
+        if (c.state !== 'ready' || left > 0) { if (d.left !== left || d.error) X.note.update(i.id, { data: { ...d, left, error: '' } }); continue; }
+        const o = await api('etch', { chain: d.chain, address: d.address, x: d.x, ...d.form, rate: d.rate });
+        if (o.phase !== 'reveal') continue;
+        // exactly the signed transaction (txid covers inputs, sequence, outputs and so the fee)
+        if (T.txid(revealTx(o.tx)) !== d.txid) {
+          X.note.update(i.id, { kind: 'err', data: { ...d, state: 'stopped', error: 'The box offers another reveal than the one you signed – nothing sent. “Finish etching” shows it to you.' } });
+          continue;
+        }
+        const r = await X.api('/api/ord/send', { chain: d.chain, offer: o.offer, hex: d.hex });
+        revealDone(d.chain, d.commit, r.txid, 'auto');
+        X.toast(`${d.rune}: reveal sent by itself – the rune exists after the next block.`);
+      } catch (err) { X.note.update(i.id, { data: { ...d, error: err.message } }); }
+    }
+  } finally { revealBusy = false; }
+}
+
+/**
+ * Unfinished etchings of this account (from the commit notes the box keeps anyway): state, blocks left, and once the
+ * commit is 6 blocks old a "Finish etching" button that takes the noted form - nothing to type again. Refreshes once a
+ * minute while the Etch tab is open; signing still needs the password.
+ */
+function loadEtchings(box, addr, min) {
+  const el = box.querySelector('#dretchopen');
+  if (!el) return;
+  clearTimeout(el._t);
+  api('etchings', {}).then((o) => {
+    if (!el.isConnected) return;
+    const list = o.etchings || [];
+    if (!list.length) { el.replaceChildren(); return; }
+    el.innerHTML = `<p class="muted small">Your unfinished etchings:</p>` + list.map((c, i) => {
+      const f = c.form || {}, left = Number(c.blocks_left ?? o.needed), ready = c.state === 'ready' && left === 0 && !c.name_taken;
+      const stt = c.name_taken ? 'the name was etched by someone else – only bringing back is left (Check Taproot)'
+        : c.state !== 'ready' ? 'commit waits for its block'
+        : left > 0 ? `commit ${Number(c.confirmations || 0)} of ${o.needed} blocks – about ${left} more` : 'ready for step 2';
+      const pre = X.note?.get(revealId(X.chain(), String(c.id).split(':')[0]))?.data?.state === 'pending';
+      return `<div class="etchrow">${f.picture ? `<div class="drpic sm" data-pic="${e(f.picture)}"></div>` : ''}<div class="etchtxt"><b>${e(f.rune || '?')}</b>${f.symbol ? ` ${e(f.symbol)}` : ''}<br><span class="${ready ? 'msg ok' : 'muted'} small">${e(stt)}${pre ? ' · reveal signed, sends itself' : ''}</span></div>
+        <button type="button" data-fin="${i}"${ready ? '' : ' disabled'}>Finish etching …</button></div>`;
+    }).join('');
+    el.querySelectorAll('[data-pic]').forEach((p) => preview(p, p.dataset.pic, false));
+    el.querySelectorAll('[data-fin]').forEach((b) => { b.onclick = () => etchRun(box, addr, list[Number(b.dataset.fin)].form, min).then(() => loadEtchings(box, addr, min)); });
+  }).catch(() => { if (el.isConnected) el.replaceChildren(); }).finally(() => {
+    if (el.isConnected && act.runeOp === 'etch') el._t = setTimeout(() => loadEtchings(box, addr, min), 60_000);
+  });
+}
+
 function etchGo(box, addr, min) {
   const v = (id) => box.querySelector(id).value;
-  return etchRun(box, addr, { rune: v('#drname'), divisibility: v('#drdiv').trim(), symbol: v('#drsym'), premine: v('#drpre'), amount: v('#drper'), cap: v('#drcap') }, min);
+  const pic = box.querySelector('#drpic')?.value.trim() || '';
+  return etchRun(box, addr, { rune: v('#drname'), divisibility: v('#drdiv').trim(), symbol: v('#drsym'), premine: v('#drpre'), amount: v('#drper'), cap: v('#drcap'), ...(pic ? { picture: pic } : {}) }, min);
 }
 
 /** Etch with this form (from the Runes tab, or from a note of an unfinished etching in Recover) */
@@ -761,23 +914,27 @@ async function etchRun(box, addr, form, min) {
     const signed = checkEtch(o, k, plan);
     X.msg(box, '', 'muted');
     const terms = form.amount.trim() ? `${form.amount.trim()} per mint, ${form.cap.trim()} mints` : 'none (fixed supply)';
-    const lines = [['Rune', `${o.rune}${form.symbol.trim() ? ` ${form.symbol.trim()}` : ''}`], ['Decimals', String(form.divisibility || 0)], ['Premine to you', form.premine.trim() || '0'], ['Open minting', terms]];
+    const lines = [['Rune', `${o.rune}${form.symbol.trim() ? ` ${form.symbol.trim()}` : ''}`], ['Decimals', String(form.divisibility || 0)], ['Premine to you', form.premine.trim() || '0'], ['Open minting', terms],
+      ['Picture', plan.picture ? `${plan.picture.slice(0, 12)}…${plan.picture.slice(-4)} (delegate)` : 'the name as text']];
     let title;
     if (o.phase === 'commit') {
       title = 'Etch – step 1 of 2: commit?';
-      lines.push(['Commit', `${coin(o.tx.outputs[0].value)} (pays the reveal later; stays recoverable)`], ['Commit fee', `${coin(o.tx.fee)} (${signed.vsize} vByte)`], ['Then', 'wait 6 blocks, then step 2 (reveal) with this form']);
+      lines.push(['Commit', `${coin(o.tx.outputs[0].value)} (pays the reveal later; stays recoverable)`], ['Commit fee', `${coin(o.tx.fee)} (${signed.vsize} vByte)`], ['Then', X.note?.ready() ? 'the reveal is signed now as well and sends itself after 6 blocks while you are signed in (you can stop it)' : 'wait 6 blocks, then step 2 (reveal) with this form']);
     } else {
       title = 'Etch – step 2 of 2: reveal?';
-      lines.push(['Commit', `${o.confirmations} blocks old`], ['Reveal fee', coin(o.tx.fee)], ['Rune output', `${coin(o.postage)} to ${addr} (premine + the name inscription)`]);
+      lines.push(['Commit', `${o.confirmations} blocks old`], ['Reveal fee', coin(o.tx.fee)], ['Rune output', `${coin(o.postage)} to ${addr} (premine + ${plan.picture ? 'the picture inscription' : 'the name inscription'})`]);
     }
     if (!await X.confirmCard(box, title, lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
     const r = await api('send', { offer: o.offer, hex: signed.hex });
+    if (o.phase === 'commit') presignReveal(o, k, plan, form, addr, rate, r.txid);
+    else revealDone(X.chain(), o.tx.inputs[0].txid, r.txid, 'hand');
     const link = X.txLink(X.chain(), r.txid);
     const txl = link ? `<a href="${e(link)}" target="_blank" rel="noopener noreferrer" class="mono">${e(String(r.txid).slice(0, 16))}…</a>` : `<span class="mono">${e(r.txid)}</span>`;
     res.innerHTML = o.phase === 'commit'
-      ? `<p class="msg wait">Commit sent ${txl}. In 6 blocks press “Check / continue” again with the same name for step 2.</p>`
+      ? `<p class="msg wait">Commit sent ${txl}. ${X.note?.get(revealId(X.chain(), r.txid)) ? 'The reveal is signed too and sends itself after 6 blocks while you are signed in (see the notifications at the top) – or use “Finish etching” above.' : 'In 6 blocks “Finish etching” above turns on for step 2 (nothing to type again).'}</p>`
       : `<p class="msg ok">Etching sent ${txl} – ${e(o.rune)} exists after the next block.</p>`;
     X.toast(o.phase === 'commit' ? 'Commit sent – step 2 after 6 blocks.' : 'Etching sent – waiting for the next block.');
+    if (box.querySelector('#dretchopen')) setTimeout(() => loadEtchings(box, addr, min), 3000);
     st.data = null;
   } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
 }
