@@ -84,6 +84,28 @@ pub fn with_chain<T>(c: Chain, f: impl FnOnce() -> T) -> T {
   f()
 }
 
+thread_local! {
+  /// Litecoin testnet (2026-12-20): only the addresses differ (tltc1…, versions 111 / 58), the rules are Litecoin's
+  static LTC_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Is this thread on Litecoin testnet? (addresses only, see addr.rs)
+pub fn ltc_testnet() -> bool {
+  chain() == Chain::Litecoin && LTC_TEST.with(|c| c.get())
+}
+
+/// Run `f` with the chain of `cfg` as this thread's chain, and its network for the addresses (Litecoin "test")
+pub fn with_config<T>(cfg: &Config, f: impl FnOnce() -> T) -> T {
+  struct Back(bool);
+  impl Drop for Back {
+    fn drop(&mut self) {
+      LTC_TEST.with(|x| x.set(self.0));
+    }
+  }
+  let _back = Back(LTC_TEST.with(|x| x.replace(cfg.chain == Chain::Litecoin && cfg.network == "test")));
+  with_chain(cfg.chain, f)
+}
+
 impl Chain {
   /// The token protocol tag
   pub fn tag(self) -> &'static str {
