@@ -71,6 +71,12 @@ pub fn evm_height(h: u32) -> u64 {
   u64::from(h) + 1
 }
 
+/// The Bitcoin block the EVM has run up to when its latest block is `evm` (the other way round of `evm_height`);
+/// None: only the genesis, no Bitcoin block yet (the monitor shows BRC2.0 as an index of its own, user 2026-12-15)
+pub fn bitcoin_height(evm: u64) -> Option<u32> {
+  evm.checked_sub(1).and_then(|h| u32::try_from(h).ok())
+}
+
 /// The EVM block OPI reads trace hash and balance events of after Bitcoin block `h`: block number `h` itself
 /// (brc20_indexer.rs passes the Bitcoin height). With the genesis in front (`evm_height`) that is the EVM block of
 /// Bitcoin block h-1: on testnet4 OPI's trace hashes and BRC2.0 balances trail one block; copied as it is.
@@ -88,4 +94,17 @@ pub enum ProgEvent {
   Created { ticker: String, contract: String },
   /// Transfer from any other contract; Err: a log that does not decode (an error only for a registered contract)
   Transfer { contract: String, transfer: Result<(String, String, u128), String> },
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn the_evm_height_maps_back_to_its_bitcoin_block() {
+    for h in [0u32, 1, 166642, u32::MAX - 1] {
+      assert_eq!(bitcoin_height(evm_height(h)), Some(h));
+    }
+    assert_eq!(bitcoin_height(0), None);
+  }
 }
