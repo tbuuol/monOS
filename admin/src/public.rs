@@ -498,7 +498,36 @@ pub fn serve(app: Arc<App>, listen: String) {
         }
     };
     log(&format!("oeffentlich auf {listen} (Host {}, keine Nutzerdatenbank)", p.host));
-    for mut req in server.incoming_requests() {
+    // Sicherheits-Fix 2026-12-20 (A-02/A-03): mehrere Worker lesen Anfragen (ein langsamer Body haelt nicht mehr alle
+    // auf); die Routen selbst laufen weiter eine nach der anderen (ROUTE), wie vorher, damit sich nichts ueberholt
+    // (Konten, Claims, Startguthaben). Endet der Accept-Faden von tiny_http (z.B. keine fds mehr), endet der Prozess:
+    // admin-supervise startet ihn neu, statt dass 8091 still tot bleibt.
+    let server = Arc::new(server);
+    let route_lock = Arc::new(Mutex::new(()));
+    let workers: Vec<_> = (0..PUBLIC_WORKERS)
+        .map(|_| {
+            let (server, app, p, route_lock) = (server.clone(), app.clone(), p.clone(), route_lock.clone());
+            std::thread::spawn(move || loop {
+                match server.recv() {
+                    Ok(req) => one(&app, &p, &route_lock, req),
+                    Err(e) => {
+                        log(&format!("oeffentlich: Annahme beendet ({e}) - Prozess endet, admin-supervise startet neu"));
+                        std::process::exit(1);
+                    }
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        let _ = w.join();
+    }
+}
+
+/// Wie viele Anfragen 8091 zugleich lesen darf (Sicherheits-Fix 2026-12-20, A-02)
+const PUBLIC_WORKERS: usize = 8;
+
+fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http::Request) {
+    {
         let mut body = String::new();
         // Ord: a file up to ~397,000 bytes (base64) and its reveal (hex) fit in 1 MiB (ord.rs); everything else 160 KiB
         let limit = if req.url().starts_with("/api/ord/") { 1024 * 1024 } else { 160 * 1024 };
@@ -513,7 +542,10 @@ pub fn serve(app: Arc<App>, listen: String) {
         let url = req.url().to_string();
         let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
         let r = Req { method: req.method().as_str(), path, query, body: &body, ip: if ip.is_empty() { "lokal".into() } else { ip }, cookie };
-        let (code, v, set) = route(&app, &p, &r);
+        let (code, v, set) = {
+            let _one_at_a_time = route_lock.lock().unwrap_or_else(|e| e.into_inner());
+            route(app, p, &r)
+        };
         let mut resp = tiny_http::Response::from_string(v.to_string())
             .with_status_code(code)
             .with_header("Content-Type: application/json; charset=utf-8".parse::<tiny_http::Header>().unwrap())

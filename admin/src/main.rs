@@ -561,6 +561,9 @@ fn serve_borrow(listen: String) {
         };
         let _ = req.respond(tiny_http::Response::from_string(out.to_string()).with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap()));
     }
+    // Sicherheits-Fix 2026-12-20 (A-03): die Annahme endete: neu starten statt still tot
+    log("leihen: Annahme beendet - Prozess endet, admin-supervise startet neu");
+    std::process::exit(1);
 }
 
 /// Freigaben aendern: nur mit der Signatur des Betreiber-Kontos (aus seinem Browser) ueber eine frische Zufallszahl
@@ -747,6 +750,9 @@ fn main() {
             .with_header("Cache-Control: no-store".parse::<tiny_http::Header>().unwrap());
         let _ = req.respond(resp);
     }
+    // Sicherheits-Fix 2026-12-20 (A-03): die Annahme endete (z.B. keine fds mehr): mit Fehler enden, admin-supervise startet neu
+    log("Annahme beendet - Prozess endet, admin-supervise startet neu");
+    std::process::exit(1);
 }
 
 /// Selbsttest gegen die Werte, die Browser-Code und pepecoind bestaetigt haben

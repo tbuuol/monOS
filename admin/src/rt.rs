@@ -417,6 +417,9 @@ pub fn serve(app: Arc<App>, listen: String) {
                 .with_header(h("Content-Type: application/json; charset=utf-8")).with_header(h("Cache-Control: no-store")));
         });
     }
+    // Sicherheits-Fix 2026-12-20 (A-03): die Annahme endete (z.B. keine fds mehr): neu starten statt still tot
+    log("rt: Annahme beendet - Prozess endet, admin-supervise startet neu");
+    std::process::exit(1);
 }
 
 #[cfg(test)]
