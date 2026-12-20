@@ -1,6 +1,6 @@
 # box-state – was auf der Box unter /state liegt und mitlaeuft
 
-Stand 2026-12-19, genau so wie es live auf der Box laeuft (nur Skripte, Einstellungen und Webseiten,
+Stand 2026-12-20, genau so wie es live auf der Box laeuft (nur Skripte, Einstellungen und Webseiten,
 keine Daten, keine Schluessel, keine Konten):
 
 | Hier | Auf der Box | Wofuer |
@@ -13,4 +13,4 @@ keine Daten, keine Schluessel, keine Konten):
 | update/monos-hook.sh | /state/update/ | Umbenennung ArcadeOS -> monOS beim Image-Bau (box-update.sh --hook) |
 
 Admin-Panel und Arcade-Seite (/state/web/admin, /state/web/sites/arcade.liteworlds.quest) liegen in admin/web/static und
-admin/web/arcade. Die Programme: chaind/ (live chaind 99029ff), admin/ (monos-admin c940984), meshd/.
+admin/web/arcade. Die Programme: chaind/ (live chaind 438ed4e), admin/ (monos-admin 157eae8), meshd/.

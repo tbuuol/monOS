@@ -5,4 +5,4 @@ kotia = kot   # wieder an 2026-12-12 16:2x, Indizes auf NVMe /state/ssd
 ltctest = ltc   # wieder an 2026-12-12 16:2x, Indizes auf NVMe /state/ssd
 btctest = btc   # wieder an 2026-12-12 16:2x, Indizes auf NVMe /state/ssd
 ltcmain = ltc   # wieder an 2026-12-15 04:1x: chaind.wayb-dcbb614 (Ord ohne Bewegungs-Log V), Ord neu ab 0 (Nutzer OK)
-# btcmain = btc   # aus 2026-12-07 (User: Bitcoin-Sync aus, entlastet Leihen/Ledger)
+btcmain = btc   # wieder an 2026-12-20 (Nutzer: Bitcoin-Sync starten, Index nur Coins + TX; Indizes auf der Bitcoin-HDD); aus war 2026-12-07

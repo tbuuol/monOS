@@ -926,9 +926,16 @@ const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&a
 // die Ketten-Kacheln) oder data-tipt="<Text>" (Zeilen mit &#10;). Die Box folgt der Maus und liest ihren Inhalt jede
 // Sekunde neu (die Kacheln werden beim Auffrischen neu geschrieben).
 const TIPS = window.__tips = {};   // die Infobox (eigenes Skript unten) liest sie
-const IX_GROUPS = ['Core', 'Ord', 'MoonBrix', 'Protocols', 'Other'];
-const ixGroup = n => n === 'txindex' || n === 'omni' ? 'Core' : n === 'ord' || n.startsWith('ord-') ? 'Ord' : n === 'moonbrix' ? 'MoonBrix' : n.startsWith('protocols-') ? 'Protocols' : 'Other';
-const IX_LABEL = { txindex: 'Tx', omni: 'Omni', ord: 'Ord', moonbrix: 'MoonBrix', 'ord-inscriptions': 'Inscriptions', 'ord-runes': 'Runes', 'ord-sats': 'Sats',
+// Gruppen der Infobox (Nutzer 2026-12-20): Ueberschriften ohne Zahl, jede Zahl eine Zeile mit Balken; Omni und MoonBrix
+// je eine Zeile "Progress"; Ordinals = Inschriften, Runen, dann die Protokolle (BTC und LTC an derselben Stelle).
+// "ord" (wie weit Ord als Ganzes antwortet = der langsamere Teil) steht nicht mehr da, zaehlt aber fuer die Kachel.
+const IX_GROUPS = ['Core', 'Omni', 'MoonBrix', 'Ordinals', 'Other'];
+const ixGroup = n => n === 'coins' || n === 'txindex' ? 'Core' : n === 'omni' ? 'Omni' : n === 'moonbrix' ? 'MoonBrix'
+  : n.startsWith('ord-') || n.startsWith('protocols-') ? 'Ordinals' : 'Other';
+const IX_ORDER = ['coins', 'txindex', 'ord-inscriptions', 'ord-runes', 'ord-sats', 'protocols-brc20', 'protocols-ltc20', 'protocols-brc20-prog',
+  'protocols-sns', 'protocols-names', 'protocols-bitmap', 'protocols-litemaps'];
+const ixRank = n => { const i = IX_ORDER.indexOf(n); return i < 0 ? IX_ORDER.length : i; };
+const IX_LABEL = { coins: 'Coins', txindex: 'TX', omni: 'Progress', ord: 'Ord', moonbrix: 'Progress', 'ord-inscriptions': 'Inscriptions', 'ord-runes': 'Runes', 'ord-sats': 'Sats',
   'protocols-brc20': 'BRC-20', 'protocols-brc20-prog': 'BRC2.0', 'protocols-sns': 'SNS', 'protocols-bitmap': 'Bitmap',
   'protocols-ltc20': 'LTC-20', 'protocols-names': 'Names', 'protocols-litemaps': 'Litemaps' };
 const ixLabel = n => IX_LABEL[n] || n.replace(/^protocols-/, '');
@@ -936,10 +943,8 @@ function chainTip(title, stt, cls, head, rows) {
   const st = /\ba\b/.test(cls) ? 'bad' : /\bw\b|ibd|ixb/.test(cls) ? 'busy' : 'ok';
   let h = `<div class="tt-h"><b>${esc(title)}</b><span class="tt-st ${st}">${stt}</span></div>`;
   if (head.length) h += `<div class="tt-kv">${head.map(([k, v, c]) => `<span>${esc(k)}</span><span${c ? ` class="${c}"` : ''}>${esc(v)}</span>`).join('')}</div>`;
-  for (const [g, list, sum] of rows) {
-    const sc = sum ? (sum.error ? 'bad' : sum.done ? 'ok' : 'busy') : '';
-    const sh = sum ? `<span class="tt-gs ${sc}">${esc(sum.height)}${sum.error ? ' ✕' : sum.done ? ' ✓' : ` · ${clamp(+sum.pct || 0, 0, 100).toFixed(1)} %`}</span>` : '';
-    h += `<div class="tt-g">${esc(g)}${sh}</div>` + (sum && sum.error ? `<div class="tt-err">${esc(sum.error)}</div>` : '') + `<div class="tt-ix">` + list.map(x => {
+  for (const [g, list] of rows) {
+    h += `<div class="tt-g">${esc(g)}</div><div class="tt-ix">` + list.map(x => {
       const p = clamp(+x.pct || 0, 0, 100), cl = x.error ? 'bad' : x.done ? 'ok' : 'busy';
       return `<span class="${cl}">${esc(ixLabel(x.name))}</span><span>${esc(x.height)} / ${esc(x.target)}</span>` +
         `<span class="tt-bar ${cl}"><i style="width:${p}%"></i></span><span class="${cl}">${x.error ? '✕' : x.done ? '✓' : p.toFixed(1) + ' %'}</span>` +
@@ -1118,14 +1123,14 @@ function buildChains(d) {
         // je aufholendem Index ein duenner Strich unten in der Kachel
         bars = `<span class="ixs">${ixBehind.map(x => `<i style="--p:${clamp(+x.pct || 0, 0, 100)}%"></i>`).join('')}</span>`;
       } else if (s.stage === 'synchron') sub += ' · ✓';
-      head.push(['Blocks', `${s.blocks} / network ${s.net}`],
-        ['Index', `${s.indexed}` + (inRam ? ` on disk · ${s.ram} in memory` : '') + (s.stage === 'live' ? ` · ${ip.toFixed(1)} %` : '')]);
+      head.push(['Blocks', `${s.blocks} / network ${s.net}`]);
+      if (inRam) head.push(['Coins', `${s.indexed} on disk · ${s.ram} in memory`]);
+      // der Muenz-Index (frueher Zeile "Index" oben) als erste Zeile unter Core
+      const coins = { name: 'coins', height: s.indexed, target: s.blocks, pct: ip, done: s.stage === 'synchron' };
+      const all = [coins, ...ixs.filter(x => x.name !== 'ord')];
       for (const g of IX_GROUPS) {
-        // "ord" ist kein eigener Index: wie weit Ord als Ganzes antwortet (der langsamere Teil) -> Gruppenkopf;
-        // MoonBrix (2026-12-18) ist ein Index: er steht wie Ord als eigene Gruppe mit seinem Stand im Kopf
-        const sum = g === 'Ord' ? ixs.find(x => x.name === 'ord') : g === 'MoonBrix' ? ixs.find(x => x.name === 'moonbrix') : null;
-        const of = ixs.filter(x => ixGroup(x.name) === g && x !== sum);
-        if (of.length || sum) rows.push([g, of, sum]);
+        const of = all.filter(x => ixGroup(x.name) === g).sort((a, b) => ixRank(a.name) - ixRank(b.name));
+        if (of.length) rows.push([g, of]);
       }
     } else { cls = 'w'; stt = esc(s.stage || '?'); }
     if (n.configured && +s.mem_mb > 0) head.push(['Memory', `${s.mem_mb} MB`]);
