@@ -34,7 +34,8 @@ pub fn get(_app: &App, txid: &str) -> Result<(String, Vec<u8>), (u16, String)> {
 
 /// Inhaltstypen, die als Seite oder Bild/Ton gezeigt werden duerfen, gekuerzt; alles andere als Download
 fn safe_type(ct: &str) -> String {
-    let ct: String = ct.chars().filter(|c| !c.is_control()).take(120).collect();
+    // Sicherheits-Fix 2026-12-20 (A-01): nur druckbares ASCII - sonst lehnt tiny_http den Header ab (Absturz)
+    let ct: String = ct.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).take(120).collect();
     if ct.is_empty() { "application/octet-stream".into() } else { ct }
 }
 
@@ -57,7 +58,7 @@ pub fn serve(app: Arc<App>, listen: String) {
             let Ok(mut req) = server.recv() else { return };
             let url = req.url().to_string();
             let path = url.split('?').next().unwrap_or("");
-            let h = |s: &str| s.parse::<tiny_http::Header>().unwrap();
+            let h = |s: &str| s.parse::<tiny_http::Header>().unwrap_or_else(|_| "X-Header-Dropped: 1".parse().unwrap());
             // Shims der App-Laufzeit (eigener Code, Nachrichten wie die Arcades): /r/storage.js, /r/app.js, /r/access.js
             let shim = match path {
                 "/r/storage.js" => Some(include_str!("../web/shims/storage.js")),
@@ -104,7 +105,7 @@ pub fn serve(app: Arc<App>, listen: String) {
             if path.starts_with("/r/explorer/") && req.method().as_str() == "GET" {
                 let (app, path, query) = (app.clone(), path.to_string(), url.split_once('?').map(|x| x.1.to_string()).unwrap_or_default());
                 std::thread::spawn(move || {
-                    let h = |s: &str| s.parse::<tiny_http::Header>().unwrap();
+                    let h = |s: &str| s.parse::<tiny_http::Header>().unwrap_or_else(|_| "X-Header-Dropped: 1".parse().unwrap());
                     let (code, v) = crate::explorer::page_read(&app, &path, &query).unwrap_or((404, serde_json::json!({"ok": false, "error": "unknown"})));
                     let _ = req.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code)
                         .with_header(h("Content-Type: application/json; charset=utf-8"))
@@ -155,5 +156,18 @@ pub fn serve(app: Arc<App>, listen: String) {
             };
             let _ = req.respond(resp);
         });
+    }
+}
+
+#[cfg(test)]
+mod secfix_tests {
+    // Sicherheits-Fix 2026-12-20 (A-01): ein Content-Type mit Nicht-ASCII darf den Dienst nicht beenden
+    #[test]
+    fn non_ascii_content_type_gives_a_valid_header() {
+        for ct in ["text/html; charset=\u{e4}", "\u{1f600}", "image/png\u{7f}", ""] {
+            let v = super::safe_type(ct);
+            assert!(format!("Content-Type: {v}").parse::<tiny_http::Header>().is_ok(), "{ct:?} -> {v:?}");
+        }
+        assert_eq!(super::safe_type("text/html; charset=\u{e4}"), "text/html; charset=");
     }
 }
