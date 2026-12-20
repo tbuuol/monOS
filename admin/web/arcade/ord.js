@@ -8,6 +8,7 @@
 
 import * as W from './wallet.js?v=13';
 import * as T from './ordtx.js?v=2';
+import * as C from './crypto.js?v=15';
 import * as M from './blockmap.js?v=1';
 
 let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, cw, curType, setType, chain, chainParams, setBusy, txLink)
@@ -297,36 +298,57 @@ function keys() {
   return { c, seg, segAddr: W.addressOf(c, 'native', seg), segScript: `0014${T.hex(seg.h160)}`, tap };
 }
 
-/** Prueft das Angebot der Box gegen die eigene Rechnung, signiert Commit und Reveal */
-export function checkAndSign(o, k, ctype, body) { return checkAndSignCommit(o, k, T.commitFor(k.tap.priv, ctype, body)); }
+/** Prueft das Angebot der Box gegen die eigene Rechnung, signiert Commit und Reveal. `parent`: id ...i0 einer eigenen
+ *  Einschreibung (LTC-20 Self-Mint, Nutzer 2026-12-20): Tag 3 = ihre txid (interne Reihenfolge), ihr Coin ist der zweite
+ *  Eingang des Reveals und kommt als zweiter Ausgang unveraendert zurueck */
+export function checkAndSign(o, k, ctype, body, parent = null) {
+  const tags = parent ? [[3, parentTag(parent)]] : [];
+  return checkAndSignCommit(o, k, T.commitFor(k.tap.priv, ctype, body, tags), !!parent);
+}
+export function parentTag(id) {
+  if (!/^[0-9a-f]{64}i0$/.test(id)) throw new Error('A parent must be an inscription id ending in i0.');
+  return T.unhex(id.slice(0, 64)).reverse();
+}
+const parentLine = (o, parent, coin) => (parent ? [['Parent', `${parent} – goes along and comes straight back (${coin(o.reveal.inputs[1].amount)})`]] : []);
 /** Dasselbe fuer jeden Umschlag, den der Taproot-Schluessel des Kontos signiert (z. B. MoonBrix, upload.js) */
-export function checkAndSignCommit(o, k, commit) {
+export function checkAndSignCommit(o, k, commit, withParent = false) {
   const spk = T.hex(commit.scriptPubKey);
   const c = o.commit, r = o.reveal;
   const asTx = (t) => ({ version: t.version, locktime: t.locktime, inputs: t.inputs.map((i) => ({ txid: i.txid, vout: i.vout, sequence: i.sequence })), outputs: t.outputs.map((x) => ({ value: x.value, script: T.unhex(x.script) })) });
   let commitSigned = null;
   if (o.phase === 'reveal') {
     // a commit for this content waits already (found by the box at our own commit address): only the reveal
-    if (r.inputs.length !== 1 || r.inputs[0].script !== spk) throw new Error('The reveal does not spend your commit for this content – nothing signed.');
+    if (r.inputs.length !== (withParent ? 2 : 1) || r.inputs[0].script !== spk) throw new Error('The reveal does not spend your commit for this content – nothing signed.');
   } else {
     if (!c.inputs.every((i) => i.script === k.segScript)) throw new Error('The box offered coins that are not on your SegWit address – nothing signed.');
     if (c.outputs[0]?.script !== spk) throw new Error('The commit address of the box does not match your key and content – nothing signed.');
     if (c.outputs.slice(1).some((x) => x.script !== k.segScript) || c.outputs.length > 2) throw new Error('The commit pays somewhere else – nothing signed.');
     const ctx = asTx(c);
-    if (T.txid(ctx) !== o.commit_txid || r.inputs.length !== 1 || r.inputs[0].txid !== o.commit_txid || r.inputs[0].vout !== 0) throw new Error('The reveal does not spend this commit – nothing signed.');
+    if (T.txid(ctx) !== o.commit_txid || r.inputs.length !== (withParent ? 2 : 1) || r.inputs[0].txid !== o.commit_txid || r.inputs[0].vout !== 0) throw new Error('The reveal does not spend this commit – nothing signed.');
     if (r.inputs[0].amount !== c.outputs[0].value || r.inputs[0].script !== spk) throw new Error('The reveal input does not match the commit – nothing signed.');
     commitSigned = W.signMeasured(c, k.seg, 'native');
   }
-  if (r.outputs.length !== 1 || r.outputs[0].script !== k.segScript) throw new Error('The reveal does not go to your SegWit address – nothing signed.');
+  if (r.outputs.length !== (withParent ? 2 : 1) || r.outputs[0].script !== k.segScript) throw new Error('The reveal does not go to your SegWit address – nothing signed.');
+  if (withParent) {
+    // the parent's coin: on the own SegWit address, back to it with its full value (the fee comes from the commit)
+    const pi = r.inputs[1], po = r.outputs[1];
+    if (pi.script !== k.segScript || po.script !== k.segScript || po.value !== pi.amount) throw new Error('The parent inscription would not come straight back to you – nothing signed.');
+  }
   const rtx = asTx(r);
-  const msg = T.sighash(rtx, 0, [{ value: r.inputs[0].amount, script: commit.scriptPubKey }], 0, commit.leaf);
+  const prev = [{ value: r.inputs[0].amount, script: commit.scriptPubKey }, ...(withParent ? [{ value: r.inputs[1].amount, script: T.unhex(k.segScript) }] : [])];
+  const msg = T.sighash(rtx, 0, prev, 0, commit.leaf);
   rtx.inputs[0].witness = [T.signSchnorr(msg, k.tap.priv), commit.script, commit.control];
+  if (withParent) {
+    // P2WPKH (BIP143, SIGHASH_ALL) for the parent's coin
+    const sig = C.secp256k1.sign(W._bip143(r, 1, k.seg.h160, r.inputs[1].amount), k.seg.priv, { prehash: false, format: 'der' });
+    rtx.inputs[1].witness = [C.concatBytes(sig, Uint8Array.of(1)), k.seg.pubBytes];
+  }
   const w = T.weight(rtx);
   if (w > T.MAX_STANDARD_TX_WEIGHT) throw new Error(`The reveal weighs ${w} WU, more than ${T.MAX_STANDARD_TX_WEIGHT} – nothing signed.`);
   return { commit: commitSigned, reveal: { hex: T.hex(T.serialize(rtx)), weight: w, txid: T.txid(rtx) } };
 }
 
-async function inscribe(box, res, addr, ctype, body, rate, unit) {
+async function inscribe(box, res, addr, ctype, body, rate, unit, parent = null) {
   X.setBusy(true);
   const btn = box.querySelector('#dgo'); btn.disabled = true; res.innerHTML = '';
   try {
@@ -335,12 +357,13 @@ async function inscribe(box, res, addr, ctype, body, rate, unit) {
     if (k.segAddr !== addr) throw new Error('This address does not match your words – nothing sent.');
     X.msg(box, 'The box builds commit and reveal …', 'wait');
     const xk = T.xonly(k.tap.priv).x;
-    const o = await api('inscribe', { address: addr, x: T.hex(xk), content_type: ctype, body: b64(body), rate });
-    const s = checkAndSign(o, k, ctype, body);
+    const o = await api('inscribe', { address: addr, x: T.hex(xk), content_type: ctype, body: b64(body), rate, ...(parent ? { parent } : {}) });
+    if ((o.parent || null) !== parent) throw new Error('The box answered with another parent than asked – nothing signed.');
+    const s = checkAndSign(o, k, ctype, body, parent);
     X.msg(box, '', 'muted');
     const coin = (v) => `${(v / 1e8).toFixed(8)} ${unit}`;
     if (o.phase === 'reveal') {
-      const lines = [['What', `${ctype}, ${body.length.toLocaleString('en-GB')} bytes`], ['To', `${addr} (Native SegWit)`],
+      const lines = [['What', `${ctype}, ${body.length.toLocaleString('en-GB')} bytes`], ['To', `${addr} (Native SegWit)`], ...parentLine(o, parent, coin),
         ['Commit', `already there (${String(o.commit_txid).slice(0, 16)}…) – only the reveal is sent`], ['Reveal fee', coin(o.reveal.fee)],
         ['Inscription output', `${coin(o.postage)} (stays yours)`], ['Inscription', o.inscription_id]];
       if (!await X.confirmCard(box, 'Finish this inscription?', lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
@@ -349,7 +372,7 @@ async function inscribe(box, res, addr, ctype, body, rate, unit) {
       return;
     }
     const total = o.commit.fee + o.reveal.fee + o.postage;
-    const lines = [['What', `${ctype}, ${body.length.toLocaleString('en-GB')} bytes`], ['To', `${addr} (Native SegWit)`],
+    const lines = [['What', `${ctype}, ${body.length.toLocaleString('en-GB')} bytes`], ['To', `${addr} (Native SegWit)`], ...parentLine(o, parent, coin),
       ['Reveal size', `${s.reveal.weight.toLocaleString('en-GB')} WU of ${T.MAX_STANDARD_TX_WEIGHT.toLocaleString('en-GB')} (${o.reveal_vsize} vByte)`],
       ['Commit fee', `${coin(o.commit.fee)} (${s.commit.vsize} vByte)`], ['Reveal fee', coin(o.reveal.fee)],
       ['Inscription output', `${coin(o.postage)} (stays yours, carries the inscription)`],
@@ -486,7 +509,7 @@ export function tokenText(chain, op, f) {
   const p = chain === 'btctest' ? 'brc-20' : 'ltc-20';
   const tick = String(f.tick || '').trim();
   const n = new TextEncoder().encode(tick).length;
-  if (chain === 'btctest' ? n !== 4 : (n < 4 || n > 5)) throw new Error(chain === 'btctest' ? 'BRC-20 tickers here have 4 bytes (5-byte self-mint and 6-byte tickers are not offered yet).' : 'LTC-20 tickers have 4 or 5 bytes.');
+  if (chain === 'btctest' ? n !== 4 : (n < 4 || n > 5)) throw new Error(chain === 'btctest' ? 'BRC-20 tickers here have 4 bytes (5-byte self-mint and 6-byte tickers are not offered yet).' : 'LTC-20 tickers have 4 or 5 bytes (5 bytes: self-mint).');
   if (tick.includes('\0') || tick.includes('"') || tick.includes('\\')) throw new Error('This ticker cannot be used.');
   const num = (k, v, dec) => { units18(v, dec); return String(v).trim(); };
   const o = { p, op, tick };
@@ -494,9 +517,12 @@ export function tokenText(chain, op, f) {
     const dec = f.dec === '' || f.dec == null ? null : Number(f.dec);
     if (dec != null && !(Number.isInteger(dec) && dec >= 0 && dec <= 18)) throw new Error('Decimals: a whole number from 0 to 18.');
     o.max = num('max', f.max, dec ?? 18);
-    if (units18(o.max, dec ?? 18) === 0n) throw new Error('The maximum supply must be above 0.');
+    // LTC-20 with 5 bytes = self-mint (spec 3.4): "self_mint":"true", only the holder of this deploy mints; max "0" = no limit
+    const self = p === 'ltc-20' && n === 5;
+    if (units18(o.max, dec ?? 18) === 0n && !self) throw new Error('The maximum supply must be above 0.');
     if (f.lim) { o.lim = num('lim', f.lim, dec ?? 18); if (units18(o.lim, dec ?? 18) === 0n) throw new Error('The limit per mint must be above 0.'); }
     if (dec != null) o.dec = String(dec);
+    if (self) o.self_mint = 'true';
   } else if (op === 'mint' || op === 'transfer') {
     o.amt = num('amt', f.amt, f.dec ?? 18);
     if (units18(o.amt, f.dec ?? 18) === 0n) throw new Error('The amount must be above 0.');
@@ -520,6 +546,7 @@ function drawTokenAct(box, addr) {
   const min = textForm(box, `${name} tokens are text inscriptions. <b>Deploy</b> creates a ticker, <b>mint</b> takes from it, <b>transfer</b> inscribes an amount you then hand over with “Send” (the transfer counts when that inscription moves).`,
     `<label for="dtop">Operation</label><select id="dtop">${['deploy', 'mint', 'transfer'].map((o) => `<option${o === act.tokOp ? ' selected' : ''}>${o}</option>`).join('')}</select>
     <label for="dttick">Ticker</label><input id="dttick" autocapitalize="none" spellcheck="false">
+    <div id="dtself" class="muted small hidden"></div>
     <div id="dtamt"><label for="dtamtin">Amount</label><input id="dtamtin" inputmode="decimal"></div>
     <div id="dtdep"><label for="dtmax">Maximum supply</label><input id="dtmax" inputmode="decimal">
     <label for="dtlim">Limit per mint (optional)</label><input id="dtlim" inputmode="decimal">
@@ -528,22 +555,33 @@ function drawTokenAct(box, addr) {
     act.tokOp = box.querySelector('#dtop').value;
     box.querySelector('#dtamt').classList.toggle('hidden', act.tokOp === 'deploy');
     box.querySelector('#dtdep').classList.toggle('hidden', act.tokOp !== 'deploy');
+    // LTC-20: 5 bytes = self-mint (user 2026-12-20)
+    const n5 = chain !== 'btctest' && new TextEncoder().encode(box.querySelector('#dttick').value.trim()).length === 5;
+    const h = box.querySelector('#dtself');
+    h.classList.toggle('hidden', !n5);
+    h.textContent = act.tokOp === 'deploy'
+      ? '5 bytes = self-mint: only whoever holds this deploy inscription can mint (each mint carries it as parent and gives it straight back). Maximum supply 0 = no limit.'
+      : '5 bytes = self-mint: minting needs the deploy inscription of this ticker on your address; it goes along and comes straight back.';
   };
-  box.querySelector('#dtop').onchange = sync; sync();
+  box.querySelector('#dtop').onchange = sync; box.querySelector('#dttick').oninput = sync; sync();
   box.querySelector('#dgo').onclick = async () => {
     try {
       const op = act.tokOp, tick = box.querySelector('#dttick').value.trim();
       const rate = rateOf(box, 'dfee', min());
       X.msg(box, 'Asking the index …', 'wait');
       const c = await api('check', { kind: 'ticker', key: tick });
-      let text;
+      let text, parent = null;
       if (op === 'deploy') {
         if (c.exists) throw new Error(`The ticker ${tick} exists already.`);
         text = tokenText(chain, op, { tick, max: box.querySelector('#dtmax').value, lim: box.querySelector('#dtlim').value, dec: box.querySelector('#dtdec').value.trim() });
       } else {
         if (!c.exists) throw new Error(`There is no ticker ${tick}.`);
         const t = c.ticker, dec = Number(t.ticker_decimals ?? 18);
-        if (t.is_self_mint === true || t.is_self_mint === 'true') throw new Error('Self-mint tokens need a parent inscription – not offered here.');
+        // self-mint: a mint carries the deploy as parent (only its holder can); a transfer needs nothing extra
+        if ((t.is_self_mint === true || t.is_self_mint === 'true') && op === 'mint') {
+          parent = t.deploy_inscription_id;
+          if (!/^[0-9a-f]{64}i0$/.test(String(parent || ''))) throw new Error('The index gives no deploy inscription (…i0) for this self-mint ticker – not offered.');
+        }
         text = tokenText(chain, op, { tick: t.original_tick || tick, amt: box.querySelector('#dtamtin').value, dec });
         const want = units18(JSON.parse(text).amt, dec);
         if (op === 'mint') {
@@ -557,7 +595,7 @@ function drawTokenAct(box, addr) {
       }
       X.msg(box, '', 'muted');
       box.querySelector('#dpreview').textContent = `Inscription text: ${text}`;
-      await inscribe(box, box.querySelector('#dres'), addr, TEXT, new TextEncoder().encode(text), rate, st.data?.unit || '');
+      await inscribe(box, box.querySelector('#dres'), addr, TEXT, new TextEncoder().encode(text), rate, st.data?.unit || '', parent);
     } catch (err) { X.msg(box, err.message); }
   };
 }

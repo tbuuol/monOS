@@ -353,7 +353,9 @@ fn fee_at(vbytes: u64, rate: f64) -> u64 {
 /// Offer to inscribe: commit (clean SegWit coins -> Taproot commit + change) and reveal (commit -> SegWit address).
 /// x: the account's BIP86 x-only key (hex, from the browser). Returns both transactions; the reveal's input is the
 /// commit's txid (SegWit: known before signing).
-pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_type: &str, body: &[u8], rate: f64) -> Result<Value, String> {
+/// `parent`: id of an inscription on the same SegWit address that becomes the parent (tag 3; LTC-20 self-mint, user
+/// 2026-12-20): the reveal also spends its coin and gives it back unchanged (see `parent_coin`).
+pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_type: &str, body: &[u8], parent: Option<&str>, rate: f64) -> Result<Value, String> {
     let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
     if content_type.is_empty() || content_type.len() > 255 || content_type.chars().any(|c| c.is_control()) {
         return Err("Content type missing or invalid".into());
@@ -361,23 +363,96 @@ pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_
     if body.is_empty() {
         return Err("Nothing to inscribe".into());
     }
-    let script = envelope(&xb, content_type, body);
-    let mut v = envelope_offer(node, n, address, &xb, &script, json!({"kind": "inscription", "content_type": content_type, "size": body.len()}), rate)?;
+    let parent = parent.map(str::trim).filter(|p| !p.is_empty());
+    let (script, coin) = match parent {
+        None => (envelope(&xb, content_type, body), None),
+        Some(id) => {
+            let (tag, coin) = parent_coin(node, n, address, id)?;
+            (envelope_tags(&xb, content_type, body, &[(3, &tag)]), Some(coin))
+        }
+    };
+    let mut note = json!({"kind": "inscription", "content_type": content_type, "size": body.len()});
+    if let Some(id) = parent {
+        note["parent"] = json!(id);
+    }
+    let mut v = envelope_offer(node, n, address, &xb, &script, note, coin.as_ref(), rate)?;
     v["inscription_id"] = json!(format!("{}i0", v["reveal_txid"].as_str().unwrap_or("")));
+    if let Some(id) = parent {
+        v["parent"] = json!(id);
+    }
     Ok(v)
+}
+
+/// Weight a parent adds to the reveal: one P2WPKH input (41 bytes + witness of 108: 72-byte signature, 33-byte key)
+/// and one P2WPKH output (31 bytes) that gives the parent back
+const PARENT_WU: u64 = 41 * 4 + 108 + 31 * 4;
+
+/// The parent of a new inscription (LTC-20 self-mint): its tag-3 value and its coin, to be spent in the reveal.
+/// Only `<txid>i0`: for index 0 the value is the bare txid (internal byte order), which ord and the LTC-20 reference
+/// read alike (for other indexes they differ: little- vs big-endian). The coin must be on the SegWit address,
+/// confirmed, and carry only this inscription and no runes; the reveal gives it back with its full value.
+fn parent_coin(node: &dyn Node, n: &Net, address: &str, id: &str) -> Result<(Vec<u8>, Value), String> {
+    let address = segwit_address(n, address)?;
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let mine = crate::wallets::script_to(p, &address)?;
+    let txid = id.strip_suffix("i0").filter(|t| t.len() == 64 && t.bytes().all(|c| c.is_ascii_hexdigit()))
+        .ok_or("The parent must be an inscription id ending in i0.")?;
+    let mut tag = hex::decode(txid).map_err(|_| "parent id")?;
+    tag.reverse();
+    let i = node.call("ord_inscription", json!([id]))?;
+    if i.is_null() {
+        return Err("The parent inscription is not in the index (yet).".into());
+    }
+    let sp = i["satpoint"].as_str().unwrap_or("");
+    let mut parts = sp.split(':');
+    let (ptx, pvout, offset) = (parts.next().unwrap_or(""), parts.next().and_then(|v| v.parse::<u64>().ok()).ok_or("satpoint")?,
+        parts.next().and_then(|v| v.parse::<u64>().ok()).ok_or("satpoint")?);
+    let o = node.call("ord_output", json!([format!("{ptx}:{pvout}")]))?;
+    if o["script_pubkey"].as_str() != Some(mine.as_str()) || o["spent"] != false {
+        return Err("The parent inscription is not on your SegWit address (or is being sent).".into());
+    }
+    if o["indexed"] != true || o["confirmations"].as_u64().unwrap_or(0) == 0 {
+        return Err("The parent inscription waits for its block – try again after the next block.".into());
+    }
+    if o["runes"].as_object().is_some_and(|m| !m.is_empty()) {
+        return Err("The coin of the parent inscription also holds runes – not used.".into());
+    }
+    if o["inscriptions"].as_array().is_none_or(|a| a.len() != 1 || a[0].as_str() != Some(id)) {
+        return Err("The coin of the parent inscription holds other inscriptions too – not used.".into());
+    }
+    let value = o["value"].as_u64().ok_or("value")?;
+    Ok((tag, json!({"txid": ptx, "vout": pvout, "amount": value, "script": mine, "sequence": SEQ, "offset": offset})))
+}
+
+/// The reveal with a parent: commit first (the new inscription must sit on input 0, else ord calls it vindicated and
+/// LTC-20 ignores it), the parent's coin second; output 0 the new inscription, output 1 the parent back, full value.
+/// The reveal fee (from the commit) is taken at the end of the sat flow, so the parent's sat moves by `fee` inside
+/// output 1: refused when it would fall out of it.
+fn with_parent(reveal: &mut Value, coin: &Value, mine: &str) -> Result<(), String> {
+    let fee = reveal["fee"].as_u64().unwrap_or(0);
+    let value = coin["amount"].as_u64().unwrap_or(0);
+    if coin["offset"].as_u64().unwrap_or(u64::MAX).saturating_add(fee) >= value {
+        return Err("The reveal fee is too high for the coin of the parent inscription (its sat would go to the fee) – choose a lower fee.".into());
+    }
+    let mut c = coin.clone();
+    c.as_object_mut().map(|m| m.remove("offset"));
+    reveal["inputs"].as_array_mut().ok_or("inputs")?.push(c);
+    reveal["outputs"].as_array_mut().ok_or("outputs")?.push(json!({"value": value, "script": mine}));
+    Ok(())
 }
 
 /// Commit and reveal for any tapscript `script` whose leaf `<x> OP_CHECKSIG ...` the account's BIP86 key `xb` signs
 /// (an ord envelope, or a MoonBrix envelope: mbx.rs). Clean SegWit coins of `address` -> Taproot commit + change; the
 /// reveal spends the commit to `address` with POSTAGE. `note`: what the commit carries (Recover), "script" and "leaf"
 /// are added. A commit for exactly this script that waits already is finished (phase "reveal"), no new commit.
-pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], script: &[u8], note: Value, rate: f64) -> Result<Value, String> {
+/// `parent`: the coin of a parent inscription (`parent_coin`), spent as the reveal's second input and given back.
+pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], script: &[u8], note: Value, parent: Option<&Value>, rate: f64) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
     let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
     let mine = crate::wallets::script_to(p, &address)?;
     check_rate(n, rate)?;
     let (spk, control) = commit_of(xb, script)?;
-    let rw = reveal_weight(script, &control);
+    let rw = reveal_weight(script, &control) + if parent.is_some() { PARENT_WU } else { 0 };
     if rw > MAX_STANDARD_TX_WEIGHT {
         return Err(format!("Too large: the reveal would weigh {rw} WU, the limit is {MAX_STANDARD_TX_WEIGHT} WU (about {} bytes too many).", rw - MAX_STANDARD_TX_WEIGHT));
     }
@@ -390,7 +465,10 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
             .checked_sub(POSTAGE)
             .filter(|f| *f >= fee_at(vsize(rw), crate::wallets::min_rate(n.net)))
             .ok_or("A commit for this content is there, but it holds too little for the reveal – bring its coins back to SegWit (Recover).")?;
-        let reveal = json!({"version": 2, "locktime": 0, "inputs": [c], "outputs": [{"value": POSTAGE, "script": mine}], "fee": fee, "chain": n.net, "kind": "taproot-script"});
+        let mut reveal = json!({"version": 2, "locktime": 0, "inputs": [c], "outputs": [{"value": POSTAGE, "script": mine}], "fee": fee, "chain": n.net, "kind": "taproot-script"});
+        if let Some(pc) = parent {
+            with_parent(&mut reveal, pc, &mine)?;
+        }
         sent_commits().lock().unwrap().remove(&spk_hex);
         return Ok(json!({"phase": "reveal", "reveal": reveal, "commit_txid": reveal["inputs"][0]["txid"], "reveal_weight": rw, "reveal_vsize": vsize(rw),
             "postage": POSTAGE, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT, "reveal_txid": txid_of(&reveal)?}));
@@ -443,9 +521,12 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
     let commit = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native",
         "note": note});
     let ctxid = txid_of(&commit)?;
-    let reveal = json!({"version": 2, "locktime": 0,
+    let mut reveal = json!({"version": 2, "locktime": 0,
         "inputs": [{"txid": ctxid, "vout": 0, "amount": commit_value, "script": hex::encode(&spk), "sequence": SEQ}],
         "outputs": [{"value": POSTAGE, "script": mine}], "fee": reveal_fee, "chain": n.net, "kind": "taproot-script"});
+    if let Some(pc) = parent {
+        with_parent(&mut reveal, pc, &mine)?;
+    }
     Ok(json!({"phase": "commit", "commit": commit, "reveal": reveal, "commit_txid": ctxid, "reveal_weight": rw, "reveal_vsize": vsize(rw),
         "postage": POSTAGE, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT,
         "reveal_txid": txid_of(&reveal)?}))
@@ -503,7 +584,7 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
         if leaf.len() < 34 || leaf[0] != 0x20 || leaf[1..33] != xb || leaf[33] != 0xac {
             return Err("chaind built a leaf without this account's key".into());
         }
-        let mut v = envelope_offer(node, n, &address, &xb, &leaf, json!({"kind": "moonbrix", "size": payload.len()}), rate)?;
+        let mut v = envelope_offer(node, n, &address, &xb, &leaf, json!({"kind": "moonbrix", "size": payload.len()}), None, rate)?;
         v["via"] = json!("taproot");
         return Ok(v);
     }
@@ -1584,7 +1665,7 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
             use base64::Engine;
             let data = base64::engine::general_purpose::STANDARD.decode(body["body"].as_str().unwrap_or("")).map_err(|_| (400, "content: base64 expected".to_string()))?;
             let rate = body["rate"].as_f64().unwrap_or(0.0);
-            let mut v = inscribe_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), body["content_type"].as_str().unwrap_or(""), &data, rate).map_err(|e| (400, e))?;
+            let mut v = inscribe_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), body["content_type"].as_str().unwrap_or(""), &data, body["parent"].as_str(), rate).map_err(|e| (400, e))?;
             if v["phase"] == "commit" {
                 open_commits(&node, n, pk).map_err(|e| (400, e))?;
                 note_room(pk).map_err(|e| (400, e))?;
@@ -1687,7 +1768,7 @@ mod tests {
             {"outpoint": format!("{}:1", t('b')), "value": 900_000, "indexed": true, "spent": false, "confirmations": 3, "inscriptions": [format!("{}i0", t('c'))], "runes": {}, "script_pubkey": mine},
             {"outpoint": format!("{}:2", t('d')), "value": 800_000, "indexed": false, "spent": false, "confirmations": 0, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
         let x = "187791b6f712a8ea41c8ecdd0ee77fab3e85263b37e1ec18a3651926b3a6cf27";
-        let v = inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain;charset=utf-8", b"hello", 2.0).unwrap();
+        let v = inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain;charset=utf-8", b"hello", None, 2.0).unwrap();
         let c = &v["commit"];
         assert_eq!(c["inputs"].as_array().unwrap().len(), 1);
         assert_eq!(c["inputs"][0]["txid"], t('a'));
@@ -1699,9 +1780,55 @@ mod tests {
         assert_eq!(50_000 - outs, c["fee"].as_u64().unwrap());
         // a reveal above 400,000 WU is refused
         let big = vec![0u8; 400_000];
-        assert!(inscribe_offer(&Fake(m.clone()), n, a, x, "image/png", &big, 2.0).unwrap_err().contains("Too large"));
+        assert!(inscribe_offer(&Fake(m.clone()), n, a, x, "image/png", &big, None, 2.0).unwrap_err().contains("Too large"));
         // too little clean money (the inscribed 900,000 do not count)
-        assert!(inscribe_offer(&Fake(m), n, a, x, "text/plain", &[1; 150_000], 2.0).unwrap_err().contains("Not enough free"));
+        assert!(inscribe_offer(&Fake(m), n, a, x, "text/plain", &[1; 150_000], None, 2.0).unwrap_err().contains("Not enough free"));
+    }
+
+    /// LTC-20 self-mint (user 2026-12-20): the mint carries the deploy as parent (tag 3 = its txid, internal order);
+    /// the reveal spends the commit first and the parent's coin second, and gives the parent back with its full value
+    #[test]
+    fn a_mint_with_a_parent_spends_the_parent_and_gives_it_back() {
+        let n = net("btctest").unwrap();
+        let a = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        let mine = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
+        let x = "187791b6f712a8ea41c8ecdd0ee77fab3e85263b37e1ec18a3651926b3a6cf27";
+        let pt = "0123456789abcdef".repeat(4);
+        let id = format!("{pt}i0");
+        let body = br#"{"p":"ltc-20","op":"mint","tick":"fives","amt":"1"}"#;
+        let base = |inscriptions: Value| {
+            let mut m = HashMap::new();
+            m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [
+                {"outpoint": format!("{}:0", "a".repeat(64)), "value": 1_000_000, "indexed": true, "spent": false, "confirmations": 3, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+            m.insert(format!("ord_inscription [\"{id}\"]"), json!({"satpoint": format!("{pt}:1:0")}));
+            m.insert(format!("ord_output [\"{pt}:1\"]"), json!({"value": 10_000, "indexed": true, "spent": false, "confirmations": 2,
+                "inscriptions": inscriptions, "runes": {}, "script_pubkey": mine}));
+            m
+        };
+        let m = base(json!([id]));
+        let v = inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain;charset=utf-8", body, Some(&id), 2.0).unwrap();
+        let r = &v["reveal"];
+        assert_eq!(r["inputs"].as_array().unwrap().len(), 2);
+        assert_eq!((r["inputs"][0]["txid"].as_str(), r["inputs"][0]["vout"].as_u64()), (v["commit_txid"].as_str(), Some(0)));
+        assert_eq!((r["inputs"][1]["txid"].as_str(), r["inputs"][1]["vout"].as_u64(), r["inputs"][1]["amount"].as_u64()), (Some(pt.as_str()), Some(1), Some(10_000)));
+        assert_eq!((r["inputs"][1]["script"].as_str(), r["inputs"][1].get("offset")), (Some(mine), None));
+        assert_eq!(r["outputs"], json!([{"value": POSTAGE, "script": mine}, {"value": 10_000, "script": mine}]));
+        // the commit is for the envelope with tag 3 = the parent's txid in internal byte order, and the fee counts the parent
+        let xb: [u8; 32] = hex::decode(x).unwrap().try_into().unwrap();
+        let mut tag = hex::decode(&pt).unwrap();
+        tag.reverse();
+        let script = envelope_tags(&xb, "text/plain;charset=utf-8", body, &[(3, &tag)]);
+        let (spk, control) = commit_of(&xb, &script).unwrap();
+        assert_eq!(v["commit"]["outputs"][0]["script"], hex::encode(&spk));
+        assert_eq!(v["reveal_weight"].as_u64(), Some(reveal_weight(&script, &control) + PARENT_WU));
+        assert_eq!(r["fee"].as_u64(), Some(fee_at(vsize(reveal_weight(&script, &control) + PARENT_WU), 2.0)));
+        assert_eq!(v["commit"]["note"]["parent"], id);
+        assert_eq!(v["reveal_txid"].as_str().map(String::from), txid_of(r).ok());
+        // refused: another index than i0, a coin with more inscriptions, a fee that would eat the parent's sat
+        assert!(inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain", body, Some(&format!("{pt}i1")), 2.0).unwrap_err().contains("ending in i0"));
+        let two = base(json!([id, format!("{}i0", "e".repeat(64))]));
+        assert!(inscribe_offer(&Fake(two), n, a, x, "text/plain", body, Some(&id), 2.0).unwrap_err().contains("other inscriptions"));
+        assert!(inscribe_offer(&Fake(m), n, a, x, "text/plain", body, Some(&id), 60.0).unwrap_err().contains("fee is too high"));
     }
 
     /// End to end with the page (ordtx-test/sign.mjs): 1. this probe writes an offer for the test words,
@@ -1719,7 +1846,7 @@ mod tests {
             {"outpoint": format!("{}:1", "5e".repeat(32)), "value": 30_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine},
             {"outpoint": format!("{}:0", "7a".repeat(32)), "value": 25_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
         let body = "Hello from the Arcade – ".repeat(1200);
-        let mut v = inscribe_offer(&Fake(m), n, a, "55355ca83c973f1d97ce0e3843c85d78905af16b4dc531bc488e57212d230116", "text/plain;charset=utf-8", body.as_bytes(), 3.5).unwrap();
+        let mut v = inscribe_offer(&Fake(m), n, a, "55355ca83c973f1d97ce0e3843c85d78905af16b4dc531bc488e57212d230116", "text/plain;charset=utf-8", body.as_bytes(), None, 3.5).unwrap();
         assert_eq!(v["commit"]["inputs"].as_array().unwrap().len(), 2);
         v["test_body"] = json!(body);
         v["test_ctype"] = json!("text/plain;charset=utf-8");
@@ -1805,7 +1932,7 @@ mod tests {
         rec.insert("etch".into(), recover_offer(&Fake(m), n, acct, a, xk, &[format!("{}:0", "d2".repeat(32))], 2.0).unwrap());
         let mut m: HashMap<String, Value> = HashMap::new();
         m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [{"outpoint": format!("{}:1", "c7".repeat(32)), "value": 12_000, "spent": false, "confirmations": 1, "script_pubkey": hex::encode(&ins_spk)}]}));
-        let fin = inscribe_offer(&Fake(m), n, a, xk, "text/plain;charset=utf-8", content, 2.0).unwrap();
+        let fin = inscribe_offer(&Fake(m), n, a, xk, "text/plain;charset=utf-8", content, None, 2.0).unwrap();
         assert_eq!(fin["phase"], "reveal");
         rec.insert("finish".into(), fin);
         std::fs::write(format!("{dir}/recover.json"), Value::Object(rec).to_string()).unwrap();
@@ -1859,6 +1986,70 @@ mod tests {
         // the weight the box computed in advance is the real one
         let base = r.encode_legacy().len() as u64;
         assert_eq!(base * 3 + reveal.len() as u64, o["reveal_weight"].as_u64().unwrap());
+    }
+
+    /// LTC-20 self-mint end to end (2026-12-20): 1. offer with a parent for the test words, 2. pmint.mjs signs it as
+    /// ord.js does, 3. Bitcoin Core's script check (taproot on) passes both inputs of the reveal and the commit.
+    /// ORD_PROBE_DIR=/root/ordtx-test cargo test ord_probe_parent -- --ignored --test-threads 1 (node pmint.mjs between)
+    #[test]
+    #[ignore]
+    fn ord_probe_parent_1_offer() {
+        let dir = std::env::var("ORD_PROBE_DIR").unwrap();
+        let n = net("btctest").unwrap();
+        let a = "tb1q6rz28mcfaxtmd6v789l9rrlrusdprr9pqcpvkl";
+        let mine = "0014d0c4a3ef09e997b6e99e397e518fe3e41a118ca1";
+        let pt = "c5".repeat(32);
+        let id = format!("{pt}i0");
+        let mut m = HashMap::new();
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:1", "5e".repeat(32)), "value": 30_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+        m.insert("ord_inscription".into(), json!({"satpoint": format!("{pt}:0:0")}));
+        m.insert("ord_output".into(), json!({"value": 10_000, "indexed": true, "spent": false, "confirmations": 2, "inscriptions": [id.clone()], "runes": {}, "script_pubkey": mine}));
+        let body = r#"{"p":"ltc-20","op":"mint","tick":"fives","amt":"100"}"#;
+        let mut v = inscribe_offer(&Fake(m), n, a, "55355ca83c973f1d97ce0e3843c85d78905af16b4dc531bc488e57212d230116", "text/plain;charset=utf-8", body.as_bytes(), Some(&id), 2.0).unwrap();
+        v["test_body"] = json!(body);
+        v["test_ctype"] = json!("text/plain;charset=utf-8");
+        std::fs::write(format!("{dir}/pmint-offer.json"), v.to_string()).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn ord_probe_parent_2_verify() {
+        let dir = std::env::var("ORD_PROBE_DIR").unwrap();
+        let o: Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/pmint-offer.json")).unwrap()).unwrap();
+        let s: Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/pmint-signed.json")).unwrap()).unwrap();
+        let check = |raw: &[u8], prev: &[Value]| {
+            let scripts: Vec<Vec<u8>> = prev.iter().map(|i| hex::decode(i["script"].as_str().unwrap()).unwrap()).collect();
+            let utxos: Vec<bitcoinconsensus::Utxo> = prev.iter().zip(&scripts).map(|(i, sc)| bitcoinconsensus::Utxo {
+                script_pubkey: sc.as_ptr(), script_pubkey_len: sc.len() as u32, value: i["amount"].as_i64().unwrap() }).collect();
+            for (k, i) in prev.iter().enumerate() {
+                let flags = bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT | bitcoinconsensus::VERIFY_TAPROOT;
+                let r = bitcoinconsensus::verify_with_flags(&scripts[k], i["amount"].as_u64().unwrap(), raw, Some(&utxos), k, flags);
+                assert!(r.is_ok(), "input {k}: {r:?}");
+            }
+        };
+        let commit = hex::decode(s["commit"].as_str().unwrap()).unwrap();
+        check(&commit, o["commit"]["inputs"].as_array().unwrap());
+        let reveal = hex::decode(s["reveal"].as_str().unwrap()).unwrap();
+        let ins = o["reveal"]["inputs"].as_array().unwrap();
+        assert_eq!(ins.len(), 2);
+        check(&reveal, ins);
+        let p = crate::wallets::params("btctest").unwrap();
+        let r = arcade_chain::Tx::parse_with(&reveal, &p.format).unwrap();
+        assert_eq!(format!("{}i0", r.txid.to_hex()), o["inscription_id"].as_str().unwrap());
+        assert_eq!(r.inputs[1].prevout.txid.to_hex(), "c5".repeat(32));
+        assert_eq!((r.outputs[1].value, hex::encode(&r.outputs[1].script_pubkey)), (10_000, "0014d0c4a3ef09e997b6e99e397e518fe3e41a118ca1".to_string()));
+        // the envelope in input 0 carries tag 3 = the parent's txid (internal order), as ord reads a parent
+        let w = &r.inputs[0].witness;
+        let script = &w[w.len() - 2];
+        let mut tag = vec![0x01, 0x03, 0x20];
+        tag.extend(std::iter::repeat_n(0xc5u8, 32));
+        assert!(script.windows(tag.len()).any(|x| x == tag.as_slice()), "tag 3 missing");
+        // the weight the box computed (and paid for) is at least the real one (DER signatures may be a byte shorter)
+        let base = r.encode_legacy().len() as u64;
+        let real = base * 3 + reveal.len() as u64;
+        let said = o["reveal_weight"].as_u64().unwrap();
+        assert!(said >= real && said - real <= 2, "box {said} WU, real {real} WU");
     }
 
     #[test]
