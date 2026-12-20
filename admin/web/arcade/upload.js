@@ -29,6 +29,9 @@ function keysOf(net) {
   return { c, seg, tap, addr: W.addressOf(c, 'native', seg), segAddr: W.addressOf(c, 'native', seg), segScript: `0014${C.bytesToHex(seg.h160)}` };
 }
 
+/** Die Absender-Adresse auf `net` (Kotia: das Konto, sonst die Native-SegWit-Adresse) */
+export function senderOn(net) { return keysOf(net).addr; }
+
 /** Der Commit zu einem MoonBrix-Umschlag (derselbe Leaf wie chaind mb_outputs: <x> OP_CHECKSIG OP_FALSE OP_IF "MB" ...) */
 function mbCommit(priv, payload) {
   const { x } = T.xonly(priv);
@@ -39,7 +42,7 @@ function mbCommit(priv, payload) {
 }
 
 /** Einen MoonBrix-Befehl auf `net` senden -> txid des Befehls (auf Taproot: des Reveals) oder null (abgebrochen) */
-async function sendCmd(net, box, cmd, what, lines) {
+export async function sendCmd(net, box, cmd, what, lines) {
   if (net === 'kot') { const r = await X.mbSend(box, cmd, { what, lines }); return r && r.txid; }
   const k = keysOf(net), payload = MB.encode(cmd);
   const h = await X.api(`/api/feehint?chain=${net}`).catch(() => ({}));

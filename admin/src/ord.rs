@@ -48,6 +48,10 @@ pub fn net(name: &str) -> Option<&'static Net> {
     NETS.iter().find(|n| n.net == name)
 }
 
+/// Litecoin main nur fuer MoonBrix (Nutzer 2026-12-20): der Taproot-Umschlag (Commit + Reveal) fuer /api/ord/mb.
+/// Das Ord-Werkzeug selbst (Inschriften, Runen, ...) bleibt bei den Testnets.
+pub const LTC_MB: Net = Net { net: "ltc", unit: "LTC", tokens: "ltc20_", names: "ltcnames_", maps: "litemaps_", token_name: "LTC-20", map_suffix: ".litemap" };
+
 fn live(n: &Net) -> Result<Live, String> {
     Ok(Live { port: crate::wallets::own_port(n.net).ok_or("this chain is not an own node here")? })
 }
@@ -389,7 +393,7 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
     // commit: P2WPKH inputs (272 WU each with a 72-byte signature), outputs P2TR (43 bytes) + change P2WPKH (31 bytes)
     let mut coins = clean_coins(node, &address)?;
     coins.sort_by_key(|c| std::cmp::Reverse(c["amount"].as_u64().unwrap_or(0)));
-    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let dust = crate::wallets::dust_hex(n.net, &mine);
     let (mut inputs, mut total) = (Vec::new(), 0u64);
     let mut fee = 0;
     let mut change = 0;
@@ -453,7 +457,7 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
     }
     let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
     let placed = node.call("mb_outputs", json!([hex::encode(payload), x]))?;
-    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let dust = crate::wallets::dust_hex(n.net, &mine);
     let target = match target.map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => {
             let s = crate::wallets::script_to(p, t).map_err(|_| format!("{t} is no {} address", n.unit))?;
@@ -483,8 +487,8 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
     let mut spend = 0;
     if let Some(t) = target {
         wu += out_wu(t.len() / 2);
-        spend = dust;
-        outputs.push(json!({"value": dust, "script": t}));
+        spend = crate::wallets::dust_hex(n.net, &t);
+        outputs.push(json!({"value": spend, "script": t}));
     }
     let coins = sorted_clean(node, &address)?;
     let weight = |ins: usize, ch: bool| 42 + IN_WU * ins as u64 + wu + if ch { out_wu(22) } else { 0 };
@@ -541,7 +545,7 @@ pub fn send_offer(node: &dyn Node, n: &Net, address: &str, id: &str, to: &str, r
     }
     let value = o["value"].as_u64().ok_or("value")?;
     let along: Vec<Value> = o["inscriptions"].as_array().cloned().unwrap_or_default();
-    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let dust = crate::wallets::dust_hex(n.net, &mine);
     let to_len = to_script.len() / 2;
     let mut inputs = vec![json!({"txid": txid, "vout": vout, "amount": value, "script": mine, "sequence": SEQ})];
     let mut coins = clean_coins(node, &address)?;
@@ -749,7 +753,7 @@ pub fn mint_offer(node: &dyn Node, n: &Net, address: &str, rune: &str, rate: f64
     }
     let id_s = r["id"].as_str().ok_or("rune id")?.to_string();
     let stone = runestone(Some(rune_id(&id_s)?), None, &[]);
-    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let dust = crate::wallets::dust_hex(n.net, &mine);
     let coins = sorted_clean(node, &address)?;
     let weight = |ins: usize, ch: bool| 42 + IN_WU * ins as u64 + out_wu(22) + out_wu(stone.len()) + if ch { out_wu(22) } else { 0 };
     let (inputs, fee, change) = fund(&coins, 0, 0, POSTAGE, rate, dust, &weight)
@@ -831,7 +835,7 @@ pub fn rune_send_offer(node: &dyn Node, n: &Net, address: &str, rune: &str, amou
     let stone = if rest { runestone(None, Some(1), &[(rune_id(&id_s)?, want, 0)]) } else { runestone(None, None, &[(rune_id(&id_s)?, want, 0)]) };
     let have_sat: u64 = ins.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
     let spend = POSTAGE + if rest { POSTAGE } else { 0 };
-    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let dust = crate::wallets::dust_hex(n.net, &mine);
     let coins = sorted_clean(node, &address)?;
     let weight = |k: usize, ch: bool| 42 + IN_WU * k as u64 + out_wu(to_script.len() / 2) + if rest { out_wu(22) } else { 0 } + out_wu(stone.len()) + if ch { out_wu(22) } else { 0 };
     let (more, fee, change) = fund(&coins, ins.len(), have_sat, spend, rate, dust, &weight)
@@ -1090,7 +1094,7 @@ pub fn etch_offer(node: &dyn Node, n: &Net, address: &str, x: &str, f: &Value, r
     }
     let reveal_fee = fee_at(vsize(rw), rate);
     let commit_value = POSTAGE + reveal_fee;
-    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let dust = crate::wallets::dust_hex(n.net, &mine);
     let coins = sorted_clean(node, &address)?;
     let weight = |k: usize, ch: bool| 42 + IN_WU * k as u64 + 172 + if ch { out_wu(22) } else { 0 };
     let (inputs, fee, change) = fund(&coins, 0, 0, commit_value, rate, dust, &weight)
@@ -1365,7 +1369,7 @@ pub fn recover_offer(node: &dyn Node, n: &Net, account: &str, address: &str, x: 
     let total: u64 = ins.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
     // key path input: 41 bytes + witness (count 1, 64-byte signature) = 164 + 66 WU
     let fee = fee_at(vsize(42 + 230 * ins.len() as u64 + out_wu(22)), rate);
-    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let dust = crate::wallets::dust_hex(n.net, &mine);
     if total < fee + dust {
         return Err(format!("Only {total} sat there – too little to pay the fee for bringing it back."));
     }
@@ -1391,7 +1395,12 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
         }
         return Ok(r);
     }
-    let n = net(body["chain"].as_str().unwrap_or("")).ok_or((400, "no Ordinals on this chain".to_string()))?;
+    let chain = body["chain"].as_str().unwrap_or("");
+    let n = match net(chain) {
+        Some(n) => n,
+        None if chain == LTC_MB.net && op == "mb" => &LTC_MB,
+        None => return Err((400, "no Ordinals on this chain".to_string())),
+    };
     let node = live(n).map_err(|e| (409, e))?;
     match (method, op) {
         ("POST", "view") => {
@@ -1939,7 +1948,7 @@ mod tests {
         assert_eq!(v["tx"]["outputs"][0], json!({"value": 0, "script": "6a094d4203046d6f6f6e"}));
         assert_eq!(v["tx"]["outputs"][1]["script"], mine);
         let t = mb_offer(&Fake(o.clone()), n, a, x, payload, Some("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"), 2.0).unwrap();
-        assert_eq!(t["tx"]["outputs"][1]["value"].as_u64(), Some(crate::wallets::fee_policy("btctest").1));
+        assert_eq!(t["tx"]["outputs"][1]["value"].as_u64(), Some(330)); // P2WSH auf tBTC: echte Staubgrenze (Bitcoin Core v32.1)
         assert!(mb_offer(&Fake(o), n, a, x, b"XX", None, 2.0).is_err());
         // too large: Taproot commit + reveal with the leaf chaind built for this key
         let leaf = format!("20{x}ac0063024d42{}68", "0a".repeat(1));

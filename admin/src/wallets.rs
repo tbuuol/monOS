@@ -606,6 +606,47 @@ pub(crate) fn fee_policy(net: &str) -> (u64, u64) {
     }
 }
 
+/// Die echte Staubgrenze eines Ausgangs `script` auf `net` (Nutzer 2026-12-20: "Such die echten Dust Grenzen aus dem
+/// Code heraus"). Ein Ausgang darunter leiten die Knoten nicht weiter; genau auf der Grenze ist er gueltig.
+/// * Litecoin (Litecoin Core 24, policy/policy.cpp GetDustThreshold + policy.h DUST_RELAY_TX_FEE 30.000 sat/kvB):
+///   (Groesse des Ausgangs + Eingabe 148, SegWit 32+4+1+107/4+4 = 67) x 30 sat, aufgerundet (feerate.cpp, ceil)
+///   -> P2PKH 5.460, P2SH 5.400, P2WPKH 2.940, P2WSH/P2TR 3.300
+/// * Bitcoin (Bitcoin Core v32.1 = neueste, gleich wie v29.1; dieselbe GetDustThreshold, policy.h:68 DUST_RELAY_TX_FEE 3.000 sat/kvB; Nutzer
+///   2026-12-20) -> P2PKH 546, P2SH 540, P2WPKH 294, P2WSH/P2TR 330
+/// * Kotia (github eleonoraandrea/qKotia 590534f, primitives/transaction.h GetDustThreshold, main.h
+///   DEFAULT_MIN_RELAY_TX_FEE 10.000 sat/kB): 3 x (10 sat x (Groesse + Eingabe 148), abgerundet, mindestens 1)
+///   -> P2PKH 5.460, P2SH 5.400. Q-Adressen (ML-DSA-44) NICHT: erst nach ausgiebigen Tests (Nutzer 2026-12-20).
+/// * OP_RETURN: 0. Jede andere Kette: der bisherige feste Wert aus fee_policy (nicht aus Quellcode geprueft).
+pub(crate) fn dust_of(net: &str, script: &[u8]) -> u64 {
+    if script.first() == Some(&0x6a) {
+        return 0;
+    }
+    let len = script.len();
+    let varint = if len < 0xfd { 1 } else if len <= 0xffff { 3 } else { 5 };
+    let out = (8 + varint + len) as u64;
+    // Witness-Programm (BIP141): OP_0 oder OP_1..OP_16, dann genau ein Push von 2..40 Byte
+    let witness = (4..=42).contains(&len) && (script[0] == 0 || (0x51..=0x60).contains(&script[0])) && script[1] as usize + 2 == len;
+    let bitcoin = |per_kvb: u64| (out + if witness { 67 } else { 148 }) * per_kvb / 1000 + u64::from(((out + if witness { 67 } else { 148 }) * per_kvb) % 1000 != 0);
+    match net {
+        "ltc" | "ltctest" => bitcoin(30_000),
+        "btc" | "btctest" => bitcoin(3_000),
+        "kot" => 3 * (10_000 * (out + 148) / 1000).max(1),
+        _ => fee_policy(net).1,
+    }
+}
+
+/// dust_of fuer eine Adresse auf `net`
+pub fn dust_for(net: &str, address: &str) -> Result<u64, String> {
+    let (p, _) = chain_of(net)?;
+    let s = script_to(p, address.trim()).map_err(|_| format!("{} is no address of this chain", address.trim()))?;
+    Ok(dust_hex(net, &s))
+}
+
+/// dust_of fuer ein Skript als Hex
+pub(crate) fn dust_hex(net: &str, script_hex: &str) -> u64 {
+    dust_of(net, &hex::decode(script_hex).unwrap_or_default())
+}
+
 /// Mindestgebuehr in sat/vByte (fuer die Seite)
 pub fn min_rate(net: &str) -> f64 {
     fee_policy(net).0 as f64 / 1000.0
@@ -783,9 +824,11 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
     let kind = kind_of(&mine_s).ok_or("Sending from this address type is not possible here.")?;
     let mine = hex::encode(&mine_s);
     let to_script = script_to(p, to)?;
-    let (_, dust) = fee_policy(net);
-    if !all && amount < dust {
-        return Err(format!("Too little: at least {} {} (dust limit of this chain).", fmt_pep(dust), unit(net)));
+    // Staub je Ausgang (dust_of): die Zahlung an `to`, das Wechselgeld an `from`
+    let to_dust = dust_hex(net, &to_script);
+    let dust = dust_of(net, &mine_s);
+    if !all && amount < to_dust {
+        return Err(format!("Too little: at least {} {} (dust limit for this address).", fmt_pep(to_dust), unit(net)));
     }
     let mut coins = coins_on(app, net, from)?;
     coins.retain(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
@@ -799,7 +842,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
             inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]}));
             total += c["sats"].as_u64().unwrap_or(0);
         }
-        if inputs.is_empty() || total < fee + dust {
+        if inputs.is_empty() || total < fee + to_dust {
             return Err(format!("{from} holds too little to send anything after the fee ({} {}).", fmt_pep(fee), unit(net)));
         }
         total - fee
@@ -918,6 +961,25 @@ mod tests {
         let (edge, used) = next_block(vec![(1.0, 400.0), (30.0, 400.0), (5.0, 400.0), (12.0, 400.0)], 1_000.0);
         assert_eq!((edge, used), (Some(5.0), 800.0));
         assert_eq!(next_block(vec![], 1_000.0), (None, 0.0));
+    }
+
+    /// Die echten Staubgrenzen (Quellcode Litecoin Core 24 / qKotia 590534f, Nutzer 2026-12-20)
+    #[test]
+    fn dust_from_node_source() {
+        let pkh = [&[0x76u8, 0xa9, 20][..], &[1; 20], &[0x88, 0xac]].concat();
+        let sh = [&[0xa9u8, 20][..], &[1; 20], &[0x87]].concat();
+        let wpkh = [&[0u8, 20][..], &[1; 20]].concat();
+        let tr = [&[0x51u8, 32][..], &[1; 32]].concat();
+        let wsh = [&[0u8, 32][..], &[1; 32]].concat();
+        let ret = [0x6au8, 1, 0];
+        for (net, want) in [("ltc", [5_460, 5_400, 2_940, 3_300, 3_300]), ("ltctest", [5_460, 5_400, 2_940, 3_300, 3_300]), ("btc", [546, 540, 294, 330, 330]), ("btctest", [546, 540, 294, 330, 330])] {
+            assert_eq!([dust_of(net, &pkh), dust_of(net, &sh), dust_of(net, &wpkh), dust_of(net, &tr), dust_of(net, &wsh)], want, "{net}");
+        }
+        assert_eq!(dust_of("kot", &pkh), 5_460);
+        assert_eq!(dust_of("kot", &sh), 5_400);
+        assert_eq!(dust_of("ltc", &ret), 0);
+        assert_eq!(dust_of("kot", &ret), 0);
+        assert_eq!(dust_of("doge", &pkh), fee_policy("doge").1);
     }
 
     #[test]

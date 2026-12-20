@@ -184,14 +184,22 @@ async function tlds(v, act) {
     if (!okTld(s)) { tnm.className = 'msg err small'; tnm.textContent = '1–32 of a–z, 0–9, - (not at the start or end)'; return; }
     const p = priceOf(s), taken = all.some((x) => x.tld === s);
     tnm.className = `msg ${taken || p == null ? 'err' : 'ok'} small`;
-    tnm.textContent = taken ? `.${s} is taken` : p == null ? 'no price for this length' : `.${s} is free ✓ – ${X.pep(p)} ${X.HU} to the MoonBrix fee address`;
+    tnm.textContent = taken ? `.${s} is taken` : p == null ? 'no price for this length' : (p > 0 ? `.${s} is free ✓ – ${X.pep(p)} ${X.HU} to the MoonBrix fee address` : `.${s} is free ✓ – no price`);
   };
-  act.querySelector('#tngo').onclick = () => {
+  act.querySelector('#tngo').onclick = async () => {
     const s = val(b1, 'tn').toLowerCase(), p = priceOf(s);
     if (!okTld(s)) return X.msg(b1, 'Not a TLD name.');
     if (!st?.activation || p == null) return X.msg(b1, 'MoonBrix is not active, or there is no price for this length.');
+    // Preis 0: keine Zahlung (ein Ausgang mit 0 Coins waere Dust); Preis zwischen 0 und der Staubgrenze der
+    // Gebuehren-Adresse: auf die Grenze anheben, die Regel verlangt nur "mindestens der Preis" (Nutzer 2026-12-20)
+    const fa = st.activation.fee;
+    let pay = p;
+    if (p > 0) {
+      try { pay = Math.max(p, await X.dustFor(X.ACC, fa)); } catch (err) { return X.msg(b1, err.message); }
+    }
     send(b1, { cmd: 'tldClaim', tld: s, mode: Number(val(b1, 'tm')), message: val(b1, 'tmsg') }, `Claim .${s}?`,
-      [['TLD', `.${s}`], ['Price', `${X.pep(p)} ${X.HU} → ${st.activation.fee}`]], { pay: [{ to: st.activation.fee, value: p }] });
+      [['TLD', `.${s}`], ['Price', p > 0 ? `${X.pep(p)} ${X.HU} → ${fa}` : 'free'], ...(pay > p ? [['Paid', `${X.pep(pay)} ${X.HU} (dust limit of the fee address)`]] : [])],
+      { pay: p > 0 ? [{ to: fa, value: pay }] : [] });
   };
   if (mine) {
     const b2 = act.querySelector('#mbt2'), tld = selTld;
@@ -309,7 +317,11 @@ async function proto(v, act) {
     <p class="muted small">Kotia: up to ${e(st?.build?.opreturn_max)} bytes per OP_RETURN, ${e(st?.build?.opreturn_count)} per transaction. Height ${e(st?.height)}.</p>`;
   act.innerHTML = a && a.owner === X.me().address ? `<div class="box" id="mbp1"><h2>Change the fees</h2>${X.feeFields(a.fee, a.prices)}${btn('feego', 'Set fees', 'alt')}</div>` : '<div class="box"><p class="muted">Only the protocol owner changes the fees.</p></div>';
   const b = act.querySelector('#mbp1');
-  if (b) b.querySelector('#feego').onclick = () => {
-    try { const { fee, prices } = X.readFees(); send(b, { cmd: 'setFees', fee, prices }, 'Set the MoonBrix fees on Kotia?', [['Fee address', fee], ...X.priceLines(prices)]); } catch (err) { X.msg(b, err.message); }
+  if (b) b.querySelector('#feego').onclick = async () => {
+    try {
+      const { fee, prices } = X.readFees();
+      await X.checkDust(X.ACC, fee, prices, X.HU);
+      send(b, { cmd: 'setFees', fee, prices }, 'Set the MoonBrix fees on Kotia?', [['Fee address', fee], ...X.priceLines(prices)]);
+    } catch (err) { X.msg(b, err.message); }
   };
 }
