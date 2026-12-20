@@ -1083,7 +1083,17 @@ pub static KOTIA_MAIN: ChainParams = ChainParams {
     // on 2026-11-09 (one of them an arcade's).
     dns_seeds: &["node1.kotia.cash", "secondnode.kotia.cash"],
     fixed_peers: &["94.156.144.178:46174", "156.67.28.112:46174", "[2a02:c207:2367:7616::1]:46174"],
-    checkpoints: &[],
+    // Sicherheits-Fix 2026-12-20 (B-01): Kotia-Header tragen keine pruefbare Arbeit (Proof of Stake); ohne Checkpoint
+    // durfte ein Zweig beliebig tief gabeln. Hashes aus der eigenen Kette (getblockhash, 2026-12-20, Tip 1,562,712):
+    // Genesis, letzter PoW-Block, MoonBrix-Start, index_start (ab hier voll geprueft: Kernel, Signatur, bits) und
+    // ein Block nahe dem Tip. Neue Checkpoints nur aus der eigenen, voll geprueften Kette nachtragen.
+    checkpoints: &[
+        (0, "000008e4586479cd9dc5832b262414a60f152381e371cf7940ffe9f5aa4b80a0"),
+        (1_000_000, "2599277da8818db0c4b4c8425890932928f7bb9563b2d494099cbf3621ae757b"),
+        (1_236_675, "e04666535550d4ba3c02db04f1ebe0ee0180646598e0d73d0a5d3cbafc8dbb65"),
+        (1_530_000, "9b1e60d7f896e9a12c45942a4179f453593e5ba765f2ac86a568cde35ba96c54"),
+        (1_560_000, "0d9034e4a298800457fc4f96e2a1dacabbb01836ea044985190237a4bd82bbf2"),
+    ],
     coinbase_maturity: 20,
     coinbase_script_max: 100,
     index_start: 1_530_000,

@@ -54,6 +54,8 @@ const STALL_AFTER: Duration = Duration::from_secs(300);
 /// ... from this many different peers (tBTC 2026-12-02: headers 164389..164393 of a sibling branch whose blocks no peer
 /// had; the network's branch with the same work was ignored, so the chain stood at 164388 although its blocks were there)
 const STALL_PEERS: usize = 3;
+/// Security fix 2026-12-20 (B-01): a header whose block breaks the chain's rules is not taken again for this long
+const REJECT_FOR: Duration = Duration::from_secs(3600);
 /// Live: new blocks up to this many above what is on disk come over the lasting connection that announced their headers
 /// (net.rs, plan /state/log/header-relay-plan-2026-12-11.md); further behind, the downloaders fetch as before
 pub(crate) const RELAY_BLOCKS: u32 = 16;
@@ -127,6 +129,9 @@ pub struct Chain {
     stall: Mutex<Option<Stall>>,
     /// to the writer: blocks fetched over the lasting connections (net.rs) go the same way as the downloaders'
     to_writer: Mutex<Option<Sender<Msg>>>,
+    /// Security fix 2026-12-20 (B-01): ids of headers whose block was unusable or did not come, and until when such a
+    /// header is not taken again (in memory only: after a restart the module finds a broken block again).
+    rejected: Mutex<HashMap<Hash256, Instant>>,
 }
 
 /// The proof of work of a header (its own hash, or its AuxPoW parent's): the expensive part, done in parallel.
@@ -272,6 +277,7 @@ impl Chain {
             starved_logged: Mutex::new(None),
             stall: Mutex::new(None),
             to_writer: Mutex::new(None),
+            rejected: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -594,14 +600,81 @@ impl Chain {
         self.cv.notify_all();
     }
 
+    /// Security fix 2026-12-20 (B-01): drop the best chain's headers from `height` up, because the block there is
+    /// unusable (the module found it breaking the chain's rules) or did not come (stall). The header at `height` is not
+    /// taken again for `refuse`, and with it nothing that builds on it; the chain stands at `height - 1` again and takes
+    /// the next branch the peers offer. Only below what the module has indexed nothing is undone: the caller asks for a
+    /// height above it (the block that broke the rules was never indexed; a block that did not come was never stored).
+    /// Never below the newest checkpoint.
+    fn discard_from(&self, height: u32, id: Hash256, refuse: Duration, why: &str) {
+        let _g = self.hdr.lock().unwrap();
+        let st = &self.store;
+        let htip = self.htip();
+        // only if it is still our chain's header there (a reorg may have come in between)
+        if height == 0 || height > htip || st.id_at(height) != Some(id) {
+            return;
+        }
+        if self.params.last_checkpoint(htip).is_some_and(|cp| height <= cp) {
+            self.log(&format!("block {height} {} is unusable ({why}), but it lies under a checkpoint: kept", id.to_hex()));
+            return;
+        }
+        self.rejected.lock().unwrap().insert(id, Instant::now() + refuse);
+        self.log(&format!(
+            "dropping {} headers from height {height} ({}): {why}; that header is refused for {} min",
+            htip - height + 1,
+            id.to_hex(),
+            refuse.as_secs() / 60
+        ));
+        if self.stored() >= height {
+            self.progress.stored.store(height - 1, Ordering::SeqCst);
+        }
+        for h in height..=htip {
+            if let Some(x) = st.id_at(h) {
+                st.unindex_id(&x);
+            }
+        }
+        *self.stall.lock().unwrap() = None;
+        self.progress.htip.store(height - 1, Ordering::SeqCst);
+        self.reset_from(height);
+        self.persist();
+        self.wake();
+    }
+
+    /// Security fix 2026-12-20 (B-01), called by the writer: what the module reported unusable, and on a chain whose
+    /// headers carry no checked work also a block that did not come (stall), drops its branch (discard_from).
+    fn heal(&self) {
+        if let Some((height, why)) = self.progress.take_unusable() {
+            if let Some(id) = self.store.id_at(height).filter(|_| height <= self.htip()) {
+                self.discard_from(height, id, REJECT_FOR, &format!("its block breaks the rules: {why}"));
+            }
+        }
+        if let Some((height, t, n)) = self.stalled() {
+            let id = self.store.id_at(height).filter(|_| height <= self.htip());
+            let unverified = self.store.header(height).is_some_and(|(_, h)| self.unverified_work(&h));
+            if let (Some(id), true) = (id, unverified) {
+                // shorter than for a broken block: the block may only be slow to spread
+                self.discard_from(height, id, STALL_AFTER, &format!("its block did not come from {n} peers in {} s", t.as_secs()));
+            }
+        }
+    }
+
     // ---- headers ----
 
     fn below(&self, height: u32) -> Vec<Header> {
         (0..MEDIAN_TIME_SPAN as u32).take_while(|i| *i < height).filter_map(|i| self.store.header(height - 1 - i).map(|x| x.1)).collect()
     }
 
-    fn work_of(&self, bits: u32) -> U256 {
-        self.params.header_work(bits, PowCheck::Verified)
+    /// The work a header counts in a reorg. Security fix 2026-12-20 (B-01): only a proof of work that pow_ok really
+    /// checks counts what the bits claim. Where pow_ok checks none (proof of stake: Kotia, `algo` = Some(None)), the
+    /// header counts as a powLimit block at most (params.header_work, NotCheckable): otherwise one made-up header with
+    /// tiny bits outweighed the whole chain. Chains with a checked proof of work count as before.
+    fn work_of(&self, h: &Header) -> U256 {
+        self.params.header_work(h.bits, if self.unverified_work(h) { PowCheck::NotCheckable } else { PowCheck::Verified })
+    }
+
+    /// pow_ok checks no work for this header (asks `algo` the same way, at u32::MAX)
+    fn unverified_work(&self, h: &Header) -> bool {
+        matches!(self.params.pow.algo(h.version, u32::MAX), Some(None))
     }
 
     /// Put checked headers on the best chain (link, rules, more work wins a reorg). Returns the new tip.
@@ -611,9 +684,10 @@ impl Chain {
         let htip = self.htip();
         let first = &batch[0].1.header;
         let fork = if st.id_at(htip) == Some(first.prev) { htip } else { st.height_of(&first.prev).ok_or("the headers do not connect to our chain")? };
-        // skip what we already have on the best chain
+        // skip what we already have on the best chain (only up to our tip: above it the file may still hold the headers
+        // of a dropped branch, security fix 2026-12-20)
         let mut skip = 0;
-        while skip < batch.len() && st.id_at(fork + 1 + skip as u32) == Some(batch[skip].0) {
+        while skip < batch.len() && fork + 1 + skip as u32 <= htip && st.id_at(fork + 1 + skip as u32) == Some(batch[skip].0) {
             skip += 1;
         }
         let batch = &batch[skip..];
@@ -627,8 +701,19 @@ impl Chain {
         let mut parent = st.header(fork).ok_or("parent header missing")?.1;
         let mut good: Vec<(Hash256, Header)> = Vec::with_capacity(batch.len());
         let mut broken = None;
+        // security fix 2026-12-20 (B-01): a header whose block the module found unusable is not taken again for a while,
+        // and with it nothing that builds on it
+        let rejected: HashSet<Hash256> = {
+            let mut r = self.rejected.lock().unwrap();
+            r.retain(|_, until| Instant::now() < *until);
+            r.keys().copied().collect()
+        };
         for (id, e) in batch {
             let h = fork + 1 + good.len() as u32;
+            if rejected.contains(id) {
+                broken = Some(format!("header {h} {}: its block was found unusable, not taken again for now", id.to_hex()));
+                break;
+            }
             // below the fork: our chain (the store); above it: the headers of this batch checked so far
             let at = |x: u32| if x > fork { good.get((x - fork - 1) as usize).map(|(_, g): &(Hash256, Header)| (g.bits, g.time)) } else { st.header(x).map(|(_, g)| (g.bits, g.time)) };
             if let Err(why) = header_rules(self.params, &e.header, &parent, h, &below, &at) {
@@ -645,8 +730,8 @@ impl Chain {
         }
         if fork < htip {
             // a competing branch: only its checked part counts, and only with more work than ours above the fork
-            let ours = (fork + 1..=htip).filter_map(|h| st.header(h)).fold(U256::ZERO, |a, (_, h)| a.checked_add(self.work_of(h.bits)).unwrap_or(U256::MAX));
-            let theirs = good.iter().fold(U256::ZERO, |a, (_, h)| a.checked_add(self.work_of(h.bits)).unwrap_or(U256::MAX));
+            let ours = (fork + 1..=htip).filter_map(|h| st.header(h)).fold(U256::ZERO, |a, (_, h)| a.checked_add(self.work_of(&h)).unwrap_or(U256::MAX));
+            let theirs = good.iter().fold(U256::ZERO, |a, (_, h)| a.checked_add(self.work_of(h)).unwrap_or(U256::MAX));
             // as much work: ours stays (first seen), unless our next block did not come and their branch forks below it
             // (Core counts only chains whose blocks it has: ours without blocks would not hold it either)
             let stall = if theirs == ours { self.stalled().filter(|s| fork < s.0) } else { None };
@@ -1057,6 +1142,9 @@ impl Chain {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            // security fix 2026-12-20 (B-01): a branch whose block is unusable or does not come gives way (before the
+            // header lock below: discard_from takes it itself)
+            self.heal();
             let stored = {
                 // under the header lock: a reorg (header thread) lowers `stored` and rewrites the headers in one go,
                 // so nothing written here can be counted for the wrong branch
@@ -1537,6 +1625,86 @@ mod tests {
         assert_eq!(c.stored(), 5);
         assert_eq!(c.store.height_of(&a[2].0), Some(3));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- security fix 2026-12-20 (B-01) ----
+
+    #[test]
+    fn a_header_without_checked_work_counts_no_more_than_pow_limit() {
+        let d = tmp("pos-work");
+        let c = Chain::open("t", &arcade_chain::params::KOTIA_MAIN, &d, &ChainConf::default(), Arc::new(Pool::new(64 << 20)), Arc::new(InitSlot::new()), Arc::new(Progress::default())).unwrap();
+        let h = |bits| Header { version: 7, prev: Hash256([0; 32]), merkle_root: Hash256([0; 32]), time: 0, bits, nonce: 0 };
+        assert!(c.unverified_work(&h(0x1d00_ffff)));
+        // a made-up header with tiny bits counts as one powLimit block, not as the chain's whole work
+        assert_eq!(c.work_of(&h(0x0300_0001)), c.params.min_work());
+        assert_eq!(c.work_of(&h(c.params.pow_limit_bits)), c.params.min_work());
+        // a chain whose proof of work is checked counts what the bits claim, as before
+        let r = chain(&d.join("r"), Arc::new(InitSlot::new()));
+        assert!(!r.unverified_work(&h(0x1d00_ffff)));
+        assert_eq!(r.work_of(&h(0x1d00_ffff)), r.params.header_work(0x1d00_ffff, PowCheck::Verified));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_block_the_module_finds_broken_drops_its_branch_and_its_header_is_refused() {
+        let d = tmp("unusable");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        let a = branch(&c, 0, 5, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(4, Ordering::SeqCst);
+        // blocks 1..3 indexed, block 4 breaks the rules
+        c.progress.indexed.store(3, Ordering::SeqCst);
+        *c.progress.unusable.lock().unwrap() = Some((4, "bad kernel".into()));
+        c.heal();
+        assert_eq!(c.htip(), 3);
+        assert_eq!(c.stored(), 3);
+        assert_eq!(c.store.height_of(&a[3].0), None);
+        assert_eq!(c.store.height_of(&a[4].0), None);
+        assert_eq!(c.store.id_at(3).unwrap(), a[2].0);
+        // the same branch again: its header 4 is refused, nothing changes
+        assert!(c.apply_headers(clone_batch(&a)).is_err());
+        assert_eq!(c.htip(), 3);
+        // another branch from 3 is taken as usual
+        let b = branch(&c, 3, 2, 2);
+        assert_eq!(c.apply_headers(b.clone()).unwrap(), 5);
+        assert_eq!(c.store.id_at(4).unwrap(), b[0].0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_stall_drops_nothing_where_the_work_is_checked() {
+        let d = tmp("stall-pow");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        let a = branch(&c, 0, 5, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(3, Ordering::SeqCst);
+        stall_for(&c, 4, STALL_AFTER + Duration::from_secs(1), STALL_PEERS as u8);
+        c.heal();
+        assert_eq!(c.htip(), 5);
+        assert_eq!(c.store.id_at(4).unwrap(), a[3].0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nothing_is_dropped_under_a_checkpoint() {
+        let d = tmp("under-cp");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        let a = branch(&c, 0, 3, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        // regtest has its genesis as checkpoint at most: height 0 is never dropped
+        c.discard_from(0, c.store.id_at(0).unwrap(), REJECT_FOR, "test");
+        assert_eq!(c.htip(), 3);
+        // a stale id (a reorg came in between) drops nothing either
+        c.discard_from(2, Hash256([9; 32]), REJECT_FOR, "test");
+        assert_eq!(c.htip(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn kotia_checkpoints_are_on_its_chain() {
+        let p = &arcade_chain::params::KOTIA_MAIN;
+        assert_eq!(p.checkpoint_at(0), Some(Hash256::from_hex(p.genesis).unwrap()));
+        assert_eq!(p.last_checkpoint(u32::MAX), Some(1_560_000));
     }
 
     #[test]
