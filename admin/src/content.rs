@@ -55,7 +55,11 @@ pub fn serve(app: Arc<App>, listen: String) {
     for _ in 0..WORKERS {
         let (server, app) = (server.clone(), app.clone());
         std::thread::spawn(move || loop {
-            let Ok(mut req) = server.recv() else { return };
+            // Sicherheits-Fix 2026-12-20 (A-03): endet die Annahme (z.B. keine fds mehr), endet der Prozess; admin-supervise startet neu
+            let Ok(mut req) = server.recv() else {
+                log("content: Annahme beendet - Prozess endet, admin-supervise startet neu");
+                std::process::exit(1)
+            };
             let url = req.url().to_string();
             let path = url.split('?').next().unwrap_or("");
             let h = |s: &str| s.parse::<tiny_http::Header>().unwrap_or_else(|_| "X-Header-Dropped: 1".parse().unwrap());
