@@ -13,4 +13,4 @@ keine Daten, keine Schluessel, keine Konten):
 | update/monos-hook.sh | /state/update/ | Umbenennung ArcadeOS -> monOS beim Image-Bau (box-update.sh --hook) |
 
 Admin-Panel und Arcade-Seite (/state/web/admin, /state/web/sites/arcade.liteworlds.quest) liegen in admin/web/static und
-admin/web/arcade. Die Programme: chaind/ (live chaind b81316a), admin/ (monos-admin 4030473, bis zum naechsten OS-Update per Bind-Mount), meshd/.
+admin/web/arcade. Die Programme: chaind/ (live chaind b81316a), admin/ (monos-admin 7c6c8c4, bis zum naechsten OS-Update per Bind-Mount), meshd/.
