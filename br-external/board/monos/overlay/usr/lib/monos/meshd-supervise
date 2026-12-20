@@ -20,7 +20,11 @@ FIFO=/run/meshd.log
 while :; do
 	# Zustand gehoert meshd (auch nach dem Umstieg von root oder wenn root dort etwas angelegt hat)
 	mkdir -p /state/mesh
-	chown -R $MESH_UID:$MESH_GID /state/mesh
+	# Sicherheits-Fix 2026-12-20 (C-03): kein chown -R mehr. root steigt nicht in Ordner ab, die meshd gehoeren (ein
+	# Unterordner, den meshd zwischendurch durch einen Symlink ersetzt, gab sonst fremde Dateien an 1004). Nur der Ordner
+	# selbst und die Dateien direkt darin; -h aendert bei einem Symlink nur den Link, nie sein Ziel.
+	chown -h $MESH_UID:$MESH_GID /state/mesh
+	find /state/mesh -mindepth 1 -maxdepth 1 ! -type l ! -user $MESH_UID -exec chown -h $MESH_UID:$MESH_GID {} +
 	chmod 750 /state/mesh
 	install -d -m 755 -o $MESH_UID -g $MESH_GID /run/meshd
 	ln -sfn meshd/status.json /run/meshd.json

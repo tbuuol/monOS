@@ -18,8 +18,28 @@ umask 077
 for f in /state/arcade/*; do [ -f "$f" ] && [ ! -L "$f" ] && [ "${f##*/}" != about.json ] && chmod go-rwx "$f"; done
 [ -f /state/arcade/about.json ] && [ ! -L /state/arcade/about.json ] && chmod 640 /state/arcade/about.json
 export ADMIN_COOKIE="$DATADIR/testnet3/.cookie"
+# Sicherheits-Fix 2026-12-20 (A-03): 1024 offene Dateien waren zu wenig (alle Listener + Indexdateien teilen sie);
+# root hebt die Grenze vor dem Wechsel auf die Dienst-uid an
+ulimit -n 8192 2>/dev/null || ulimit -n 4096
+# (A-03) Lebenstest: antwortet der oeffentliche Teil (8091) dreimal hintereinander nicht, wird monos-admin beendet;
+# die Schleife unten startet ihn neu
+watch_8091() {
+	fails=0
+	while sleep 30; do
+		[ -f /run/admin.stop ] && return 0
+		if wget -q -T 10 -O /dev/null http://127.0.0.1:8091/api/home; then fails=0; else fails=$((fails + 1)); fi
+		if [ "$fails" -ge 3 ]; then
+			logger -t admin "8091 antwortet dreimal nicht - monos-admin wird neu gestartet"
+			pkill -x monos-admin
+			fails=0
+			sleep 60
+		fi
+	done
+}
+watch_8091 &
+watcher=$!
 child=""
-trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; exit 0' TERM INT
+trap 'kill "$watcher" 2>/dev/null; [ -n "$child" ] && kill -TERM "$child" 2>/dev/null; exit 0' TERM INT
 while :; do
 	/usr/lib/monos/runas "$U" "$G" /usr/sbin/monos-admin 2>&1 | logger -t admin &
 	child=$!

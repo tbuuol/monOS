@@ -40,7 +40,11 @@ liteworlds.quest {
 	header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 	header Cross-Origin-Opener-Policy same-origin
 	handle /api/* {
-		reverse_proxy 127.0.0.1:8091
+		# Sicherheits-Fix 2026-12-20 (A-02): Caddy liest den Body ganz (bis 1 MiB, so viel nimmt der Dienst hoechstens), bevor
+		# er weitergibt: ein Client, der Byte fuer Byte schickt, haelt nur Caddy auf, nicht monos-admin
+		reverse_proxy 127.0.0.1:8091 {
+			request_buffers 1MiB
+		}
 	}
 	# Inschriften (monos-admin content.rs): sandboxed, eigene Sicherheits-Kopfzeilen vom Dienst
 	# Lese-Schnittstellen fuer Apps (monos-admin r.rs)
@@ -70,7 +74,9 @@ liteworlds.quest {
 		}
 	}
 	handle /signin/* {
-		reverse_proxy 127.0.0.1:8091
+		reverse_proxy 127.0.0.1:8091 {
+			request_buffers 1MiB
+		}
 	}
 	# LiteWorldsQuest beta: the house (WebSocket, sign-in through the arcade cookie) and the game page
 	handle /lwq/ws {

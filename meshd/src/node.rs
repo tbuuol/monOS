@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +47,17 @@ const DIAL_EVERY: Duration = Duration::from_secs(1);
 const SAVE_EVERY: Duration = Duration::from_secs(300);
 const STATUS_EVERY: Duration = Duration::from_secs(5);
 const MAX_ADDRS: usize = 1000;
+/// Sicherheits-Fix 2026-12-20 (A-M01): so viele Rahmen darf die Sendeschlange eines Links halten; liest die Gegenseite
+/// nicht mehr (z.B. Empfangsfenster 0, dabei Pings ohne Ende), wird der Link getrennt statt dass meshd waechst
+const MAX_QUEUED: usize = 2000;
+/// ... und so lange darf ein einzelnes Schreiben dauern
+const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// (A-M01) Nachrichtenarten je Link, die einzeln gezaehlt werden (frames, status.json); weitere zaehlen als "other".
+/// Eine Art ist hoechstens so lang (das Feld t ist frei waehlbar, bis ~64 KiB)
+const MAX_KINDS: usize = 48;
+const MAX_KIND_LEN: usize = 16;
+/// (A-M03) hoechstens so viele eingehende Links (und laufende Handshakes) von einer IP
+const MAX_INBOUND_PER_IP: usize = 8; // live 2026-12-20: eine IP hatte 6 echte Links (mehrere Arcades), darum nicht weniger
 const STATS_EVERY: Duration = Duration::from_secs(60);
 /// So oft schaut meshd nach seiner oeffentlichen IPv4 (Config::ip_file)
 const IP_CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -122,6 +134,17 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Wofuer MAX_INBOUND_PER_IP zaehlt (A-M03): IPv4 die Adresse, IPv6 das /64 (dort hat einer leicht viele Adressen)
+fn ip_group(ip: IpAddr) -> String {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
 /// Lauschenden Socket oeffnen: [::]:port (Linux nimmt dort auch IPv4 an), sonst nur 0.0.0.0:port
 pub async fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
     match TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, port)).await {
@@ -156,12 +179,57 @@ struct Entry {
     seed: bool,
 }
 
+/// Die Sendeschlange eines Links (Sicherheits-Fix 2026-12-20, A-M01): wie vorher ein Kanal ohne await beim Senden, aber
+/// gezaehlt. Ueber MAX_QUEUED oder nach einem Schreiben, das laenger als WRITE_TIMEOUT hing, gilt sie als voll: jedes
+/// weitere send scheitert, und der Leser trennt den Link.
+#[derive(Clone)]
+struct OutTx {
+    tx: mpsc::UnboundedSender<(Value, Vec<u8>)>,
+    queued: Arc<AtomicUsize>,
+    full: Arc<AtomicBool>,
+}
+
+impl OutTx {
+    fn new() -> (OutTx, mpsc::UnboundedReceiver<(Value, Vec<u8>)>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (OutTx { tx, queued: Arc::new(AtomicUsize::new(0)), full: Arc::new(AtomicBool::new(false)) }, rx)
+    }
+
+    fn send(&self, v: (Value, Vec<u8>)) -> Result<(), ()> {
+        if self.full.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        if self.queued.fetch_add(1, Ordering::Relaxed) >= MAX_QUEUED {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+            self.full.store(true, Ordering::Relaxed);
+            return Err(());
+        }
+        self.tx.send(v).map_err(|_| {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+        })
+    }
+
+    fn is_full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
+    }
+}
+
+/// Die Art, unter der ein Rahmen in `frames` zaehlt (A-M01): gekuerzt, und ab MAX_KINDS Arten als "other"
+fn frame_kind(frames: &BTreeMap<String, u64>, kind: &str) -> String {
+    let k: String = kind.chars().take(MAX_KIND_LEN).collect();
+    if frames.contains_key(&k) || frames.len() < MAX_KINDS {
+        k
+    } else {
+        "other".to_string()
+    }
+}
+
 struct LinkInfo {
     addr: (String, u16),
     inbound: bool, // die Gegenseite hat gewaehlt (zaehlt nicht zu den ausgehenden)
     since: Instant,
     rtt: Option<f64>,
-    tx: mpsc::UnboundedSender<(Value, Vec<u8>)>,
+    tx: OutTx,
     frames: BTreeMap<String, u64>,
     frames_logged: BTreeMap<String, u64>, // Stand bei der letzten Statistik (fuer Differenzen)
 }
@@ -171,6 +239,7 @@ struct State {
     links: HashMap<String, LinkInfo>,
     dialing: HashSet<(String, u16)>,
     accepting: usize, // eingehende Handshakes, die gerade laufen
+    accepting_from: HashMap<String, usize>, // ... je IP (A-M03)
     dialback_asked: HashMap<String, String>, // Nonce -> Knoten, den wir um einen Rueckruf gebeten haben
     dialback: HashMap<String, Value>,        // letzte Antwort je Knoten: erreicht er uns von aussen?
     listening: Option<String>, // wo meshd tatsaechlich lauscht
@@ -232,6 +301,7 @@ impl Node {
                 links: HashMap::new(),
                 dialing: HashSet::new(),
                 accepting: 0,
+                accepting_from: HashMap::new(),
                 listening: None,
                 dialback_asked: HashMap::new(),
                 dialback: HashMap::new(),
@@ -587,18 +657,23 @@ impl Node {
                     continue;
                 }
             };
+            // (A-M03) je IP (IPv6: je /64) hoechstens MAX_INBOUND_PER_IP, damit keiner alle Eingangsplaetze nimmt
+            let group = ip_group(from.ip());
             let admitted = {
                 let mut st = self.st.lock().unwrap();
                 let busy = st.links.values().filter(|l| l.inbound).count() + st.accepting;
-                if busy >= self.cfg.max_inbound {
+                let same = st.links.values().filter(|l| l.inbound && l.addr.0.parse::<IpAddr>().is_ok_and(|ip| ip_group(ip) == group)).count()
+                    + st.accepting_from.get(&group).copied().unwrap_or(0);
+                if busy >= self.cfg.max_inbound || same >= MAX_INBOUND_PER_IP {
                     false
                 } else {
                     st.accepting += 1;
+                    *st.accepting_from.entry(group.clone()).or_default() += 1;
                     true
                 }
             };
             if !admitted {
-                ev("debug", "inbound_refused", json!({"from": from.to_string(), "reason": "voll"}));
+                ev("debug", "inbound_refused", json!({"from": from.to_string(), "reason": "voll oder zu viele von dieser IP"}));
                 drop(sock);
                 continue;
             }
@@ -618,6 +693,13 @@ impl Node {
         {
             let mut st = self.st.lock().unwrap();
             st.accepting = st.accepting.saturating_sub(1);
+            let group = ip_group(from.ip());
+            if let Some(c) = st.accepting_from.get_mut(&group) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    st.accepting_from.remove(&group);
+                }
+            }
         }
         let lk = match res {
             Ok(l) => l,
@@ -654,7 +736,7 @@ impl Node {
 
     async fn run_link(self: Arc<Self>, lk: link::Link, addr: (String, u16), peer: String, inbound: bool) {
         let link::Link { mut tx, mut rx, .. } = lk;
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(Value, Vec<u8>)>();
+        let (out_tx, mut out_rx) = OutTx::new();
         {
             let mut st = self.st.lock().unwrap();
             if st.links.contains_key(&peer) {
@@ -699,9 +781,13 @@ impl Node {
             let _ = out_tx.send((sub, Vec::new()));
         }
         // Schreiber: alles, was in den Kanal kommt, geht verschluesselt raus
+        // (A-M01) gezaehlt; haengt ein Schreiben laenger als WRITE_TIMEOUT, gilt die Schlange als voll (der Leser trennt)
+        let (queued, full) = (out_tx.queued.clone(), out_tx.full.clone());
         let writer = tokio::spawn(async move {
             while let Some(v) = out_rx.recv().await {
-                if tx.send(&v.0, &v.1).await.is_err() {
+                queued.fetch_sub(1, Ordering::Relaxed);
+                if !matches!(timeout(WRITE_TIMEOUT, tx.send(&v.0, &v.1)).await, Ok(Ok(_))) {
+                    full.store(true, Ordering::Relaxed);
                     break;
                 }
             }
@@ -762,10 +848,16 @@ impl Node {
                 // binaerer Raum-Rahmen: als dasselbe Dict wie die JSON-Form (rooms.rs)
                 Body::BinaryPub(p) => ("pub".to_string(), crate::rooms::unpack_pub(&p)),
             };
+            // (A-M01) liest die Gegenseite nicht mehr, waechst nichts weiter: trennen
+            if out_tx.is_full() {
+                reason = format!("Sendeschlange voll ({MAX_QUEUED} Rahmen oder {} s ein Schreiben)", WRITE_TIMEOUT.as_secs());
+                break;
+            }
             let first = {
                 let mut st = self.st.lock().unwrap();
                 let l = st.links.get_mut(&peer).expect("Link");
-                let c = l.frames.entry(kind.clone()).or_default();
+                let counted = frame_kind(&l.frames, &kind);
+                let c = l.frames.entry(counted).or_default();
                 *c += 1;
                 *c == 1
             };
@@ -775,7 +867,7 @@ impl Node {
                     Some(s) => Value::from(s.clone()),
                     None => Value::Null,
                 };
-                ev("debug", "first_frame", json!({"peer": peer, "kind": kind, "sample": sample}));
+                ev("debug", "first_frame", json!({"peer": peer, "kind": kind.chars().take(MAX_KIND_LEN).collect::<String>(), "sample": sample}));
             }
             let Some((h, blob)) = header else { continue };
             match kind.as_str() {
@@ -1055,6 +1147,46 @@ fn body_preview(h: &Option<Value>) -> Option<String> {
 mod tests {
     use super::*;
 
+    // ---- Sicherheits-Fix 2026-12-20 (A-M01, A-M03) ----
+
+    #[test]
+    fn a_queue_nobody_reads_turns_full_and_stays_full() {
+        let (tx, mut rx) = OutTx::new();
+        for _ in 0..MAX_QUEUED {
+            assert!(tx.send((json!({"t": "pong"}), Vec::new())).is_ok());
+        }
+        assert!(!tx.is_full());
+        assert!(tx.send((json!({"t": "pong"}), Vec::new())).is_err());
+        assert!(tx.is_full());
+        // auch wenn danach etwas abfliesst: der Link wird getrennt, nichts kommt mehr dazu
+        let _ = rx.try_recv();
+        tx.queued.fetch_sub(1, Ordering::Relaxed);
+        assert!(tx.send((json!({"t": "pong"}), Vec::new())).is_err());
+    }
+
+    #[test]
+    fn frame_kinds_are_cut_and_capped() {
+        let mut f = BTreeMap::new();
+        let long = "x".repeat(60_000);
+        assert_eq!(frame_kind(&f, &long).len(), MAX_KIND_LEN);
+        for i in 0..MAX_KINDS {
+            f.insert(format!("k{i}"), 1);
+        }
+        assert_eq!(frame_kind(&f, "neu"), "other");
+        assert_eq!(frame_kind(&f, "k3"), "k3");
+    }
+
+    #[test]
+    fn ipv6_counts_per_64_and_mapped_v4_as_v4() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(ip_group(a), ip_group(b));
+        assert_ne!(ip_group(a), ip_group(c));
+        let m: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        assert_eq!(ip_group(m), "192.0.2.7");
+    }
+
     #[test]
     fn address_filter() {
         assert!(acceptable("207.244.232.43", 8421));
@@ -1129,7 +1261,7 @@ mod tests {
             e.fail = fail;
             e.next = Instant::now() + Duration::from_secs(600); // Rueckzug wie nach Fehlversuchen
         }
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = OutTx::new();
         node.st.lock().unwrap().links.insert(id('d'), LinkInfo { addr: ("203.0.113.13".into(), 8421), inbound: true,
             since: Instant::now(), rtt: None, tx, frames: BTreeMap::new(), frames_logged: BTreeMap::new() });
 
@@ -1160,7 +1292,7 @@ mod tests {
     #[test]
     fn without_listening_the_change_is_not_announced() {
         let (node, dir) = test_node("ipchange-nolisten", MAX_INBOUND);
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = OutTx::new();
         node.st.lock().unwrap().links.insert("e".repeat(64), LinkInfo { addr: ("203.0.113.14".into(), 8421), inbound: false,
             since: Instant::now(), rtt: None, tx, frames: BTreeMap::new(), frames_logged: BTreeMap::new() });
         node.note_public_ip("87.147.63.179".parse().unwrap());
