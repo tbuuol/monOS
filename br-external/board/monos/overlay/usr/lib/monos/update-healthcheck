@@ -5,20 +5,25 @@
 # Gestartet von S95update (nur im unbestaetigten Probeboot, im Hintergrund). Prueft alle CHECK_EVERY s:
 #   - /state ist persistent eingebunden (/run/state.json)
 #   - SSH (dropbear) lauscht auf Port 22
-#   - meshd laeuft und schreibt seinen Status (ausser /state/mesh/disabled)
+#   - Caddy (Web) und monos-admin laufen; chaind laeuft, wenn seine Platte da ist (/media/hdd/chaind)
+#   - meshd laeuft und schreibt seinen Status (ausser /state/update/mesh-off)
 #   - es gibt Netz (Default-Route), ausser /state/update/offline-ok
-#   - mit Netz (Default-Route): meshd hat mindestens eine Verbindung
+#   - mit Netz (Default-Route): meshd hat mindestens eine Verbindung - laut seinem Status UND laut Kernel
+#     (/proc/net/tcp: eine aufgebaute Verbindung seiner uid)
 #   - nur wenn /state/update/need-lan-ssh da ist (einmalig, z.B. fuer ein Update mit neuer Firewall): seit dem
 #     Booten hat sich jemand aus dem LAN per SSH angemeldet (sonst koennte ein bestaetigter Slot das LAN aussperren);
 #     nach der Bestaetigung wird die Datei entfernt
 # Gelingt das HEALTHY_ROUNDS-mal hintereinander, ruft es 'monos-update confirm' auf. Sonst tut es
 # nichts: die Frist von S95update laeuft ab und das System startet zurueck in den festen Slot.
 # Abschalten (dann wieder nur von Hand bestaetigen): echo 0 > /state/update/autoconfirm
+# Sicherheits-Fix 2026-12-21 (C-12): die Schalter liegen nur noch in /state/update (root): frueher entfiel die
+# Mesh-Pruefung bei /state/mesh/disabled (Ordner von meshd), und die Verbindung stand nur in meshds eigener Datei.
 #
 
 . /usr/lib/monos/common.sh
 
 CHECK_EVERY=15
+MESH_UID=1004
 HEALTHY_ROUNDS=3
 GIVE_UP_S=480          # danach aufgeben (die Frist, Standard 600 s, macht den Rest)
 
@@ -35,13 +40,21 @@ check() {
 	if [ ! -f /state/update/offline-ok ]; then
 		ip route 2>/dev/null | grep -q '^default' || { echo "kein Netz (keine Default-Route)"; return 1; }
 	fi
-	if [ ! -f /state/mesh/disabled ]; then
+	pidof caddy >/dev/null || { echo "Caddy laeuft nicht"; return 1; }
+	pidof monos-admin >/dev/null || { echo "monos-admin laeuft nicht"; return 1; }
+	if [ -d /media/hdd/chaind ] && [ -x /state/chaind-ng/start ]; then
+		pidof chaind >/dev/null || { echo "chaind laeuft nicht"; return 1; }
+	fi
+	if [ ! -f /state/update/mesh-off ]; then
 		pidof meshd >/dev/null || { echo "meshd laeuft nicht"; return 1; }
 		[ -f /run/meshd.json ] || { echo "kein meshd-Status"; return 1; }
 		age=$(( $(date +%s) - $(stat -L -c %Y /run/meshd.json) ))
 		[ "$age" -le 30 ] || { echo "meshd-Status veraltet (${age}s)"; return 1; }
 		if ip route 2>/dev/null | grep -q '^default'; then
 			grep -q '"links":\[{' /run/meshd.json || { echo "meshd ohne Verbindung"; return 1; }
+			# st 01 = ESTABLISHED, Spalte 8 = uid (vom Kernel, nicht von meshd)
+			awk -v u=$MESH_UID '$4 == "01" && $8 == u { n++ } END { exit !n }' /proc/net/tcp /proc/net/tcp6 2>/dev/null \
+				|| { echo "meshd ohne Verbindung (Kernel)"; return 1; }
 		fi
 	fi
 	if [ -f /state/update/need-lan-ssh ]; then

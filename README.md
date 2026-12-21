@@ -138,9 +138,11 @@ für echte Geräte (Release-Build) signierst du mit deinem eigenen Schlüssel �
 [keys/README.md](keys/README.md) und `tools/sign-update.sh`.
 
 **Selbst bestätigen:** Im Probeboot prüft `update-healthcheck` alle 15 s, ob das neue System gesund ist
-(`/state` persistent, SSH lauscht, `meshd` läuft mit frischem Status und – mit Netz – mindestens einer
-Verbindung). Dreimal hintereinander gesund → es ruft selbst `monos-update confirm` auf (typisch nach
+(`/state` persistent, SSH lauscht, Caddy und `monos-admin` laufen, `chaind` läuft, wenn `/media/hdd/chaind` da ist,
+`meshd` läuft mit frischem Status und – mit Netz – mindestens einer Verbindung, laut seinem Status und laut Kernel
+`/proc/net/tcp`). Dreimal hintereinander gesund → es ruft selbst `monos-update confirm` auf (typisch nach
 ~50 s). Sonst greift die Frist wie oben. Nur noch von Hand bestätigen: `echo 0 > /state/update/autoconfirm`.
+Box ohne Mesh: `touch /state/update/mesh-off` (die Schalter des Checks liegen nur in `/state/update`, gehören root).
 
 **Updates auf dem Gerät bauen** (ohne Buildroot, z.B. für einen Agenten auf dem Gerät): `tools/box-update.sh
 <dateien-dir> <zusatz> --install` nimmt das System des laufenden Slots, legt die Dateien aus `<dateien-dir>`

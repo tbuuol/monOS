@@ -5,7 +5,7 @@
  *   runas [-b] <uid> <gid> <programm> [argumente ...]
  *
  * -b: CAP_NET_BIND_SERVICE als Ambient-Capability behalten (Ports < 1024, z.B. Webserver auf 80/443),
- *     sonst keinerlei Rechte. Zusatzgruppen werden geleert, no_new_privs gesetzt.
+ *     sonst keinerlei Rechte. Zusatzgruppen werden geleert, das Bounding-Set geleert, no_new_privs gesetzt.
  */
 #define _GNU_SOURCE
 #include <grp.h>
@@ -35,6 +35,13 @@ int main(int argc, char **argv) {
 	long uid = strtol(argv[i], &e1, 10), gid = strtol(argv[i + 1], &e2, 10);
 	if (*e1 || *e2 || uid <= 0 || gid <= 0) { fprintf(stderr, "runas: uid/gid muessen Zahlen > 0 sein\n"); return 2; }
 	unsigned keep = bind ? (1u << CAP_NET_BIND_SERVICE) : 0;
+	/* Sicherheits-Fix 2026-12-21 (C-11): das Bounding-Set leeren (ausser CAP_NET_BIND_SERVICE bei -b), solange wir
+	 * noch root sind (braucht CAP_SETPCAP): kein Weg fuehrt den Dienst je zurueck zu weiteren Rechten */
+	for (int c = 0; c <= 63; c++) {
+		if (bind && c == CAP_NET_BIND_SERVICE) continue;
+		if (prctl(PR_CAPBSET_READ, c, 0, 0, 0) < 0) break; /* hinter der letzten Capability des Kernels */
+		if (prctl(PR_CAPBSET_DROP, c, 0, 0, 0)) die("capbset");
+	}
 	if (bind && prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0)) die("keepcaps");
 	if (setgroups(0, NULL)) die("setgroups");
 	if (setresgid(gid, gid, gid)) die("setgid");
