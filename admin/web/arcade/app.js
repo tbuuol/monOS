@@ -789,9 +789,22 @@ function drawChainSelect() {
   const bal = (w) => (w.needs_unlock ? 'unlock' : w.total != null && (w.ready || w.total || (w.addresses || []).some((x) => x.confirmed != null)) ? `${pep(w.total)} ${w.unit}` : w.source === 'borrowed' ? 'being read …' : '…');
   const cur = list.find((w) => w.chain === curChain) || list[0];
   const item = (w) => `<button type="button" role="option" class="csel-item${w.chain === cur.chain ? ' on' : ''}" aria-selected="${w.chain === cur.chain}" data-chain="${esc(w.chain)}"><span>${esc(w.name)}</span><span class="csel-bal">${esc(bal(w))}</span></button>`;
-  const groups = [['Own nodes', list.filter((w) => w.source !== 'borrowed')], ['Borrowed nodes', list.filter((w) => w.source === 'borrowed')]];
-  const panel = groups.filter(([, ws]) => ws.length).map(([title, ws]) => `<div class="csel-h1">${title}</div>${[['Mainnet', ws.filter((w) => !w.testnet)], ['Testnet', ws.filter((w) => w.testnet)]]
-    .filter(([, xs]) => xs.length).map(([sub, xs]) => `<div class="csel-h2">${sub}</div>${xs.map(item).join('')}`).join('')}`).join('');
+  // Gliederung (Nutzer 2026-12-21): Home chain / Nodes on this Arcade / Nodes from other Arcades, darin Mainnet / Testnet;
+  // vorne die genannten Ketten in dieser Reihenfolge, danach alle weiteren nach Namen
+  const FIRST = { own: ['btc', 'ltc', 'btctest', 'ltctest'], borrowed: ['doge', 'dgb', 'main', 'dogetest', 'dgbtest', 'test'] };
+  const ordered = (xs, first) => [...xs].sort((x, y) => {
+    const i = first.indexOf(x.chain), j = first.indexOf(y.chain);
+    return i >= 0 || j >= 0 ? (i < 0 ? 1e3 : i) - (j < 0 ? 1e3 : j) : String(x.name).localeCompare(String(y.name));
+  });
+  const nets = (ws, first) => [['Mainnet', ws.filter((w) => !w.testnet)], ['Testnet', ws.filter((w) => w.testnet)]]
+    .filter(([, xs]) => xs.length).map(([sub, xs]) => `<div class="csel-h2">${sub}</div>${ordered(xs, first).map(item).join('')}`).join('');
+  const homeW = list.filter((w) => w.account);
+  const groups = [
+    ['Home chain', homeW.map(item).join('')],
+    ['Nodes on this Arcade', nets(list.filter((w) => !w.account && w.source !== 'borrowed'), FIRST.own)],
+    ['Nodes from other Arcades', nets(list.filter((w) => !w.account && w.source === 'borrowed'), FIRST.borrowed)],
+  ];
+  const panel = groups.filter(([, h]) => h).map(([title, h]) => `<div class="csel-h1">${title}</div>${h}`).join('');
   // Auffrischen alle 15 s (loadWallets) baute das Menue neu und setzte das offene Menue nach oben zurueck (User 2026-12-16):
   // gleicher Inhalt -> nichts anfassen; sonst Scroll-Stelle und den Fokus im Menue behalten
   const html = `<button type="button" class="csel-btn" aria-haspopup="listbox" aria-expanded="${chainMenuOpen}" aria-labelledby="chainlbl"><span>${esc(cur.name)}</span><span class="csel-bal">${esc(bal(cur))}</span></button>

@@ -26,15 +26,42 @@ use arcade_chain::{Block, Hash256};
 use std::sync::OnceLock;
 
 /// Ketten mit eigenem Knoten: (Netz, Name, Einheit, Lese-Port von chaind-ng)
-pub(crate) const OWN: &[(&str, &str, &str, &str)] = &[
-    ("kot", "Kotia", "KOT", "127.0.0.1:44884"),
-    ("ltc", "Litecoin", "LTC", "127.0.0.1:9334"),
-    ("ltctest", "Litecoin Testnet", "tLTC", "127.0.0.1:19334"),
-    ("btctest", "Bitcoin Testnet", "tBTC", "127.0.0.1:48334"),
-];
+/// (Nutzer 2026-12-21: Wallet wie Teilen dynamisch, keine feste Liste) die Ketten aus share::chains(): jede, die chaind
+/// hier fuehrt (chains.list, rpc_share, name= ihrer chain.conf) und deren Regeln die Box kennt (params)
+fn own_chains() -> Vec<crate::share::Chain> {
+    crate::share::chains().into_iter().filter(|c| params(&c.net).is_some()).collect()
+}
+
+/// Die Regeln einer Kette, die chaind hier fuehrt (nicht leihbar, z. B. Bitcoin Mainnet): aus arcade-chain
+pub(crate) fn own_params(net: &str) -> Option<&'static ChainParams> {
+    if !crate::share::chains().iter().any(|c| c.net == net) {
+        return None;
+    }
+    arcade_chain::params::by_net(net)
+}
+
+/// Ports als &'static str (own_port geben Swap-Waechter, Ordinals, Omni und MoonBrix weiter); es sind nur wenige
+fn keep(s: &str) -> &'static str {
+    static K: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    let mut k = K.get_or_init(Default::default).lock().unwrap();
+    if let Some(x) = k.iter().find(|x| **x == s) {
+        return x;
+    }
+    let x: &'static str = Box::leak(s.to_string().into_boxed_str());
+    k.push(x);
+    x
+}
+
+/// Ein Testnetz? Eigene Ketten sagen es selbst (ihr Netz), geliehene nach TESTNETS
+pub(crate) fn is_testnet(net: &str) -> bool {
+    match crate::share::chains().into_iter().find(|c| c.net == net) {
+        Some(c) => c.network != "main",
+        None => TESTNETS.contains(&net),
+    }
+}
 /// Einheiten der leihbaren Ketten
 const UNITS: &[(&str, &str)] = &[
-    ("main", "PEP"), ("doge", "DOGE"), ("ltc", "LTC"), ("ltctest", "tLTC"), ("kot", "KOT"), ("test", "tPEP"), ("btctest", "tBTC"),
+    ("main", "PEP"), ("doge", "DOGE"), ("btc", "BTC"), ("ltc", "LTC"), ("ltctest", "tLTC"), ("kot", "KOT"), ("test", "tPEP"), ("btctest", "tBTC"),
     ("dgb", "DGB"), ("bel", "BELLS"), ("lky", "LKY"), ("wjk", "WJK"), ("flop", "FLOP"),
     ("arctest", "tARC"), ("dgbtest", "tDGB"), ("jkc", "JKC"), ("shic", "SHIC"),
 ];
@@ -66,6 +93,8 @@ pub(crate) fn params(net: &str) -> Option<&'static ChainParams> {
         return Some(&arcade_chain::params::BITCOIN_TEST4);
     }
     crate::borrow::lendable().iter().find(|l| l.net == net).map(|l| l.params)
+        // Ketten, die hier nur als eigener Knoten laufen (Bitcoin Mainnet, 2026-12-21): die Regeln aus arcade-chain
+        .or_else(|| own_params(net))
 }
 
 // ------------------------------------------------------------------ Adressen und Skripte
@@ -167,8 +196,8 @@ pub(crate) fn borrow_on(net: &str) -> bool {
 
 fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
     let p = params(net).ok_or("unknown chain")?;
-    if let Some(o) = OWN.iter().find(|o| o.0 == net) {
-        return Ok((p, Src::Own(o.3)));
+    if let Some(port) = own_port(net) {
+        return Ok((p, Src::Own(port)));
     }
     if borrow_on(net) {
         return Ok((p, Src::Borrowed));
@@ -181,7 +210,9 @@ fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
 pub fn chain_params() -> Value {
     // die Heimat (Kotia, Konto der Arcade) zuerst
     let mut nets: Vec<&str> = vec![crate::home::home().net];
-    nets.extend(OWN.iter().map(|o| o.0).filter(|n| *n != crate::home::home().net));
+    let own = own_chains();
+    let own_nets: Vec<&'static str> = own.iter().map(|c| keep(&c.net)).collect();
+    nets.extend(own_nets.iter().copied().filter(|n| *n != crate::home::home().net));
     let st = crate::borrow::status();
     for c in st["chains"].as_array().cloned().unwrap_or_default() {
         let net = c["net"].as_str().unwrap_or("");
@@ -193,10 +224,10 @@ pub fn chain_params() -> Value {
         let (p, src) = chain_of(net).ok()?;
         let segwit = p.format.segwit && p.bech32_hrp.is_some();
         let account = *net == crate::home::home().net;
-        let name = OWN.iter().find(|o| o.0 == *net).map(|o| o.1).unwrap_or(p.name);
+        let name = own.iter().find(|o| o.net == *net).map(|o| o.name.as_str()).unwrap_or(p.name);
         Some(json!({"chain": net, "name": if account { format!("{name} (Arcade account)") } else { name.to_string() },
             "unit": unit(net), "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
-            "testnet": TESTNETS.contains(net), "account": account, "source": match src { Src::Own(_) => "own", Src::Borrowed => "borrowed" },
+            "testnet": is_testnet(net), "account": account, "source": match src { Src::Own(_) => "own", Src::Borrowed => "borrowed" },
             "send": true}))
     }).collect();
     let mut offered = Vec::new();
@@ -773,7 +804,7 @@ pub fn read_borrowed(net: &str, address: &str) {
 
 /// Der Lese-Port von chaind-ng fuer eine Kette mit eigenem Knoten (omni.rs: ltctest)
 pub(crate) fn own_port(net: &str) -> Option<&'static str> {
-    OWN.iter().find(|o| o.0 == net).map(|o| o.3)
+    own_chains().into_iter().find(|c| c.net == net).map(|c| keep(&c.rpc))
 }
 
 /// Wohin eine Zahlung auf `net` an `to` geht (MoonBrix, Plan S4): eine Adresse bleibt; ein Name `name.tld` (eine IP
@@ -878,7 +909,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         offers.clear();
     }
     offers.insert(id.clone(), (format!("#{net}"), tx.clone(), account.to_string()));
-    Ok(json!({"offer": id, "tx": tx, "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": TESTNETS.contains(&net), "all": all, "left": left, "min_rate": min_rate(net)}))
+    Ok(json!({"offer": id, "tx": tx, "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": is_testnet(net), "all": all, "left": left, "min_rate": min_rate(net)}))
 }
 
 /// Die signierte Transaktion zum Angebot: pruefen (dieselben Eingaenge und Ausgaenge) und weitergeben

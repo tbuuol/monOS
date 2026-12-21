@@ -37,7 +37,7 @@ fn params(net: &str) -> Option<&'static ChainParams> {
     if net == "btctest" {
         return Some(&arcade_chain::params::BITCOIN_TEST4);
     }
-    crate::borrow::lendable().iter().find(|l| l.net == net).map(|l| l.params)
+    crate::borrow::lendable().iter().find(|l| l.net == net).map(|l| l.params).or_else(|| crate::wallets::own_params(net))
 }
 
 fn b58decode_check(s: &str) -> Option<Vec<u8>> {
