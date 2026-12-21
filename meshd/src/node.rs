@@ -118,11 +118,42 @@ fn acceptable(host: &str, port: i64) -> bool {
         return crate::ws::WsUrl::parse(host).is_some();
     }
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(a)) => !(a.is_private() || a.is_loopback() || a.is_link_local() || a.is_unspecified()
-            || a.is_broadcast() || a.is_documentation() || a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64),
-        Ok(IpAddr::V6(a)) => !(a.is_loopback() || a.is_unspecified() || (a.segments()[0] & 0xfe00) == 0xfc00
-            || (a.segments()[0] & 0xffc0) == 0xfe80),
+        Ok(ip) => public_ip(ip),
         Err(_) => false,
+    }
+}
+
+/// Eine oeffentlich erreichbare Adresse: nie privat, lokal, Link-Local, Multicast, Doku oder reserviert.
+/// Sicherheits-Fix 2026-12-21 (A-M04): IPv4 in IPv6 (::ffff:a.b.c.d, ::a.b.c.d, NAT64 64:ff9b::/96, 6to4 2002::/16)
+/// wird wie die eingebettete IPv4 geprueft - sonst kam ::ffff:127.0.0.1 durch. ws.rs prueft so auch aufgeloeste Namen.
+pub fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            !(a.is_private() || a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_broadcast()
+                || a.is_documentation() || a.is_multicast() || o[0] == 0 || o[0] >= 240
+                || o[0] == 100 && (o[1] & 0xc0) == 64
+                || o[0] == 192 && o[1] == 0 && o[2] == 0
+                || o[0] == 198 && (o[1] & 0xfe) == 18)
+        }
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            if let Some(v4) = a.to_ipv4_mapped() {
+                return public_ip(IpAddr::V4(v4));
+            }
+            let embedded = |hi: u16, lo: u16| std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+            // ::a.b.c.d (alt, "kompatibel") und NAT64 64:ff9b::/96
+            if s[..6] == [0, 0, 0, 0, 0, 0] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return !a.is_unspecified() && !a.is_loopback() && public_ip(IpAddr::V4(embedded(s[6], s[7])));
+            }
+            // 6to4 2002:AABB:CCDD::/48
+            if s[0] == 0x2002 {
+                return public_ip(IpAddr::V4(embedded(s[1], s[2])));
+            }
+            !(a.is_loopback() || a.is_unspecified() || a.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8))
+        }
     }
 }
 
@@ -1200,6 +1231,19 @@ mod tests {
         assert!(!acceptable("fd00::1", 8421));
         assert!(!acceptable("arcade.example.com", 8421));
         assert!(!acceptable("207.244.232.43", 0));
+        // A-M04: IPv4 in IPv6 und andere Umwege gelten wie die eingebettete Adresse
+        assert!(!acceptable("::ffff:127.0.0.1", 8421));
+        assert!(!acceptable("::ffff:192.168.178.1", 8421));
+        assert!(!acceptable("::127.0.0.1", 8421));
+        assert!(!acceptable("64:ff9b::c0a8:b201", 8421));
+        assert!(!acceptable("2002:c0a8:b201::1", 8421));
+        assert!(!acceptable("2001:db8::1", 8421));
+        assert!(!acceptable("ff02::1", 8421));
+        assert!(!acceptable("224.0.0.1", 8421));
+        assert!(!acceptable("0.1.2.3", 8421));
+        assert!(!acceptable("198.18.0.1", 8421));
+        assert!(acceptable("::ffff:207.244.232.43", 8421));
+        assert!(acceptable("2002:cff4:e82b::1", 8421));
     }
 
     #[test]

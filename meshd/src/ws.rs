@@ -77,7 +77,25 @@ async fn tls_connect(tcp: TcpStream, host: &str) -> std::io::Result<Boxed> {
 
 /// Verbindet sich, macht das HTTP-Upgrade und liefert Lese- und Schreibseite als Bytestrom.
 pub async fn connect(url: &WsUrl) -> std::io::Result<(WsReader, WsWriter)> {
-    let tcp = TcpStream::connect((url.host.as_str(), url.port)).await?;
+    // Sicherheits-Fix 2026-12-21 (A-M04): den Namen selbst aufloesen und nur oeffentliche Adressen anrufen - ein
+    // Name, der auf 127.0.0.1 oder ins LAN zeigt, brachte meshd sonst dazu, lokale Dienste anzufragen
+    let targets: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((url.host.as_str(), url.port)).await?.filter(|a| crate::node::public_ip(a.ip())).collect();
+    if targets.is_empty() {
+        return Err(std::io::Error::other("der Name zeigt auf keine oeffentliche Adresse"));
+    }
+    let mut last = std::io::Error::other("keine Verbindung");
+    let mut tcp = None;
+    for t in targets {
+        match TcpStream::connect(t).await {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last = e,
+        }
+    }
+    let Some(tcp) = tcp else { return Err(last) };
     tcp.set_nodelay(true)?;
     let mut s: Boxed = if url.tls { tls_connect(tcp, &url.host).await? } else { Box::new(tcp) };
     let mut raw = [0u8; 16];

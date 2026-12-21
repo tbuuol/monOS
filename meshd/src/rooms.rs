@@ -27,6 +27,10 @@ pub const MAX_MEMBER: usize = 64;
 const MAX_HERE: usize = 60 * 1024;
 const MAX_HOPS: i64 = 16;
 const MAX_ROOMS: usize = 2048;
+/// Sicherheits-Fix 2026-12-21 (A-M02): Schluessel kosten nichts, also hoechstens so viele fremde Urspruenge in der
+/// Wegetabelle, insgesamt und je Verbindung (ein Peer allein fuellt sie nicht)
+const MAX_ORIGINS: usize = 1000;
+const MAX_ORIGINS_PER_LINK: usize = 256;
 const MAX_MEMBERS_PER_ROOM: usize = 256;
 const RATE: f64 = 5.0;
 const BURST: f64 = 10.0;
@@ -256,6 +260,10 @@ impl Rooms {
         self.local.keys().filter(|(r, _)| r == room).map(|(_, m)| m.clone()).collect()
     }
 
+    fn knows_origin(&self, origin: &str) -> bool {
+        self.routes.values().any(|m| m.contains_key(origin))
+    }
+
     /// Eine SUB eines anderen Knotens: die Wege merken (nicht weitergeben: Blatt)
     pub fn on_sub(&mut self, via: &str, h: &Value, me: &str) -> bool {
         let origin = h["o"].as_str().unwrap_or("").to_string();
@@ -264,6 +272,26 @@ impl Rooms {
             return false;
         }
         self.mark(format!("{origin}:{}", h["q"]));
+        // A-M02: ein neuer Ursprung nur, solange Platz ist (insgesamt und ueber diese Verbindung); bekannte immer
+        if !self.knows_origin(&origin) {
+            let now = Instant::now();
+            let mut all: HashSet<&String> = HashSet::new();
+            let mut via_this: HashSet<&String> = HashSet::new();
+            for m in self.routes.values() {
+                for (o, (v, until)) in m {
+                    if *until > now {
+                        all.insert(o);
+                        if v == via {
+                            via_this.insert(o);
+                        }
+                    }
+                }
+            }
+            if all.len() >= MAX_ORIGINS || via_this.len() >= MAX_ORIGINS_PER_LINK {
+                *self.stats.entry("subs_refused_full").or_default() += 1;
+                return false;
+            }
+        }
         let ids: HashSet<String> = rooms.iter().take(MAX_ROOMS).filter_map(|r| r.as_str()).filter(|r| r.len() == 16).map(String::from).collect();
         for (rid, m) in self.routes.iter_mut() {
             if !ids.contains(rid) {
@@ -531,6 +559,34 @@ mod tests {
         assert_eq!(canon(&json!({"b": 1, "a": "\u{e4}\n\"x"})), "{\"a\":\"\\u00e4\\n\\\"x\",\"b\":1}");
         assert_eq!(canon(&json!({"r": "\u{1f600}"})), "{\"r\":\"\\ud83d\\ude00\"}");
         assert_eq!(room_id("abc").len(), 16);
+    }
+
+    /// A-M02: neue Urspruenge nur bis zur Grenze je Verbindung und insgesamt; bekannte duerfen immer erneuern
+    #[test]
+    fn a_sub_flood_cannot_fill_the_route_table() {
+        let me = hex::encode(SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes());
+        let mut r = Rooms::default();
+        let sub_of = |seed: u32, q: u64| {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&seed.to_le_bytes());
+            b[31] = 1;
+            let k = SigningKey::from_bytes(&b);
+            let mut s = json!({"t": "sub", "o": hex::encode(k.verifying_key().to_bytes()), "q": q, "rooms": [room_id("g/x")], "hops": 0});
+            s["sig"] = json!(hex::encode(k.sign(canon(&signed_part(&s)).as_bytes()).to_bytes()));
+            s
+        };
+        let q0 = (now_s() * 1e6) as u64;
+        let ok = (0..400).filter(|i| r.on_sub("L1", &sub_of(*i, q0), &me)).count();
+        assert_eq!(ok, MAX_ORIGINS_PER_LINK, "one link brings at most MAX_ORIGINS_PER_LINK origins");
+        assert!(r.stats["subs_refused_full"] > 0);
+        // ein bekannter Ursprung erneuert seine SUB trotzdem
+        assert!(r.on_sub("L1", &sub_of(0, q0 + 1), &me));
+        // insgesamt hoechstens MAX_ORIGINS, auch ueber viele Verbindungen
+        let mut n = MAX_ORIGINS_PER_LINK;
+        for l in 2..10u32 {
+            n += (0..400).filter(|i| r.on_sub(&format!("L{l}"), &sub_of(l * 1000 + i, q0), &me)).count();
+        }
+        assert_eq!(n, MAX_ORIGINS);
     }
 
     #[test]
