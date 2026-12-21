@@ -17,6 +17,7 @@ import * as MT from './mbtools.js?v=11';
 import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=2';
 import * as N from './notify.js?v=3';
+import * as MW from './mweb.js?v=1';
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 C.setHome(HOME);
@@ -635,17 +636,21 @@ const hasTokens = () => curChain === 'ltctest' || curChain === 'btctest';
 const hasOrd = () => hasTokens() || curChain === 'ltc';
 // MoonBrix-Reiter: Kotia (2026-12-19), Litecoin Testnet4 + Litecoin (Nutzer 2026-12-20: fuer alle, folgt der Wallet-Kette)
 const hasMb = () => curChain === ACC || curChain === 'ltctest' || curChain === 'ltc';
-const hasTabs = () => hasTokens() || hasOrd() || hasMb();
+// MWEB (Nutzer 2026-12-21): erst tLTC; die Seite scannt den ganzen Index der Box selbst (mweb.js)
+const hasMweb = () => curChain === 'ltctest';
+const hasTabs = () => hasTokens() || hasOrd() || hasMb() || hasMweb();
 const tabKey = () => (curChain === ACC ? 'arcade-kot-tab' : 'arcade-ltctest-tab');
 let coinTab = store.get('arcade-ltctest-tab', 'coins');
-if (!['coins', 'tokens', 'ord', 'mb'].includes(coinTab)) coinTab = 'coins';
+if (!['coins', 'tokens', 'ord', 'mb', 'mweb'].includes(coinTab)) coinTab = 'coins';
 let omniReady = false;
 let ordReady = false;
 let mtReady = false;
+let mwReady = false;
 function coinTabs() {
   if (curChain === ACC) return mbTabs();
   mtSetup();
-  if (!['coins', 'tokens', 'ord', 'mb'].includes(coinTab) || (!hasTokens() && coinTab === 'tokens') || (!hasOrd() && coinTab === 'ord') || (!hasMb() && coinTab === 'mb')) coinTab = 'coins';
+  if (!['coins', 'tokens', 'ord', 'mb', 'mweb'].includes(coinTab) || (!hasTokens() && coinTab === 'tokens') || (!hasOrd() && coinTab === 'ord') || (!hasMb() && coinTab === 'mb') || (!hasMweb() && coinTab === 'mweb')) coinTab = 'coins';
+  if (!mwReady) { mwReady = true; MW.setup({ api, esc, toast, acct: () => acct }); }
   if (!omniReady) {
     omniReady = true;
     O.setup({ api, localId: () => localId(), esc, msg, toast, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, chain: () => curChain, setBusy: (on) => { busyNow = on; } });
@@ -658,19 +663,21 @@ function coinTabs() {
     const tok = coinTab === 'tokens';
     const ord = coinTab === 'ord';
     const mbt = coinTab === 'mb';
+    const mw = coinTab === 'mweb';
     const tg = (sel, on) => { const x = $(sel); if (x) x.classList.toggle('hidden', !on); };
     $('#ct').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.t === coinTab));
-    $('#coinspane').classList.toggle('hidden', tok || ord || mbt);
-    tg('#tokens', tok); tg('#ordpane', ord); tg('#mbpane', mbt);
-    $('#sendh').textContent = tok ? 'Omni actions' : ord ? 'Ord actions' : mbt ? 'MoonBrix actions' : 'Send';
-    $('#sendform').classList.toggle('hidden', tok || ord || mbt);
-    tg('#tokact', tok); tg('#ordact', ord); tg('#mbtact', mbt);
+    $('#coinspane').classList.toggle('hidden', tok || ord || mbt || mw);
+    tg('#tokens', tok); tg('#ordpane', ord); tg('#mbpane', mbt); tg('#mwpane', mw);
+    $('#sendh').textContent = tok ? 'Omni actions' : ord ? 'Ord actions' : mbt ? 'MoonBrix actions' : mw ? 'MWEB' : 'Send';
+    $('#sendform').classList.toggle('hidden', tok || ord || mbt || mw);
+    tg('#tokact', tok); tg('#ordact', ord); tg('#mbtact', mbt); tg('#mwact', mw);
     $('#sendbox').querySelector(':scope > .msg')?.remove();
     const pt = (k, t) => { const b = $('#ptabs').querySelector(`[data-p="${k}"]`); if (b) b.textContent = t; };
-    pt('M', tok ? 'Omnilayer' : ord ? 'Ordinals' : mbt ? 'MoonBrix' : 'Coins'); pt('R', tok || ord || mbt ? 'Actions' : 'Send');
+    pt('M', tok ? 'Omnilayer' : ord ? 'Ordinals' : mbt ? 'MoonBrix' : mw ? 'MWEB' : 'Coins'); pt('R', tok || ord || mbt ? 'Actions' : mw ? 'MWEB' : 'Send');
     if (tok) { O.tokensPane($('#tokens')); O.actionsPane($('#tokact')); }
     if (ord) { D.ordPane($('#ordpane')); D.actionsPane($('#ordact')); }
     if (mbt) MT.draw($('#mbpane'), $('#mbtact'));
+    if (mw) MW.pane($('#mwpane'), $('#mwact'));
   };
   $('#ct').querySelectorAll('button').forEach((b) => { b.onclick = () => { coinTab = b.dataset.t; store.set('arcade-ltctest-tab', coinTab); show(); }; });
   show();
@@ -739,11 +746,11 @@ function walletArea() {
       <div class="chips" id="types"></div>
       <div id="kbody"></div><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
     <div id="names"></div><div id="steps"></div>`;
-  P.M.innerHTML = `<div class="box">${hasTabs() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button>${hasTokens() ? '<button type="button" data-t="tokens">Omnilayer</button>' : ''}${hasOrd() ? '<button type="button" data-t="ord">Ordinals</button>' : ''}${hasMb() ? '<button type="button" data-t="mb">MoonBrix</button>' : ''}</div>` : ''}
+  P.M.innerHTML = `<div class="box">${hasTabs() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button>${hasTokens() ? '<button type="button" data-t="tokens">Omnilayer</button>' : ''}${hasOrd() ? '<button type="button" data-t="ord">Ordinals</button>' : ''}${hasMb() ? '<button type="button" data-t="mb">MoonBrix</button>' : ''}${hasMweb() ? '<button type="button" data-t="mweb">MWEB</button>' : ''}</div>` : ''}
       <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coins"><p class="muted">Loading …</p></div>
       <p class="muted small">The unspent coins of the selected address. History and collection exist only for the account address so far.</p></div>
-      ${hasTokens() ? '<div id="tokens" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordpane" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbpane" class="hidden"></div>' : ''}</div>`;
-  P.R.innerHTML = `<div class="box" id="sendbox"><h2 id="sendh">Send</h2><div id="sendform"></div>${hasTokens() ? '<div id="tokact" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordact" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbtact" class="hidden"></div>' : ''}</div>
+      ${hasTokens() ? '<div id="tokens" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordpane" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbpane" class="hidden"></div>' : ''}${hasMweb() ? '<div id="mwpane" class="hidden"></div>' : ''}</div>`;
+  P.R.innerHTML = `<div class="box" id="sendbox"><h2 id="sendh">Send</h2><div id="sendform"></div>${hasTokens() ? '<div id="tokact" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordact" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbtact" class="hidden"></div>' : ''}${hasMweb() ? '<div id="mwact" class="hidden"></div>' : ''}</div>
     <div class="box"><h2>Receive</h2><div id="recv"></div></div>`;
   drawChainSelect();
   drawTypes();
