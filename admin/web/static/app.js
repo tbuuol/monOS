@@ -13,6 +13,29 @@ const VAULT = 'monos-admin-vault';
   if (localStorage.getItem(VAULT) === null) localStorage.setItem(VAULT, v);
   if (localStorage.getItem(VAULT) !== null) localStorage.removeItem(OLD);
 })();
+// Umzug auf den eigenen Port (A-W04, 2026-12-21, nur fuer die Uebergangszeit): die alte Seite auf Port 80
+// (/admin/, move.js) oeffnet diese mit #move und gibt den verschluesselten Tresor per postMessage. Angenommen nur
+// von genau http://<gleicher Name> (Port 80), nur ein gueltiger Tresor, nie einer, der einen anderen ueberschreibt.
+(() => {
+  if (location.hash !== '#move' || !window.opener) return;
+  const OLD = `http://${location.hostname}`;
+  const note = (t) => { const v = document.querySelector('#view'); if (v) v.textContent = t; };
+  addEventListener('message', (e) => {
+    if (e.origin !== OLD || e.source !== window.opener || !e.data || e.data.a !== 'vault') return;
+    const raw = String(e.data.v || '');
+    let ok = false;
+    try { const j = JSON.parse(raw); ok = !!(j && typeof j === 'object' && j.address); } catch { ok = false; }
+    const have = localStorage.getItem(VAULT);
+    if (!ok) { window.opener.postMessage({ a: 'refused', why: 'kein gueltiger Tresor' }, OLD); return; }
+    if (have !== null && have !== raw) { window.opener.postMessage({ a: 'refused', why: 'hier liegt schon ein anderer Tresor' }, OLD); return; }
+    localStorage.setItem(VAULT, raw);
+    window.opener.postMessage({ a: 'stored', v: localStorage.getItem(VAULT) }, OLD);
+    note('Tresor uebernommen. Die Seite laedt neu ...');
+    history.replaceState(null, '', location.pathname);
+    setTimeout(() => location.reload(), 800);
+  });
+  window.opener.postMessage({ a: 'ready' }, OLD);
+})();
 const $ = (s) => document.querySelector(s);
 const view = $('#view');
 let S = null;          // letzter Status der Box
