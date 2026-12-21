@@ -24,6 +24,8 @@ table inet monos {
 		ip6 saddr fe80::/10 udp dport 546 accept      # DHCPv6-Antworten
 		tcp dport 22 ip saddr @lan4 accept            # SSH nur aus dem LAN
 		tcp dport 22 ip6 saddr @lan6 accept
+		tcp dport 81 ip saddr @lan4 accept            # Admin (eigener Port, A-W04 2026-12-21) nur aus dem LAN
+		tcp dport 81 ip6 saddr @lan6 accept
 		tcp dport { 80, 443 } accept                  # Web (Caddy)
 		udp dport 443 accept                          # HTTP/3
 		tcp dport 8421 accept                         # Mesh (meshd)

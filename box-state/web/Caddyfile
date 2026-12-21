@@ -122,7 +122,7 @@ liteworlds.quest {
 		file_server
 	}
 }
-# Alles andere auf Port 80 (Aufruf ueber IP oder Geraetenamen): die Monitor-Seite, nur aus dem LAN.
+# Alles andere auf Port 80 (Aufruf ueber IP oder Geraetenamen): die Monitor-Seite, nur aus dem LAN (der Admin: Port 81).
 # @lan (private Adressen + aktuelles IPv6-Praefix des LANs) schreibt S71web nach /run/web/lan.caddy.
 http:// {
 	import /run/web/lan.caddy
@@ -133,16 +133,16 @@ http:// {
 		respond 404
 	}
 	handle @lan {
-		# Arcade einrichten (monos-admin): Seite + API, nur aus dem LAN
+		# Sicherheits-Fix 2026-12-21 (A-W04): der Admin hat einen eigenen Port (:81, eigene Herkunft, siehe unten).
+		# Hier gibt es keine Admin-API mehr; /admin/ zeigt nur fuer die Uebergangszeit die Umzugsseite (kein
+		# Admin-Code), die den Tresor dieses Browsers nach :81 mitnimmt. Danach: /admin* -> 404.
 		redir /admin /admin/
 		handle /admin/api/* {
-			reverse_proxy 127.0.0.1:8090
+			respond 404
 		}
 		handle_path /admin/* {
-			# Seite aus /state (Aenderungen ohne OS-Update), wie Monitor und Arcade
-			root * /state/web/admin
+			root * /state/web/admin-move
 			header Cache-Control no-store
-			# A-W04: strenge CSP (nur eigene Skripte, keine fremden Verbindungen); eigener Port folgt im OS-Update
 			header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 			file_server
 		}
@@ -151,6 +151,31 @@ http:// {
 			header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 			reverse_proxy 127.0.0.1:8080
 		}
+	}
+	respond 404
+}
+# Der Admin (Arcade einrichten, monos-admin) auf eigenem Port 81, nur aus dem LAN (Firewall + @lan): eigene Herkunft,
+# der Monitor auf Port 80 kommt weder an den Tresor im Browser noch an die API (A-W04, 2026-12-21).
+http://:81 {
+	import /run/web/lan.caddy
+	@foreignhost not vars_regexp {http.request.host} (?i)^([0-9.]+|[0-9a-f:]+|localhost|monos(\.fritz\.box|\.local|\.lan)?)$
+	handle @foreignhost {
+		respond 404
+	}
+	handle @lan {
+		redir / /admin/
+		redir /admin /admin/
+		handle /admin/api/* {
+			reverse_proxy 127.0.0.1:8090
+		}
+		handle_path /admin/* {
+			# Seite aus /state (Aenderungen ohne OS-Update)
+			root * /state/web/admin
+			header Cache-Control no-store
+			header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+			file_server
+		}
+		respond 404
 	}
 	respond 404
 }
