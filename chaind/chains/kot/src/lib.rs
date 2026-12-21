@@ -84,10 +84,11 @@ impl ChainModule for Kot {
         }
         let (tx_view, tx_idx, tx_t) = (view.clone(), idx.clone(), tx.clone());
         handles.push(std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || chaind_core::txindex::run(tx_view, tx_t, index::UNDO_KEEP, move || tx_idx.indexed())).map_err(|e| e.to_string())?);
+        let txindex = tx.clone();
         let rpc = Arc::new(KotRpc { view: view.clone(), idx: idx.clone(), wallet, stake: stake_state, tx, mb });
         let idx_for_coins = idx.clone();
         handles.push(std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?);
-        Ok(ModuleRun { handles, rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
+        Ok(ModuleRun { handles, rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))), txindex: Some(txindex) })
     }
 }
 

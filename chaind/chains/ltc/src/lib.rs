@@ -226,13 +226,14 @@ fn start_index_with(
         handles.push(chaind_moonbrix::hook::spawn(&view, m, &tx)?);
     }
     let ord = parts.as_ref().map(|p| p.query.clone());
+    let txindex = tx.clone();
     let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni, ord, protos, swap, mb, tx: Some(tx.clone()), started: SystemTime::now() });
     let idx_for_coins = idx.clone();
     let (tx_view, tx_idx) = (view.clone(), idx.clone());
     let t = std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || txindex::run(tx_view, tx, index::UNDO_KEEP, move || tx_idx.indexed())).map_err(|e| e.to_string())?;
     let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
     handles.extend([h, t]);
-    Ok(ModuleRun { handles, rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
+    Ok(ModuleRun { handles, rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))), txindex: Some(txindex) })
 }
 
 /// The module's RPC: what its index can answer.

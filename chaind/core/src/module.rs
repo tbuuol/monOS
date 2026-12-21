@@ -35,6 +35,8 @@ pub struct ModuleRun {
     pub rpc: Option<Arc<dyn ChainRpc>>,
     /// the confirmed coins, for the mempool's checks (None: the chain takes no unconfirmed transactions)
     pub coins: Option<Arc<dyn crate::mempool::CoinSource>>,
+    /// the transaction index, for gettxout's "version" (None: the module keeps none)
+    pub txindex: Option<Arc<crate::txindex::TxIndex>>,
 }
 
 /// An RPC error as Core reports it: code, message.
