@@ -30,46 +30,95 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::{log, now, App};
-
+/// Eine Chain, die hier laeuft und geteilt werden kann
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chain {
     /// der Name der Kette in chaind-ng (chains.list)
-    pub node: &'static str,
-    pub net: &'static str,
-    pub name: &'static str,
-    /// der Share-Port des Knotens (chaind CHAIND_RPC_SHARE)
-    pub rpc: &'static str,
+    pub node: String,
+    /// das Modul in chaind-ng (chains.list: `name = modul`)
+    pub module: String,
+    /// der Name im Mesh (wie die Arcades): das Modul, bei einem Testnetz mit dessen Namen dahinter (ltc, ltctest, btc, ...)
+    pub net: String,
+    /// Anzeige: `name=` der chain.conf, sonst der Name der Kette in chaind
+    pub name: String,
+    /// der Share-Port des Knotens (rpc_share der chain.conf)
+    pub rpc: String,
 }
 
-/// Die Chains, deren Knoten chaind-ng auf monOS fuehren kann: Name in chaind, Name im Mesh (wie die Arcades), Anzeige,
-/// Share-Port (rpc_share der chain.conf; die chain.conf selbst darf dieser Dienst nicht lesen, sie gehoert chaind).
-pub const KNOWN: &[Chain] = &[
-    Chain { node: "ltcmain", net: "ltc", name: "Litecoin", rpc: "127.0.0.1:9334" },
-    Chain { node: "ltctest", net: "ltctest", name: "Litecoin Testnet", rpc: "127.0.0.1:19334" },
-    Chain { node: "kotia", net: "kot", name: "Kotia", rpc: "127.0.0.1:44884" },
-    Chain { node: "btctest", net: "btctest", name: "Bitcoin Testnet", rpc: "127.0.0.1:48334" },
-    // ARCADE Testnet nicht mehr (MoonBrix S5: arcnode aus, ARCADE wird hier nur noch geliehen)
-];
-
-/// Die Kettenliste des chaind (eine Zeile je Kette: `name = modul`), lesbar fuer alle
-fn chain_list_path() -> String {
-    std::env::var("ADMIN_CHAIND_LIST").unwrap_or_else(|_| "/state/chaind-ng/chains.list".into())
+/// Teilen ist dynamisch (Nutzer 2026-12-21: "ich will das dynamisch", keine feste Liste): admin-supervise (root) legt je
+/// Kette aus chains.list rpc_share und name aus ihrer chain.conf lesbar ab (diese Datei, eine Zeile
+/// "kette<TAB>modul<TAB>127.0.0.1:port<TAB>name"); die chain.conf selbst darf dieser Dienst nicht lesen, sie gehoert chaind.
+fn share_list_path() -> String {
+    std::env::var("ADMIN_CHAIND_SHARE").unwrap_or_else(|_| "/run/monos/chaind-share".into())
 }
 
-/// Welche chaind-Namen in einer Kettenliste stehen
-fn listed(text: &str) -> Vec<String> {
-    text.lines().filter_map(|l| l.split('#').next()?.split_once('=').map(|(n, _)| n.trim().to_string())).filter(|n| !n.is_empty()).collect()
+fn plain(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// Die Chains, die hier WIRKLICH laufen (Nutzer 2026-12-01: "nur die Chains, die wir auch laufen haben, dynamisch"): die aus
-/// KNOWN, die in der Kettenliste des chaind stehen, in der Reihenfolge von KNOWN (die signierte Nachricht haengt daran).
-pub fn chains() -> Vec<&'static Chain> {
-    let list = listed(&std::fs::read_to_string(chain_list_path()).unwrap_or_default());
-    KNOWN.iter().filter(|c| list.iter().any(|n| n == c.node)).collect()
+/// Die Zeilen der Datei (kette, modul, port, name); was nicht passt, faellt weg
+fn parse_share_list(text: &str) -> Vec<(String, String, String, String)> {
+    let mut out: Vec<(String, String, String, String)> = Vec::new();
+    for l in text.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() < 3 {
+            continue;
+        }
+        let (node, module, rpc) = (f[0].trim(), f[1].trim(), f[2].trim());
+        let port_ok = rpc.strip_prefix("127.0.0.1:").and_then(|p| p.parse::<u16>().ok()).is_some_and(|p| p > 0);
+        if !plain(node) || !plain(module) || !port_ok || out.iter().any(|o| o.0 == node) {
+            continue;
+        }
+        let name: String = f.get(3).map(|n| n.trim()).unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || " ._()-".contains(*c)).take(48).collect();
+        let name = if name.trim().is_empty() { node.to_string() } else { name.trim().to_string() };
+        out.push((node.into(), module.into(), rpc.into(), name));
+    }
+    out
+}
+
+fn share_list() -> Vec<(String, String, String, String)> {
+    parse_share_list(&std::fs::read_to_string(share_list_path()).unwrap_or_default())
+}
+
+/// Welches Netz der Knoten ist ("chain" aus getblockchaininfo: main, test, ...), gemerkt je (kette, port)
+fn learned() -> &'static Mutex<HashMap<(String, String), String>> {
+    static L: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
+/// Der Mesh-Name: das Modul, bei einem anderen Netz als main dessen Name dahinter
+pub fn mesh_net(module: &str, network: &str) -> Option<String> {
+    if network.is_empty() || network.len() > 16 || !network.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        return None;
+    }
+    Some(if network == "main" { module.to_string() } else { format!("{module}{network}") })
+}
+
+/// Die Chains, die hier WIRKLICH laufen (Nutzer 2026-12-01: "nur die Chains, die wir auch laufen haben, dynamisch"): jede
+/// Kette aus der Datei, deren Knoten schon einmal gesagt hat, welches Netz er ist, in der Reihenfolge von chains.list
+/// (die signierte Nachricht haengt daran). Zwei Ketten mit demselben Mesh-Namen: die erste.
+pub fn chains() -> Vec<Chain> {
+    let known = learned().lock().unwrap().clone();
+    let mut out: Vec<Chain> = Vec::new();
+    for (node, module, rpc, name) in share_list() {
+        let Some(net) = known.get(&(node.clone(), rpc.clone())).and_then(|n| mesh_net(&module, n)) else { continue };
+        if out.iter().any(|c| c.net == net) {
+            continue;
+        }
+        out.push(Chain { node, module, net, name, rpc });
+    }
+    out
+}
+
+/// Ketten aus der Datei, deren Knoten noch nicht geantwortet hat (Anzeige ohne Schalter): (kette, name)
+pub fn waiting() -> Vec<(String, String)> {
+    let known = learned().lock().unwrap().clone();
+    share_list().into_iter().filter(|(n, _, r, _)| !known.contains_key(&(n.clone(), r.clone()))).map(|(n, _, _, name)| (n, name)).collect()
 }
 
 /// Die Mesh-Namen der Chains, die hier laufen (Leihen zeigt sie nicht: wir haben sie selbst)
-pub fn own_nets() -> Vec<&'static str> {
-    chains().iter().map(|c| c.net).collect()
+pub fn own_nets() -> Vec<String> {
+    chains().into_iter().map(|c| c.net).collect()
 }
 
 /// Was beantwortet wird (wie die Arcades, ohne deren Eigenheiten verifymessage/arcade_*/Mining)
@@ -148,8 +197,11 @@ fn settings_path(app: &App) -> std::path::PathBuf {
 pub fn load(app: &App) {
     let v: Value = std::fs::read_to_string(settings_path(app)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
     let mut s = st().lock().unwrap();
-    s.share = chains().into_iter().map(|c| (c.net.to_string(), v["share"][c.net].as_bool() == Some(true))).collect();
-    s.payto = chains().into_iter().filter_map(|c| v["payto"][c.net].as_str().filter(|a| crate::fees::valid_address(c.net, a)).map(|a| (c.net.to_string(), a.to_string()))).collect();
+    // alle gespeicherten Schalter, nicht nur die der Chains, die gerade antworten: beim Start kennt der Dienst die Netze
+    // erst nach dem ersten Blick auf die Knoten, und ein Knoten, der kurz weg ist, behaelt seine Freigabe
+    s.share = v["share"].as_object().into_iter().flatten().map(|(n, b)| (n.clone(), b.as_bool() == Some(true))).collect();
+    s.payto = v["payto"].as_object().into_iter().flatten()
+        .filter_map(|(n, a)| a.as_str().filter(|a| crate::fees::valid_address(n, a)).map(|a| (n.clone(), a.to_string()))).collect();
     drop(s);
     crate::borrow::set_settings(crate::borrow::settings_from(&v));
 }
@@ -165,9 +217,11 @@ pub fn set_settings(app: &App, share: &Map<String, Value>, borrow: &Map<String, 
     if !v.is_object() {
         v = json!({});
     }
-    let mut new = Map::new();
-    for c in chains() {
-        new.insert(c.net.into(), json!(share.get(c.net).and_then(Value::as_bool).unwrap_or(false)));
+    // die Chains, die gerade laufen, wie geschickt (signiert); gespeicherte anderer Chains (Knoten gerade weg) bleiben
+    let cur = chains();
+    let mut new: Map<String, Value> = v["share"].as_object().cloned().unwrap_or_default();
+    for c in &cur {
+        new.insert(c.net.clone(), json!(share.get(&c.net).and_then(Value::as_bool).unwrap_or(false)));
     }
     v["share"] = Value::Object(new);
     let mut b = Map::new();
@@ -176,14 +230,16 @@ pub fn set_settings(app: &App, share: &Map<String, Value>, borrow: &Map<String, 
     }
     v["borrow"] = Value::Object(b);
     // Zahladressen nur gueltige der jeweiligen Chain; "" oder fehlend = keine
-    let mut pt = Map::new();
-    for c in chains() {
-        match payto.get(c.net).and_then(Value::as_str).filter(|a| !a.is_empty()) {
-            Some(a) if crate::fees::valid_address(c.net, a) => {
-                pt.insert(c.net.into(), json!(a));
+    let mut pt: Map<String, Value> = v["payto"].as_object().cloned().unwrap_or_default();
+    for c in &cur {
+        match payto.get(&c.net).and_then(Value::as_str).filter(|a| !a.is_empty()) {
+            Some(a) if crate::fees::valid_address(&c.net, a) => {
+                pt.insert(c.net.clone(), json!(a));
             }
             Some(a) => return Err(format!("{a} ist keine {}-Adresse", c.name)),
-            None => {}
+            None => {
+                pt.remove(&c.net);
+            }
         }
     }
     v["payto"] = Value::Object(pt);
@@ -216,9 +272,9 @@ pub fn status() -> Value {
     let chains: Vec<Value> = chains()
         .into_iter()
         .map(|c| {
-            json!({"net": c.net, "name": c.name, "share": s.share.get(c.net).copied().unwrap_or(false),
-                   "node": s.node.get(c.net).cloned().unwrap_or(json!({"running": false})),
-                   "offered": s.offered.contains_key(c.net), "payto": s.payto.get(c.net)})
+            json!({"net": c.net, "name": c.name, "share": s.share.get(&c.net).copied().unwrap_or(false),
+                   "node": s.node.get(&c.net).cloned().unwrap_or(json!({"running": false})),
+                   "offered": s.offered.contains_key(&c.net), "payto": s.payto.get(&c.net)})
         })
         .collect();
     let borrowers: Vec<Value> = s.peers.iter().filter(|(_, p)| p.served > 0)
@@ -227,7 +283,10 @@ pub fn status() -> Value {
     let (answers, refused, pushed) = (s.served_total, s.refused_total, s.pushed_total);
     let subscribers: BTreeMap<String, usize> = s.subs.iter().map(|(n, p)| (n.clone(), p.len())).collect();
     drop(s);
-    json!({"chains": chains, "mesh": linked, "answers": answers, "refused": refused, "borrowers": borrowers,
+    // Ketten aus chains.list, deren Knoten noch nicht geantwortet hat: nur zur Ansicht, ohne Schalter (nicht in der
+    // signierten Nachricht)
+    let waiting: Vec<Value> = waiting().into_iter().map(|(n, name)| json!({"node": n, "name": name})).collect();
+    json!({"chains": chains, "waiting": waiting, "mesh": linked, "answers": answers, "refused": refused, "borrowers": borrowers,
            "mempool_pushed": pushed, "mempool_subscribers": subscribers,
            "borrow": crate::borrow::status()})
 }
@@ -286,9 +345,9 @@ fn post(addr: &str, body: &[u8], wait: Duration) -> Result<Vec<u8>, String> {
 }
 
 /// Aufrufe [(method, params)] am Share-Port: je Aufruf {"r": ...} oder {"e": [code, message]}
-fn ask_node(chain: &Chain, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
+fn ask_node(rpc: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
     let batch: Vec<Value> = calls.iter().enumerate().map(|(i, (m, p))| json!({"jsonrpc": "1.0", "id": i, "method": m, "params": p})).collect();
-    let raw = post(chain.rpc, Value::Array(batch).to_string().as_bytes(), Duration::from_secs(60))?;
+    let raw = post(rpc, Value::Array(batch).to_string().as_bytes(), Duration::from_secs(60))?;
     let got: Value = serde_json::from_slice(&raw).map_err(|_| "the node's answer is not JSON".to_string())?;
     let arr = got.as_array().ok_or("the node's answer is not a list")?;
     let mut by_id: HashMap<u64, &Value> = HashMap::new();
@@ -306,18 +365,18 @@ fn ask_node(chain: &Chain, calls: &[(String, Value)]) -> Result<Vec<Value>, Stri
         .collect())
 }
 
-/// Stand des Knotens: Some({h, b}) wenn er laeuft und synchron ist
-fn node_tip(chain: &Chain) -> (Value, Option<Value>) {
-    match ask_node(chain, &[("getblockchaininfo".into(), json!([]))]) {
+/// Stand des Knotens: Some({h, b}) wenn er laeuft und synchron ist; dazu sein Netz ("chain": main, test, ...)
+fn node_tip(rpc: &str) -> (Value, Option<Value>, Option<String>) {
+    match ask_node(rpc, &[("getblockchaininfo".into(), json!([]))]) {
         Ok(a) => {
             let i = &a[0]["r"];
             let (blocks, headers) = (i["blocks"].as_u64().unwrap_or(0), i["headers"].as_u64().unwrap_or(0));
             let synced = i["initialblockdownload"] == false && blocks + 2 >= headers && blocks > 0;
             let info = json!({"running": true, "blocks": blocks, "headers": headers, "synced": synced});
             let tip = json!({"h": blocks, "b": i["bestblockhash"], "l": 1});
-            (info, synced.then_some(tip))
+            (info, synced.then_some(tip), i["chain"].as_str().map(str::to_string))
         }
-        Err(e) => (json!({"running": false, "error": e}), None),
+        Err(e) => (json!({"running": false, "error": e}), None, None),
     }
 }
 
@@ -478,7 +537,7 @@ fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
         }
         *n += 1;
     }
-    let got = if asked.is_empty() { Ok(Vec::new()) } else { ask_node(chain, &asked) };
+    let got = if asked.is_empty() { Ok(Vec::new()) } else { ask_node(&chain.rpc, &asked) };
     {
         let (m, c) = core_slots();
         *m.lock().unwrap() -= 1;
@@ -530,17 +589,26 @@ fn offer_loop() {
         let payto = st().lock().unwrap().payto.clone();
         let mut offer = Map::new();
         let mut info = BTreeMap::new();
+        // jede Kette aus chains.list (ueber admin-supervise) ansehen; wer antwortet, sagt sein Netz -> daraus der Mesh-Name
+        let mut seen: HashMap<(String, String), (Value, Option<Value>)> = HashMap::new();
+        for (node, _, rpc, _) in share_list() {
+            let (i, tip, network) = node_tip(&rpc);
+            if let Some(n) = network {
+                learned().lock().unwrap().insert((node.clone(), rpc.clone()), n);
+            }
+            seen.insert((node, rpc), (i, tip));
+        }
         for c in chains() {
-            let (i, tip) = node_tip(c);
-            info.insert(c.net.to_string(), i);
-            if share.get(c.net) == Some(&true) {
+            let Some((i, tip)) = seen.remove(&(c.node.clone(), c.rpc.clone())) else { continue };
+            info.insert(c.net.clone(), i);
+            if share.get(&c.net) == Some(&true) {
                 if let Some(t) = tip {
                     let mut t = t;
                     // wohin uns ein Leiher seinen Anteil zahlt (wie die Arcades: "p")
-                    if let Some(a) = payto.get(c.net) {
+                    if let Some(a) = payto.get(&c.net) {
                         t["p"] = json!(a);
                     }
-                    offer.insert(c.net.to_string(), t);
+                    offer.insert(c.net.clone(), t);
                 }
             }
         }
@@ -602,7 +670,7 @@ fn pool_loop() {
         seen.retain(|n, _| subs.iter().any(|(m, _)| m == n));
         for (net, peers) in subs {
             let Some(chain) = chains().into_iter().find(|c| c.net == net) else { continue };
-            let Ok(a) = core_ask(chain, &[("getrawmempool".into(), json!([]))]) else { continue };
+            let Ok(a) = core_ask(&chain, &[("getrawmempool".into(), json!([]))]) else { continue };
             let pool: std::collections::HashSet<String> = a[0]["r"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             let (fresh, left): (Vec<String>, Vec<String>) = match seen.get(&net) {
                 Some(k) => (pool.difference(k).cloned().collect(), k.difference(&pool).cloned().collect()),
@@ -616,7 +684,7 @@ fn pool_loop() {
             }
             for batch in fresh.chunks(100) {
                 let calls: Vec<(String, Value)> = batch.iter().map(|t| ("getrawtransaction".to_string(), json!([t, 0]))).collect();
-                let Ok(raws) = core_ask(chain, &calls) else { break };
+                let Ok(raws) = core_ask(&chain, &calls) else { break };
                 for r in raws {
                     let Some(data) = r["r"].as_str().and_then(|s| hex::decode(s).ok()) else { continue };
                     if data.is_empty() || data.len() > CHUNK {
@@ -643,7 +711,7 @@ fn core_ask(chain: &Chain, calls: &[(String, Value)]) -> Result<Vec<Value>, Stri
         }
         *n += 1;
     }
-    let r = ask_node(chain, calls);
+    let r = ask_node(&chain.rpc, calls);
     *m.lock().unwrap() -= 1;
     c.notify_one();
     r
@@ -666,15 +734,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_chains_in_the_chaind_list_are_shared() {
-        let text = "# Kommentar\nltctest = ltc\nkotia = kot  # Staking\n\nbtctest = btc\n";
-        assert_eq!(listed(text), vec!["ltctest", "kotia", "btctest"]);
-        let path = std::env::temp_dir().join(format!("chains-list-{}", std::process::id()));
+    fn chains_come_from_the_share_list_and_the_nodes_network() {
+        // so schreibt sie admin-supervise; kaputte Zeilen fallen weg (Port nicht 127.0.0.1, Gross-/Sonderzeichen, doppelt)
+        let text = "kotia\tkot\t127.0.0.1:44884\tKotia\nltctest\tltc\t127.0.0.1:19334\tLitecoin Testnet\n\
+                    btcmain\tbtc\t127.0.0.1:8334\t\nbad\tbtc\t0.0.0.0:1\tX\nBad\tbtc\t127.0.0.1:2\tX\n\
+                    kotia\tkot\t127.0.0.1:3\tZwei\nneu\tdoge\t127.0.0.1:5\tDoge <b>\n";
+        let l = parse_share_list(text);
+        let nodes: Vec<&str> = l.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(nodes, vec!["kotia", "ltctest", "btcmain", "neu"]);
+        assert_eq!(l[2].3, "btcmain", "no name= in the chain.conf: the chain's name in chaind");
+        assert_eq!(l[3].3, "Doge b", "only harmless characters");
+        assert_eq!(mesh_net("ltc", "main").as_deref(), Some("ltc"));
+        assert_eq!(mesh_net("ltc", "test").as_deref(), Some("ltctest"));
+        assert_eq!(mesh_net("btc", "main").as_deref(), Some("btc"));
+        assert_eq!(mesh_net("btc", "Test x"), None);
+
+        let path = std::env::temp_dir().join(format!("chaind-share-{}", std::process::id()));
         std::fs::write(&path, text).unwrap();
-        std::env::set_var("ADMIN_CHAIND_LIST", &path);
-        let nets: Vec<&str> = chains().iter().map(|c| c.net).collect();
-        assert_eq!(nets, vec!["ltctest", "kot", "btctest"], "KNOWN order, LTC main not listed");
-        std::env::remove_var("ADMIN_CHAIND_LIST");
+        std::env::set_var("ADMIN_CHAIND_SHARE", &path);
+        assert!(chains().is_empty(), "no node has said its network yet");
+        assert_eq!(waiting().len(), 4);
+        {
+            let mut k = learned().lock().unwrap();
+            k.insert(("kotia".into(), "127.0.0.1:44884".into()), "main".into());
+            k.insert(("ltctest".into(), "127.0.0.1:19334".into()), "test".into());
+            k.insert(("btcmain".into(), "127.0.0.1:8334".into()), "main".into());
+        }
+        let c = chains();
+        let nets: Vec<&str> = c.iter().map(|c| c.net.as_str()).collect();
+        assert_eq!(nets, vec!["kot", "ltctest", "btc"], "order of chains.list");
+        assert_eq!(c[1].name, "Litecoin Testnet");
+        assert_eq!(c[2].rpc, "127.0.0.1:8334");
+        assert_eq!(waiting(), vec![("neu".to_string(), "Doge b".to_string())]);
+        std::env::remove_var("ADMIN_CHAIND_SHARE");
         let _ = std::fs::remove_file(&path);
     }
 }

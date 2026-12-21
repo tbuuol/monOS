@@ -558,11 +558,11 @@ fn owner(app: &App, b: &Value) -> Resp {
 /// Leihen-Liste entsteht aus den Angeboten und aendert sich, Wunsch Nutzer 2026-11-30).
 fn chains_message(node: &str, nonce: &str, share: &serde_json::Map<String, Value>, borrow: &serde_json::Map<String, Value>, payto: &serde_json::Map<String, Value>) -> String {
     let on = |m: &serde_json::Map<String, Value>, k: &str| if m.get(k).and_then(Value::as_bool) == Some(true) { 1 } else { 0 };
-    let s: Vec<String> = share::chains().into_iter().map(|c| format!("{}={}", c.net, on(share, c.net))).collect();
+    let s: Vec<String> = share::chains().into_iter().map(|c| format!("{}={}", c.net, on(share, &c.net))).collect();
     let mut b: Vec<&str> = borrow::lendable().iter().filter(|l| on(borrow, l.net) == 1).map(|l| l.net).collect();
     b.sort_unstable();
     let b = if b.is_empty() { vec!["-"] } else { b };
-    let p: Vec<String> = share::chains().into_iter().map(|c| format!("{}={}", c.net, payto.get(c.net).and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("-"))).collect();
+    let p: Vec<String> = share::chains().into_iter().map(|c| format!("{}={}", c.net, payto.get(&c.net).and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("-"))).collect();
     format!("monos-chains\n{node}\n{nonce}\nshare {}\nborrow {}\npayto {}", s.join(" "), b.join(" "), p.join(" "))
 }
 
