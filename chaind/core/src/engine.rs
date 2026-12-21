@@ -86,6 +86,7 @@ impl Engine {
         // over its connections (net.rs), and sends the blocks its module makes
         let takes_txs = run.coins.is_some();
         let coin_index = run.coins.clone();
+        let txindex = run.txindex.clone();
         if let Some(coins) = run.coins {
             chain.net.set_txs(mempool.clone(), coins);
             blocks_out.set(chain.net.clone());
@@ -107,7 +108,7 @@ impl Engine {
                 Err(why) => return fail(self, r, why),
             }
         }
-        let ctx = Arc::new(RpcCtx { chain: chain.clone(), module: run.rpc, slot: self.slot.clone(), pool: self.pool.clone(), mempool, relay: takes_txs.then(|| chain.net.clone()), coins: coin_index });
+        let ctx = Arc::new(RpcCtx { chain: chain.clone(), module: run.rpc, slot: self.slot.clone(), pool: self.pool.clone(), mempool, relay: takes_txs.then(|| chain.net.clone()), coins: coin_index, txindex });
         if let Some(bind) = conf.get("rpc") {
             let path = conf.get("cookie").map(PathBuf::from).unwrap_or_else(|| dir.join(".cookie"));
             match rpc::write_cookie(&path).and_then(|c| rpc::start(ctx.clone(), bind, Some(c))) {

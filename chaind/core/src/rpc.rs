@@ -79,6 +79,8 @@ pub struct RpcCtx {
     pub relay: Option<Arc<crate::net::Net>>,
     /// the module's confirmed coins (its coin index), for gettxout; None: the module gives none
     pub coins: Option<Arc<dyn crate::mempool::CoinSource>>,
+    /// the module's transaction index, for gettxout's "version"; None: none (then the coin's block is read)
+    pub txindex: Option<Arc<crate::txindex::TxIndex>>,
 }
 
 type R = Result<Value, RpcError>;
@@ -335,7 +337,7 @@ fn height_on_chain(c: &Chain, id: &Hash256, top: u32) -> Result<u32, RpcError> {
 
 /// An output script as Core shows it (hex, type, the address)
 fn spk_json(p: &arcade_chain::params::ChainParams, script: &[u8]) -> Value {
-    let mut spk = json!({"hex": script.iter().map(|x| format!("{x:02x}")).collect::<String>()});
+    let mut spk = json!({"asm": crate::script_asm::asm(script, false), "hex": script.iter().map(|x| format!("{x:02x}")).collect::<String>()});
     if let Some((kind, a)) = crate::addr::address_of(p, script) {
         spk["type"] = json!(kind);
         spk["address"] = json!(a);
@@ -375,23 +377,26 @@ fn gettxout(ctx: &RpcCtx, p: &[Value]) -> R {
     let n = p.get(1).and_then(|v| v.as_u64()).filter(|n| *n <= u32::MAX as u64).ok_or((-8, "parameter 2 must be the output number".to_string()))? as u32;
     let mempool = p.get(2).map_or(true, |v| v.as_bool().unwrap_or(true));
     let k = crate::mempool::outkey(&txid, n);
-    let (coin, at) = {
+    let (coin, at, pool_version) = {
         let mp = ctx.mempool.lock().unwrap();
         if mempool && mp.spends(&k).is_some() {
             return Ok(Value::Null);
         }
         let at = coins.height();
         match coins.coin(&txid, n) {
-            Some(c) => (c, at),
+            Some(c) => (c, at, None),
             None => match mempool.then(|| mp.coin(&k)).flatten() {
-                Some(c) => (c, at),
+                Some(c) => (c, at, mp.txs.get(&txid).map(|t| t.tx.version)),
                 None => return Ok(Value::Null),
             },
         }
     };
+    // "version": the transaction's (as Kotia Core / Core 0.13): from the mempool, else where the txindex says, else from
+    // the coin's block
+    let version = pool_version.or_else(|| tx_version(ctx, &txid, coin.height));
     let confirmations = if coin.height == u32::MAX { 0 } else { at.saturating_sub(coin.height) + 1 };
     let mut o = json!({"bestblock": ctx.chain.store.id_at(at).map(|h| h.to_hex()), "confirmations": confirmations,
-        "value": coin.value as f64 / 1e8, "scriptPubKey": spk_json(ctx.chain.params, &coin.script), "coinbase": coin.coinbase});
+        "value": coin.value as f64 / 1e8, "scriptPubKey": spk_json(ctx.chain.params, &coin.script), "version": version, "coinbase": coin.coinbase});
     // a chain with staking (Kotia): the index marks coinbase and coinstake outputs alike (both mature); as Kotia Core,
     // two fields: a coinbase is the block's first transaction, a coinstake its second
     if ctx.chain.params.value_rules.is_some_and(|v| v.stake_reward.is_some()) {
@@ -400,6 +405,22 @@ fn gettxout(ctx: &RpcCtx, p: &[Value]) -> R {
         o["coinstake"] = json!(stake);
     }
     Ok(o)
+}
+
+/// The version of a confirmed transaction: where the txindex says, else from its block (`height`)
+fn tx_version(ctx: &RpcCtx, txid: &Hash256, height: u32) -> Option<i32> {
+    let c = &ctx.chain;
+    if let Some(tx) = &ctx.txindex {
+        let read = |h: u32, off: u32| if h > c.stored() { None } else { c.store.block_from(h, off) };
+        if let Ok(Some((_, _, t))) = tx.find(txid, &read, &c.params.format) {
+            return Some(t.version);
+        }
+    }
+    if height == u32::MAX || height > c.stored() {
+        return None;
+    }
+    let b = Block::parse_with(&c.store.block(height)?, &c.params.format).ok()?;
+    b.txs.into_iter().find(|t| t.txid == *txid).map(|t| t.version)
 }
 
 /// Whether `txid` is the first transaction (the coinbase) of the block at `height`
@@ -417,7 +438,7 @@ pub fn tx_json(p: &arcade_chain::params::ChainParams, t: &arcade_chain::Tx) -> V
             if t.is_coinbase() {
                 json!({"coinbase": h(&i.script_sig), "sequence": i.sequence})
             } else {
-                json!({"txid": i.prevout.txid.to_hex(), "vout": i.prevout.vout, "scriptSig": {"hex": h(&i.script_sig)}, "sequence": i.sequence})
+                json!({"txid": i.prevout.txid.to_hex(), "vout": i.prevout.vout, "scriptSig": {"asm": crate::script_asm::asm(&i.script_sig, true), "hex": h(&i.script_sig)}, "sequence": i.sequence})
             }
         })
         .collect();
@@ -720,7 +741,7 @@ mod http_tests {
         let (c, d) = chain(3);
         let pool = Arc::new(Pool::new(64 << 20));
         let mempool = Arc::new(std::sync::Mutex::new(crate::mempool::Mempool::new("t", pool.clone(), crate::mempool::DEFAULT_MIN_FEE_PER_KB)));
-        let ctx = Arc::new(RpcCtx { chain: c.clone(), module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None, coins: None });
+        let ctx = Arc::new(RpcCtx { chain: c.clone(), module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None, coins: None, txindex: None });
         let cookie = write_cookie(&d.join(".cookie")).unwrap();
         let (a1, a2) = (free_port(), free_port());
         let h1 = start(ctx.clone(), &a1, Some(cookie.clone())).unwrap();
@@ -811,7 +832,7 @@ mod http_tests {
         let (c, _d) = chain(3);
         let pool = Arc::new(Pool::new(64 << 20));
         let mempool = Arc::new(std::sync::Mutex::new(crate::mempool::Mempool::new("t", pool.clone(), crate::mempool::DEFAULT_MIN_FEE_PER_KB)));
-        let mut ctx = RpcCtx { chain: c.clone(), module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None, coins: None };
+        let mut ctx = RpcCtx { chain: c.clone(), module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None, coins: None, txindex: None };
         let id = json!("07".repeat(32));
         assert_eq!(call(&ctx, "gettxout", &[id.clone(), json!(1)], true).unwrap_err().0, -1, "no coin index: an error, not null");
         ctx.coins = Some(Arc::new(Fake));
@@ -820,6 +841,8 @@ mod http_tests {
         assert_eq!(o["value"], json!(1.5));
         assert_eq!(o["coinbase"], json!(true));
         assert_eq!(o["scriptPubKey"]["type"], json!("pubkeyhash"));
+        assert_eq!(o["scriptPubKey"]["asm"], json!(format!("OP_DUP OP_HASH160 {} OP_EQUALVERIFY OP_CHECKSIG", "11".repeat(20))));
+        assert!(o.as_object().unwrap().contains_key("version"), "version: null here, the test chain keeps no blocks");
         assert_eq!(o["bestblock"], json!(c.store.id_at(3).map(|h| h.to_hex())));
         assert_eq!(call(&ctx, "gettxout", &[id.clone(), json!(0)], true).unwrap(), Value::Null, "unknown output");
         assert_eq!(call(&ctx, "gettxout", &[json!("08".repeat(32)), json!(1), json!(false)], true).unwrap(), Value::Null);

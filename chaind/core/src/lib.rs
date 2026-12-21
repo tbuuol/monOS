@@ -32,6 +32,7 @@ pub mod module;
 pub mod ram;
 pub mod reorgpool;
 pub mod rpc;
+pub mod script_asm;
 pub mod sink;
 pub mod slot;
 pub mod store;
