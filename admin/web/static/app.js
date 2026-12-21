@@ -366,7 +366,7 @@ async function chainsView(quiet = false) {
   }
   chainsCur = c;
   view.innerHTML = `<div class="box"><h2>Teilen</h2>
-      <p class="muted">Andere Arcades dürfen die Knoten dieser Box fragen: nur Blöcke, Transaktionen und Mempool lesen und fertig signierte Transaktionen weitergeben – nie die Wallet. Angeboten wird eine Chain nur, wenn ihr Knoten synchron ist.</p>
+      <p class="muted">Andere Arcades dürfen die Knoten dieser Box fragen: Blöcke, Transaktionen, Mempool und die Indizes (Coins einer Adresse, Omni, Ordinals/Runes, Token, Namen, MoonBrix) nur lesen und fertig signierte Transaktionen weitergeben – nie die Wallet. Angeboten wird eine Chain nur, wenn ihr Knoten synchron ist.</p>
       <div id="sh-list">${c.chains.map(shareRow).join('')}</div>
       <div id="sh-wait">${waitRows(c)}</div>
       <p class="muted" id="sh-count">${shareCount(c)}</p></div>

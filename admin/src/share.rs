@@ -7,8 +7,8 @@
 //!
 //! Was andere fragen duerfen, beantwortet allein der Share-Port des Knotens (chaind CHAIND_RPC_SHARE, nur
 //! 127.0.0.1, ohne Cookie, nur Lesen der Chain + Weitergeben bereits signierter Transaktionen; die Sperre sitzt
-//! im Knoten selbst). Dieser Dienst kennt keine Cookies anderer Knoten und keine Schluessel. Zusaetzlich prueft er
-//! selbst gegen SERVED.
+//! im Knoten selbst). Dieser Dienst kennt keine Cookies anderer Knoten und keine Schluessel. Zusaetzlich sperrt er
+//! selbst NEVER (was chaind nur ihm selbst erlaubt) und Namen, die keine Methoden sind.
 //!
 //! Grenzen wie die Arcades: hoechstens AT_ONCE_PER_PEER Anfragen einer Arcade zugleich, CORE_AT_ONCE fuer alle
 //! zusammen (der Knoten arbeitet fuer uns selbst weiter), MAX_CALLS Aufrufe je Anfrage, MAX_ASKED Bytes je
@@ -121,15 +121,16 @@ pub fn own_nets() -> Vec<String> {
     chains().into_iter().map(|c| c.net).collect()
 }
 
-/// Was beantwortet wird (wie die Arcades, ohne deren Eigenheiten verifymessage/arcade_*/Mining)
-const SERVED: &[&str] = &[
-    "getblockchaininfo", "getblockcount", "getbestblockhash", "getblockhash", "getblockheader", "getblock",
-    "getrawtransaction", "getrawmempool", "getmempoolentry", "getmempoolinfo", "gettxout", "getdifficulty",
-    "sendrawtransaction", "estimatefee", "estimatesmartfee", "getnetworkinfo",
-];
+/// Was beantwortet wird (Nutzer 2026-12-21: "mach auch die Index-DBs fuer andere Arcades verfuegbar, natuerlich nur
+/// lesend"): alles, was der Share-Port des Knotens beantwortet. Der ist selbst die Liste (chaind rpc.rs SHARED + was das
+/// Modul teilt: Bloecke, TX, Mempool, fertig signierte TX weitergeben und die Index-Abfragen - Coins einer Adresse,
+/// Omni, Ordinals/Runes, LTC-20/BRC-20/Namen/Maps, MoonBrix - alle nur lesend), so kommt ein neuer Index ohne Liste
+/// hier dazu. Gesperrt bleibt, was am Knoten etwas aendert und chaind nur dem Admin selbst (uid 1001) erlaubt: die
+/// Beobachtungsliste der Swaps.
+const NEVER: &[&str] = &["watchaddress", "unwatchaddress"];
 
 fn served(_net: &str, m: &str) -> bool {
-    SERVED.contains(&m)
+    !m.is_empty() && m.len() <= 64 && m.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && !NEVER.contains(&m)
 }
 
 const CHUNK: usize = 48 * 1024;
@@ -526,7 +527,7 @@ fn on_request(peer: &str, f: &Value, blob: Vec<u8>) {
 
 fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
     let Some(chain) = chains().into_iter().find(|c| c.net == net) else { return answer_err(peer, id, "unknown chain") };
-    // nur SERVED; der Rest bekommt eine Absage an seiner Stelle
+    // nur served(); der Rest bekommt eine Absage an seiner Stelle
     let asked: Vec<(String, Value)> = calls.iter().filter(|(m, _)| served(net, m)).cloned().collect();
     // hoechstens CORE_AT_ONCE Anfragen fremder Arcades zugleich am Knoten
     {
@@ -732,6 +733,16 @@ fn rate_wait(peer: &str, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_reads_are_served_the_swap_watch_never() {
+        for m in ["getblock", "getrawtransaction", "getaddresscoins", "omni_getbalance", "ord_inscription", "mb_owner", "sendrawtransaction"] {
+            assert!(served("ltc", m), "{m}");
+        }
+        for m in ["watchaddress", "unwatchaddress", "", "getBlock", "x/../y", &"a".repeat(65)] {
+            assert!(!served("ltc", m), "{m}");
+        }
+    }
 
     #[test]
     fn chains_come_from_the_share_list_and_the_nodes_network() {
