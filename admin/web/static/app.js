@@ -313,6 +313,12 @@ const shareRow = (x) => `<div class="chain" id="shr-${esc(x.net)}">
       <div class="info" id="shn-${esc(x.net)}"></div>
       <input class="pay" id="pt-${esc(x.net)}" placeholder="Zahladresse für den Anteil der Leiher (optional)" value="${esc(x.payto || '')}" autocomplete="off" spellcheck="false">
     </div>`;
+// eine Kette aus chains.list, deren Knoten noch nicht geantwortet hat (sein Netz und damit sein Mesh-Name fehlen): ohne Schalter
+const waitRow = (w) => `<div class="chain" id="shw-${esc(w.node)}">
+      <div class="name">${esc(w.name)}</div>
+      <div class="info"><span class="muted">Knoten antwortet noch nicht – der Schalter erscheint, sobald er läuft.</span></div>
+    </div>`;
+const waitRows = (c) => (c.waiting || []).map(waitRow).join('');
 // Leihen-Zeile. Die Liste kommt aus den Angeboten der verbundenen Arcades; eine Chain, deren Regeln diese Box nicht hat
 // (checkable false), steht nur zur Ansicht da: ohne Schalter, mit Hinweis, warum.
 const noRules = (x) => x.genesis
@@ -353,6 +359,7 @@ async function chainsView(quiet = false) {
     });
     chainsCur.chains.filter((o) => !c.chains.some((x) => x.net === o.net)).forEach((o) => gone('sh', o.net));
     chainsCur.borrow.chains.filter((o) => !c.borrow.chains.some((x) => x.net === o.net)).forEach((o) => gone('br', o.net));
+    setHtml('sh-wait', waitRows(c));
     setHtml('sh-count', shareCount(c)); setHtml('br-count', borrowCount(c));
     chainsCur = c;
     return;
@@ -361,6 +368,7 @@ async function chainsView(quiet = false) {
   view.innerHTML = `<div class="box"><h2>Teilen</h2>
       <p class="muted">Andere Arcades dürfen die Knoten dieser Box fragen: nur Blöcke, Transaktionen und Mempool lesen und fertig signierte Transaktionen weitergeben – nie die Wallet. Angeboten wird eine Chain nur, wenn ihr Knoten synchron ist.</p>
       <div id="sh-list">${c.chains.map(shareRow).join('')}</div>
+      <div id="sh-wait">${waitRows(c)}</div>
       <p class="muted" id="sh-count">${shareCount(c)}</p></div>
     <div class="box"><h2>Leihen</h2>
       <p class="muted">Chains, die verbundene Arcades gerade anbieten: eine, deren Knoten hier nicht läuft, bei einer Arcade lesen, die sie teilt. Blöcke und Transaktionen werden geprüft (Hash, Merkle-Wurzel, Arbeit, bei Kotia die Signatur); Höhe und Mempool sind das Wort des Teilers.</p>

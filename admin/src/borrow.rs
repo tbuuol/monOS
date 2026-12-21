@@ -786,7 +786,7 @@ pub fn status() -> Value {
     // die wir eh selber laufen haben, dynamisch")
     let mut chains: Vec<Value> = known
         .iter()
-        .filter(|(l, _, _)| !own.contains(&l.net))
+        .filter(|(l, _, _)| !own.iter().any(|o| o == l.net))
         .filter(|(l, peers, _)| !peers.is_empty() || g.borrow.get(l.net) == Some(&true))
         .map(|(l, peers, pay)| {
             json!({"net": l.net, "name": l.name, "checkable": true, "borrow": g.borrow.get(l.net).copied().unwrap_or(false),
@@ -797,7 +797,7 @@ pub fn status() -> Value {
         .collect();
     let mut rest: Vec<Value> = others
         .iter()
-        .filter(|(n, peers)| !peers.is_empty() && !own.contains(&n.as_str()))
+        .filter(|(n, peers)| !peers.is_empty() && !own.iter().any(|o| o == n))
         .map(|(n, peers)| {
             // ARCADE nennt im Angebot seinen Block 0 ("g"): eine lokale Test-Chain hat einen anderen
             let genesis = peers.iter().find_map(|p| g.offers.get(p)?.get(n)?["g"].as_str().map(str::to_string));
