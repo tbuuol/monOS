@@ -43,6 +43,8 @@ pub struct Chain {
     pub name: String,
     /// der Share-Port des Knotens (rpc_share der chain.conf)
     pub rpc: String,
+    /// das Netz, wie der Knoten es nennt (getblockchaininfo "chain": main, test, ...)
+    pub network: String,
 }
 
 /// Teilen ist dynamisch (Nutzer 2026-12-21: "ich will das dynamisch", keine feste Liste): admin-supervise (root) legt je
@@ -80,10 +82,55 @@ fn share_list() -> Vec<(String, String, String, String)> {
     parse_share_list(&std::fs::read_to_string(share_list_path()).unwrap_or_default())
 }
 
-/// Welches Netz der Knoten ist ("chain" aus getblockchaininfo: main, test, ...), gemerkt je (kette, port)
+/// Welches Netz der Knoten ist ("chain" aus getblockchaininfo: main, test, ...), gemerkt je (kette, port). Auch in
+/// <state>/chaind-nets.json (Wallet 2026-12-21: own_port nutzen Swap-Waechter, Ordinals, Omni, MoonBrix; nach einem
+/// Neustart des Dienstes kennen sie die eigenen Knoten so sofort, nicht erst nach deren erster Antwort)
 fn learned() -> &'static Mutex<HashMap<(String, String), String>> {
     static L: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
     L.get_or_init(Default::default)
+}
+
+fn nets_path() -> &'static OnceLock<std::path::PathBuf> {
+    static P: OnceLock<std::path::PathBuf> = OnceLock::new();
+    &P
+}
+
+/// Die gespeicherten Netze laden (beim Start, vor allem anderen)
+fn load_learned(app: &App) {
+    let path = app.cfg.state.join("chaind-nets.json");
+    let _ = nets_path().set(path.clone());
+    let v: Value = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!([]));
+    let mut k = learned().lock().unwrap();
+    for e in v.as_array().into_iter().flatten() {
+        if let (Some(n), Some(r), Some(w)) = (e[0].as_str(), e[1].as_str(), e[2].as_str()) {
+            k.entry((n.to_string(), r.to_string())).or_insert_with(|| w.to_string());
+        }
+    }
+}
+
+/// Einmal alle Knoten gefragt (oder gespeicherte Netze geladen): wer beim Start einmal festlegt, ob eine Kette ein
+/// eigener Knoten ist (chainwatch::run), wartet darauf
+static PROBED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn probed() -> bool {
+    PROBED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ein Netz merken; neu oder anders: die Datei schreiben
+fn learn(node: &str, rpc: &str, network: String) {
+    let mut k = learned().lock().unwrap();
+    if k.get(&(node.to_string(), rpc.to_string())) == Some(&network) {
+        return;
+    }
+    k.insert((node.to_string(), rpc.to_string()), network);
+    let mut list: Vec<Value> = k.iter().map(|((n, r), w)| json!([n, r, w])).collect();
+    list.sort_by_key(|v| v.to_string());
+    drop(k);
+    if let Some(path) = nets_path().get() {
+        let tmp = path.with_extension("new");
+        if std::fs::write(&tmp, Value::Array(list).to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
 }
 
 /// Der Mesh-Name: das Modul, bei einem anderen Netz als main dessen Name dahinter
@@ -101,11 +148,12 @@ pub fn chains() -> Vec<Chain> {
     let known = learned().lock().unwrap().clone();
     let mut out: Vec<Chain> = Vec::new();
     for (node, module, rpc, name) in share_list() {
-        let Some(net) = known.get(&(node.clone(), rpc.clone())).and_then(|n| mesh_net(&module, n)) else { continue };
+        let Some(network) = known.get(&(node.clone(), rpc.clone())).cloned() else { continue };
+        let Some(net) = mesh_net(&module, &network) else { continue };
         if out.iter().any(|c| c.net == net) {
             continue;
         }
-        out.push(Chain { node, module, net, name, rpc });
+        out.push(Chain { node, module, net, name, rpc, network });
     }
     out
 }
@@ -196,6 +244,7 @@ fn settings_path(app: &App) -> std::path::PathBuf {
 
 /// chains.json: {"share": {net: bool}, "borrow": {...}} - fehlt sie, ist alles aus
 pub fn load(app: &App) {
+    load_learned(app);
     let v: Value = std::fs::read_to_string(settings_path(app)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
     let mut s = st().lock().unwrap();
     // alle gespeicherten Schalter, nicht nur die der Chains, die gerade antworten: beim Start kennt der Dienst die Netze
@@ -595,10 +644,11 @@ fn offer_loop() {
         for (node, _, rpc, _) in share_list() {
             let (i, tip, network) = node_tip(&rpc);
             if let Some(n) = network {
-                learned().lock().unwrap().insert((node.clone(), rpc.clone()), n);
+                learn(&node, &rpc, n);
             }
             seen.insert((node, rpc), (i, tip));
         }
+        PROBED.store(true, std::sync::atomic::Ordering::Relaxed);
         for c in chains() {
             let Some((i, tip)) = seen.remove(&(c.node.clone(), c.rpc.clone())) else { continue };
             info.insert(c.net.clone(), i);
@@ -777,6 +827,19 @@ mod tests {
         assert_eq!(c[1].name, "Litecoin Testnet");
         assert_eq!(c[2].rpc, "127.0.0.1:8334");
         assert_eq!(waiting(), vec![("neu".to_string(), "Doge b".to_string())]);
+
+        // das Wallet nimmt seine eigenen Knoten von hier (2026-12-21): Bitcoin Mainnet ohne festen Eintrag
+        assert_eq!(crate::wallets::own_port("btc"), Some("127.0.0.1:8334"));
+        assert_eq!(crate::wallets::own_port("ltc"), None, "not in this share list");
+        assert!(std::ptr::eq(crate::wallets::params("btc").unwrap(), &arcade_chain::params::BITCOIN_MAIN));
+        assert!(!crate::wallets::is_testnet("btc") && crate::wallets::is_testnet("ltctest") && !crate::wallets::is_testnet("kot"));
+        assert_eq!(crate::wallets::unit("btc"), "BTC");
+        let cp = crate::wallets::chain_params();
+        let got: Vec<(String, String, bool)> = cp["chains"].as_array().unwrap().iter()
+            .map(|c| (c["chain"].as_str().unwrap().to_string(), c["source"].as_str().unwrap().to_string(), c["testnet"].as_bool().unwrap())).collect();
+        assert_eq!(got, vec![("kot".into(), "own".into(), false), ("ltctest".into(), "own".into(), true), ("btc".into(), "own".into(), false)]);
+        assert_eq!(cp["chains"][2]["pkh"], 0);
+        assert_eq!(cp["chains"][2]["hrp"], "bc");
         std::env::remove_var("ADMIN_CHAIND_SHARE");
         let _ = std::fs::remove_file(&path);
     }

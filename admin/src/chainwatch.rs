@@ -434,6 +434,13 @@ pub fn run(net: &'static str) {
     while !crate::appnets::state_ready() {
         std::thread::sleep(Duration::from_secs(1));
     }
+    // eigene Knoten kommen aus share::chains() (seit 2026-12-21 dynamisch): erst, wenn die Knoten einmal gefragt sind
+    for _ in 0..120 {
+        if crate::share::probed() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
     let Some(p) = crate::wallets::params(net) else { return };
     let src: Box<dyn Source> = match crate::wallets::own_port(net) {
         Some(port) => Box::new(Own(port, p)),
