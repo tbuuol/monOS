@@ -377,6 +377,15 @@ fn work_ok(p: &ChainParams, h: &Header, b: Option<&Block>) -> Result<(), String>
     }
 }
 
+/// sendrawtransaction: der Teiler muss genau die txid der gesendeten Bytes nennen. Eine erfundene txid
+/// (Sicherheits-Review B-05) liesse eine Swap-Sperre auf einen Ausgang zeigen, den es nicht gibt.
+fn sent_txid_ok(p: &ChainParams, params: &Value, r: &Value) -> Result<(), String> {
+    let raw = params.get(0).and_then(Value::as_str).and_then(|s| hex::decode(s).ok()).ok_or("tx")?;
+    let t = Tx::parse_with(&raw, &p.format).map_err(|_| "tx does not parse".to_string())?;
+    let got = r.as_str().ok_or("txid is not text")?;
+    (got.eq_ignore_ascii_case(&t.txid.to_hex())).then_some(()).ok_or_else(|| format!("txid {got} is not the one sent"))
+}
+
 /// Eine Antwort pruefen, soweit sie sich aus den Bytes pruefen laesst
 fn check(p: &ChainParams, m: &str, params: &Value, a: &Value) -> Result<(), String> {
     let Some(r) = a.get("r") else { return Ok(()) }; // ein Fehler des Knotens: nichts zu pruefen
@@ -395,6 +404,7 @@ fn check(p: &ChainParams, m: &str, params: &Value, a: &Value) -> Result<(), Stri
                 (t.txid == want).then_some(()).ok_or_else(|| "tx is not the one asked for".into())
             }
             "getblockheader" => Err("ARCADE headers come only as arcade_headers".into()),
+            "sendrawtransaction" => sent_txid_ok(p, params, r),
             _ => Ok(()),
         };
     }
@@ -419,6 +429,7 @@ fn check(p: &ChainParams, m: &str, params: &Value, a: &Value) -> Result<(), Stri
             }
             work_ok(p, &b.header, Some(&b))
         }
+        "sendrawtransaction" => sent_txid_ok(p, params, r),
         "getrawtransaction" => {
             let want = params.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or("txid")?;
             let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("tx is not hex")?;
@@ -839,6 +850,18 @@ mod tests {
             let other = if net == "test" { fixture("kotia-1543000.hex") } else { fixture("peptest-1570000.hex") };
             assert!(check(p(net), "getblock", &ask, &json!({"r": other})).is_err(), "{net}: other block");
         }
+    }
+
+    #[test]
+    fn a_lender_must_name_the_txid_of_the_bytes_sent() {
+        let (txid, raw) = (fixture("peptest-1570000.tx0"), fixture("peptest-1570000.tx0hex"));
+        let send = json!([raw]);
+        assert_eq!(check(p("test"), "sendrawtransaction", &send, &json!({"r": txid})), Ok(()));
+        assert_eq!(check(p("test"), "sendrawtransaction", &send, &json!({"r": txid.to_uppercase()})), Ok(()));
+        assert!(check(p("test"), "sendrawtransaction", &send, &json!({"r": "ab".repeat(32)})).is_err(), "made-up txid");
+        assert!(check(p("test"), "sendrawtransaction", &send, &json!({"r": 5})).is_err(), "not text");
+        // an error of the lender's node stays an error answer (nothing to check)
+        assert_eq!(check(p("test"), "sendrawtransaction", &send, &json!({"e": "bad-txns"})), Ok(()));
     }
 
     #[test]
