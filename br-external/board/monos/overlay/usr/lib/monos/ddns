@@ -7,8 +7,10 @@
 #   /state/ddns/namecheap.pw  DDNS-Passwort aus Namecheap (Advanced DNS → Dynamic DNS), 0600
 #   /state/ddns/disabled      vorhanden = aus
 #
-# Jede Minute: oeffentliche IP von der Fritzbox (UPnP-IGD, nur LAN) holen, sonst ueber OpenDNS;
-# mit dem A-Record bei den autoritativen Nameservern vergleichen; nur bei Abweichung aktualisieren
+# Jede Minute: oeffentliche IP von der Fritzbox (UPnP-IGD, nur LAN) UND ueber HTTPS bei Namecheap (Zertifikat
+# geprueft) holen; geaendert wird nur, wenn beide uebereinstimmen (Sicherheits-Review C-07: eine gefaelschte
+# UPnP- oder DNS-Antwort aus dem LAN allein lenkt die Domain nicht mehr um). Mit dem A-Record bei den
+# autoritativen Nameservern vergleichen; nur bei Abweichung aktualisieren
 # (HTTPS mit Zertifikatspruefung, Passwort ueber stdin, nicht in der Prozessliste).
 # Zustand /run/ddns.json, Meldungen ins Syslog (ddns), Aenderungen ins Audit-Log.
 #
@@ -36,8 +38,8 @@ ip_fritzbox() {
 		"$gw" "${#b}" "$b" | timeout 5 nc "$gw" 49000 2>/dev/null | sed -n 's/.*<NewExternalIPAddress>\([^<]*\).*/\1/p' | head -1
 }
 
-ip_opendns() {
-	timeout 5 nslookup myip.opendns.com resolver1.opendns.com 2>/dev/null | awk '/^Name:/{n=1} n&&/^Address/{print $2; exit}'
+ip_https() { # derselbe Anbieter wie das Update, HTTPS mit Zertifikatspruefung
+	curl -sS --max-time 10 https://dynamicdns.park-your-domain.com/getip 2>/dev/null | tr -d "\r\n " | head -c 40
 }
 
 # A-Record direkt beim autoritativen Nameserver (kein Cache dazwischen)
@@ -75,11 +77,13 @@ while :; do
 	[ -n "$NS" ] || NS=$(timeout 5 nslookup -type=ns "$DOMAIN" 2>/dev/null | awk '/nameserver =/{print $NF}' | sed 's/\.$//')
 	[ -n "$NS" ] || NS="pdns1.registrar-servers.com pdns2.registrar-servers.com"
 
-	SRC=fritzbox; IP=$(ip_fritzbox)
-	is_public_v4 "$IP" || { SRC=opendns; IP=$(ip_opendns); }
-	if ! is_public_v4 "$IP"; then
-		RECS=""; status error "keine oeffentliche IPv4 ermittelbar (${IP:-leer})"; sleep $INTERVAL; continue
+	IPF=$(ip_fritzbox); IPH=$(ip_https)
+	is_public_v4 "$IPF" || IPF=""
+	is_public_v4 "$IPH" || IPH=""
+	if [ -z "$IPF" ] || [ "$IPF" != "$IPH" ]; then
+		IP=""; SRC=""; RECS=""; status error "Quellen uneins oder fehlen (Fritzbox ${IPF:-leer}, HTTPS ${IPH:-leer}): nichts geaendert"; sleep $INTERVAL; continue
 	fi
+	SRC=fritzbox+https; IP=$IPF
 
 	RECS=""; state=ok; detail=""
 	now=$(date +%s)

@@ -1,0 +1,2 @@
+# Crontabs aus dem Image (read-only): /etc/crontabs/root
+CROND_ARGS="-c /etc/crontabs"

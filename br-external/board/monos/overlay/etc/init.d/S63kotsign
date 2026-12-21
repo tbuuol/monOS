@@ -1,0 +1,26 @@
+#!/bin/sh
+#
+# kotsign: Kotia-Staking-Schluessel getrennt von chaind (Sicherheits-Review B-04), vor chaind (S64) gestartet.
+# Einrichtung und Dateien: /usr/lib/monos/kotsign-supervise. Abschalten: Datei /state/kotsign/disabled.
+#
+
+start() {
+	printf "Starting kotsign: "
+	if [ ! -f /state/kotsign/keys/wallet.keys ]; then echo "nicht eingerichtet"; return 0; fi
+	rm -f /run/kotsign.stop
+	start-stop-daemon -S -b -m -p /run/kotsign-supervise.pid -x /usr/lib/monos/kotsign-supervise && echo "OK" || echo "FAIL"
+}
+
+stop() {
+	printf "Stopping kotsign: "
+	touch /run/kotsign.stop
+	start-stop-daemon -K -q -p /run/kotsign-supervise.pid
+	pkill -x kotsign 2>/dev/null
+	echo "OK"
+}
+
+case "$1" in
+	start|stop) "$1";;
+	restart|reload) stop; sleep 1; start;;
+	*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1;;
+esac

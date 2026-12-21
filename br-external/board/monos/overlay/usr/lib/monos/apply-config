@@ -54,7 +54,7 @@ fi
 
 # 1. SSH-Keys: Recovery-Keys aus dem Image immer, dann die vom Stick, dann die aus der Konfiguration.
 #    Stick: Datei authorized_keys.txt (oder authorized_keys) im Laufwerk MONOS (FAT, Partition
-#    "monos") - das zeigen Windows, Mac und Linux sofort an. Aeltere Sticks: Partition "boot".
+#    "monos") - das zeigen Windows, Mac und Linux sofort an (vor der Umbenennung: "arcadeos").
 #    Wer den Stick in der Hand hat, besitzt das Geraet ohnehin. Gelesen nur beim Booten
 #    (Windows-Zeilenenden und BOM werden entfernt). wifi.txt genauso (MONOS hat Vorrang).
 if [ "$MODE" = boot ]; then
@@ -62,7 +62,7 @@ if [ "$MODE" = boot ]; then
 	: > $R/boot_wifi_src; chmod 600 $R/boot_wifi_src
 	bom=$(printf '\357\273\277')
 	mkdir -p $R/bootfs
-	for pl in monos arcadeos boot; do  # arcadeos: Sticks/Platten von vor der Umbenennung
+	for pl in monos arcadeos; do  # arcadeos: Sticks/Platten von vor der Umbenennung ("boot" nicht mehr: Sicherheits-Review C-10)
 		dev=$(find_part $pl) || continue
 		[ -n "$dev" ] || continue
 		mount -t vfat -o ro,nodev,nosuid,noexec "/dev/$dev" $R/bootfs 2>/dev/null || continue

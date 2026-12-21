@@ -1,0 +1,34 @@
+#!/bin/sh
+#
+# Firewall (nftables, Sicherheits-Review 2026-12-20 C-06): Regeln aus /etc/monos/firewall.nft, vor dem Netz (S40).
+# Notfall-Ausschalter: Datei /state/config/firewall-off anlegen (dann keine Regeln). Zustand: /run/firewall.json
+#
+. /usr/lib/monos/common.sh
+NFT=/usr/sbin/monos-nft
+
+state() { printf '{"t":%s,"state":"%s"}\n' "$(date +%s)" "$1" > /run/firewall.json; }
+
+start() {
+	printf "Starting firewall: "
+	if [ -f /state/config/firewall-off ]; then
+		$NFT flush ruleset 2>/dev/null
+		state off; audit firewall "aus (/state/config/firewall-off)"; echo "aus (/state/config/firewall-off)"; return 0
+	fi
+	if out=$($NFT -f /etc/monos/firewall.nft 2>&1); then
+		state on; echo "OK"
+	else
+		state error; audit firewall "Regeln nicht geladen: $out"; logger -t firewall "Regeln nicht geladen: $out"; echo "FAIL"
+	fi
+}
+
+stop() {
+	printf "Stopping firewall: "
+	$NFT flush ruleset 2>/dev/null; state off; echo "OK"
+}
+
+case "$1" in
+	start|stop) "$1";;
+	restart|reload) start;;
+	status) $NFT list ruleset;;
+	*) echo "Usage: $0 {start|stop|restart|reload|status}"; exit 1;;
+esac

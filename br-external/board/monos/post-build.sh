@@ -1,16 +1,13 @@
 #!/bin/sh
-# Installiert die SSH-Keys aus keys/authorized_keys im Repo fuer root.
+# Installiert Recovery-SSH-Keys aus keys/authorized_keys im Repo fuer root (optional).
 set -eu
 EXT="$2"
 KEYS="$EXT/../keys/authorized_keys"
-if [ ! -s "$KEYS" ]; then
-    echo "post-build: $KEYS fehlt - ohne Key kein Login" >&2
-    exit 1
-fi
-# Keys aus dem Image = Recovery-Keys: gelten immer, zusaetzlich zu /state/config/authorized_keys.
-# apply-config (S10config) erzeugt daraus /run/monos/authorized_keys.
+# Keys aus dem Image = Recovery-Keys: gelten immer, zusaetzlich zu Stick (Partition MONOS) und /state/config/authorized_keys.
+# Seit 2026-12-21 (Sicherheits-Review C-10) keine im Image: der unbekannte Key claude@aios ist raus; der Zugang kommt
+# vom Stick bzw. der Konfiguration. apply-config (S10config) erzeugt daraus /run/monos/authorized_keys.
 install -d -m 0755 "$TARGET_DIR/etc/monos"
-install -m 0644 "$KEYS" "$TARGET_DIR/etc/monos/recovery_keys"
+if [ -s "$KEYS" ]; then install -m 0644 "$KEYS" "$TARGET_DIR/etc/monos/recovery_keys"; else : > "$TARGET_DIR/etc/monos/recovery_keys"; chmod 0644 "$TARGET_DIR/etc/monos/recovery_keys"; fi
 install -d -m 0700 "$TARGET_DIR/root/.ssh"
 rm -f "$TARGET_DIR/root/.ssh/authorized_keys"
 ln -s /run/monos/authorized_keys "$TARGET_DIR/root/.ssh/authorized_keys"

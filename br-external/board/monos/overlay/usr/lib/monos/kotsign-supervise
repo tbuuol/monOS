@@ -1,0 +1,28 @@
+#!/bin/sh
+# Haelt kotsign am Laufen (Neustart nach 10 s): die Kotia-Staking-Schluessel getrennt von chaind, eigene uid 1015
+# (Sicherheits-Review 2026-12-20 B-04, Nutzer 2026-12-21). chaind fragt ueber /run/kotsign/sock; der Ordner gehoert
+# 1015:1014 (chaind) mit 0750, also kommt ausser root nur chaind hinein.
+#   /state/kotsign/keys/wallet.keys  die Schluessel (1015, 0600, Ordner 0700)
+#   /state/kotsign/faucet.conf       Faucet-Adresse + Tagesgrenze (root, 0644); fehlt = Faucet aus
+#   /state/kotsign/state/            Faucet-Tageszaehler (1015, 0700)
+# Meldungen ins Syslog (logger -t kotsign): nur Art und Ergebnis, nie Inhalte. Aus: /state/kotsign/disabled
+. /usr/lib/monos/common.sh
+U=1015 CHAIND=1014 K=/state/kotsign
+[ -f $K/disabled ] && { logger -t kotsign "aus ($K/disabled)"; exit 0; }
+[ -f $K/keys/wallet.keys ] || { logger -t kotsign "keine Schluessel ($K/keys/wallet.keys)"; exit 1; }
+# Besitz pruefen, nicht reparieren: die Schluessel gehoeren 1015 und sonst niemandem
+[ "$(stat -c %u:%a $K/keys)" = "$U:700" ] && [ "$(stat -c %u:%a $K/keys/wallet.keys)" = "$U:600" ] \
+	|| { logger -t kotsign "$K/keys muss 1015 mit 0700, wallet.keys 1015 mit 0600 sein - Start verweigert"; exit 1; }
+install -d -m 0700 -o $U -g $U $K/state
+install -d -m 0750 -o $U -g $CHAIND /run/kotsign
+child=""
+trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; pkill -x kotsign; exit 0' TERM INT
+while :; do
+	/usr/lib/monos/runas $U $U /usr/sbin/kotsign --keys $K/keys/wallet.keys --sock /run/kotsign/sock \
+		--faucet $K/faucet.conf --state $K/state 2>&1 | logger -t kotsign &
+	child=$!
+	wait "$child"
+	child=""
+	[ -f /run/kotsign.stop ] && exit 0
+	sleep 10
+done

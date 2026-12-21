@@ -8,6 +8,9 @@
 #   - meshd laeuft und schreibt seinen Status (ausser /state/mesh/disabled)
 #   - es gibt Netz (Default-Route), ausser /state/update/offline-ok
 #   - mit Netz (Default-Route): meshd hat mindestens eine Verbindung
+#   - nur wenn /state/update/need-lan-ssh da ist (einmalig, z.B. fuer ein Update mit neuer Firewall): seit dem
+#     Booten hat sich jemand aus dem LAN per SSH angemeldet (sonst koennte ein bestaetigter Slot das LAN aussperren);
+#     nach der Bestaetigung wird die Datei entfernt
 # Gelingt das HEALTHY_ROUNDS-mal hintereinander, ruft es 'monos-update confirm' auf. Sonst tut es
 # nichts: die Frist von S95update laeuft ab und das System startet zurueck in den festen Slot.
 # Abschalten (dann wieder nur von Hand bestaetigen): echo 0 > /state/update/autoconfirm
@@ -41,6 +44,10 @@ check() {
 			grep -q '"links":\[{' /run/meshd.json || { echo "meshd ohne Verbindung"; return 1; }
 		fi
 	fi
+	if [ -f /state/update/need-lan-ssh ]; then
+		grep -qE "dropbear\\[[0-9]+\\]: Pubkey auth succeeded .* from (192\\.168\\.|10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|fe80:|fd)" /var/log/messages 2>/dev/null \
+			|| { echo "noch keine SSH-Anmeldung aus dem LAN"; return 1; }
+	fi
 	return 0
 }
 
@@ -56,7 +63,7 @@ while [ $(( $(uptime_s) - start )) -lt $GIVE_UP_S ]; do
 		if [ $ok -ge $HEALTHY_ROUNDS ]; then
 			log "Slot $(running_slot) gesund ($ok Runden), bestaetige"
 			audit update-autoconfirm "slot=$(running_slot) uptime=$(uptime_s)s"
-			monos-update confirm >/dev/null 2>&1 && exit 0
+			monos-update confirm >/dev/null 2>&1 && { rm -f /state/update/need-lan-ssh; exit 0; }
 			log "confirm fehlgeschlagen"
 			ok=0
 		fi

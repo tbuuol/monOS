@@ -1,0 +1,22 @@
+#!/bin/sh
+# Logs nach Groesse kuerzen (Sicherheits-Review 2026-12-20, C-13/B-11). Stuendlich von crond (/etc/crontabs/root).
+# copytruncate: der Schreiber (z.B. chaind mit >>) behaelt seine offene Datei; Kopien gzip, die aelteste faellt weg.
+# Zeile: Datei  Grenze-MiB  Kopien
+umask 077
+. /usr/lib/monos/common.sh
+rot() {
+	f=$1; max=$(($2 * 1024 * 1024)); keep=$3
+	[ -f "$f" ] || return 0
+	sz=$(stat -c %s "$f")
+	[ "$sz" -gt "$max" ] || return 0
+	i=$keep
+	while [ "$i" -gt 1 ]; do
+		j=$((i - 1))
+		[ -f "$f.$j.gz" ] && mv -f "$f.$j.gz" "$f.$i.gz"
+		i=$j
+	done
+	cp -p "$f" "$f.1" && : > "$f" && nice -n 19 gzip -f "$f.1"
+	audit log-rotate "$f $sz"
+}
+rot /state/chaind-ng/chaind.log 64 3
+rot /state/log/audit.log 16 3

@@ -1,0 +1,2 @@
+# Logs nach Groesse kuerzen (stuendlich)
+17 * * * * /usr/lib/monos/logrotate

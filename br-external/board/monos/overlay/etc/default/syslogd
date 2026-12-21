@@ -1,0 +1,3 @@
+# Log nur fuer root lesbar (Sicherheits-Review C-13), in /tmp (RAM) bei 4 MiB eine Kopie
+umask 027
+SYSLOGD_ARGS="-s 4096 -b 1"

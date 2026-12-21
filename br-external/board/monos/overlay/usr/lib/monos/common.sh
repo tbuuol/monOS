@@ -44,6 +44,7 @@ uptime_s() {
 # audit <aktion> <detail>
 audit() {
 	[ -d /state/log ] || return 0
+	[ -e /state/log/audit.log ] || ( umask 027; : >> /state/log/audit.log )  # nur root lesbar (C-13)
 	who=${SSH_CONNECTION:-}
 	who=${who%% *}
 	printf '{"t":"%s","uptime":%s,"slot":"%s","who":"%s","action":"%s","detail":"%s"}\n' \

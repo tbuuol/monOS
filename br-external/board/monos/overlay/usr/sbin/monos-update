@@ -3,7 +3,9 @@
 # monos-update – A/B-Updates fuer monOS
 #
 #   monos-update status                       Zustand als JSON
-#   monos-update install <paket|-> [--reboot] Paket in den inaktiven Slot schreiben, Probeboot setzen
+#   monos-update install <paket|-> [--reboot] [--allow-downgrade]
+#                                             Paket in den inaktiven Slot schreiben, Probeboot setzen;
+#                                             aelter als das laufende System nur mit --allow-downgrade
 #   monos-update confirm                      laufenden Probeboot-Slot fest uebernehmen
 #   monos-update rollback [--reboot]          anderen Slot wieder fest machen
 #
@@ -109,7 +111,15 @@ cmd_status() {
 }
 
 cmd_install() {
-	src=${1:-}; [ -n "$src" ] || die "Aufruf: monos-update install <paket|-> [--reboot]"
+	src=${1:-}; [ -n "$src" ] || die "Aufruf: monos-update install <paket|-> [--reboot] [--allow-downgrade]"
+	shift; reboot_after=no; downgrade=no
+	for a in "$@"; do
+		case "$a" in
+			--reboot) reboot_after=yes;;
+			--allow-downgrade) downgrade=yes;;
+			*) die "unbekannte Option: $a";;
+		esac
+	done
 	run=$(running_slot); [ -n "$run" ] || die "laufender Slot unbekannt (monos.slot fehlt)"
 	boot_mount ro; fixed=$(genv_get slot); boot_umount
 	[ "$run" = "${fixed:-A}" ] || die "laeuft im unbestaetigten Probeboot (Slot $run) – erst 'confirm' oder Neustart"
@@ -126,6 +136,15 @@ cmd_install() {
 	verify_signature "$work" || { audit update-rejected "keine gueltige Signatur"; die "keine gueltige Signatur (vertraute Keys: $(ls "$KEYS" | tr '\n' ' '))"; }
 	ver=$(mf "$m" version); arch=$(mf "$m" arch)
 	[ "$arch" = "$(uname -m)" ] || die "Paket ist fuer '$arch', dieses System ist $(uname -m)"
+	# Schutz gegen alte Versionen (Sicherheits-Review C-08): ein gueltig signiertes, aber aelteres Paket brachte
+	# behobene Luecken zurueck. Verglichen wird der Zeitstempel JJJJMMTT.HHMM mit dem laufenden System.
+	stamp() { echo "$1" | sed -n 's/^\([0-9]\{8\}\)\.\([0-9]\{4\}\).*/\1\2/p'; }
+	new=$(stamp "$ver"); cur=$(stamp "$(mf /etc/monos-release VERSION)")
+	[ -n "$new" ] || die "Version '$ver' hat keinen Zeitstempel JJJJMMTT.HHMM"
+	if [ -n "$cur" ] && [ "$new" -lt "$cur" ] && [ "$downgrade" != yes ]; then
+		audit update-rejected "aelter: $ver"
+		die "Version $ver ist aelter als das laufende System ($(mf /etc/monos-release VERSION)) – nur mit --allow-downgrade"
+	fi
 	rsha=$(sha256sum < "$work/rootfs.squashfs" | cut -d' ' -f1)
 	ksha=$(sha256sum < "$work/bzImage" | cut -d' ' -f1)
 	[ "$rsha" = "$(mf "$m" rootfs_sha256)" ] || die "Pruefsumme rootfs.squashfs stimmt nicht"
@@ -153,7 +172,7 @@ cmd_install() {
 	logger -t monos-update "Version $ver in Slot $tgt installiert, Probeboot gesetzt" 2>/dev/null || true
 	audit update-install "version=$ver slot=$tgt signer=$SIGNER"
 	printf '{"installed":"%s","version":"%s","signer":"%s","next":"reboot, dann confirm"}\n' "$tgt" "$ver" "$SIGNER"
-	[ "${2:-}" = --reboot ] && reboot
+	[ "$reboot_after" = yes ] && reboot
 	return 0
 }
 

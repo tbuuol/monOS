@@ -13,4 +13,4 @@ keine Daten, keine Schluessel, keine Konten):
 | update/monos-hook.sh | /state/update/ | Umbenennung ArcadeOS -> monOS beim Image-Bau (box-update.sh --hook) |
 
 Admin-Panel und Arcade-Seite (/state/web/admin, /state/web/sites/arcade.liteworlds.quest) liegen in admin/web/static und
-admin/web/arcade. Die Programme: chaind/ (live chaind b728f90 = Fixes B-01 + B-02), admin/ (monos-admin 10522ed = Fixes A-01..A-04, Binary b2c1779c), meshd/ (Fixes A-M01/A-M03, Binary 2d33d318). Stand 2026-12-20 23:5x: admin, admin-supervise, meshd-supervise und meshd laufen bis zum naechsten OS-Update per Bind-Mount.
+admin/web/arcade. Die Programme: chaind/ (live chaind bf579f8 = Fixes B-01, B-02, B-04: Kotia-Schluessel bei kotsign), admin/ (monos-admin ae9b663 = Fixes A-01..A-04, B-05, Binary 67c4a3b9), meshd/ (Fixes A-M01/A-M03, Binary 2d33d318). Stand 2026-12-21 01:2x: Stufe 3 (Firewall, kotsign, Update-Kette, Logs) im Image +haertung3 (Slot B, Neustart ausstehend).

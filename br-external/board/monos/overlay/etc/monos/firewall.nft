@@ -1,0 +1,40 @@
+# monOS-Firewall (nftables), Sicherheits-Review 2026-12-20 C-06; Ports nach Nutzer-Entscheidung 2026-12-21.
+# Geladen von /etc/init.d/S39firewall vor dem Netz. Aus fuer den Notfall: touch /state/config/firewall-off
+# Eingehend: nur was hier steht. Ausgehend: alles (Antworten kommen ueber "established").
+flush ruleset
+
+table inet monos {
+	set lan4 {
+		type ipv4_addr; flags interval
+		elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }
+	}
+	set lan6 {
+		type ipv6_addr; flags interval
+		elements = { fe80::/10, fc00::/7 }
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iif "lo" accept
+		ct state established,related accept
+		ct state invalid drop
+		meta l4proto icmp accept                      # Ping, PMTU
+		meta l4proto ipv6-icmp accept                 # NDP, RA, PMTU (ohne das kein IPv6)
+		udp dport 68 accept                           # DHCPv4-Antworten
+		ip6 saddr fe80::/10 udp dport 546 accept      # DHCPv6-Antworten
+		tcp dport 22 ip saddr @lan4 accept            # SSH nur aus dem LAN
+		tcp dport 22 ip6 saddr @lan6 accept
+		tcp dport { 80, 443 } accept                  # Web (Caddy)
+		udp dport 443 accept                          # HTTP/3
+		tcp dport 8421 accept                         # Mesh (meshd)
+		tcp dport { 46174, 9333, 19335, 48333 } accept # chaind P2P: Kotia, LTC, tLTC, tBTC
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+	}
+}
