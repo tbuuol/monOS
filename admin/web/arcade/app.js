@@ -12,12 +12,13 @@ import * as O from './omni.js?v=14';
 import * as S from './swap.js?v=4';
 import * as D from './ord.js?v=14';
 import * as U from './upload.js?v=10';
-import * as MBL from './mbltc.js?v=11';
 import * as MT from './mbtools.js?v=11';
 import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=2';
 import * as N from './notify.js?v=3';
-import * as MW from './mweb.js?v=2';
+import * as MBL from './mbltc.js?v=12';
+import * as MW from './mweb.js?v=8';
+import * as OT from './ordtx.js?v=2';
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 C.setHome(HOME);
@@ -748,8 +749,8 @@ function walletArea() {
   if (curChain !== ACC && wallets && !cw()) curChain = ACC;
   const acc = isAccount();
   accMode = acc;
-  layout('wallet', ['Account', 'Coins', 'Send'], 'L');
-  P.L.innerHTML = `<div id="mbact"></div><div id="mbltc"></div><div class="box" id="acctbox"><h2>Account</h2>
+  layout('wallet', ['Wallet', 'Coins', 'Send'], 'L');
+  P.L.innerHTML = `<div id="mbact"></div><div id="mbltc"></div><div class="box" id="acctbox"><h2>Wallet</h2>
       <label id="chainlbl">Chain</label><div id="chainsel" class="csel"></div>
       <div class="chips" id="types"></div>
       <div id="kbody"></div><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
@@ -918,12 +919,14 @@ function drawKontoMw(el, w) {
   } else if (s.error) {
     body = `<p class="msg err">${esc(s.status)}</p>`;
   } else if (s.ready) {
-    body = `<p class="big">${MW.amount(s.balance)} <span class="unit">${esc(w.unit)}</span></p><p class="muted">available on MWEB · ${s.coins} coin${s.coins === 1 ? '' : 's'}</p><p class="muted small">${esc(s.status)}</p>`;
+    body = `<p class="big">${MW.amount(s.balance)} <span class="unit">${esc(w.unit)}</span></p><p class="muted">available on MWEB · ${s.coins} coin${s.coins === 1 ? '' : 's'}</p><p class="muted small">${esc(s.status)}</p>
+      <div class="row"><button type="button" class="alt sm" id="mwresync" ${MW.busyNow() ? 'disabled' : ''} title="Delete the saved MWEB state in this browser and scan the whole index again">Resync</button></div>`;
   } else {
     body = `<p class="msg wait">${esc(s.status)}</p>`;
   }
   el.innerHTML = `<p class="cname">${esc(w.name)} <span class="tag ok">own node</span> ${real}</p>${body}${w.total != null ? totalLine(w) : ''}<p class="muted small">The box gives everyone the same whole MWEB index; your scan key finds your coins here – neither scan nor spend key leaves this browser, and nothing is stored.</p>`;
   if ($('#unl')) $('#unl').onclick = async () => { busyNow = true; const ok = await unlock($('#acctbox'), 'Password to derive your addresses on all chains:'); busyNow = false; if (ok) { await loadWallets(); walletArea(); } };
+  if ($('#mwresync')) $('#mwresync').onclick = () => { MW.resync(curChain); };
   stats([['Available', s?.ready ? MW.amount(s.balance) : '–', w.unit], ['Total', w.total != null ? pep(w.total + mwBal()) : '–', w.unit], ['Source', 'own node', ''], ['Network', w.testnet ? 'Testnet' : 'Mainnet', '']]);
 }
 
@@ -934,7 +937,7 @@ function drawRecv() {
   const acc = isAccount(), w = cw(), a = curAddr();
   if (isMw()) return drawRecvMw(el, w);
   const addr = acc ? me.address : a?.address;
-  if (!addr) { el.innerHTML = `<p class="muted">${w?.needs_unlock || (w && !a) ? 'Unlock first (in the account on the left), then your address shows here.' : 'Loading …'}</p>`; return; }
+  if (!addr) { el.innerHTML = `<p class="muted">${w?.needs_unlock || (w && !a) ? 'Unlock first (in the wallet on the left), then your address shows here.' : 'Loading …'}</p>`; return; }
   const held = curChain === ACC && me.held;
   el.innerHTML = `<p class="muted">Your ${esc(acc ? HN : w.name)} address (${esc(typeName(curType()))})${held ? ` – or simply ${esc(held)}` : ''}.</p>
     <div class="qrbox" id="qr"></div><p class="addr" id="myaddr">${esc(addr)}</p>
@@ -947,7 +950,7 @@ function drawRecv() {
 // Empfangen mit MWEB: Unteradresse 2 (wie Litecoin Core; 0 Wechselgeld, 1 Peg-in), nur hier abgeleitet
 function drawRecvMw(el, w) {
   const addr = MW.address(curChain);
-  if (!addr) { el.innerHTML = '<p class="muted">Unlock first (in the account on the left), then your MWEB address shows here.</p>'; return; }
+  if (!addr) { el.innerHTML = '<p class="muted">Unlock first (in the wallet on the left), then your MWEB address shows here.</p>'; return; }
   el.innerHTML = `<p class="muted">Your ${esc(w?.name || curChain)} address (MWEB).</p>
     <div class="qrbox" id="qr"></div><p class="addr" id="myaddr">${esc(addr)}</p>
     <div class="row"><button type="button" class="alt" id="copy">Copy address</button></div>
@@ -1053,7 +1056,7 @@ async function loadCoins() {
   coinsTimer = setTimeout(() => { if ($('#coins') && area() === 'wallet' && !busyNow && !document.hidden && !document.querySelector('.ask')) loadCoins(); }, 15000);
   const w = cw(), a = curAddr();
   if (isMw()) { drawCoinsMw(); MW.update(curChain); return; }
-  if (!a) { el.innerHTML = `<p class="muted">${w?.needs_unlock ? 'Unlock first (in the account on the left).' : 'Loading …'}</p>`; return; }
+  if (!a) { el.innerHTML = `<p class="muted">${w?.needs_unlock ? 'Unlock first (in the wallet on the left).' : 'Loading …'}</p>`; return; }
   if (!a.ready && !a.sendable) { el.innerHTML = `<p class="muted">${esc(a.status || a.error || 'Loading …')}</p>`; return; }
   let r;
   try { r = await api(`/api/coins?chain=${encodeURIComponent(curChain)}&addr=${encodeURIComponent(a.address)}`); } catch (e) { el.innerHTML = `<p class="msg wait">${esc(e.message)}</p>`; return; }
@@ -1094,12 +1097,12 @@ function txLink(chain, txid) {
 // Mempool (eigener Knoten: Median; geliehen: Schaetzung des Teilers). "Alles senden": die ganze Adresse minus Gebuehr.
 function sendFormChain() {
   const el = $('#sendform'), w = cw(), a = curAddr();
-  if (isMw()) { el.innerHTML = '<p class="muted">Sending from MWEB (to MWEB, peg-in, peg-out) comes in a later step.</p>'; return; }
+  if (isMw()) return sendFormMw(el);
   const unit = curUnit(), name = w?.name || cp()?.name || curChain, mainnet = !(w?.testnet ?? cp()?.testnet);
   const can = (a?.ready || a?.sendable) && a.confirmed > 0;
   let all = false;
   el.innerHTML = `<p class="muted">${esc(unit)} from your ${esc(typeName(curType()))} address to a ${esc(name)} address.${mainnet ? ' <span class="tag warnt">real money</span>' : ''}</p>
-    <label for="cto">To (name.tld or ${esc(name)} address)</label><input id="cto" autocapitalize="none" spellcheck="false" placeholder="name.tld or address">
+    <label for="cto">To (name.tld or ${esc(name)} address${MW.CHAINS.includes(curChain) ? ', or an MWEB address: peg-in' : ''})</label><input id="cto" autocapitalize="none" spellcheck="false" placeholder="name.tld or address">
     <p class="msg muted small" id="ctom"></p>
     <label for="cam">Amount (${esc(unit)})</label><div class="inrow"><input id="cam" inputmode="decimal" placeholder="e.g. 0.5"><button type="button" class="alt sm" id="call" ${can ? '' : 'disabled'}>All</button></div>
     <label for="cfee">Fee (sat/vByte)</label><div class="inrow"><input id="cfee" inputmode="decimal" value=""><button type="button" class="link hidden" id="cfeeuse">Use suggestion</button></div>
@@ -1113,6 +1116,7 @@ function sendFormChain() {
     const el = $('#ctom'), v = $('#cto')?.value.trim();
     if (!el) return;
     clearTimeout(ctoTimer);
+    if (MW.CHAINS.includes(chainNow) && MW.isAddress(chainNow, v)) { el.className = 'msg muted small'; el.textContent = 'MWEB address: this is a peg-in – the coins move into MWEB (the MWEB fee comes off the amount).'; return; }
     if (!splitName(v)) { el.textContent = ''; return; }
     ctoTimer = setTimeout(async () => {
       try {
@@ -1158,7 +1162,18 @@ function sendFormChain() {
       // Gebuehr ohne Schaetzung (User 2026-12-01): 1. Durchlauf ohne Gebuehr bauen und signieren, die echte Groesse in vByte
       // ablesen; Gebuehr = vByte x Satz + 1 sat; 2. Durchlauf mit dieser Gebuehr neu bauen und signieren. Aendert sich die
       // Groesse dabei (z. B. Wechselgeld faellt weg), wird noch einmal gemessen. Erst die fertige sieht der Nutzer.
-      const build = (fee) => api('/api/chainpay', all ? { chain: curChain, from, to, all: true, fee } : { chain: curChain, from, to, amount, fee });
+      // Peg-in (MWEB, Nutzer 2026-12-21): zuerst der MWEB-Teil hier im Browser (sein Kernel steht im Ausgang OP_9 <Kernel>);
+      // Litecoin zaehlt je Peg-in 41 vByte mehr (GetTransactionWeight): die zahlt die MWEB-Gebuehr (Nutzer 2026-12-22), der
+      // normale Teil hat so genau den gewaehlten Satz; die MWEB-Gebuehr kommt oben auf den Betrag
+      const pegin = MW.CHAINS.includes(curChain) && MW.isAddress(curChain, to);
+      if (pegin && all) { msg(box, '“All” does not work for a peg-in – please enter an amount.'); return; }
+      let part = null;
+      if (pegin) {
+        msg(box, 'Building the MWEB part (range proof, signatures) …', 'wait');
+        part = await MW.peginPart(curChain, to, toSats(amount), rate);
+      }
+      // Peg-in: der Ausgang OP_9 traegt Betrag + MWEB-Gebuehr, damit auf MWEB genau der Betrag ankommt
+      const build = (fee) => api('/api/chainpay', all ? { chain: curChain, from, to, all: true, fee } : { chain: curChain, from, to, amount: part ? MW.amount(part.pegin) : amount, fee, ...(part ? { pegin: part.kernel } : {}) });
       let fee = 0, offer, signed;
       for (let n = 0; n < 5; n++) {
         offer = await build(fee);
@@ -1167,18 +1182,23 @@ function sendFormChain() {
         if (fee >= want) break;
         fee = want;
       }
+      if (part && (offer.tx.pegin !== part.kernel || BigInt(offer.tx.outputs[0].value) !== part.pegin)) throw new Error('The peg-in offer does not match the MWEB part – nothing sent.');
       msg(box, '', 'muted');
       const paid = offer.tx.outputs[0].value, total = paid + offer.tx.fee;
+      // Peg-in: gezeigt wird, was auf MWEB ankommt (die MWEB-Gebuehr steht extra und ist im Total)
+      const shown = part ? Number(part.arrives) : paid;
       const whom = offer.to_tag ? `${offer.to_tag} (${offer.to})` : offer.to;
       const eff = (offer.tx.fee / signed.vsize).toFixed(2);
-      const ok = await confirmCard(box, `${offer.all ? 'All: ' : ''}Send ${pep(paid)} ${offer.unit} to ${whom}?`,
-        [['Chain', name], ['From', `${from} (${W.TYPE_NAMES[type]})`], ['Amount', `${pep(paid)} ${offer.unit}`],
-          ['Size', `${signed.vsize} vByte`], ['Fee', `${pep(offer.tx.fee)} ${offer.unit} (${signed.vsize} × ${String(rate)} + 1 sat = ${eff} sat/vByte)`],
+      const ok = await confirmCard(box, `${offer.all ? 'All: ' : ''}${part ? 'Peg-in: ' : ''}Send ${pep(shown)} ${offer.unit} to ${whom}?`,
+        [['Chain', name], ['From', `${from} (${W.TYPE_NAMES[type]})`], ['Amount', `${pep(shown)} ${offer.unit}`],
+          ...(part ? [['Kind', 'Peg-in (into MWEB)'], ['Arrives on MWEB', `${MW.amount(part.arrives)} ${offer.unit}`], ['MWEB fee', `${MW.amount(part.fee)} ${offer.unit} (on top: ${String(rate)} sat/vByte × (100 per MWEB weight + 41 for the peg-in))`]] : []),
+          ['Size', `${signed.vsize} vByte`], ['Fee', `${pep(offer.tx.fee)} ${offer.unit} (${signed.vsize} × ${String(rate)} + 1 sat)`],
           ['Total', `${pep(total)} ${offer.unit}`], ...(offer.all ? [['After', offer.left || curAddr()?.immature || curAddr()?.unchecked ? `coins that are not mature or not checked stay${offer.left ? `, and ${offer.left} small ones (too many for one transaction)` : ''}` : 'the address is empty']] : [])],
         'Send', offer.testnet ? '' : `REAL MONEY on ${name}. A payment cannot be undone – check the address carefully.`);
       if (!ok) { msg(box, 'Cancelled.', 'muted'); return; }
-      const r = await api('/api/chainsend', { offer: offer.offer, hex: signed.hex });
-      toast(`Sent: ${pep(paid)} ${offer.unit} (${String(r.txid).slice(0, 12)}…) – arrives with the next block.`);
+      const r = await api('/api/chainsend', { offer: offer.offer, hex: part ? MW.attach(signed.hex, part) : signed.hex });
+      if (part) await MW.peginSent(curChain, to, part, r.txid, toSats(amount));
+      toast(`Sent: ${pep(shown)} ${offer.unit} (${String(r.txid).slice(0, 12)}…) – arrives with the next block.`);
       $('#cto').value = ''; $('#ctom').textContent = ''; drafts[chainNow] = { to: '', amount: '' }; sendName = ''; if (all) $('#call').click(); else $('#cam').value = '';
       setTimeout(() => { if (area() === 'wallet' && !busyNow) loadWallets(); }, 5000);
     } catch (e) { msg(box, e.message); toast(e.message, 'err'); } finally { busyNow = false; busy($('#csend'), false); }
@@ -1186,6 +1206,103 @@ function sendFormChain() {
 }
 
 
+
+/** "0.5" -> 50000000n (hoechstens 8 Nachkommastellen, wie die Box parse_amount) */
+function toSats(v) {
+  const [i, f = ''] = String(v).trim().split('.');
+  return BigInt(i || '0') * 100000000n + BigInt((f + '00000000').slice(0, 8));
+}
+
+// MWEB senden (Nutzer 2026-12-21, Plan /state/log/mweb-senden-plan-2026-12-21.md): von den MWEB-Coins an eine MWEB-Adresse
+// (MWEB -> MWEB) oder an eine normale Adresse / name.tld (Peg-out). Gebaut und signiert wird ganz hier (mweb.js); die Box
+// gibt die fertige Transaktion nur an ihren Knoten weiter. Gebuehr wie Litecoin.
+function sendFormMw(el) {
+  const unit = curUnit(), name = cw()?.name || cp()?.name || curChain, mainnet = !(cw()?.testnet ?? cp()?.testnet);
+  const s = MW.summary(curChain);
+  const can = !!(s?.ready && s.balance > 0n);
+  let all = false;
+  el.innerHTML = `<p class="muted">${esc(unit)} from your MWEB coins: to an MWEB address (stays private), or to a normal ${esc(name)} address or name.tld (peg-out: arrives in the next block, spendable there after 6 blocks).${mainnet ? ' <span class="tag warnt">real money</span>' : ''}</p>
+    <label for="mto">To (MWEB address, name.tld or ${esc(name)} address)</label><input id="mto" autocapitalize="none" spellcheck="false" placeholder="tmweb1… / name.tld / address">
+    <p class="msg muted small" id="mtom"></p>
+    <label for="mam">Amount (${esc(unit)})</label><div class="inrow"><input id="mam" inputmode="decimal" placeholder="e.g. 0.5"><button type="button" class="alt sm" id="mall" ${can ? '' : 'disabled'}>All</button></div>
+    <label for="mfee">Fee (sat/vByte)</label><div class="inrow"><input id="mfee" inputmode="decimal" value=""><button type="button" class="link hidden" id="mfeeuse">Use suggestion</button></div>
+    <p class="muted small feebox" id="mfeehint">Loading fee level …</p>
+    <p class="muted small">The MWEB fee is counted as Litecoin does: 100 vByte per MWEB weight (a payment with change weighs 39, at 1 sat/vByte 3,900 sat); a peg-out also pays the bytes of its output.</p>
+    <div class="row"><button type="button" id="msend" ${can ? '' : 'disabled'}>Next</button></div>
+    ${can ? '' : `<p class="muted small">${s?.ready ? 'Sending works once there is a balance on MWEB.' : 'Sending works once your MWEB coins are scanned.'}</p>`}`;
+  const chainNow = curChain;
+  const checkTo = async () => {
+    const m = $('#mtom'), v = $('#mto')?.value.trim();
+    if (!m) return;
+    if (!v) { m.textContent = ''; return; }
+    if (MW.isAddress(chainNow, v)) { m.className = 'msg muted small'; m.textContent = 'MWEB → MWEB: amount and addresses stay private.'; return; }
+    m.className = 'msg muted small';
+    m.textContent = 'Normal address: this is a peg-out – it leaves MWEB (visible on the chain).';
+    if (!splitName(v)) return;
+    try {
+      const r = await api(`/api/payto?chain=${encodeURIComponent(chainNow)}&to=${encodeURIComponent(v)}`);
+      if ($('#mto')?.value.trim() !== v) return;
+      m.className = `msg ${r.error ? 'err' : 'ok'} small`;
+      m.textContent = r.error || `Peg-out to ${v} ✓ · ${String(r.address).slice(0, 14)}…`;
+    } catch (e) { m.className = 'msg err small'; m.textContent = e.message; }
+  };
+  let toTimer = null;
+  $('#mto').oninput = () => { clearTimeout(toTimer); toTimer = setTimeout(checkTo, 350); };
+  let min = 1;
+  api(`/api/feehint?chain=${encodeURIComponent(curChain)}`).then((h) => {
+    if (!$('#mfee')) return;
+    min = h.min || 1;
+    if (!$('#mfee').value) $('#mfee').value = String(min);
+    const sug = h.suggest;
+    $('#mfeehint').textContent = `At least ${String(min)} sat/vByte.${sug && sug > min ? ` Suggested: ${String(sug)} sat/vByte.` : ''}`;
+    if (sug && sug > min) { $('#mfeeuse').classList.remove('hidden'); $('#mfeeuse').onclick = () => { $('#mfee').value = String(sug); }; }
+  }).catch(() => { if ($('#mfeehint')) $('#mfeehint').textContent = 'No fee level – the minimum fee of the chain applies.'; });
+  $('#mall').onclick = () => {
+    all = !all;
+    $('#mall').classList.toggle('on', all);
+    $('#mam').disabled = all;
+    $('#mam').value = all ? 'all (minus fee)' : '';
+  };
+  $('#msend').onclick = async () => {
+    const box = $('#sendbox'), to = $('#mto').value.trim(), amt = $('#mam').value.trim().replace(',', '.');
+    const rate = Number(($('#mfee').value || String(min)).trim().replace(',', '.'));
+    if (!to) return msg(box, 'Please enter an MWEB address, a name.tld or an address.');
+    if (!all && (!/^\d*\.?\d{0,8}$/.test(amt || 'x') || !Number(amt))) return msg(box, 'Please enter an amount (with a dot, at most 8 decimal places) – or “All”.');
+    if (!(rate > 0)) return msg(box, 'Please enter a fee in sat/vByte.');
+    if (rate < min) return msg(box, `The fee must be at least ${String(min)} sat/vByte (otherwise the node will not take it).`);
+    busyNow = true; busy($('#msend'), true);
+    try {
+      if (!await unlock(box, 'To send, I need your password (it signs the transaction):')) return;
+      let pegout = null, whom = to, dust = 0n;
+      if (!MW.isAddress(chainNow, to)) {
+        // Peg-out: name.tld -> Adresse (wie beim normalen Senden), dann ihr Skript; die echte Staubgrenze gilt
+        let addr = to;
+        if (splitName(to)) {
+          const r = await api(`/api/payto?chain=${encodeURIComponent(chainNow)}&to=${encodeURIComponent(to)}`);
+          if (r.error) throw new Error(r.error);
+          addr = r.address; whom = `${to} (${addr})`;
+        }
+        pegout = C.hexToBytes(OT.scriptOf(cp(), addr));
+        dust = BigInt(await dustFor(chainNow, addr));
+        if (!all && toSats(amt) < dust) throw new Error(`Too little: at least ${MW.amount(dust)} ${unit} (dust limit for this address).`);
+      }
+      const p = MW.plan(chainNow, { pegout, amount: all ? 0n : toSats(amt), all, rate });
+      if (pegout && p.amount < dust) throw new Error(`Too little after the fee: at least ${MW.amount(dust)} ${unit} (dust limit for this address).`);
+      const ok = await confirmCard(box, `${all ? 'All: ' : ''}Send ${MW.amount(p.amount)} ${unit} to ${whom}?`,
+        [['Chain', name], ['From', 'your MWEB coins'], ['Kind', pegout ? 'Peg-out (MWEB → normal address)' : 'MWEB → MWEB'], ['Amount', `${MW.amount(p.amount)} ${unit}`],
+          ['Fee', `${MW.amount(p.fee)} ${unit} (${String(rate)} sat/vByte × (100 per MWEB weight${pegout ? ' + the peg-out output' : ''}))`],
+          ['Total', `${MW.amount(p.amount + p.fee)} ${unit}`], ['Change', p.change > 0n ? `${MW.amount(p.change)} ${unit} back to your MWEB` : 'none'],
+          ['Arrives', pegout ? 'in the next block, spendable there after 6 blocks' : 'with the next block']],
+        'Send', mainnet ? `REAL MONEY on ${name}. A payment cannot be undone – check the address carefully.` : '');
+      if (!ok) { msg(box, 'Cancelled.', 'muted'); return; }
+      msg(box, 'Building the MWEB transaction (range proofs, signatures) …', 'wait');
+      const r = await MW.send(chainNow, { to, pegout, p });
+      msg(box, '', 'muted');
+      toast(`Sent: ${MW.amount(p.amount)} ${unit} (${String(r.txid).slice(0, 12)}…) – arrives with the next block.`);
+      $('#mto').value = ''; $('#mtom').textContent = ''; if (all) $('#mall').click(); else $('#mam').value = '';
+    } catch (e) { msg(box, e.message); toast(e.message, 'err'); } finally { busyNow = false; busy($('#msend'), false); }
+  };
+}
 
 let histRows = null, histNote = '';
 // Art eines Eintrags: aeltere Eintraege im Konto-Log tragen noch die deutschen Namen
@@ -1490,7 +1607,7 @@ async function namesBox() {
   if (!me) { el.innerHTML = ''; return; }
   // gesperrt oder andere Kette: sichtbar sagen, wo es weitergeht (Nutzer 2026-12-19 sah die Aktivierung nicht)
   if (curChain !== ACC) { el.innerHTML = `<div class="box"><h2>Names · MoonBrix</h2><p class="muted">Names, messages, apps and the MoonBrix activation live on ${esc(HN)}: pick <b>${esc(HN)}</b> under Chain above.</p></div>`; return; }
-  if (!accOpen()) { el.innerHTML = `<div class="box"><h2>Names · MoonBrix</h2><p class="muted">Unlock your account above (password of this tab) – then your names, the IP claim and, while ${esc(HN)} is not activated yet, “Activate MoonBrix” show here.</p></div>`; return; }
+  if (!accOpen()) { el.innerHTML = `<div class="box"><h2>Names · MoonBrix</h2><p class="muted">Unlock your wallet above (password of this tab) – then your names, the IP claim and, while ${esc(HN)} is not activated yet, “Activate MoonBrix” show here.</p></div>`; return; }
   const m = await loadMine();
   if (!$('#names')) return;
   if (!m) { el.innerHTML = '<div class="box"><h2>Names</h2><p class="muted">MoonBrix is not readable right now.</p></div>'; return; }
@@ -1570,7 +1687,8 @@ function readFees() {
   return { fee, prices };
 }
 /** Oben im Wallet, unabhaengig von Kette und Entsperren (Nutzer 2026-12-19): solange Kotia nicht aktiviert ist */
-/** MoonBrix auf Litecoin main aktivieren: nur fuer tbuuol.lwq sichtbar (Nutzer 2026-12-20, mbltc.js) */
+/** MoonBrix aktivieren: nur fuer tbuuol.lwq sichtbar (Nutzer 2026-12-20, mbltc.js), seit 2026-12-21 nur solange die
+ *  gewaehlte Kette noch nicht aktiviert ist */
 let mblReady = false;
 function ltcActCard() {
   if (!me) { const el = $('#mbltc'); if (el) el.innerHTML = ''; return; }

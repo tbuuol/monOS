@@ -543,7 +543,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     let all = b["all"] == true;
                     let amount = if all { Some(0) } else { b["amount"].as_str().and_then(parse_amount) };
                     let Some(amount) = amount else { return bad(400, "amount unreadable (at most 8 decimal places)") };
-                    match crate::wallets::pay_offer(app, &addr, b["chain"].as_str().unwrap_or(""), b["from"].as_str().unwrap_or(""), b["to"].as_str().unwrap_or(""), amount, all, b["fee"].as_u64().unwrap_or(0)) {
+                    match crate::wallets::pay_offer(app, &addr, b["chain"].as_str().unwrap_or(""), b["from"].as_str().unwrap_or(""), b["to"].as_str().unwrap_or(""), amount, all, b["fee"].as_u64().unwrap_or(0), b["pegin"].as_str()) {
                         Ok(v) => ok(v),
                         Err(e) => bad(400, e),
                     }
@@ -551,6 +551,16 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 ("POST", "/api/chainsend") => {
                     let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
                     match crate::wallets::pay_send(app, &addr, r.body) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(400, e),
+                    }
+                }
+                // MWEB -> MWEB und Peg-out (mweb.rs, Nutzer 2026-12-21): im Browser gebaut und signiert, nur weitergegeben
+                ("POST", "/api/mwebsend") => {
+                    if !p.limit(&format!("mwebsend:{pk}"), 60, 3600) {
+                        return bad(429, "too many requests");
+                    }
+                    match crate::mweb::send(r.body["chain"].as_str().unwrap_or(""), r.body["hex"].as_str().unwrap_or("")) {
                         Ok(v) => ok(v),
                         Err(e) => bad(400, e),
                     }

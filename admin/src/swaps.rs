@@ -951,7 +951,7 @@ fn row_of(id: &str) -> Result<Value, (u16, String)> {
 
 /// Das Zahlungs-Angebot fuer eine Sperre: von `from` (wallets::pay_offer; auf Kotia das Konto selbst)
 fn lock_offer(app: &App, account: &str, net: &str, from: &str, address: &str, _script_out: &[u8], value: u64, fee: u64) -> Result<Value, (u16, String)> {
-    crate::wallets::pay_offer(app, account, net, from, address, value, false, fee).map_err(|e| (400, e))
+    crate::wallets::pay_offer(app, account, net, from, address, value, false, fee, None).map_err(|e| (400, e))
 }
 
 pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Value) -> Result<Value, (u16, String)> {

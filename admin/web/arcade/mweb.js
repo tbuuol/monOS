@@ -1,10 +1,20 @@
 // MWEB im Wallet (Nutzer 2026-12-21): auf tLTC ein vierter Adresstyp neben Legacy, Nested SegWit und Native SegWit.
 // Die Box gibt jedem denselben ganzen MWEB-Index (/api/mweb), diese Seite scannt ihn hier mit dem Scan-Key – Scan- und
 // Spend-Key verlassen den Browser nie (der Spend-Key wird nicht einmal behalten). Konto, Coins (mit vollstaendiger
-// History) und Receive zeigt app.js mit den Funktionen hier. Nichts wird gespeichert (Regel: nach dem Neuladen nichts
-// Geheimes): nach dem Neuladen wird neu geladen und gescannt. Senden (MWEB -> MWEB, Peg-in, Peg-out) kommt gesondert.
-import * as M from './mwebcore.js?v=1';
+// History) und Receive zeigt app.js mit den Funktionen hier.
+// Senden (Nutzer 2026-12-21, Plan /state/log/mweb-senden-plan-2026-12-21.md): MWEB -> MWEB und Peg-out baut und signiert
+// diese Seite ganz (mwebtx.js, Range-Proofs und Signaturen mit secp256k1-zkp aus Litecoin als WebAssembly), die Box gibt
+// sie nur weiter (/api/mwebsend); fuer einen Peg-in baut die Seite den MWEB-Teil, die Box den normalen Teil (/api/chainpay
+// mit pegin). Gebuehr wie Litecoin: Satz x (100 vByte je MWEB-Gewicht + Bytes der Peg-out-Ausgaenge). Was gesendet ist,
+// steht als "ausstehend" da, bis der Block es zeigt.
+// Stand (Nutzer 2026-12-21): nach jedem Scan VERSCHLUESSELT nur in diesem Browser (AES-GCM, Schluessel aus dem Scan-Key,
+// also aus den 12 Woertern; ohne Entsperren unlesbar), die Box speichert nichts. Beim naechsten Mal nur die neuen
+// Bloecke; stimmt der Block-Hash des gespeicherten Stands nicht mehr (Reorg), alles weg und der ganze Index neu. Der
+// erste Scan nimmt immer den ganzen Index ab Block 0, die Box gibt jedem dasselbe.
+import * as M from './mwebcore.js?v=2';
 import * as C from './crypto.js?v=15';
+import * as T from './mwebtx.js?v=1';
+import * as Z from './mwebzkp.js?v=1';
 
 let X = null;
 /** helpers: {api, esc, acct, changed} – changed(): Konto und Coins neu zeichnen, wenn MWEB gerade gewaehlt ist */
@@ -17,7 +27,7 @@ const LOOK = 100;
 const RECEIVE = 2;
 const REC = 157;
 
-let st = null;      // {words, chain, a, subs, address, height, coins: Map id -> coin, inputs: [Uint8Array], times, scanned, outputs, error}
+let st = null;      // {words, chain, a, subs, address, height, hash, tip, coins: Map id -> coin, inputs: [Uint8Array], times, scanned, error, saved, pending: []}
 let busy = false;
 
 /** Betrag in Satoshi (BigInt) als Zahl mit 8 Stellen */
@@ -33,10 +43,49 @@ function state(chain) {
     const keys = M.keysOf(a.words);
     const subs = [];
     for (let i = 0; i < LOOK; i++) subs.push([C.bytesToHex(M.subaddress(keys, i).B.toBytes(true)), i]);
-    st = { words: a.words, chain, a: keys.a, subs, address: M.addressOf(M.subaddress(keys, RECEIVE)), height: 0, coins: new Map(), inputs: [], times: new Map(), scanned: 0, outputs: 0, error: '', started: false };
+    const a32 = M._t.b32(keys.a);
+    st = { words: a.words, chain, a: keys.a, subs, address: M.addressOf(M.subaddress(keys, RECEIVE)), height: 0, hash: null, tip: 0, coins: new Map(), inputs: [], times: new Map(), scanned: 0, error: '', started: false, saved: false, pending: [],
+      slot: `arcade-mweb:${chain}:${C.bytesToHex(C.sha256(C.concatBytes(TXT.encode('arcade-mweb-slot'), a32)).subarray(0, 8))}`,
+      key: C.sha256(C.concatBytes(TXT.encode('arcade-mweb-state'), a32)), restored: null };
   }
   return st;
 }
+
+// ------------------------------------------------------------------ Stand: verschluesselt in diesem Browser
+const TXT = new TextEncoder();
+function reset(s) {
+  s.height = 0; s.hash = null; s.coins = new Map(); s.inputs = []; s.times = new Map(); s.scanned = 0; s.saved = false; s.pending = [];
+}
+async function aes(s) { return crypto.subtle.importKey('raw', s.key, 'AES-GCM', false, ['encrypt', 'decrypt']); }
+async function save(s) {
+  const used = new Set();
+  for (const c of s.coins.values()) { used.add(c.height); if (c.spent) used.add(c.spent); }
+  // v 2 (Senden): Coins mit Commitment, Ke, Ko; die ausstehenden Sendungen
+  const plain = JSON.stringify({ v: 2, chain: s.chain, height: s.height, hash: s.hash, scanned: s.scanned,
+    coins: [...s.coins.values()].map((c) => ({ ...c, value: c.value.toString() })), times: [...used].filter((h) => s.times.has(h)).map((h) => [h, s.times.get(h)]),
+    pending: s.pending });
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aes(s), TXT.encode(plain)));
+  try { localStorage.setItem(s.slot, C.bytesToHex(iv) + C.bytesToHex(ct)); s.saved = true; } catch { s.saved = false; }
+}
+async function restore(s) {
+  let raw = null;
+  try { raw = localStorage.getItem(s.slot); } catch { /* kein Speicher */ }
+  if (!raw || raw.length < 26) return false;
+  try {
+    const b = C.hexToBytes(raw);
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b.subarray(0, 12) }, await aes(s), b.subarray(12));
+    const j = JSON.parse(new TextDecoder().decode(pt));
+    // ein Stand von vor dem Senden (v 1) hat die Coins ohne Commitment/Ke/Ko: einmal alles neu scannen
+    if (j.v !== 2 || j.chain !== s.chain || !j.hash) return false;
+    s.height = j.height; s.hash = j.hash; s.scanned = j.scanned || 0; s.saved = true;
+    s.coins = new Map(j.coins.map((c) => [c.id, { ...c, value: BigInt(c.value) }]));
+    s.times = new Map(j.times);
+    s.pending = j.pending || [];
+    return true;
+  } catch { return false; }
+}
+function forget(s) { try { localStorage.removeItem(s.slot); } catch { /* egal */ } }
 
 /** Die MWEB-Empfangsadresse (tmweb1…), null solange gesperrt */
 export function address(chain) { return state(chain)?.address || null; }
@@ -55,7 +104,7 @@ function pool(a, subs) {
   let job = 0;
   const wait = new Map();
   for (let i = 0; i < n; i++) {
-    const w = new Worker(new URL('./mwebscan.js?v=1', import.meta.url), { type: 'module' });
+    const w = new Worker(new URL('./mwebscan.js?v=2', import.meta.url), { type: 'module' });
     w.onmessage = (ev) => { const m = ev.data; if (m.job !== undefined) { wait.get(m.job)?.(m); wait.delete(m.job); } };
     w.postMessage({ init: true, a: a.toString(16).padStart(64, '0'), subs });
     ws.push(w);
@@ -71,14 +120,21 @@ function pool(a, subs) {
 }
 
 /** Seiten ab Block `from` laden und scannen */
+// 'reorg': der gespeicherte Stand liegt nicht mehr auf der besten Kette; 'behind': der Index der Box ist noch nicht so
+// weit wie der gespeicherte Stand (z. B. nach einem Neuaufbau) – dann bleibt alles, wie es ist
 async function load(s, from) {
   let p = null;
   const jobs = [];
-  let after = '', height = s.height;
+  let after = '', height = s.height, hash = s.hash;
   try {
     for (;;) {
       const r = await X.api(`/api/mweb?chain=${s.chain}&op=data&from=${from}&after=${after}`);
-      height = r.height;
+      s.tip = r.tip || s.tip;
+      if (!after && from > 0) {
+        if (r.height < from - 1) return 'behind';
+        if (r.prev !== s.hash) return 'reorg';
+      }
+      height = r.height; hash = r.hash;
       const d = b64bytes(r.data || '');
       const recs = [], hs = [];
       for (let i = 0; i + 7 <= d.length;) {
@@ -110,8 +166,16 @@ async function load(s, from) {
   } finally {
     p?.close();
   }
-  s.height = height;
+  s.height = height; s.hash = hash;
   spent(s);
+  s.inputs = [];
+  settle(s);
+  return 'ok';
+}
+
+/** Ausstehende Sendungen, die der Block jetzt zeigt (ein Eingang ausgegeben oder ein Ausgang gefunden), sind erledigt */
+function settle(s) {
+  s.pending = s.pending.filter((p) => !(p.ins.some((id) => s.coins.get(id)?.spent) || p.outs.some((id) => s.coins.has(id))));
 }
 
 /** Welche eigenen Ausgaenge ausgegeben sind: die Eingaenge nach ihren Output-IDs durchsehen */
@@ -137,7 +201,14 @@ export async function update(chain) {
   busy = true;
   s.started = true;
   try {
-    await load(s, s.height ? s.height + 1 : 0);
+    if (s.restored === null) s.restored = await restore(s);
+    let how = await load(s, s.height ? s.height + 1 : 0);
+    if (how === 'reorg') {
+      // Nutzer 2026-12-21: bei einem Reorg alles neu, dann kann beim Rueckbau nichts schiefgehen
+      forget(s); reset(s); s.restored = false;
+      how = await load(s, 0);
+    }
+    if (how === 'ok' && s.hash) await save(s);
     s.error = '';
   } catch (e) {
     s.error = e.message;
@@ -147,17 +218,35 @@ export async function update(chain) {
   }
 }
 
+/** Resync (Nutzer 2026-12-21, Knopf nur bei MWEB): gespeicherten Stand loeschen und den ganzen Index neu scannen */
+export async function resync(chain) {
+  const s = state(chain);
+  if (!s || busy) return;
+  forget(s); reset(s); s.restored = false; s.started = false;
+  tick(true);
+  await update(chain);
+}
+export const busyNow = () => busy;
+
 /** Fuer das Konto: {ready, balance (BigInt), status} */
 export function summary(chain) {
   const s = state(chain);
   if (!s) return null;
-  const free = [...s.coins.values()].filter((c) => !c.spent);
+  const free = freeCoins(s);
   const balance = free.reduce((x, c) => x + c.value, 0n);
-  const ready = s.height > 0 && !busy;
+  const ready = s.height > 0;
+  const n = (x) => x.toLocaleString('en-US');
+  const building = s.tip && s.height + 6 < s.tip ? ` The box is still building its MWEB index (block ${n(s.height)} of ${n(s.tip)}); the balance may still change.` : '';
   const status = s.error ? s.error
-    : !s.started || (busy && !s.height) ? `Scanning the MWEB index here in this browser … ${s.scanned.toLocaleString('en-US')} outputs checked`
-      : `Scanned ${s.scanned.toLocaleString('en-US')} MWEB outputs up to block ${s.height.toLocaleString('en-US')} here in this browser, with your scan key.`;
-  return { ready, balance, coins: free.length, status, error: !!s.error };
+    : !s.started || (busy && !s.height) ? `Scanning the MWEB index here in this browser … ${n(s.scanned)} outputs checked`
+      : `Scanned ${n(s.scanned)} MWEB outputs up to block ${n(s.height)} here in this browser, with your scan key.${s.saved ? ' The result is kept encrypted in this browser; next time only new blocks.' : ''}${building}`;
+  return { ready, balance, coins: free.length, status, error: !!s.error, pending: s.pending.length };
+}
+
+/** Coins, die ausgegeben werden koennen: nicht ausgegeben und nicht in einer ausstehenden Sendung */
+function freeCoins(s) {
+  const held = new Set(s.pending.flatMap((p) => p.ins));
+  return [...s.coins.values()].filter((c) => !c.spent && !held.has(c.id));
 }
 
 function when(s, h) {
@@ -169,10 +258,12 @@ function when(s, h) {
 export function coinsHtml(chain, unit) {
   const s = state(chain);
   const e = X.esc;
-  if (!s) return '<p class="muted">Unlock first (in the account on the left).</p>';
+  if (!s) return '<p class="muted">Unlock first (in the wallet on the left).</p>';
   if (!s.height) return `<p class="muted">${e(summary(chain).status)}</p>`;
   const coins = [...s.coins.values()];
   const free = coins.filter((c) => !c.spent).sort((x, y) => y.height - x.height);
+  const pend = s.pending.length ? `<h3>Pending</h3><div class="list log">${s.pending.map((p) => `<div class="li"><div><b>${e(KIND[p.kind] || p.kind)}</b><div class="muted small">to <span class="mono">${e(String(p.to).slice(0, 24))}…</span> · ${e(new Date(p.time).toLocaleString())} · <span class="mono">${e(p.txid.slice(0, 16))}…</span><br>waits for the next block${p.kind === 'pegout' ? ' (spendable there after 6 blocks)' : ''}</div></div>
+    <div class="amt ${p.kind === 'pegin' ? 'pos">+' : 'neg">−'}${amount(BigInt(p.amount) + BigInt(p.fee))} <small>${e(unit)}</small></div></div>`).join('')}</div>` : '';
   const list = free.length ? `<div class="list log">${free.map((c) => `<div class="li"><div><b>Coin</b><div class="muted small"><span class="mono">Block ${e(c.height.toLocaleString('en-US'))}</span> · <span class="mono">${e(c.id.slice(0, 16))}…</span></div></div>
     <div class="amt pos">${amount(c.value)} <small>${e(unit)}</small></div></div>`).join('')}</div>`
     : '<div class="empty"><p>No MWEB coins yet.</p><p class="muted">Share your MWEB address (right, Receive).</p></div>';
@@ -189,5 +280,106 @@ export function coinsHtml(chain, unit) {
     return `<div class="li"><div><b>${e(what)}</b><div class="muted small"><span class="mono">Block ${e(x.h.toLocaleString('en-US'))}</span>${when(s, x.h) ? ` · ${e(when(s, x.h))}` : ''}${parts ? ` · ${parts}` : ''}</div></div>
       <div class="amt ${net >= 0n ? 'pos' : 'neg'}">${net >= 0n ? '+' : ''}${amount(net)} <small>${e(unit)}</small></div></div>`;
   }).join('');
-  return `${list}<h3>History</h3>${hist ? `<div class="list log">${hist}</div>` : '<p class="muted">Nothing yet.</p>'}`;
+  return `${pend}${list}<h3>History</h3>${hist ? `<div class="list log">${hist}</div>` : '<p class="muted">Nothing yet.</p>'}`;
+}
+
+
+// ------------------------------------------------------------------ Senden
+const show = (v) => amount(v);
+const KIND = { mweb: 'Sending (MWEB → MWEB)', pegout: 'Peg-out (MWEB → normal address)', pegin: 'Peg-in (to MWEB)' };
+const WASM = new URL('./mweb.wasm?v=1', import.meta.url).href;
+const HRP = { ltctest: 'tmweb', ltcmain: 'ltcmweb' };
+
+/** Ist `to` eine MWEB-Adresse dieser Kette? */
+export const isAddress = (chain, to) => String(to).trim().toLowerCase().startsWith(`${HRP[chain]}1`);
+
+/** Gebuehr wie Litecoin (policy/feerate.cpp GetMWEBAdmissionFee + GetTransactionWeight): Satz x (100 vByte je Gewicht
+ *  + Bytes der Peg-out-Ausgaenge), aufgerundet; bei 1 sat/vByte genau 100 sat je Gewicht (BASE_MWEB_FEE) */
+export function feeOf(rate, nOutputs, pegoutScripts = []) {
+  const vb = 100 * T.weight(nOutputs, pegoutScripts) + pegoutScripts.reduce((x, sc) => x + 8 + (sc.length < 0xfd ? 1 : 3) + sc.length, 0);
+  return BigInt(Math.ceil(vb * rate));
+}
+
+/** Plan einer Sendung aus MWEB: Coins (groesste zuerst), Gebuehr, Wechselgeld. to: MWEB-Adresse oder Skript (Peg-out) */
+export function plan(chain, { pegout, amount, all, rate }) {
+  const s = state(chain);
+  if (!s || !s.height) throw new Error('MWEB is not scanned yet.');
+  if (busy) throw new Error('The MWEB scan is still running – a moment, please.');
+  const coins = freeCoins(s).sort((x, y) => (y.value > x.value ? 1 : y.value < x.value ? -1 : 0));
+  if (coins.some((c) => !c.commit)) throw new Error('Your MWEB coins were scanned before sending existed – please press Resync once.');
+  const scripts = pegout ? [pegout] : [];
+  // Ausgaenge: an den Empfaenger (nicht beim Peg-out: der geht ueber den Kernel) und Wechselgeld
+  const outsWith = (change) => (pegout ? 0 : 1) + (change ? 1 : 0);
+  const use = [];
+  let total = 0n;
+  if (all) {
+    for (const c of coins) { use.push(c); total += c.value; }
+    const fee = feeOf(rate, outsWith(false), scripts);
+    if (!use.length || total <= fee) throw new Error('Too little on MWEB to send anything after the fee.');
+    return { coins: use, amount: total - fee, fee, change: 0n, total };
+  }
+  for (const c of coins) {
+    use.push(c); total += c.value;
+    const fee = feeOf(rate, outsWith(true), scripts);
+    if (total === amount + feeOf(rate, outsWith(false), scripts)) return { coins: use, amount, fee: total - amount, change: 0n, total };
+    if (total > amount + fee) return { coins: use, amount, fee, change: total - amount - fee, total };
+  }
+  throw new Error(`Not enough on MWEB: ${show(amount + feeOf(rate, outsWith(true), scripts))} needed with the fee.`);
+}
+
+let wasmReady = null;
+const ready = () => (wasmReady ||= Z.load(WASM));
+
+/** Die eigenen Schluessel zum Signieren: nur fuer diese eine Sendung, danach vergessen */
+function keysNow() {
+  const a = X.acct();
+  if (!a) throw new Error('Locked – please unlock first.');
+  return T.secretsOf(a.words);
+}
+
+/** MWEB -> MWEB (to = MWEB-Adresse) oder Peg-out (pegout = Skript Uint8Array): bauen, pruefen, senden, ausstehend merken */
+export async function send(chain, { to, pegout, p }) {
+  await ready();
+  const s = state(chain);
+  const keys = keysNow();
+  const own = M.keysOf(X.acct().words);
+  const outs = [];
+  if (!pegout) outs.push({ to: T.parseAddress(to, HRP[chain]), value: p.amount });
+  if (p.change > 0n) outs.push({ to: M.subaddress(own, 0), value: p.change });
+  const tx = T.build({ keys, coins: p.coins, outs, fee: p.fee, pegouts: pegout ? [{ value: p.amount, script: pegout }] : [] });
+  T.verify(tx.mweb);
+  const hex = C.bytesToHex(T.mwebOnlyTx(tx.wrapped));
+  const r = await X.api('/api/mwebsend', { chain, hex });
+  s.pending.push({ txid: r.txid, kind: pegout ? 'pegout' : 'mweb', to, amount: p.amount.toString(), fee: p.fee.toString(), time: Date.now(),
+    ins: p.coins.map((c) => c.id), outs: tx.outputs.map((o) => C.bytesToHex(o.id)) });
+  await save(s);
+  tick(true);
+  return r;
+}
+
+/** Peg-in: der MWEB-Teil. Auf MWEB kommt genau `amount` an (Nutzer 2026-12-21: die MWEB-Gebuehr kommt oben drauf);
+ *  der Kernel hat pegin = amount + MWEB-Gebuehr, die normale Transaktion baut die Box mit OP_9 <Kernel-ID> ueber pegin */
+export async function peginPart(chain, to, amount, rate) {
+  await ready();
+  if (amount <= 0n) throw new Error('Please enter an amount for the peg-in.');
+  // dazu die 41 vByte, die Litecoin je Peg-in zaehlt (GetTransactionWeight 164 Gewicht; Nutzer 2026-12-22: in die
+  // MWEB-Gebuehr statt in den normalen Teil)
+  const fee = BigInt(Math.ceil((100 * T.weight(1) + 41) * rate));
+  const pegin = amount + fee;
+  const keys = keysNow();
+  const tx = T.build({ keys, coins: [], outs: [{ to: T.parseAddress(to, HRP[chain]), value: amount }], fee, pegin });
+  T.verify(tx.mweb);
+  return { wrapped: tx.wrapped, kernel: C.bytesToHex(tx.kernel.id), fee, pegin, arrives: amount, outs: tx.outputs.map((o) => C.bytesToHex(o.id)) };
+}
+
+/** Die signierte normale Transaktion (hex) mit dem MWEB-Teil */
+export const attach = (hex, part) => C.bytesToHex(T.attachMweb(hex, part.wrapped));
+
+/** Ein Peg-in an die eigene MWEB-Adresse: ausstehend, bis der Scan den Ausgang findet */
+export async function peginSent(chain, to, part, txid, amountIn) {
+  const s = state(chain);
+  if (!s || to.trim().toLowerCase() !== s.address) return;
+  s.pending.push({ txid, kind: 'pegin', to, amount: part.arrives.toString(), fee: '0', time: Date.now(), ins: [], outs: part.outs, from: amountIn?.toString() });
+  await save(s);
+  tick(true);
 }
