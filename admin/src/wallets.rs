@@ -40,6 +40,13 @@ pub(crate) fn own_params(net: &str) -> Option<&'static ChainParams> {
     arcade_chain::params::by_net(net)
 }
 
+/// Die eigenen Knoten als (Netz, Lese-Port), die Heimat zuerst, sonst in der Reihenfolge von chains.list (explorer.rs)
+pub(crate) fn own_nets() -> Vec<(&'static str, &'static str)> {
+    let mut v: Vec<(&'static str, &'static str)> = own_chains().iter().map(|c| (keep(&c.net), keep(&c.rpc))).collect();
+    v.sort_by_key(|(n, _)| *n != crate::home::home().net);
+    v
+}
+
 /// Ports als &'static str (own_port geben Swap-Waechter, Ordinals, Omni und MoonBrix weiter); es sind nur wenige
 fn keep(s: &str) -> &'static str {
     static K: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();

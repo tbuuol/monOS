@@ -112,7 +112,7 @@ fn chain_name_mb(net: &str) -> &'static str {
     }
 }
 
-fn chain_name(net: &str) -> &'static str {
+fn chain_name(net: &str) -> String {
     crate::appnets::name_of(net)
 }
 
