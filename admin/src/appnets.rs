@@ -10,8 +10,6 @@
 //! Stand: <state>/appindex-<net>.json; fertige Inhalte als Datei <state>/appcontent/<net>/<txid> (fuer /content).
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -23,24 +21,13 @@ use serde_json::{json, Value};
 use crate::insc::{Card, Idx, Insc};
 use crate::{log, App};
 
-/// Bloecke je Schritt: eigener Knoten / geliehen (ueber das Mesh)
-const BATCH_OWN: u32 = 100;
+/// Bloecke je Schritt (geliehen, ueber das Mesh)
 const BATCH_BORROWED: u32 = 20;
 
-/// Eigene chaind-Knoten: (Netz, Name, Lese-Port). Wie wallets.rs OWN, dazu Bitcoin Mainnet (btcmain, 2026-12-07)
-const OWN: &[(&str, &str, &str)] = &[
-    ("kot", "Kotia", "127.0.0.1:44884"),
-    ("ltc", "Litecoin", "127.0.0.1:9334"),
-    ("ltctest", "Litecoin Testnet", "127.0.0.1:19334"),
-    ("btctest", "Bitcoin Testnet", "127.0.0.1:48334"),
-    ("btc", "Bitcoin", "127.0.0.1:8334"),
-];
-
+/// Woher die Bloecke kommen. Eigene chaind-Knoten gibt es hier nicht mehr (seit 2026-12-19 INSC nur noch auf tARC und
+/// tPEP, beide geliehen); die feste Liste der eigenen Knoten ist seit 2026-12-21 weg (Nutzer: "Liste raus").
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Src {
-    /// ein eigener chaind-Knoten (seit 2026-12-19 keiner mehr: INSC nur noch auf tARC und tPEP)
-    #[allow(dead_code)]
-    Own(&'static str),
     Borrowed,
     Arc,
 }
@@ -109,31 +96,10 @@ fn one(n: &Net) -> Arc<One> {
 
 // ------------------------------------------------------------------ Quellen
 
-/// Mehrere Aufrufe am Lese-Port eines eigenen Knotens (JSON-RPC-Batch, ohne Cookie)
-pub(crate) fn own_batch(port: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
-    let body = Value::Array(calls.iter().enumerate().map(|(i, (m, p))| json!({"jsonrpc": "1.0", "id": i, "method": m, "params": p})).collect()).to_string();
-    let mut s = TcpStream::connect_timeout(&port.parse().map_err(|_| "Port")?, Duration::from_secs(3)).map_err(|_| "node off".to_string())?;
-    s.set_read_timeout(Some(Duration::from_secs(60))).ok();
-    write!(s, "POST / HTTP/1.1\r\nHost: {port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
-        .map_err(|e| e.to_string())?;
-    let mut resp = Vec::new();
-    s.read_to_end(&mut resp).map_err(|e| e.to_string())?;
-    let at = resp.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    let v: Value = serde_json::from_slice(&resp[at..]).map_err(|_| "no answer".to_string())?;
-    let mut rows = v.as_array().cloned().ok_or("no list")?;
-    rows.sort_by_key(|r| r["id"].as_u64().unwrap_or(0));
-    rows.into_iter().map(|r| if r["error"].is_null() { Ok(r["result"].clone()) } else { Err(r["error"]["message"].as_str().unwrap_or("error").to_string()) }).collect()
-}
-
 /// Aufrufe an der Quelle der Chain: Antworten in Reihenfolge (geliehen: von borrow.rs geprueft)
 fn ask(n: &Net, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
-    match n.src {
-        Src::Own(port) => own_batch(port, calls),
-        Src::Borrowed | Src::Arc => {
-            let (_, answers) = crate::borrow::call(n.net, calls)?;
-            answers.into_iter().map(|a| a.get("r").cloned().ok_or_else(|| a["e"][1].as_str().unwrap_or("error at the sharer").to_string())).collect()
-        }
-    }
+    let (_, answers) = crate::borrow::call(n.net, calls)?;
+    answers.into_iter().map(|a| a.get("r").cloned().ok_or_else(|| a["e"][1].as_str().unwrap_or("error at the sharer").to_string())).collect()
 }
 
 fn tip_of(n: &Net) -> Result<u32, String> {
@@ -243,8 +209,7 @@ fn step(n: &Net, o: &One, marker: &[u8]) -> Result<bool, String> {
         };
         o.ix.lock().unwrap().hash = id.0;
     }
-    let batch = if matches!(n.src, Src::Own(_)) { BATCH_OWN } else { BATCH_BORROWED };
-    let to = tip.min(height + batch);
+    let to = tip.min(height + BATCH_BORROWED);
     let got = blocks(n, height + 1, to)?;
     let mut g = o.ix.lock().unwrap();
     if g.height != height {
@@ -268,7 +233,7 @@ fn step(n: &Net, o: &One, marker: &[u8]) -> Result<bool, String> {
         g.height = h;
         g.hash = b.id.0;
     }
-    if g.cards.len() != before || g.height == tip || g.height % 2_000 < batch {
+    if g.cards.len() != before || g.height == tip || g.height % 2_000 < BATCH_BORROWED {
         g.save(&path_of(n.net));
     }
     Ok(g.height < tip)
@@ -381,15 +346,20 @@ pub fn status() -> Vec<Value> {
         let o = one(&n);
         let g = o.ix.lock().unwrap();
         out.push(json!({"chain": n.net, "name": n.name,
-            "source": match n.src { Src::Own(_) => "own", Src::Borrowed => "borrowed", Src::Arc => "borrowed" },
+            "source": "borrowed",
             "from": n.params.index_start, "height": g.height, "tip": *o.tip.lock().unwrap(), "inscriptions": g.inscriptions,
             "apps": crate::insc::newest(&g.cards).len(), "error": o.error.lock().unwrap().clone()}));
     }
     out
 }
 
-pub fn name_of(net: &str) -> &'static str {
-    OWN.iter().find(|o| o.0 == net).map(|o| o.1).or_else(|| crate::borrow::lendable().iter().find(|l| l.net == net).map(|l| l.name)).unwrap_or("?")
+/// Der Name einer Kette: laeuft sie hier in chaind, `name=` ihrer chain.conf (share::chains, Nutzer 2026-12-21: "Name
+/// aus chaind"), sonst der Name der leihbaren Kette
+pub fn name_of(net: &str) -> String {
+    if let Some(c) = crate::share::chains().into_iter().find(|c| c.net == net) {
+        return c.name;
+    }
+    crate::borrow::lendable().iter().find(|l| l.net == net).map(|l| l.name).unwrap_or("?").to_string()
 }
 
 #[cfg(test)]

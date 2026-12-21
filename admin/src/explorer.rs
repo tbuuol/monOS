@@ -6,7 +6,8 @@
 //! Nur oeffentliche Daten der Chains, nur Lesen, ohne Anmeldung (CORS * wie das uebrige /r/).
 //!
 //! Eigener Code. Quellen:
-//!   - Kotia, Litecoin, Litecoin-Testnet, Bitcoin, Bitcoin-Testnet: chaind-ng am Lese-Port (nur Lesen, ohne Cookie).
+//!   - die Ketten, die chaind-ng hier fuehrt (share::chains, seit 2026-12-21 keine feste Liste mehr): am Lese-Port
+//!     (nur Lesen, ohne Cookie).
 //!   - ARCADE Testnet: der eigene Knoten (arcnode); er kennt jede Transaktion und wer sie ausgab.
 //!   - jede andere Kette, bei der Leihen an ist (Nutzer 2026-12-09): ueber die Teiler im Mesh (borrow.rs). Bloecke und
 //!     Transaktionen werden dort geprueft; unverbraucht und das Guthaben einer Adresse sagt der Teiler. Damit Besucher
@@ -28,15 +29,6 @@ use serde_json::{json, Value};
 use crate::App;
 
 type R = Result<Value, String>;
-
-/// Ketten des Explorers: (Schluessel der App, Netz in wallets.rs, Einheit, chaind-Lese-Port)
-const CHAINS: &[(&str, &str, &str, &str)] = &[
-    ("kot", "kot", "KOT", "127.0.0.1:44884"),
-    ("ltc", "ltc", "LTC", "127.0.0.1:9334"),
-    ("ltctest", "ltctest", "tLTC", "127.0.0.1:19334"),
-    ("btc", "btc", "BTC", "127.0.0.1:8334"),
-    ("btctest", "btctest", "tBTC", "127.0.0.1:48334"),
-];
 
 /// Was die App lesen darf (wie PAGE_READS der Referenz, soweit hier gebaut); alles andere: 404
 const READS: &[&str] = &["chains", "summary", "blocks", "block", "tx", "address", "mempool", "search"];
@@ -101,13 +93,11 @@ impl Ctx {
 
 /// Alle Ketten des Explorers: eigene Knoten, ARCADE, dann jede andere, bei der Leihen an ist
 fn all() -> Vec<Ctx> {
-    let mut v: Vec<Ctx> = CHAINS.iter().filter_map(|c| {
-        // Bitcoin testnet4 steht nicht in der allgemeinen Liste (wie wallets.rs params)
-        let p = match c.0 {
-            "btctest" => &arcade_chain::params::BITCOIN_TEST4,
-            k => arcade_chain::params::by_key(k).filter(|p| p.key == k)?,
-        };
-        Some(Ctx { key: c.0, net: c.1, unit: c.2, src: Src::Own(c.3), p })
+    // eigene Knoten (Nutzer 2026-12-21: "auch raus", keine feste Liste): wie das Wallet aus share::chains(); Schluessel =
+    // Netz (kot, ltc, ltctest, btc, btctest wie bisher), Regeln wie wallets.rs params
+    let mut v: Vec<Ctx> = crate::wallets::own_nets().into_iter().filter_map(|(net, port)| {
+        let p = crate::wallets::params(net)?;
+        Some(Ctx { key: net, net, unit: crate::wallets::unit(net), src: Src::Own(port), p })
     }).collect();
     // ARCADE (MoonBrix S5): nur geliehen, Kennungen aus den Koepfen, denen arc.rs folgt
     if crate::wallets::borrow_on(crate::arc::NET) {
@@ -215,7 +205,7 @@ fn answer(app: &App, name: &str, a: &Value) -> R {
     if name == "chains" {
         return Ok(chains());
     }
-    let key = a["chain"].as_str().unwrap_or(CHAINS[0].0);
+    let key = a["chain"].as_str().unwrap_or(crate::home::home().net);
     let x = ctx(key)?;
     if x.src == Src::Borrowed {
         let keep = if name == "address" { KEEP_ADDRESS } else { KEEP };
@@ -748,7 +738,8 @@ mod tests {
     #[test]
     fn arcade_is_only_listed_when_borrowed_and_header_time_is_read() {
         assert_eq!(all().iter().filter(|x| x.src == Src::Arc).count(), 0, "MoonBrix S5: ARCADE only borrowed");
-        assert!(ctx("arctest").is_err() && ctx("kot").is_ok() && ctx("doge").is_err(), "borrowing is off by default");
+        // eigene Knoten (kot ...) kommen seit 2026-12-21 aus chaind (share-Test), nicht mehr aus einer festen Liste
+        assert!(ctx("arctest").is_err() && ctx("doge").is_err(), "borrowing is off by default");
         let raw = include_str!("testdata/peptest-1570000.hex").trim();
         let b = Block::parse_with(&hex::decode(raw).unwrap(), &arcade_chain::params::PEPECOIN_TEST.format).unwrap();
         assert_eq!(raw_time(raw), Some(b.header.time));

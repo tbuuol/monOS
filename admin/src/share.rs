@@ -834,6 +834,12 @@ mod tests {
         assert!(std::ptr::eq(crate::wallets::params("btc").unwrap(), &arcade_chain::params::BITCOIN_MAIN));
         assert!(!crate::wallets::is_testnet("btc") && crate::wallets::is_testnet("ltctest") && !crate::wallets::is_testnet("kot"));
         assert_eq!(crate::wallets::unit("btc"), "BTC");
+        // App-Liste (appnets::name_of): der Name aus chaind, sonst der der leihbaren Kette
+        assert_eq!(crate::appnets::name_of("ltctest"), "Litecoin Testnet");
+        assert_eq!(crate::appnets::name_of("btc"), "btcmain", "no name= in this chain.conf");
+        assert_eq!(crate::appnets::name_of("nope"), "?");
+        // Explorer: dieselben eigenen Knoten, die Heimat zuerst
+        assert_eq!(crate::wallets::own_nets(), vec![("kot", "127.0.0.1:44884"), ("ltctest", "127.0.0.1:19334"), ("btc", "127.0.0.1:8334")]);
         let cp = crate::wallets::chain_params();
         let got: Vec<(String, String, bool)> = cp["chains"].as_array().unwrap().iter()
             .map(|c| (c["chain"].as_str().unwrap().to_string(), c["source"].as_str().unwrap().to_string(), c["testnet"].as_bool().unwrap())).collect();
