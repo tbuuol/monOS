@@ -38,8 +38,37 @@ watch_8091() {
 }
 watch_8091 &
 watcher=$!
+# Teilen dynamisch (Nutzer 2026-12-21): der Admin darf die chain.conf nicht lesen (RPC, Cookie). root liest je Kette aus
+# chains.list nur rpc_share (nur 127.0.0.1:<port>) und name (Anzeige, nur harmlose Zeichen) und legt sie lesbar ab:
+# /run/monos/chaind-share, eine Zeile je Kette "kette<TAB>modul<TAB>port<TAB>name". Alle 30 s, eine neue Kette in
+# chains.list steht also ohne Neustart drin. Keinen Symlinks folgen (das Datenverzeichnis gehoert chaind).
+CHAIND_NG=/state/chaind-ng
+share_list() {
+	out=/run/monos/chaind-share
+	while :; do
+		[ -f /run/admin.stop ] && return 0
+		tmp="$out.new"
+		rm -f "$tmp"
+		: > "$tmp"
+		sed 's/#.*//' "$CHAIND_NG/chains.list" 2>/dev/null | while IFS='=' read -r n m; do
+			n=$(echo $n); m=$(echo $m)
+			case "$n" in ''|*[!a-z0-9_-]*) continue ;; esac
+			case "$m" in ''|*[!a-z0-9_-]*) continue ;; esac
+			d="$CHAIND_NG/data/$n"; c="$d/chain.conf"
+			[ -d "$d" ] && [ ! -L "$d" ] && [ -f "$c" ] && [ ! -L "$c" ] || continue
+			p=$(sed -n 's/#.*//; s/^[[:space:]]*rpc_share[[:space:]]*=[[:space:]]*\(127\.0\.0\.1:[0-9]\{1,5\}\)[[:space:]]*$/\1/p' "$c" | tail -n 1)
+			[ -n "$p" ] || continue
+			nm=$(sed -n 's/#.*//; s/^[[:space:]]*name[[:space:]]*=[[:space:]]*//p' "$c" | tail -n 1 | tr -cd 'A-Za-z0-9 ._()-' | cut -c1-48 | sed 's/[[:space:]]*$//')
+			printf '%s\t%s\t%s\t%s\n' "$n" "$m" "$p" "$nm" >> "$tmp"
+		done
+		chmod 644 "$tmp" && mv -f "$tmp" "$out"
+		sleep 30
+	done
+}
+share_list &
+sharer=$!
 child=""
-trap 'kill "$watcher" 2>/dev/null; [ -n "$child" ] && kill -TERM "$child" 2>/dev/null; exit 0' TERM INT
+trap 'kill "$watcher" "$sharer" 2>/dev/null; [ -n "$child" ] && kill -TERM "$child" 2>/dev/null; exit 0' TERM INT
 while :; do
 	/usr/lib/monos/runas "$U" "$G" /usr/sbin/monos-admin 2>&1 | logger -t admin &
 	child=$!
