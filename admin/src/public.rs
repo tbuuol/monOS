@@ -557,6 +557,16 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 }
                 // name.tld auf jeder Coin (wallets.rs pay_to: Kotia = IP-Besitzer, sonst sein Wallet-Beweis)
                 // die echte Staubgrenze fuer eine Adresse (wallets::dust_of), fuer die Preis-Pruefung der Seite (Nutzer 2026-12-20)
+                // MWEB (mweb.rs, Nutzer 2026-12-21): der ganze Index fuer jeden gleich, die Seite scannt selbst
+                ("GET", "/api/mweb") => {
+                    if !p.limit(&format!("mweb:{pk}"), 6000, 3600) {
+                        return bad(429, "too many requests");
+                    }
+                    match crate::mweb::api(&r.query) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(409, e),
+                    }
+                }
                 ("GET", "/api/dust") => {
                     let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or_default().to_string();
                     match crate::wallets::dust_for(&q("chain="), &q("address=")) {
