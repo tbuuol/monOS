@@ -42,7 +42,8 @@ fn find(key: &str) -> Option<(String, Insc)> {
 }
 
 fn list(app: &App, query: &str, owner: Option<&str>, default_limit: i64) -> Value {
-    let limit = num(query, "limit", default_limit).clamp(1, 1000) as usize;
+    // Sicherheits-Fix 2026-12-21 (A-05): hoechstens 200 Zeilen je Anfrage (je Zeile zwei Namensabfragen)
+    let limit = num(query, "limit", default_limit).clamp(1, 200) as usize;
     let offset = num(query, "offset", 0).max(0) as usize;
     let after = num(query, "after", -1);
     let creator = q(query, "creator").filter(|s| !s.is_empty());

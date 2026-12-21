@@ -20,14 +20,43 @@ use serde_json::{json, Value};
 use super::*;
 
 const SESSION_DAYS: u64 = 30;
+// Obergrenzen im RAM (Sicherheits-Fix 2026-12-21, A-05): Konten sind gratis, also darf keine Tabelle unbegrenzt wachsen
+const MAX_ACCOUNTS: usize = 20_000;
+const MAX_SESSIONS: usize = 50_000;
+const MAX_HIT_KEYS: usize = 50_000;
+/// neue Anmeldungen je Minute fuer alle zusammen (A-05: die Limits je Netz allein halten ein grosses Netz nicht auf)
+const LOGINS_PER_MINUTE: usize = 120;
+
+/// Schluessel fuer die Limits je Herkunft (A-05): IPv4 je Adresse, IPv6 je /64 (ein Anschluss hat 2^64 Adressen)
+pub fn net_key(ip: &str) -> String {
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(a)) => match a.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = a.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        Ok(std::net::IpAddr::V4(a)) => a.to_string(),
+        Err(_) => ip.to_string(),
+    }
+}
 
 pub struct Pub {
     accounts: Mutex<Value>, // nur RAM: { pubkey: {address, coinpub, tag (wartender Claim), pending, history} }
     old: Value,             // accounts.json, nur gelesen (die 9 alten Konten)
     sessions: Mutex<HashMap<String, (String, u64)>>, // nur RAM: sha256(token) -> (pubkey, Ablauf)
     hits: Mutex<HashMap<String, Vec<u64>>>,
+    /// Spiel-Tickets (A-08): sha256(ticket) -> (pubkey, Ablauf); gelten TICKET_SECS und nur fuer GET /api/me
+    tickets: Mutex<HashMap<String, (String, u64)>>,
     host: String,
 }
+
+/// Spiel-Ticket (Sicherheits-Fix 2026-12-21, A-08): Caddy holt es beim Verbinden mit dem LWQ-Haus (forward_auth auf
+/// /lwq/ws) und gibt dem Haus statt des 30-Tage-Cookies nur das. Es gilt 60 s und nur fuer GET /api/me.
+const TICKET_SECS: u64 = 60;
+const MAX_TICKETS: usize = 10_000;
+pub const TICKET_HEADER: &str = "X-Arcade-Ticket";
 
 fn conf(app: &App, key: &str, default: &str) -> String {
     let s = std::fs::read_to_string(app.cfg.state.join("config")).unwrap_or_default();
@@ -45,6 +74,7 @@ impl Pub {
             old,
             sessions: Default::default(),
             hits: Default::default(),
+            tickets: Default::default(),
             host: conf(app, "PUBLIC_HOST", "arcade.liteworlds.quest"),
         }
     }
@@ -61,6 +91,10 @@ impl Pub {
         if h.len() > 20000 {
             h.retain(|_, v| v.last().map(|x| t - *x < 3600).unwrap_or(false));
         }
+        if h.len() > MAX_HIT_KEYS {
+            // immer noch zu viele (A-05): nur, wer in den letzten 5 Minuten kam, bleibt gezaehlt
+            h.retain(|_, v| v.last().map(|x| t - *x < 300).unwrap_or(false));
+        }
         true
     }
     fn session(&self, cookie: &str) -> Option<String> {
@@ -69,19 +103,70 @@ impl Pub {
         let s = self.sessions.lock().unwrap();
         s.get(&h).filter(|(_, exp)| *exp > now()).map(|(pk, _)| pk.clone())
     }
+    /// A-08: ein Spiel-Ticket fuer dieses Konto (Cookie-Form "arcade=t<hex>", gilt TICKET_SECS)
+    fn new_ticket(&self, pubkey: &str) -> String {
+        let mut b = [0u8; 32];
+        getrandom::getrandom(&mut b).ok();
+        let tok = format!("t{}", hex::encode(b));
+        let mut t = self.tickets.lock().unwrap();
+        t.retain(|_, (_, exp)| *exp > now());
+        while t.len() >= MAX_TICKETS {
+            let Some(k) = t.iter().min_by_key(|(_, (_, exp))| *exp).map(|(k, _)| k.clone()) else { break };
+            t.remove(&k);
+        }
+        t.insert(hex::encode(sha256(tok.as_bytes())), (pubkey.to_string(), now() + TICKET_SECS));
+        format!("arcade={tok}")
+    }
+    /// A-08: das Konto zu einem Spiel-Ticket (nur fuer GET /api/me)
+    fn ticket(&self, cookie: &str) -> Option<String> {
+        let tok = cookie.split(';').find_map(|c| c.trim().strip_prefix("arcade=")).filter(|t| t.starts_with('t'))?;
+        let h = hex::encode(sha256(tok.as_bytes()));
+        self.tickets.lock().unwrap().get(&h).filter(|(_, exp)| *exp > now()).map(|(pk, _)| pk.clone())
+    }
     fn new_session(&self, pubkey: &str) -> String {
         let mut b = [0u8; 32];
         getrandom::getrandom(&mut b).ok();
         let tok = hex::encode(b);
         let mut s = self.sessions.lock().unwrap();
         s.retain(|_, (_, exp)| *exp > now());
+        // A-05: voll -> die aelteste Sitzung (kleinster Ablauf) geht
+        while s.len() >= MAX_SESSIONS {
+            let Some(k) = s.iter().min_by_key(|(_, (_, exp))| *exp).map(|(k, _)| k.clone()) else { break };
+            s.remove(&k);
+        }
         s.insert(hex::encode(sha256(tok.as_bytes())), (pubkey.to_string(), now() + SESSION_DAYS * 86400));
         tok
     }
     fn end_session(&self, cookie: &str) {
         let Some(tok) = cookie.split(';').find_map(|c| c.trim().strip_prefix("arcade=")) else { return };
         let mut s = self.sessions.lock().unwrap();
-        s.remove(&hex::encode(sha256(tok.as_bytes())));
+        let Some((pk, _)) = s.remove(&hex::encode(sha256(tok.as_bytes()))) else { return };
+        // A-05: ohne weitere Sitzung und ohne wartenden Claim braucht das Konto keinen Platz im RAM mehr
+        let other = s.values().any(|(p, exp)| *p == pk && *exp > now());
+        drop(s);
+        if !other {
+            let mut a = self.accounts.lock().unwrap();
+            if a[pk.as_str()]["pending"].is_null() && a[pk.as_str()]["tag"].is_null() {
+                if let Some(m) = a.as_object_mut() {
+                    m.remove(&pk);
+                }
+            }
+        }
+    }
+    /// Platz fuer ein neues Konto (A-05): Konten ohne gueltige Sitzung und ohne wartenden Claim gehen zuerst
+    fn room_for_account(&self) -> bool {
+        let n = self.accounts.lock().unwrap().as_object().map(|m| m.len()).unwrap_or(0);
+        if n < MAX_ACCOUNTS {
+            return true;
+        }
+        let live: std::collections::HashSet<String> =
+            self.sessions.lock().unwrap().values().filter(|(_, exp)| *exp > now()).map(|(p, _)| p.clone()).collect();
+        let mut a = self.accounts.lock().unwrap();
+        if let Some(m) = a.as_object_mut() {
+            m.retain(|pk, v| live.contains(pk) || !v["pending"].is_null() || !v["tag"].is_null());
+            return m.len() < MAX_ACCOUNTS;
+        }
+        false
     }
 }
 
@@ -128,6 +213,9 @@ fn login(app: &App, p: &Pub, r: &Req) -> Out {
     if !p.limit(&format!("login:{}", r.ip), 30, 300) {
         return bad(429, "too many sign-ins from here, please wait a moment");
     }
+    if !p.limit("login:all", LOGINS_PER_MINUTE, 60) {
+        return bad(429, "many sign-ins right now, please try again in a minute");
+    }
     let b = r.body;
     let (Some(pk), Some(addr), Some(coinpub), Some(nonce), Some(sig), Some(coinsig)) = (
         b["pubkey"].as_str(), b["address"].as_str(), b["coinpub"].as_str(), b["nonce"].as_str(), b["sig"].as_str(), b["coinsig"].as_str(),
@@ -146,6 +234,10 @@ fn login(app: &App, p: &Pub, r: &Req) -> Out {
     let m = login_message(p, nonce);
     if !take_nonce(app, nonce) || !ed_verify(pk, &m, sig) || !verify_message(coinsig, &m, &addr) {
         return bad(400, "sign-in signature does not match (reload the page)");
+    }
+    let known_pk = p.accounts.lock().unwrap().get(pk).is_some();
+    if !known_pk && !p.room_for_account() {
+        return bad(503, "this arcade is full right now, please try again later");
     }
     {
         let mut a = p.accounts.lock().unwrap();
@@ -256,6 +348,24 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
         // die Heimat-Chain (crypto.js setHome: Adressform, Signatur-Praefix), oeffentlich
         ("GET", "/api/home") => ok(crate::home::describe()),
         ("POST", "/api/login") => login(app, p, r),
+        // A-08: Spiel-Ticket fuer das LWQ-Haus. Caddy fragt hier beim Verbinden (forward_auth) und reicht dem Haus nur das
+        // Ticket weiter (Kopf X-Arcade-Ticket -> Cookie). Ohne Sitzung ein leeres Ticket: das Haus sieht dann "nicht
+        // angemeldet", nie das Cookie des Browsers.
+        ("GET", "/api/lwq-ticket") => {
+            if !p.limit(&format!("ticket:{}", r.ip), 120, 60) {
+                return bad(429, "too many requests");
+            }
+            let t = me_pk.as_deref().map(|pk| p.new_ticket(pk)).unwrap_or_else(|| "arcade=none".into());
+            ok(json!({"ticket": t}))
+        }
+        // das Haus fragt mit dem Ticket, wer das ist (nur diese eine Frage)
+        ("GET", "/api/me") if me_pk.is_none() && p.ticket(&r.cookie).is_some() => {
+            let pk = p.ticket(&r.cookie).unwrap_or_default();
+            if p.accounts.lock().unwrap().get(&pk).is_none() {
+                return bad(401, "please sign in");
+            }
+            me(app, p, &pk)
+        }
         // Web Push (swaps.rs): der Service Worker quittiert eine Zustellung (ohne Anmeldung; nur die zufaellige id zaehlt)
         ("POST", "/api/push/ack") => {
             if !p.limit(&format!("pushack:{}", r.ip), 600, 3600) {
@@ -537,7 +647,7 @@ fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http:
             req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string()).unwrap_or_default()
         };
         // Caddy setzt X-Forwarded-For (fremde Angaben des Clients verwirft es); direkt kommt hier niemand hin
-        let ip = hdr("X-Forwarded-For").split(',').next().unwrap_or("").trim().to_string();
+        let ip = net_key(hdr("X-Forwarded-For").split(',').next().unwrap_or("").trim());
         let cookie = hdr("Cookie");
         let url = req.url().to_string();
         let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
@@ -550,6 +660,14 @@ fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http:
             .with_status_code(code)
             .with_header("Content-Type: application/json; charset=utf-8".parse::<tiny_http::Header>().unwrap())
             .with_header("Cache-Control: no-store".parse::<tiny_http::Header>().unwrap());
+        // A-08: das Spiel-Ticket als Kopf, den Caddy (forward_auth copy_headers) dem Haus als Cookie weitergibt
+        if r.path == "/api/lwq-ticket" {
+            if let Some(t) = v["ticket"].as_str().filter(|t| t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'=')) {
+                if let Ok(h) = format!("{TICKET_HEADER}: {t}").parse::<tiny_http::Header>() {
+                    resp = resp.with_header(h);
+                }
+            }
+        }
         if let Some(tok) = set {
             let c = if tok.is_empty() {
                 "Set-Cookie: arcade=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0".to_string()
@@ -583,5 +701,57 @@ mod login_tests {
         assert!(a.starts_with("guest") && a.len() == 11 && a[5..].bytes().all(|c| c.is_ascii_digit()));
         assert_eq!(a, guest_name("AXk2WqfVp1xR8u3n5vHcLm7tYbZr9dE4sQ"));
         assert_ne!(a, guest_name("AXk2WqfVp1xR8u3n5vHcLm7tYbZr9dE4sR"));
+    }
+
+    /// A-05: IPv6 zaehlt je /64, IPv4 je Adresse; IPv4 in IPv6 wie IPv4
+    #[test]
+    fn limits_count_ipv6_per_64() {
+        assert_eq!(net_key("2003:d0:af2b:c900:1:2:3:4"), net_key("2003:d0:af2b:c900:ffff:ffff:ffff:ffff"));
+        assert_ne!(net_key("2003:d0:af2b:c900::1"), net_key("2003:d0:af2b:c901::1"));
+        assert_eq!(net_key("84.174.251.125"), "84.174.251.125");
+        assert_eq!(net_key("::ffff:84.174.251.125"), "84.174.251.125");
+        assert_eq!(net_key(""), "");
+    }
+
+    fn pub_for_test() -> Pub {
+        Pub {
+            accounts: Mutex::new(json!({})),
+            old: json!({}),
+            sessions: Default::default(),
+            hits: Default::default(),
+            tickets: Default::default(),
+            host: "test".into(),
+        }
+    }
+
+    /// A-08: ein Spiel-Ticket ist keine Sitzung, ein Sitzungs-Token kein Ticket; abgelaufen gilt es nicht
+    #[test]
+    fn a_game_ticket_is_not_a_session() {
+        let p = pub_for_test();
+        let sess = p.new_session("pkA");
+        let t = p.new_ticket("pkA");
+        assert!(t.starts_with("arcade=t"));
+        assert_eq!(p.ticket(&t).as_deref(), Some("pkA"));
+        assert_eq!(p.session(&t), None, "ein Ticket oeffnet keine Sitzung");
+        assert_eq!(p.ticket(&format!("arcade={sess}")), None, "eine Sitzung ist kein Ticket");
+        assert_eq!(p.ticket("arcade=none"), None);
+        // abgelaufen
+        for v in p.tickets.lock().unwrap().values_mut() {
+            v.1 = now() - 1;
+        }
+        assert_eq!(p.ticket(&t), None);
+    }
+
+    /// A-05: Abmelden raeumt das Konto aus dem RAM, wenn keine andere Sitzung und kein Claim wartet
+    #[test]
+    fn logout_frees_the_account() {
+        let p = pub_for_test();
+        p.accounts.lock().unwrap()["pkA"] = json!({"address": "x", "tag": null, "pending": null});
+        let s1 = p.new_session("pkA");
+        let s2 = p.new_session("pkA");
+        p.end_session(&format!("arcade={s1}"));
+        assert!(p.accounts.lock().unwrap().get("pkA").is_some(), "zweite Sitzung noch offen");
+        p.end_session(&format!("arcade={s2}"));
+        assert!(p.accounts.lock().unwrap().get("pkA").is_none());
     }
 }

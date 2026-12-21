@@ -4,11 +4,14 @@ import * as C from './crypto.js';
 
 const API = 'api';
 const VAULT = 'monos-admin-vault';
-// Umbenennung ArcadeOS -> monOS (2026-12-19): der Tresor unter dem alten Namen wird einmal hierher kopiert (der alte bleibt fuer den Rueckfall, faellt beim naechsten Aufraeumen weg)
+// Umbenennung ArcadeOS -> monOS (2026-12-19): der Tresor unter dem alten Namen wird einmal hierher kopiert.
+// Sicherheits-Fix 2026-12-21 (A-W04): danach wird der alte geloescht (eine Kopie weniger im Browser).
 (() => {
   const OLD = 'arcadeos-admin-vault';
   const v = localStorage.getItem(OLD);
-  if (v !== null && localStorage.getItem(VAULT) === null) localStorage.setItem(VAULT, v);
+  if (v === null) return;
+  if (localStorage.getItem(VAULT) === null) localStorage.setItem(VAULT, v);
+  if (localStorage.getItem(VAULT) !== null) localStorage.removeItem(OLD);
 })();
 const $ = (s) => document.querySelector(s);
 const view = $('#view');

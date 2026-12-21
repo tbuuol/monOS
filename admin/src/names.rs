@@ -44,7 +44,8 @@ pub fn name_of(addr: &str) -> Option<String> {
             return v.clone();
         }
     }
-    let v = crate::mbx::call("mb_owner", json!([a])).ok()?["shown"].as_str().map(String::from);
+    // Sicherheits-Fix 2026-12-21 (A-05): auch ein Fehler wird KEEP Sekunden gemerkt (sonst je Anfrage ein neuer RPC)
+    let v = crate::mbx::call("mb_owner", json!([a.clone()])).ok().and_then(|r| r["shown"].as_str().map(String::from));
     let mut c = cache().lock().unwrap();
     if c.len() > 5000 {
         c.clear();
