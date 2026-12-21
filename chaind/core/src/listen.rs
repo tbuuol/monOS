@@ -441,7 +441,7 @@ pub(crate) fn answer(c: &Chain, cmd: &str, p: &[u8], tip: u32) -> Result<Vec<(&'
     Ok(msgs)
 }
 
-fn serve(c: &Arc<Chain>, l: &Listen, mut s: TcpStream, addr: SocketAddr, ip: IpAddr, id: u64, keep: bool) -> Result<(), String> {
+fn serve(c: &Arc<Chain>, l: &Listen, mut s: TcpStream, addr: SocketAddr, _ip: IpAddr, _id: u64, keep: bool) -> Result<(), String> {
     let magic = c.params.magic;
     s.set_read_timeout(Some(HANDSHAKE)).ok();
     s.set_write_timeout(Some(WRITE)).ok();

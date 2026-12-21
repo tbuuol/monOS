@@ -99,6 +99,18 @@ pub struct Built {
     pub coinstake_blank: Vec<u8>,
 }
 
+impl Built {
+    /// A block signed elsewhere (kotsign), seen as `build` would give it.
+    pub fn from_raw(p: &ChainParams, raw: Vec<u8>) -> Result<Built, String> {
+        let blk = Block::parse_with(&raw, &p.format).map_err(|e| format!("the signer's block does not parse: {e}"))?;
+        if blk.txs.len() < 2 {
+            return Err("the signer's block has no coinstake".into());
+        }
+        let coinstake_blank = blank_script_sig(&blk.txs[1]).ok_or("the signer's coinstake has no input")?;
+        Ok(Built { header: blk.header, coinbase: blk.txs[0].raw.clone(), coinstake_blank, raw })
+    }
+}
+
 /// The public key a coin's script pays to, when it is P2PK.
 pub fn p2pk_key(script: &[u8]) -> Option<&[u8]> {
     let n = *script.first()? as usize;
@@ -367,6 +379,8 @@ pub struct Staker {
     pub view: ChainView,
     pub idx: Arc<Index>,
     pub wallet: Option<Arc<Wallet>>,
+    /// kotsign (conf `signer=`): signs for a wallet of public keys only (security review B-04)
+    pub signer: Option<crate::signer::Client>,
     pub mode: Mode,
     pub watch_file: Option<String>,
     pub off_file: String,
@@ -376,6 +390,13 @@ pub struct Staker {
 impl Staker {
     fn say(&self, s: &str) {
         chaind_core::log::log(&self.view.chain, &format!("stake: {s}"));
+    }
+
+    /// The whole transaction `txid` from its block at `height` (for kotsign, which reads the coin from it itself).
+    fn coin_tx(&self, txid: &Hash256, height: u32) -> Option<Vec<u8>> {
+        let raw = self.view.block(height)?;
+        let b = Block::parse_with(&raw, &self.view.params.format).ok()?;
+        b.txs.into_iter().find(|t| t.txid == *txid).map(|t| t.raw)
     }
 
     /// The scripts staked: the wallet's, and in dry mode those of the watch file too.
@@ -422,6 +443,13 @@ impl Staker {
         if keyed && self.wallet.is_none() {
             self.say(&format!("mode {} needs the wallet's keys (wallet=): staking stays off", self.mode.name()));
             return;
+        }
+        if keyed && !self.wallet.as_ref().is_some_and(|w| w.has_secrets()) && self.signer.is_none() {
+            self.say(&format!("mode {}: the wallet has public keys only and there is no signer= (kotsign): staking stays off", self.mode.name()));
+            return;
+        }
+        if let Some(s) = &self.signer {
+            self.say(&format!("blocks are signed by kotsign ({})", s.path));
         }
         let self_ok = match self_test(p) {
             Ok(()) => {
@@ -585,13 +613,28 @@ impl Staker {
                     continue;
                 }
                 n_hits += 1;
-                let key = if keyed { self.wallet.as_ref().and_then(|w| w.key_for_script(&c.script)) } else { None };
+                // the key: here (a wallet with secret keys) or in kotsign (chaind's public wallet + signer=, B-04)
+                let local = if keyed { self.wallet.as_ref().and_then(|w| w.key_for_script(&c.script)) } else { None };
+                let pk = if keyed { self.wallet.as_ref().and_then(|w| w.pubkey_for_script(&c.script)) } else { None };
+                let remote = if local.is_none() && pk.is_some() { self.signer.as_ref() } else { None };
+                let can_sign = local.is_some() || remote.is_some();
+                // kotsign gets the coin's whole transaction: it reads value and script from it itself
+                let coin_tx = remote.and_then(|_| self.coin_tx(&txid, c.height));
                 // a staked block never carries the Scrypt PoW bit, also on top of a proof-of-work block (bad-proof-type)
+                let version = tiph.version & !crate::kotia::SCRYPT_POW_VERSION_BIT;
                 // the mempool's transactions (only when we can sign: a dry/unkeyed hit is built bare to compare)
-                let (txs, fees) = if key.is_some() { self.pick(slot) } else { (Vec::new(), 0) };
-                let make = |txs: &[Tx], fees: u64| build(p, tiph.version & !crate::kotia::SCRYPT_POW_VERSION_BIT, tipid, height, slot, bits, &txid, vout, c.value, &c.script, key, txs, fees);
+                let (txs, fees) = if can_sign { self.pick(slot) } else { (Vec::new(), 0) };
+                let make = |txs: &[Tx], fees: u64| -> Result<Built, String> {
+                    match remote {
+                        Some(cl) => {
+                            let ct = coin_tx.as_deref().ok_or("the coin's transaction is not in the block store")?;
+                            Built::from_raw(p, cl.stake(version, tipid, height, slot, bits, ct, vout, txs, fees)?)
+                        }
+                        None => build(p, version, tipid, height, slot, bits, &txid, vout, c.value, &c.script, local, txs, fees),
+                    }
+                };
                 let check = |b: &Built, txs: &[Tx], fees: u64| -> Result<(), String> {
-                    let Some((_, pk)) = key else { return Err("no key".into()) };
+                    let Some(pk) = pk.filter(|_| can_sign) else { return Err("no key".into()) };
                     verify(p, &b.raw, tipid, height, slot, bits, Some(&modifier), &txid, vout, c.value, &c.script, c.time, pk, txs, fees)?;
                     if !txs.is_empty() {
                         let blk = Block::parse_with(&b.raw, &p.format).map_err(|e| e.to_string())?;
@@ -600,8 +643,8 @@ impl Staker {
                     Ok(())
                 };
                 let mut built = make(&txs, fees);
-                let mut checked = match (&built, key) {
-                    (Ok(b), Some(_)) => match check(b, &txs, fees) {
+                let mut checked = match (&built, can_sign) {
+                    (Ok(b), true) => match check(b, &txs, fees) {
                         Ok(()) => true,
                         Err(e) if !txs.is_empty() => {
                             // never lose the stake for a transaction: the block goes without them
@@ -635,7 +678,7 @@ impl Staker {
                 let what = match (&built, checked) {
                     (Err(e), _) => format!("not built: {e}"),
                     (Ok(_), true) => "built, signed, passed every check".to_string(),
-                    (Ok(_), false) if key.is_some() => "built but refused".to_string(),
+                    (Ok(_), false) if can_sign => "built but refused".to_string(),
                     (Ok(_), false) => "built unsigned to compare".to_string(),
                 };
                 self.say(&format!("HIT for block {height} at slot {slot}: coin {}:{vout} ({} KOT) - {what}", txid.to_hex(), c.value as f64 / 1e8));
