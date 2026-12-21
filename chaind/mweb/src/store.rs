@@ -9,6 +9,8 @@
 //!   masked value u64 LE | masked nonce 16 (zeros where there are no standard fields) = 157 bytes
 //! - `T` the block's time u32 LE (only blocks with MWEB data)
 //! Table `mw_id`: output id -> height | seq (which outputs exist; an input with an unknown id is counted).
+//! Table `mw_spent`: output id -> height of the block that spent it (for the mempool: is an MWEB coin still unspent;
+//! 2026-12-21 sending, filled from the `I` rows once when it is new: meta `v` = 2).
 //! Table `mw_meta`: `done` (height), `id`|height (block ids of the last KEEP blocks), counters.
 
 use crate::parse::{Kernel, MwBlock, Output};
@@ -30,6 +32,7 @@ pub struct Store {
     pub env: Env,
     pub t: Table,
     pub ids: Table,
+    pub spent: Table,
     pub meta: Table,
 }
 
@@ -92,8 +95,28 @@ impl Store {
         let t = env.create_table(&mut w, "mw").map_err(e)?;
         let ids = env.create_table(&mut w, "mw_id").map_err(e)?;
         let meta = env.create_table(&mut w, "mw_meta").map_err(e)?;
+        let spent = env.create_table(&mut w, "mw_spent").map_err(e)?;
+        // an index from before mw_spent: filled from its I rows, once
+        if meta.get(&w, b"v").map_err(e)?.is_none() {
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = t.range(&w, (Bound::Unbounded, Bound::Unbounded)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+            for (k, v) in rows.iter().filter(|(k, _)| k.get(4) == Some(&b'I')) {
+                spent.put(&mut w, v, &k[..4]).map_err(e)?;
+            }
+            meta.put(&mut w, b"v", &2u32.to_be_bytes()).map_err(e)?;
+        }
         w.commit().map_err(e)?;
-        Ok(Store { env, t, ids, meta })
+        Ok(Store { env, t, ids, spent, meta })
+    }
+
+    /// An unspent MWEB output: (commitment, Ko)
+    pub fn coin(&self, r: &RoTxn, id: &[u8; 32]) -> R<Option<([u8; 33], [u8; 33])>> {
+        if self.spent.get(r, id).map_err(e)?.is_some() {
+            return Ok(None);
+        }
+        let Some(at) = self.ids.get(r, id).map_err(e)? else { return Ok(None) };
+        let (h, seq) = (u32::from_be_bytes(at[..4].try_into().unwrap()), u32::from_be_bytes(at[4..8].try_into().unwrap()));
+        let Some(rec) = self.t.get(r, &key(h, b'O', seq)).map_err(e)? else { return Ok(None) };
+        Ok(Some((rec[33..66].try_into().unwrap(), rec[99..132].try_into().unwrap())))
     }
 
     pub fn done(&self, r: &RoTxn) -> R<(u32, Option<[u8; 32]>)> {
@@ -112,11 +135,6 @@ impl Store {
     fn add(&self, w: &mut RwTxn, c: &[u8], d: i64) -> R<()> {
         let n = self.count(w, c)? as i64 + d;
         self.meta.put(w, c, &(n.max(0) as u64).to_be_bytes()).map_err(e)
-    }
-
-    /// Only the height: nothing indexed below (the first MWEB block of the chain)
-    pub fn start_at(&self, w: &mut RwTxn, h: u32) -> R<()> {
-        self.meta.put(w, b"done", &h.to_be_bytes()).map_err(e)
     }
 
     pub fn set_done(&self, w: &mut RwTxn, h: u32, id: [u8; 32]) -> R<()> {
@@ -142,6 +160,7 @@ impl Store {
         let mut unknown = 0i64;
         for (i, x) in m.inputs.iter().enumerate() {
             self.t.put(w, &key(h, b'I', i as u32), &x.output_id).map_err(e)?;
+            self.spent.put(w, &x.output_id, &h.to_be_bytes()).map_err(e)?;
             if self.ids.get(w, &x.output_id).map_err(e)?.is_none() {
                 unknown += 1;
             }
@@ -176,7 +195,10 @@ impl Store {
                         self.ids.delete(w, id).map_err(e)?;
                     }
                 }
-                Some(b'I') => i += 1,
+                Some(b'I') => {
+                    i += 1;
+                    self.spent.delete(w, v).map_err(e)?;
+                }
                 Some(b'K') => k += 1,
                 _ => {}
             }
@@ -221,6 +243,10 @@ mod tests {
         w.commit().unwrap();
         let r = s.env.read_txn().unwrap();
         assert_eq!((s.count(&r, b"nO").unwrap(), s.count(&r, b"nI").unwrap(), s.count(&r, b"nU").unwrap()), (3, 3, 1));
+        // spent: 1 and 2; 3 is unspent
+        assert_eq!(s.coin(&r, &[1; 32]).unwrap(), None);
+        assert_eq!(s.coin(&r, &[2; 32]).unwrap(), None);
+        assert_eq!(s.coin(&r, &[3; 32]).unwrap(), Some(([8; 33], [3; 33])));
         drop(r);
         let mut w = s.env.write_txn().unwrap();
         s.take_back(&mut w, 11).unwrap();
@@ -229,6 +255,8 @@ mod tests {
         assert_eq!((s.count(&r, b"nO").unwrap(), s.count(&r, b"nI").unwrap(), s.count(&r, b"nU").unwrap()), (1, 0, 0));
         assert!(s.ids.get(&r, &[2; 32]).unwrap().is_none());
         assert_eq!(s.done(&r).unwrap().0, 10);
+        // output 1 is unspent again after the take-back, with its commitment and Ko
+        assert_eq!(s.coin(&r, &[1; 32]).unwrap(), Some(([8; 33], [3; 33])));
         drop(r);
         drop(s);
         let _ = std::fs::remove_dir_all(&p);

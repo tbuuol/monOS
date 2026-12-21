@@ -13,7 +13,8 @@ use crate::consensus::{self, Spent};
 use crate::ram::Pool;
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Hash256, Tx};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// The minimum fee per 1000 bytes: 0.001 coins, as chaind 0.1 had it. A chain's conf may set `min_fee_per_kb` (what the
 /// coin's own nodes relay is the coin's own rule; a fee below theirs only means the transaction waits).
@@ -55,6 +56,45 @@ pub struct Coin {
     pub script: Vec<u8>,
 }
 
+/// MWEB (Litecoin, chain.conf mweb=on; user 2026-12-21, plan /state/log/mweb-senden-plan-2026-12-21.md): the confirmed
+/// MWEB coins as the module's MWEB index has them.
+pub trait MwebCoins: Send + Sync {
+    /// an unspent MWEB output by its id: (commitment, receiver key Ko)
+    fn mweb_coin(&self, output_id: &[u8; 32]) -> Option<([u8; 33], [u8; 33])>;
+}
+
+/// The MWEB part of a mempool transaction: what it confirms (kernels), spends (MWEB outputs) and makes.
+#[derive(Clone, Debug)]
+pub struct MwInfo {
+    pub kernels: Vec<[u8; 32]>,
+    pub spent: Vec<[u8; 32]>,
+    pub outputs: Vec<[u8; 32]>,
+    pub weight: u64,
+    pub only: bool,
+}
+
+/// A transaction as the wire has it, its MWEB part split off (Litecoin): the canonical part parsed as any other
+/// transaction (its txid; a pure MWEB transaction's txid is BLAKE3 of its MWEB part), `raw` the whole bytes.
+pub struct Decoded {
+    pub tx: Tx,
+    pub mweb: Option<(chaind_mwebzkp::MwTx, chaind_mwebzkp::Split)>,
+}
+
+pub fn decode(params: &ChainParams, raw: &[u8]) -> Result<Decoded, String> {
+    if params.format.mweb {
+        if let Some(s) = chaind_mwebzkp::split(raw).map_err(|_| "TX decode failed".to_string())? {
+            let mw = chaind_mwebzkp::parse(&s.mweb).map_err(|e| format!("bad-mweb-txn ({e})"))?;
+            let mut tx = Tx::parse_with(&s.canonical, &params.format).map_err(|_| "TX decode failed".to_string())?;
+            if s.only {
+                tx.txid = Hash256(chaind_mwebzkp::mweb_txid(&s.mweb));
+            }
+            tx.raw = raw.to_vec();
+            return Ok(Decoded { tx, mweb: Some((mw, s)) });
+        }
+    }
+    Ok(Decoded { tx: Tx::parse_with(raw, &params.format).map_err(|_| "TX decode failed".to_string())?, mweb: None })
+}
+
 /// The confirmed coins, as the module's index has them.
 pub trait CoinSource: Send + Sync {
     fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin>;
@@ -75,6 +115,8 @@ pub struct MemTx {
     pub tx: Tx,
     pub fee: u64,
     pub time: u64,
+    /// Litecoin: its MWEB part (a pure MWEB transaction, a peg-in)
+    pub mweb: Option<MwInfo>,
 }
 
 /// A peer's transaction whose coins were not there at block `at`.
@@ -99,11 +141,44 @@ pub struct Mempool {
     pub min_fee_per_kb: u64,
     /// set aside, oldest first
     waiting: Vec<Waiting>,
+    /// MWEB (chain.conf mweb=on): the confirmed MWEB coins; without them no MWEB transaction is taken
+    mweb: Option<Arc<dyn MwebCoins>>,
+    /// MWEB output id spent -> the mempool transaction spending it; kernel and output ids -> the transaction
+    mw_spent: HashMap<[u8; 32], Hash256>,
+    mw_kernels: HashMap<[u8; 32], Hash256>,
+    mw_outputs: HashMap<[u8; 32], Hash256>,
 }
 
 impl Mempool {
     pub fn new(chain: &str, pool: std::sync::Arc<Pool>, min_fee_per_kb: u64) -> Mempool {
-        Mempool { chain: chain.to_string(), pool, txs: HashMap::new(), spent_by: HashMap::new(), order: Vec::new(), bytes: 0, min_fee_per_kb, waiting: Vec::new() }
+        Mempool {
+            chain: chain.to_string(),
+            pool,
+            txs: HashMap::new(),
+            spent_by: HashMap::new(),
+            order: Vec::new(),
+            bytes: 0,
+            min_fee_per_kb,
+            waiting: Vec::new(),
+            mweb: None,
+            mw_spent: HashMap::new(),
+            mw_kernels: HashMap::new(),
+            mw_outputs: HashMap::new(),
+        }
+    }
+
+    /// MWEB transactions from now on, checked against these coins (the MWEB index)
+    pub fn set_mweb(&mut self, coins: Arc<dyn MwebCoins>) {
+        self.mweb = Some(coins);
+    }
+
+    /// The MWEB index took blocks: what they confirm (kernels) leaves, and what spends the same MWEB outputs.
+    pub fn mweb_confirmed(&mut self, kernels: &[[u8; 32]], spent: &[[u8; 32]]) {
+        let gone: HashSet<Hash256> =
+            kernels.iter().filter_map(|k| self.mw_kernels.get(k)).chain(spent.iter().filter_map(|o| self.mw_spent.get(o))).copied().collect();
+        for id in gone {
+            self.remove(&id);
+        }
     }
 
     /// An output of a mempool transaction (an unconfirmed parent).
@@ -124,6 +199,17 @@ impl Mempool {
         if let Some(t) = self.txs.remove(txid) {
             for i in &t.tx.inputs {
                 self.spent_by.remove(&outkey(&i.prevout.txid, i.prevout.vout));
+            }
+            if let Some(m) = &t.mweb {
+                for k in &m.kernels {
+                    self.mw_kernels.remove(k);
+                }
+                for o in &m.spent {
+                    self.mw_spent.remove(o);
+                }
+                for o in &m.outputs {
+                    self.mw_outputs.remove(o);
+                }
             }
             self.order.retain(|x| x != txid);
             self.bytes = self.bytes.saturating_sub(t.tx.raw.len() as u64);
@@ -161,14 +247,18 @@ impl Mempool {
 
     /// Check a transaction against the confirmed coins and the mempool and take it in. Ok(txid) or Core's reason.
     pub fn accept(&mut self, params: &ChainParams, raw: &[u8], coins: &dyn CoinSource) -> Result<Hash256, String> {
-        let tx = Tx::parse_with(raw, &params.format).map_err(|_| "TX decode failed".to_string())?;
+        let Decoded { tx, mweb } = decode(params, raw)?;
+        // Litecoin MWEB: the canonical part counts as the block will have it (without the MWEB part); a pure MWEB
+        // transaction has none (GetTransactionWeight)
+        let only = mweb.as_ref().is_some_and(|m| m.1.only);
+        let canon_len = mweb.as_ref().map_or(raw.len(), |m| m.1.canonical.len());
         if tx.is_coinbase() {
             return Err("coinbase".into());
         }
-        if tx.inputs.is_empty() || tx.outputs.is_empty() {
+        if !only && (tx.inputs.is_empty() || tx.outputs.is_empty()) {
             return Err("bad-txns-vin-empty / vout-empty".into());
         }
-        if tx.encode_legacy().len() * 3 + raw.len() > MAX_TX_WEIGHT {
+        if tx.encode_legacy().len() * 3 + canon_len > MAX_TX_WEIGHT {
             return Err("tx-size".into());
         }
         if self.txs.contains_key(&tx.txid) {
@@ -209,15 +299,69 @@ impl Mempool {
         if vin < vout {
             return Err("bad-txns-in-belowout".into());
         }
-        let fee = (vin - vout) as u64;
+        let mut fee = (vin - vout) as u64;
+        // Litecoin MWEB (Node::CheckTransaction, Policy::IsStandardTx/CheckWeight, CheckTxInputs, CheckTransactionMWEB)
+        let mut mw_need = 0u64;
+        let mut mw_extra = 0u64;
+        let mut info = None;
+        if let Some((m, _)) = &mweb {
+            let src = self.mweb.clone().ok_or("this node takes no MWEB transactions")?;
+            m.standard()?;
+            let mut pegins = HashMap::new();
+            for o in &tx.outputs {
+                if let Some(k) = chaind_mwebzkp::pegin_kernel(&o.script_pubkey) {
+                    if pegins.insert(k, o.value).is_some() {
+                        return Err("duplicate-tx-pegins".into());
+                    }
+                }
+            }
+            let kp = m.pegins();
+            if kp.len() != pegins.len() || kp.iter().any(|(k, v)| pegins.get(k) != Some(v)) {
+                return Err("pegin-mismatch".into());
+            }
+            // with canonical inputs: only peg-in kernels (no aggregation, mweb_policy.cpp)
+            if !only && pegins.keys().copied().collect::<HashSet<_>>() != m.kernel_ids().into_iter().collect::<HashSet<_>>() {
+                return Err("kernel-mismatch".into());
+            }
+            for (v, s) in m.pegouts() {
+                if chaind_mwebzkp::pegin_kernel(&s).is_some() {
+                    return Err("mweb-pegout-pegin-script".into());
+                }
+                if v > vr.max_money {
+                    return Err("bad-txns-vout-toolarge".into());
+                }
+            }
+            if m.kernel_ids().iter().any(|k| self.mw_kernels.contains_key(k)) || m.output_ids().iter().any(|o| self.mw_outputs.contains_key(o)) {
+                return Err("txn-mempool-conflict".into());
+            }
+            for i in &m.inputs {
+                if self.mw_spent.contains_key(&i.output_id) {
+                    return Err("txn-mempool-conflict".into());
+                }
+                let (c, ko) = src.mweb_coin(&i.output_id).ok_or(MISSING)?;
+                if c != i.commit || ko != i.ko {
+                    return Err("bad-txns-input-mismatch".into());
+                }
+            }
+            m.validate().map_err(|e| format!("bad-mweb-txn ({e})"))?;
+            fee = fee.checked_add(m.fee().ok_or("bad-txns-mwebfee-outofrange")?).ok_or("bad-txns-mwebfee-outofrange")?;
+            let w = m.weight();
+            // GetMWEBAdmissionFee: the flat 100 per weight, or the rate on 100 vbytes per weight if that is more
+            mw_need = chaind_mwebzkp::admission_fee(w).max(self.min_fee_per_kb * w * 100 / 1000);
+            mw_extra = chaind_mwebzkp::extra_weight(m, only);
+            info = Some(MwInfo { kernels: m.kernel_ids(), spent: m.spent_ids(), outputs: m.output_ids(), weight: w, only });
+        } else if params.format.mweb && tx.outputs.iter().any(|o| chaind_mwebzkp::pegin_kernel(&o.script_pubkey).is_some()) {
+            // a peg-in without its MWEB part (Node::CheckTransaction)
+            return Err("pegin-count-mismatch".into());
+        }
         // per 1000 vbytes, as Core counts them: a SegWit transaction's witness weighs a quarter (BIP141); until 2026-12-01
         // the raw size was taken, so a SegWit payment at the coin's minimum rate was refused
-        let weight = (tx.encode_legacy().len() * 3 + raw.len()) as u64;
+        let weight = if only { 0 } else { (tx.encode_legacy().len() * 3 + canon_len) as u64 } + mw_extra;
         // ... and with the signature operations as Core (GetVirtualTransactionSize, -bytespersigop 20): a transaction
         // counts at least sigop cost x 20 weight. A bare CHECKMULTISIG output counts 20 sigops (= 400 vbytes): an Omni
         // Class B transaction at the plain size was taken here but refused by the network (user 2026-12-16)
         let vsize = weight.max(sigop_cost(&tx, &spent) * BYTES_PER_SIGOP).div_ceil(4);
-        let need = self.min_fee_per_kb * vsize / 1000;
+        let need = self.min_fee_per_kb * vsize / 1000 + mw_need;
         if fee < need {
             return Err(format!("min relay fee not met: {fee} < {need} (66: insufficient priority)"));
         }
@@ -227,7 +371,17 @@ impl Mempool {
         }
         if let Some(flags) = consensus::script_flags(params, height, true) {
             let sp: Vec<Spent> = spent.iter().map(|c| Spent { value: c.value, script: &c.script, height: c.height.min(tip), coinbase: c.coinbase, pegout: c.pegout }).collect();
-            consensus::tx_scripts(params, &tx, &sp, height, flags).map_err(|e| format!("mandatory-script-verify-flag-failed ({})", e.why))?;
+            // Litecoin MWEB: the scripts are checked on the canonical part (libbitcoinconsensus knows no MWEB part; the
+            // signatures do not cover it)
+            let canon;
+            let checked = match &mweb {
+                Some((_, s)) => {
+                    canon = Tx { raw: s.canonical.clone(), ..tx.clone() };
+                    &canon
+                }
+                None => &tx,
+            };
+            consensus::tx_scripts(params, checked, &sp, height, flags).map_err(|e| format!("mandatory-script-verify-flag-failed ({})", e.why))?;
         }
         // its memory comes from the process' pool: a full pool refuses it (the chain's own work goes first)
         if !self.pool.try_take(&self.chain, raw.len() as u64) {
@@ -237,9 +391,20 @@ impl Mempool {
         for i in &tx.inputs {
             self.spent_by.insert(outkey(&i.prevout.txid, i.prevout.vout), txid);
         }
+        if let Some(m) = &info {
+            for k in &m.kernels {
+                self.mw_kernels.insert(*k, txid);
+            }
+            for o in &m.spent {
+                self.mw_spent.insert(*o, txid);
+            }
+            for o in &m.outputs {
+                self.mw_outputs.insert(*o, txid);
+            }
+        }
         self.bytes += raw.len() as u64;
         self.order.push(txid);
-        self.txs.insert(txid, MemTx { tx, fee, time: now });
+        self.txs.insert(txid, MemTx { tx, fee, time: now, mweb: info });
         Ok(txid)
     }
 
@@ -523,5 +688,124 @@ mod tests {
         let mut first = [9u8; 32];
         first[..4].copy_from_slice(&0u32.to_le_bytes());
         assert!(!mp.is_waiting(&Hash256(first)));
+    }
+}
+
+/// MWEB in the mempool (Litecoin): transactions built in the browser (mwebtx.js), checked as Litecoin does
+#[cfg(test)]
+mod mweb_tests {
+    use super::*;
+
+    fn load(n: &str) -> Vec<u8> {
+        let p = format!("{}/../mwebzkp/testdata/{n}", env!("CARGO_MANIFEST_DIR"));
+        let s = std::fs::read_to_string(p).unwrap();
+        (0..s.trim().len()).step_by(2).map(|i| u8::from_str_radix(&s.trim()[i..i + 2], 16).unwrap()).collect()
+    }
+
+    struct Coins(HashMap<OutKey, Coin>);
+    impl CoinSource for Coins {
+        fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin> {
+            self.0.get(&outkey(txid, vout)).cloned()
+        }
+        fn height(&self) -> u32 {
+            200
+        }
+    }
+    /// the MWEB coins: the inputs' own (commitment, Ko), as the index would have them
+    struct Mw(HashMap<[u8; 32], ([u8; 33], [u8; 33])>);
+    impl MwebCoins for Mw {
+        fn mweb_coin(&self, id: &[u8; 32]) -> Option<([u8; 33], [u8; 33])> {
+            self.0.get(id).copied()
+        }
+    }
+
+    fn only(mw: &[u8]) -> Vec<u8> {
+        [&[2, 0, 0, 0, 0, 8, 0, 0, 1][..], mw, &[0; 4]].concat()
+    }
+
+    fn setup(known: bool) -> (Mempool, Coins) {
+        let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), 1000);
+        let mut m = HashMap::new();
+        if known {
+            for n in ["js-mweb-to-mweb.hex", "js-pegout.hex"] {
+                for i in chaind_mwebzkp::parse(&load(n)).unwrap().inputs {
+                    m.insert(i.output_id, (i.commit, i.ko));
+                }
+            }
+        }
+        mp.set_mweb(Arc::new(Mw(m)));
+        let mut c = HashMap::new();
+        c.insert(outkey(&Hash256([7; 32]), 0), Coin { value: 30_000_000, height: 10, coinbase: false, pegout: false, script: vec![0x51] });
+        (mp, Coins(c))
+    }
+
+    #[test]
+    fn mweb_to_mweb_is_taken_and_leaves_with_its_kernel() {
+        let p = &arcade_chain::params::LITECOIN_REGTEST;
+        assert!(p.format.mweb);
+        let mw = load("js-mweb-to-mweb.hex");
+        let t = chaind_mwebzkp::parse(&mw).unwrap();
+        // the coin it spends not known (yet): set aside as any other
+        let (mut mp, coins) = setup(false);
+        assert_eq!(mp.accept(p, &only(&mw), &coins).unwrap_err(), MISSING);
+        let (mut mp, coins) = setup(true);
+        let id = mp.accept(p, &only(&mw), &coins).unwrap();
+        assert_eq!(id.0, chaind_mwebzkp::mweb_txid(&mw));
+        assert_eq!(mp.txs[&id].fee, 3_900);
+        assert_eq!(mp.accept(p, &only(&mw), &coins).unwrap_err(), "txn-already-in-mempool");
+        // the same coin spent again (the peg-out spends it too): conflict
+        assert_eq!(mp.accept(p, &only(&load("js-pegout.hex")), &coins).unwrap_err(), "txn-mempool-conflict");
+        // the MWEB index takes the block with its kernel: gone
+        mp.mweb_confirmed(&t.kernel_ids(), &[]);
+        assert!(mp.txs.is_empty() && mp.mw_spent.is_empty() && mp.mw_kernels.is_empty());
+        // a changed byte: refused
+        let mut bad = mw.clone();
+        bad[64 + 1 + 1 + 32 + 33 + 33 + 33 + 5] ^= 1;
+        assert!(mp.accept(p, &only(&bad), &coins).is_err());
+    }
+
+    /// GetTransactionWeight: a peg-out output counts as a CTxOut x 4 at the relay rate, on top of 100 per weight
+    #[test]
+    fn pegout_pays_its_output_bytes_too() {
+        let p = &arcade_chain::params::LITECOIN_REGTEST;
+        let (mut mp, coins) = setup(true);
+        assert_eq!(mp.accept(p, &only(&load("js-pegout.hex")), &coins).unwrap_err(), "min relay fee not met: 2200 < 2231 (66: insufficient priority)");
+    }
+
+    #[test]
+    fn pegin_needs_its_output_and_its_mweb_part() {
+        let p = &arcade_chain::params::LITECOIN_REGTEST;
+        let (mut mp, coins) = setup(true);
+        let mw = load("js-pegin.hex");
+        let kid = load("js-pegin.kernel");
+        let canon = |amount: u64| -> Vec<u8> {
+            let mut v = vec![2, 0, 0, 0, 1];
+            v.extend([7u8; 32]);
+            v.extend(0u32.to_le_bytes());
+            v.push(0);
+            v.extend(0xffff_fffeu32.to_le_bytes());
+            v.push(2);
+            v.extend(amount.to_le_bytes());
+            v.extend([34, 0x59, 0x20]);
+            v.extend(&kid);
+            v.extend(9_000_000u64.to_le_bytes());
+            v.extend([1, 0x51]);
+            v
+        };
+        let with = |c: Vec<u8>| -> Vec<u8> { [&c[..4], &[0, 8], &c[4..], &[1], &mw, &[0; 4]].concat() };
+        // without the MWEB part: refused (Core: pegin-count-mismatch)
+        let plain = [canon(20_000_000), vec![0; 4]].concat();
+        assert_eq!(mp.accept(p, &plain, &coins).unwrap_err(), "pegin-count-mismatch");
+        // another amount than the kernel's
+        assert_eq!(mp.accept(p, &with(canon(19_000_000)), &coins).unwrap_err(), "pegin-mismatch");
+        // right: taken, its txid is that of the canonical part, the fee both parts
+        let raw = with(canon(20_000_000));
+        let id = mp.accept(p, &raw, &coins).unwrap();
+        assert_eq!(id, Tx::parse_with(&[canon(20_000_000), vec![0; 4]].concat(), &p.format).unwrap().txid);
+        assert_eq!(mp.txs[&id].fee, 1_000_000 + 2_100);
+        assert!(mp.txs[&id].mweb.as_ref().is_some_and(|m| !m.only));
+        // the block has it without the MWEB part: it leaves by its txid
+        mp.block_connected(&[Tx::parse_with(&[canon(20_000_000), vec![0; 4]].concat(), &p.format).unwrap()]);
+        assert!(mp.txs.is_empty() && mp.mw_kernels.is_empty());
     }
 }

@@ -1655,6 +1655,7 @@ version = "0.2.0"
 dependencies = [
  "arcade-chain",
  "bitcoinconsensus",
+ "chaind-mwebzkp",
  "libc",
  "rayon",
  "rocksdb",
@@ -1711,6 +1712,15 @@ dependencies = [
  "chaind-core",
  "hex",
  "serde_json",
+]
+
+[[package]]
+name = "chaind-mwebzkp"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "cc",
+ "hex",
 ]
 
 [[package]]

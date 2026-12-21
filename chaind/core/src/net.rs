@@ -29,7 +29,7 @@ use crate::module::Stage;
 use crate::peers::{Lease, PeerBook};
 use crate::sync::{Chain, Relayed};
 use arcade_chain::encode::write_varint;
-use arcade_chain::format::MSG_WITNESS_FLAG;
+use arcade_chain::format::{MSG_MWEB_FLAG, MSG_WITNESS_FLAG};
 use arcade_chain::hash::sha256d;
 use arcade_chain::p2p::{encode_message, parse_addr, parse_version, PeerVersion, MSG_BLOCK, MSG_TX};
 use arcade_chain::Hash256;
@@ -361,7 +361,20 @@ impl Net {
         let g = self.txs.lock().unwrap();
         let t = g.as_ref()?;
         let mp = t.mempool.lock().unwrap();
-        mp.txs.get(id).map(|m| tx_for_getdata(kind, &m.tx))
+        mp.txs.get(id).map(|m| match &m.mweb {
+            // Litecoin MWEB: asked without the MWEB flag, as Core answers then (SERIALIZE_NO_MWEB): without the MWEB part
+            Some(_) if kind & MSG_MWEB_FLAG == 0 => match chaind_mwebzkp::split(&m.tx.raw).ok().flatten() {
+                Some(s) if kind & MSG_WITNESS_FLAG != 0 => s.canonical,
+                _ => m.tx.encode_legacy(),
+            },
+            _ => tx_for_getdata(kind, &m.tx),
+        })
+    }
+
+    /// A mempool transaction with an MWEB part (Litecoin): announced only to peers with NODE_MWEB
+    fn is_mweb_tx(&self, id: &Hash256) -> bool {
+        let g = self.txs.lock().unwrap();
+        g.as_ref().is_some_and(|t| t.mempool.lock().unwrap().txs.get(id).is_some_and(|m| m.mweb.is_some()))
     }
 
     /// Waiting here already: in the mempool, or set aside until the next block.
@@ -380,7 +393,7 @@ impl Net {
         let c = self.chain().ok_or("chain stopped")?;
         let id = match self.accept(raw) {
             Ok(id) => id,
-            Err(e) if e == "txn-already-in-mempool" => arcade_chain::Tx::parse_with(raw, &c.params.format).map_err(|_| "TX decode failed".to_string())?.txid,
+            Err(e) if e == "txn-already-in-mempool" => crate::mempool::decode(c.params, raw)?.tx.txid,
             Err(e) => return Err(e),
         };
         {
@@ -402,13 +415,14 @@ impl Net {
     /// Announce a transaction (inv) to every peer that relays transactions and does not know it yet, except `from`.
     /// Returns to how many it went.
     fn announce_tx(&self, id: Hash256, from: Option<u64>) -> usize {
+        let mweb = self.is_mweb_tx(&id);
         let mut p = Vec::new();
         write_varint(&mut p, 1);
         p.extend_from_slice(&MSG_TX.to_le_bytes());
         p.extend_from_slice(&id.0);
         let mut n = 0;
         for c in self.conns() {
-            if Some(c.id) == from || !c.relay_txs {
+            if Some(c.id) == from || !c.relay_txs || (mweb && c.services() & NODE_MWEB == 0) {
                 continue;
             }
             if !c.known.lock().unwrap().insert(id) {
@@ -759,7 +773,11 @@ impl Net {
                 }
                 if !want.is_empty() {
                     // with the witness on SegWit chains: without it a SegWit transaction fails the script check
-                    let kind = if chain.params.format.segwit { MSG_TX | MSG_WITNESS_FLAG } else { MSG_TX };
+                    let mut kind = if chain.params.format.segwit { MSG_TX | MSG_WITNESS_FLAG } else { MSG_TX };
+                    // Litecoin: with the MWEB part from a peer that has it (GetFetchFlags), else a peg-in comes without it
+                    if chain.params.format.mweb && c.services() & NODE_MWEB != 0 {
+                        kind |= MSG_MWEB_FLAG;
+                    }
                     c.send("getdata", &inv_payload(kind, &want));
                 }
             }
@@ -767,7 +785,7 @@ impl Net {
                 if c.kind == Kind::BlockOnly || p.is_empty() {
                     return Ok(());
                 }
-                let Ok(tx) = arcade_chain::Tx::parse_with(p, &chain.params.format) else { return Ok(()) };
+                let Ok(crate::mempool::Decoded { tx, .. }) = crate::mempool::decode(chain.params, p) else { return Ok(()) };
                 // only one we asked for (its id computed from the bytes, not taken from the peer)
                 if !c.asked.lock().unwrap().remove(&tx.txid) {
                     return Ok(());
@@ -1080,6 +1098,9 @@ fn inv_payload_kinds(items: &[(u32, Hash256)]) -> Vec<u8> {
     p
 }
 
+/// Litecoin's service bit for a node with MWEB (protocol.h NODE_MWEB)
+const NODE_MWEB: u64 = 1 << 24;
+
 /// A getdata entry asking for a transaction: MSG_TX, also with the witness (1<<30) or MWEB (1<<29) flag. Our version
 /// says NODE_WITNESS, so Litecoin/Bitcoin Core always ask with MSG_WITNESS_TX (2026-12-09).
 fn is_tx_request(kind: u32) -> bool {
@@ -1386,12 +1407,14 @@ mod tests {
         wait_for(&mut inb, "verack");
         inb.write_all(&encode_message(P.magic, "verack", &[])).unwrap();
         assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 1)));
-        // the outbound peer tells of a transaction: we ask for it with the witness flag (a SegWit chain)
+        // the outbound peer tells of a transaction: we ask for it with the witness flag (a SegWit chain), and as it says
+        // NODE_MWEB on a chain with MWEB, with the MWEB flag too (Litecoin GetFetchFlags; a peg-in comes whole)
         let raw = spend(Hash256([2; 32]), 9_000_000);
         let id = arcade_chain::Tx::parse(&raw).unwrap().txid;
         out.write_all(&encode_message(P.magic, "inv", &inv_payload(MSG_TX, &[id]))).unwrap();
         let gd = wait_for(&mut out, "getdata");
-        assert_eq!(crate::listen::parse_inv(&gd), vec![(MSG_TX | MSG_WITNESS_FLAG, id)]);
+        assert!(P.format.mweb && CORE_SERVICES & NODE_MWEB != 0);
+        assert_eq!(crate::listen::parse_inv(&gd), vec![(MSG_TX | MSG_WITNESS_FLAG | MSG_MWEB_FLAG, id)]);
         out.write_all(&encode_message(P.magic, "tx", &raw)).unwrap();
         // checked into the mempool, and on to the inbound peer (not back to the one it came from)
         assert!(until(Duration::from_secs(5), || mp.lock().unwrap().txs.contains_key(&id)));

@@ -13,18 +13,11 @@ use chaind_core::ChainView;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The first block with an extension block (testnet4: 2,215,584, arcade-chain testdata; elsewhere from 0, blocks
-/// without one hold nothing)
-pub fn first_of(chain: &str) -> u32 {
-    match chain {
-        "ltctest" => 2_215_584,
-        _ => 0,
-    }
-}
 
 pub struct Mw {
     pub store: Arc<store::Store>,
-    pub first: u32,
+    /// the chain (best chain ids for `prev`, the header tip)
+    pub view: ChainView,
 }
 
 /// chain.conf `mweb=on`, only on a chain with MWEB (Err: a bad value)
@@ -43,12 +36,20 @@ pub fn wanted(view: &ChainView, conf: &ChainConf) -> Result<bool, String> {
 
 pub fn open(view: &ChainView) -> Result<Arc<Mw>, String> {
     let store = Arc::new(store::Store::open(&view.dir.join("mweb.rocks"))?);
-    Ok(Arc::new(Mw { store, first: first_of(&view.chain) }))
+    Ok(Arc::new(Mw { store, view: view.clone() }))
+}
+
+/// The mempool's MWEB coins: unspent outputs as the index has them
+impl chaind_core::mempool::MwebCoins for Mw {
+    fn mweb_coin(&self, id: &[u8; 32]) -> Option<([u8; 33], [u8; 33])> {
+        let r = self.store.env.read_txn().ok()?;
+        self.store.coin(&r, id).ok().flatten()
+    }
 }
 
 impl Mw {
     pub fn call(&self, method: &str, p: &[serde_json::Value]) -> Option<Result<serde_json::Value, String>> {
-        rpc::call(&self.store, self.first, method, p)
+        rpc::call(&self.store, &self.view, method, p)
     }
 }
 
@@ -79,6 +80,9 @@ impl run::Chain for On {
     fn wait(&self, d: Duration) {
         self.view.wait_for_blocks(d)
     }
+    fn confirmed(&self, kernels: &[[u8; 32]], spent: &[[u8; 32]]) {
+        self.view.mempool.lock().unwrap().mweb_confirmed(kernels, spent);
+    }
     fn status(&self, done: u32, error: Option<String>) {
         if error.is_none() {
             self.view.index_at("mweb", done, 0);
@@ -91,5 +95,5 @@ impl run::Chain for On {
 pub fn spawn(view: &ChainView, mw: &Arc<Mw>, tx: &Arc<TxIndex>) -> Result<std::thread::JoinHandle<()>, String> {
     let on = On { view: view.clone(), tx: tx.clone() };
     let mw = mw.clone();
-    std::thread::Builder::new().name(format!("{}-mweb", view.chain)).spawn(move || run::run(&mw.store, mw.first, &on)).map_err(|e| e.to_string())
+    std::thread::Builder::new().name(format!("{}-mweb", view.chain)).spawn(move || run::run(&mw.store, &on)).map_err(|e| e.to_string())
 }
