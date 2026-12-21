@@ -134,17 +134,9 @@ http:// {
 	}
 	handle @lan {
 		# Sicherheits-Fix 2026-12-21 (A-W04): der Admin hat einen eigenen Port (:81, eigene Herkunft, siehe unten).
-		# Hier gibt es keine Admin-API mehr; /admin/ zeigt nur fuer die Uebergangszeit die Umzugsseite (kein
-		# Admin-Code), die den Tresor dieses Browsers nach :81 mitnimmt. Danach: /admin* -> 404.
-		redir /admin /admin/
-		handle /admin/api/* {
+		# Hier gibt es vom Admin nichts mehr (keine Seite, keine API, keine Umleitung).
+		handle /admin* {
 			respond 404
-		}
-		handle_path /admin/* {
-			root * /state/web/admin-move
-			header Cache-Control no-store
-			header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-			file_server
 		}
 		handle {
 			# A-W04: der Monitor (Inline-Skripte) darf nichts nach aussen schicken und nicht eingebettet werden
