@@ -32,7 +32,8 @@
 
 liteworlds.quest {
 	import site
-	header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	# 2026-12-21 MWEB senden: wasm-unsafe-eval NUR fuer WebAssembly (secp256k1-zkp, mweb.wasm), kein eval fuer JavaScript
+	header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 	header Cross-Origin-Opener-Policy same-origin
 	handle /api/* {
 		# Sicherheits-Fix 2026-12-20 (A-02): Caddy liest den Body ganz (bis 1 MiB, so viel nimmt der Dienst hoechstens), bevor
