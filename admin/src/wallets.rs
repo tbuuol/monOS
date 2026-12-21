@@ -903,13 +903,18 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     if !same_in || !same_out {
         return Err("That is not the offered transaction – nothing sent.".into());
     }
-    let txid = match src {
-        Src::Own(port) => share_rpc(port, "sendrawtransaction", json!([hexs]))?.as_str().unwrap_or("").to_string(),
-        Src::Borrowed => {
-            let (_, a) = crate::borrow::call(&net, &[("sendrawtransaction".into(), json!([hexs]))])?;
-            answer(a.first().ok_or("no answer")?)?.as_str().unwrap_or("").to_string()
+    match src {
+        Src::Own(port) => {
+            share_rpc(port, "sendrawtransaction", json!([hexs]))?;
         }
-    };
+        Src::Borrowed => {
+            // die Antwort des Teilers prueft borrow::check (txid = die der gesendeten Bytes)
+            let (_, a) = crate::borrow::call(&net, &[("sendrawtransaction".into(), json!([hexs]))])?;
+            answer(a.first().ok_or("no answer")?)?;
+        }
+    }
+    // die txid kommt immer aus den signierten Bytes, nie aus einer Antwort (Sicherheits-Review B-05)
+    let txid = t.txid.to_hex();
     app.offers.lock().unwrap().remove(id);
     for (k, e) in cache().lock().unwrap().iter_mut() {
         if k.0 == net && !e.busy {
@@ -917,7 +922,7 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         }
     }
     crate::log(&format!("{} gesendet: {txid}", p.name));
-    Ok(json!({"txid": if txid.is_empty() { t.txid.to_hex() } else { txid }, "chain": net}))
+    Ok(json!({"txid": txid, "chain": net}))
 }
 
 #[cfg(test)]
