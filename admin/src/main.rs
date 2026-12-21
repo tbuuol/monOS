@@ -66,6 +66,27 @@ const ANYDATA: u16 = 200; // payload.py AnyData (Omni-Kopf: version u16 BE, type
 const INSC: &[u8] = b"INSC"; // inscriptions.py MAGIC, VERSION 1
 const KIND_CLAIM: u8 = 3;
 const KIND_TRANSFER: u8 = 4;
+/// hoechstens so viele offene Anmelde-Zufallszahlen (je 600 s gueltig; Sicherheits-Fix A-05)
+const MAX_NONCES: usize = 20_000;
+/// Freigabe fuer das Einrichten eines Betreibers (A-06): Datei im Zustandsordner, root-eigen
+const SETUP_OPEN: &str = "setup-open";
+
+/// Host-Kopf der LAN-Seite (A-06, DNS-Rebinding): nur IP-Adressen, localhost und der Name dieses Geraets
+/// (auch .fritz.box / .local / .lan), nie ein fremder Domainname
+fn lan_host_ok(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    // Port ab: [v6]:port, v4:port, name:port
+    let h = if let Some(rest) = h.strip_prefix('[') {
+        return rest.split_once(']').is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok());
+    } else {
+        h.rsplit_once(':').filter(|(_, p)| p.bytes().all(|c| c.is_ascii_digit())).map(|(n, _)| n.to_string()).unwrap_or(h)
+    };
+    if h.parse::<std::net::IpAddr>().is_ok() || h == "localhost" {
+        return true;
+    }
+    let me = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_ascii_lowercase();
+    !me.is_empty() && [String::new(), ".fritz.box".into(), ".local".into(), ".lan".into()].iter().any(|s| h == format!("{me}{s}"))
+}
 const COIN: u64 = 100_000_000;
 fn min_fee_per_kb() -> u64 {
     home::arcade().fee_per_kb
@@ -327,6 +348,10 @@ fn challenge(app: &App) -> Resp {
     let nonce = hex::encode(b);
     let mut n = app.nonces.lock().unwrap();
     n.retain(|_, t| now() < *t);
+    // Sicherheits-Fix 2026-12-21 (A-05): offene Zufallszahlen begrenzt (die Anmeldung kostet nichts)
+    if n.len() >= MAX_NONCES {
+        return err(503, "too many open sign-ins right now, please try again in a minute");
+    }
     n.insert(nonce.clone(), now() + 600);
     (200, json!({"nonce": nonce, "message": format!("monos-admin\n{node}\n{nonce}")}))
 }
@@ -334,6 +359,12 @@ fn challenge(app: &App) -> Resp {
 fn setup(app: &App, b: &Value) -> Resp {
     if !app.admin.lock().unwrap()["operator"].is_null() {
         return err(409, "Diese Arcade hat schon einen Betreiber.");
+    }
+    // Sicherheits-Fix 2026-12-21 (A-06, Nutzer: Freigabe-Datei): einrichten nur, wenn root per SSH die Datei
+    // angelegt hat - eine fremde Webseite im Browser eines LAN-Geraets (DNS-Rebinding) kann das nicht
+    let open = app.cfg.state.join(SETUP_OPEN);
+    if !std::fs::metadata(&open).is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0) {
+        return err(403, &format!("Einrichten ist gesperrt. Zum Freigeben per SSH als root: touch {}", open.display()));
     }
     let (Some(pubkey), Some(address), Some(nonce), Some(sig)) =
         (b["pubkey"].as_str(), b["address"].as_str(), b["nonce"].as_str(), b["sig"].as_str())
@@ -360,6 +391,8 @@ fn setup(app: &App, b: &Value) -> Resp {
     app.save_admin(&admin);
     drop(admin);
     app.write_about();
+    // die Freigabe gilt genau einmal
+    let _ = std::fs::remove_file(&open);
     log(&format!("Betreiber eingerichtet: {address}"));
     (200, json!({"ok": true}))
 }
@@ -743,7 +776,12 @@ fn main() {
         let mut body = String::new();
         let _ = req.as_reader().take(64 * 1024).read_to_string(&mut body);
         let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-        let (code, v) = route(&app, req.method().as_str(), &req.url().to_string(), &body);
+        let host = req.headers().iter().find(|h| h.field.equiv("Host")).map(|h| h.value.as_str().to_string()).unwrap_or_default();
+        let (code, v) = if lan_host_ok(&host) {
+            route(&app, req.method().as_str(), &req.url().to_string(), &body)
+        } else {
+            (404, json!({"error": "not here"}))
+        };
         let resp = tiny_http::Response::from_string(v.to_string())
             .with_status_code(code)
             .with_header("Content-Type: application/json; charset=utf-8".parse::<tiny_http::Header>().unwrap())
@@ -830,4 +868,30 @@ pub(crate) fn home_inscriptions() -> Vec<(String, insc::Insc)> {
 /// Bis wohin der Inschriften-Index der Heimat gelesen hat
 pub(crate) fn home_index_height() -> u32 {
     appnets::height(arc::NET)
+}
+
+#[cfg(test)]
+mod lan_host_tests {
+    use super::*;
+
+    /// A-06: die LAN-Seite nimmt nur IP-Adressen, localhost und den eigenen Geraetenamen an (gegen DNS-Rebinding)
+    #[test]
+    fn lan_admin_takes_only_ips_and_its_own_name() {
+        assert!(lan_host_ok("192.168.178.24"));
+        assert!(lan_host_ok("192.168.178.24:80"));
+        assert!(lan_host_ok("[fe80::1]:80"));
+        assert!(lan_host_ok("[2003:d0:af2b:c900::24]"));
+        assert!(lan_host_ok("127.0.0.1:8090"));
+        assert!(lan_host_ok("localhost"));
+        let me = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
+        if !me.is_empty() {
+            assert!(lan_host_ok(&me));
+            assert!(lan_host_ok(&format!("{me}.fritz.box:80")));
+            assert!(!lan_host_ok(&format!("{me}.evil.example")));
+        }
+        assert!(!lan_host_ok("rebind.attacker.example"));
+        assert!(!lan_host_ok("192.168.178.24.attacker.example"));
+        assert!(!lan_host_ok(""));
+        assert!(!lan_host_ok("[not-an-ip]"));
+    }
 }

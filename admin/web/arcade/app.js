@@ -63,9 +63,36 @@ const sealed = {
   keep: (b) => idb('readwrite', (st) => st.put(b, SEAL)),
   async forget() { try { sessionStorage.removeItem(SEAL); } catch { /* egal */ } await idb('readwrite', (st) => st.delete(SEAL)); },
 };
+// Sicherheits-Fix 2026-12-21 (A-W03, Nutzer: Rueckfrage): der Block geht erst nach "Allow" in diesem Tab hinaus. Sofort
+// geht nur "asking" zurueck, damit das App-Fenster weiss, dass es warten soll.
 try {
   const bc = new BroadcastChannel('arcade-seal');
-  bc.onmessage = (e) => { const b = sealed.tab(); if (e.data && e.data.q === 'sealed' && acct && b) bc.postMessage({ a: 'sealed', id: e.data.id, blob: b }); };
+  let asking = null;   // die offene Rueckfrage (nur eine zugleich)
+  bc.onmessage = (e) => {
+    if (!e.data || e.data.q !== 'sealed' || typeof e.data.id !== 'string' || !acct || !sealed.tab()) return;
+    const id = e.data.id.slice(0, 40);
+    if (asking) { bc.postMessage({ a: 'denied', id }); return; }
+    bc.postMessage({ a: 'asking', id });
+    const t = document.createElement('div');
+    t.className = 'toast ask-seal';
+    t.setAttribute('role', 'alertdialog');
+    t.innerHTML = '<span>An app window in this browser asks for your account (locked with the password of this tab). Allow it only if you just opened an app.</span><button type="button" class="yes">Allow</button><button type="button" class="alt no">Deny</button>';
+    const done = (yes) => {
+      clearTimeout(asking); asking = null; t.remove();
+      const b = sealed.tab();
+      bc.postMessage(yes && acct && b ? { a: 'sealed', id, blob: b } : { a: 'denied', id });
+    };
+    asking = setTimeout(() => done(false), 115000);
+    t.querySelector('.yes').onclick = () => done(true);
+    t.querySelector('.no').onclick = () => done(false);
+    $('#toasts').prepend(t);
+    if (document.title.indexOf('(!) ') !== 0) {
+      const was = document.title; document.title = `(!) ${was}`;
+      const back = () => { document.title = was; };
+      t.querySelector('.yes').addEventListener('click', back); t.querySelector('.no').addEventListener('click', back);
+      setTimeout(back, 115000);
+    }
+  };
 } catch { /* ohne BroadcastChannel: das App-Fenster fragt dann nach den 12 Woertern */ }
 // Merker dieses Browsers je Konto (App-Zustimmungen, Rueckhol-Notizen): Schluessel = Hash, nie Adresse oder Schluessel
 const localId = (a = acct) => (a ? C.bytesToHex(C.sha256(new TextEncoder().encode(`arcade-local:${a.login.pubkey}`))).slice(0, 24) : '');

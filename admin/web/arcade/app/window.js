@@ -44,15 +44,28 @@ const idbGet = () => new Promise((res) => {
     o.onsuccess = () => { try { const r = o.result.transaction('kv', 'readonly').objectStore('kv').get(SEAL); r.onsuccess = () => res(r.result || null); r.onerror = () => res(null); } catch { res(null); } };
   } catch { res(null); }
 });
-async function sealedBlob() {
+// Sicherheits-Fix 2026-12-21 (A-W03): der Arcade-Tab gibt den Block erst heraus, wenn man dort "Allow" klickt. Er meldet
+// sich sofort mit "asking" (dann wartet dieses Fenster bis 2 Minuten); ohne Meldung in 1,5 s ist kein Arcade-Tab offen.
+async function sealedBlob(note) {
   try { const b = JSON.parse(sessionStorage.getItem(SEAL) || 'null'); if (b) return b; } catch { /* weiter */ }
   const kept = await idbGet();
   if (kept) return kept;
-  return new Promise((res) => {
+  return new Promise((res, rej) => {
     try {
       const bc = new BroadcastChannel('arcade-seal'), q = Math.random().toString(36).slice(2);
-      const t = setTimeout(() => { bc.close(); res(null); }, 1500);
-      bc.onmessage = (e) => { if (e.data && e.data.a === 'sealed' && e.data.id === q && e.data.blob) { clearTimeout(t); bc.close(); res(e.data.blob); } };
+      let t = setTimeout(() => { bc.close(); res(null); }, 1500);
+      bc.onmessage = (e) => {
+        if (!e.data || e.data.id !== q) return;
+        if (e.data.a === 'asking') {
+          clearTimeout(t);
+          t = setTimeout(() => { bc.close(); rej(new Error('No answer in the Arcade tab – try again.')); }, 120000);
+          if (note) note.textContent = 'Switch to your Arcade tab and click "Allow" there …';
+        } else if (e.data.a === 'denied') {
+          clearTimeout(t); bc.close(); rej(new Error('Not allowed in the Arcade tab.'));
+        } else if (e.data.a === 'sealed' && e.data.blob) {
+          clearTimeout(t); bc.close(); res(e.data.blob);
+        }
+      };
       bc.postMessage({ q: 'sealed', id: q });
     } catch { res(null); }
   });
@@ -475,7 +488,7 @@ function certCard(who) {
     bn.onclick = () => end(null);
     const go = async () => {
       by.disabled = bn.disabled = true;
-      try { end(await unlockWith(pw ? pw.value : '')); }
+      try { end(await unlockWith(pw ? pw.value : '', why)); }
       catch (e) { why.textContent = String(e.message || e); by.disabled = bn.disabled = false; }
     };
     by.onclick = go;
@@ -504,11 +517,11 @@ async function playerCert() {
 }
 const pep = (s) => (s / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
 
-async function unlockWith(pw) {
+async function unlockWith(pw, note) {
   if (acct) return acct;
   C = C || await loadC();
   const me = await get('/api/me');
-  const blob = await sealedBlob();
+  const blob = await sealedBlob(note);
   if (!blob) throw new Error('Open the Arcade page in this browser and sign in with your 12 words first (or unlock it there).');
   let words;
   try { words = await C.arcadeOpen(blob, pw); } catch { throw new Error('The password is wrong.'); }
@@ -562,7 +575,7 @@ function sendCard(r, offer) {
       try {
         if (!ready) {
           why.textContent = 'Signing …';
-          const a = await unlockWith(pw ? pw.value : '');
+          const a = await unlockWith(pw ? pw.value : '', why);
           let o = offer, hex = C.signTx(o.tx, a);
           if (r.kind !== 'inscription') {
             const h = await get('/api/feehint?chain=kot').catch(() => ({}));
@@ -714,7 +727,7 @@ function tradeCard(title, lead, prepare, yesText) {
       try {
         if (!ready) {
           why.textContent = 'Checking …';
-          const a = await unlockWith(pw ? pw.value : '');
+          const a = await unlockWith(pw ? pw.value : '', why);
           if (pw) { pw.remove(); pw = null; }
           ready = await prepare(a);
           info.replaceChildren(...ready.lines.map((l) => { const p = document.createElement('p'); p.textContent = l; return p; }));

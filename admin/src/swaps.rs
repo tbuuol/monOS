@@ -532,6 +532,12 @@ fn st() -> std::sync::MutexGuard<'static, St> {
         let rd = |n: &str| std::fs::read_to_string(crate::appnets::state_path(n)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default();
         g.local = rd("swaps.json");
         g.push = rd("push.json");
+        // A-07: alte Abos an andere Ziele als die Push-Dienste der Browser fallen beim Laden weg
+        for list in g.push.values_mut() {
+            if let Some(a) = list.as_array_mut() {
+                a.retain(|s| s["endpoint"].as_str().is_some_and(push_host_ok));
+            }
+        }
     }
     g
 }
@@ -564,7 +570,13 @@ fn rnd() -> String {
 /// Lebenszeichen eines angemeldeten Kontos (jede Anfrage der Seite)
 pub fn seen(addr: &str) {
     if let Some(a) = crate::home::home_address(addr) {
-        st().seen.insert(a, now());
+        let mut g = st();
+        g.seen.insert(a, now());
+        // A-05: Konten sind gratis; ueber 50 000 Eintraege bleibt nur, wer in den letzten 7 Tagen kam
+        if g.seen.len() > 50_000 {
+            let t = now();
+            g.seen.retain(|_, s| t.saturating_sub(*s) < 7 * 86400);
+        }
     }
 }
 
@@ -635,6 +647,21 @@ fn notify(addr: &str, kind: &str, title: &str, body: &str, offer: &str, ttl: u32
     (ok, id)
 }
 
+const MAX_PUSH_ACCOUNTS: usize = 2000;
+
+/// Die Push-Dienste der Browser (Firefox, Chrome/Brave/Edge ueber FCM, Windows, Safari). Nur der Host zaehlt, genau
+/// oder als Unterdomain; ohne Port, ohne Benutzer-Teil.
+fn push_host_ok(ep: &str) -> bool {
+    let Some(rest) = ep.strip_prefix("https://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    if host.contains(['@', ':', '[']) || host.is_empty() {
+        return false;
+    }
+    const EXACT: [&str; 3] = ["fcm.googleapis.com", "android.googleapis.com", "web.push.apple.com"];
+    const SUFFIX: [&str; 3] = [".push.services.mozilla.com", ".notify.windows.com", ".push.apple.com"];
+    EXACT.contains(&host.as_str()) || SUFFIX.iter().any(|s| host.ends_with(s) && host.len() > s.len())
+}
+
 /// Push-Abo eintragen (Browser: PushSubscription.toJSON())
 pub fn subscribe(account: &str, b: &Value) -> Result<Value, (u16, String)> {
     let me = crate::home::home_address(account).ok_or((400, "no Kotia address".to_string()))?;
@@ -643,7 +670,18 @@ pub fn subscribe(account: &str, b: &Value) -> Result<Value, (u16, String)> {
     if !ep.starts_with("https://") || ep.len() > 1000 || p.is_empty() || a.is_empty() || p.len() > 200 || a.len() > 100 {
         return Err((400, "that is not a push subscription".into()));
     }
+    // Sicherheits-Fix 2026-12-21 (A-07): die Box schickt nur an bekannte Push-Dienste, nie an frei gewaehlte Ziele
+    // (Fritzbox, LAN, eigene Ports)
+    if !push_host_ok(ep) {
+        return Err((400, "push only through the browser's own push service".into()));
+    }
     let mut g = st();
+    // A-05: Abos fuer hoechstens MAX_PUSH_ACCOUNTS Konten; voll -> das am laengsten nicht gesehene Konto faellt raus
+    if !g.push.contains_key(&me) && g.push.len() >= MAX_PUSH_ACCOUNTS {
+        if let Some(old) = g.push.keys().min_by_key(|k| g.seen.get(*k).copied().unwrap_or(0)).cloned() {
+            g.push.remove(&old);
+        }
+    }
     let list = g.push.entry(me.clone()).or_insert_with(|| json!([]));
     let arr = list.as_array_mut().unwrap();
     arr.retain(|s| s["endpoint"].as_str() != Some(ep));
@@ -1701,5 +1739,20 @@ mod tests {
         assert!(check(&rtx, &rs, None));
         let raw = hex::decode(assemble(&tx, &script, &sig, Some(&secret), true).unwrap()).unwrap();
         assert_eq!(find_secret(&raw, "ltctest", &h), Some(secret));
+    }
+
+    /// A-07: nur die Push-Dienste der Browser, keine LAN-Ziele, keine Tricks mit Benutzer-Teil oder Port
+    #[test]
+    fn push_goes_only_to_browser_push_services() {
+        assert!(push_host_ok("https://updates.push.services.mozilla.com/wpush/v2/abc"));
+        assert!(push_host_ok("https://fcm.googleapis.com/fcm/send/abc"));
+        assert!(push_host_ok("https://web.push.apple.com/QAB"));
+        assert!(push_host_ok("https://wns2-db5p.notify.windows.com/w/?token=x"));
+        assert!(!push_host_ok("https://192.168.178.1/"));
+        assert!(!push_host_ok("https://fcm.googleapis.com.evil.example/"));
+        assert!(!push_host_ok("https://fcm.googleapis.com@192.168.178.1/"));
+        assert!(!push_host_ok("https://fcm.googleapis.com:8443/"));
+        assert!(!push_host_ok("https://push.services.mozilla.com/"));
+        assert!(!push_host_ok("http://fcm.googleapis.com/"));
     }
 }

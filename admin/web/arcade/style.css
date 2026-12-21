@@ -447,6 +447,7 @@ button.sm { padding:.45em .9em; font-size:.72rem; }
   clip-path:polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px); animation:toastin .22s ease-out; transition:opacity .3s, transform .3s; }
 .toast.err { border-left-color:var(--warn); } .toast.wait { border-left-color:var(--acc); }
 .toast span { flex:1; } .toast.out { opacity:0; transform:translateX(16px); }
+.toast.ask-seal { flex-wrap:wrap; border-left-color:var(--acc); } .toast.ask-seal span { flex-basis:100%; } .toast.ask-seal button { padding:4px 12px; }
 .toast .x { padding:0 .3em; background:none; color:var(--muted); box-shadow:none; clip-path:none; font:700 1.2rem/1 var(--body); }
 @keyframes toastin { from { opacity:0; transform:translateX(16px); } }
 .tk b.ok { color:var(--ok); } .tk b.err { color:var(--warn); }
