@@ -73,7 +73,9 @@ impl ChainModule for Ltc {
         let sink = omni.map(|net| omni_for(net, &mut sinks));
         let swap = swapwatch_for(chain, &view, &mut sinks)?;
         let mb = chaind_moonbrix::hook::wanted(&view, conf)?;
-        start_index_with(view, sinks, sink, parts, swap, mb)
+        // MWEB (user 2026-12-21, chain.conf mweb=on): every public MWEB datum, wallets scan it themselves
+        let mw = chaind_mweb::wanted(&view, conf)?;
+        start_index_with(view, sinks, sink, parts, swap, mb, mw)
     }
 }
 
@@ -153,7 +155,7 @@ impl ChainModule for Btc {
         let parts = (chain == "btctest").then(|| ord_parts(&view, conf, chaind_ord::index::BTC_TESTNET4, chaind_ord::runes::Network::Testnet4, chaind_protocols::BTC_TESTNET4));
         let swap = swapwatch_for(chain, &view, &mut sinks)?;
         let mb = chaind_moonbrix::hook::wanted(&view, conf)?;
-        start_index_with(view, sinks, sink, parts, swap, mb)
+        start_index_with(view, sinks, sink, parts, swap, mb, false)
     }
 }
 
@@ -185,6 +187,7 @@ fn start_index_with(
     parts: Option<Arc<ordrun::OrdParts>>,
     swap: Option<Arc<SwapWatch>>,
     mb: Option<(&'static chaind_moonbrix::Net, chaind_moonbrix::hook::Build)>,
+    mw: bool,
 ) -> Result<ModuleRun, String> {
     // every database is opened before any thread starts: when one fails to open (2026-12-12: brc20prog at boot), no
     // thread of this attempt keeps running and holding the others, and the next attempt finds them free
@@ -213,6 +216,8 @@ fn start_index_with(
         Some((net, build)) => Some(chaind_moonbrix::hook::open(&view, net, build)?),
         None => None,
     };
+    // MWEB (chain.conf mweb=on): its database first (the RPC reads it), its thread behind the txindex
+    let mw = if mw { Some(chaind_mweb::open(&view)?) } else { None };
     // all open: now the threads
     if let Some((o, list)) = &omni {
         let (v, o, list, i) = (view.clone(), o.clone(), list.clone(), idx.clone() as Arc<dyn chaind_core::sink::IndexReader>);
@@ -225,9 +230,12 @@ fn start_index_with(
     if let Some(m) = &mb {
         handles.push(chaind_moonbrix::hook::spawn(&view, m, &tx)?);
     }
+    if let Some(m) = &mw {
+        handles.push(chaind_mweb::spawn(&view, m, &tx)?);
+    }
     let ord = parts.as_ref().map(|p| p.query.clone());
     let txindex = tx.clone();
-    let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni, ord, protos, swap, mb, tx: Some(tx.clone()), started: SystemTime::now() });
+    let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni, ord, protos, swap, mb, mw, tx: Some(tx.clone()), started: SystemTime::now() });
     let idx_for_coins = idx.clone();
     let (tx_view, tx_idx) = (view.clone(), idx.clone());
     let t = std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || txindex::run(tx_view, tx, index::UNDO_KEEP, move || tx_idx.indexed())).map_err(|e| e.to_string())?;
@@ -250,6 +258,8 @@ struct LtcRpc {
     swap: Option<Arc<SwapWatch>>,
     /// MoonBrix (chain.conf moonbrix=on): the mb_* methods (chaind_moonbrix::rpc)
     mb: Option<Arc<chaind_moonbrix::hook::Mb>>,
+    /// MWEB (chain.conf mweb=on): the mweb_* methods (chaind_mweb::rpc)
+    mw: Option<Arc<chaind_mweb::Mw>>,
     /// the transaction index: getrawtransaction without a height (None in tests that build no txindex)
     tx: Option<Arc<txindex::TxIndex>>,
     /// when the module started (ord_status: started)
@@ -258,8 +268,8 @@ struct LtcRpc {
 
 /// The share port's list: getaddresscoins and getrawtransaction (every chain has its txindex), on a chain with Omni every omni_* method (all read only; the createpayload
 /// ones only build bytes, omni_dryrun throws its write away), on a chain with Ordinals every ord_* method (read only)
-fn shared_list(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, swap: bool, mb: bool) -> &'static [&'static str] {
-    fn build(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, swap: bool, mb: bool) -> Vec<&'static str> {
+fn shared_list(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, swap: bool, mb: bool, mw: bool) -> &'static [&'static str] {
+    fn build(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, swap: bool, mb: bool, mw: bool) -> Vec<&'static str> {
         let mut l = vec!["getaddresscoins", "getrawtransaction"];
         if swap {
             // atomic swaps (the admin talks to the share port): the watch set, spenders
@@ -272,6 +282,10 @@ fn shared_list(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, sw
             // MoonBrix (chain.conf moonbrix=on): all read only, mb_outputs only says where a payload goes
             l.extend(chaind_moonbrix::rpc::METHODS.iter().copied());
         }
+        if mw {
+            // MWEB (chain.conf mweb=on): read only, the same for everyone
+            l.extend(chaind_mweb::rpc::METHODS.iter().copied());
+        }
         if ord {
             l.extend(chaind_ord::rpc::METHODS.iter().copied());
         }
@@ -281,13 +295,13 @@ fn shared_list(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, sw
         }
         l
     }
-    static L: [OnceLock<Vec<&'static str>>; 48] = [const { OnceLock::new() }; 48];
+    static L: [OnceLock<Vec<&'static str>>; 96] = [const { OnceLock::new() }; 96];
     let p = match proto {
         None => 0,
         Some(chaind_protocols::Chain::Litecoin) => 1,
         Some(chaind_protocols::Chain::Bitcoin) => 2,
     };
-    L[usize::from(omni) + 2 * usize::from(ord) + 4 * p + 12 * usize::from(swap) + 24 * usize::from(mb)].get_or_init(|| build(omni, ord, proto, swap, mb))
+    L[usize::from(omni) + 2 * usize::from(ord) + 4 * p + 12 * usize::from(swap) + 24 * usize::from(mb) + 48 * usize::from(mw)].get_or_init(|| build(omni, ord, proto, swap, mb, mw))
 }
 
 /// The methods of the swapwatch sink (ltctest, btctest), also on the share port
@@ -307,6 +321,7 @@ impl ChainRpc for LtcRpc {
                     _ => self.spender(swap, p),
                 })
             }
+            m if m.starts_with("mweb_") => self.mw.as_ref()?.call(method, p).map(|r| r.map_err(|e| (-8, e))),
             m if m.starts_with("mb_") => {
                 let mb = self.mb.as_ref()?;
                 chaind_moonbrix::rpc::call_on(mb, method, p).map(|r| r.map_err(|e| (-8, e)))
@@ -331,7 +346,7 @@ impl ChainRpc for LtcRpc {
     /// Omni the omni_* methods (the arcade page's token tab, 2026-12-06), on ltcmain the ord_* methods (ordinals plan
     /// step 9). The arcade page shows the balance on this chain with getaddresscoins (2026-12-01).
     fn shared(&self) -> &'static [&'static str] {
-        shared_list(self.omni.is_some(), self.ord.is_some(), self.protos.first().map(|p| p.config().chain), self.swap.is_some(), self.mb.is_some())
+        shared_list(self.omni.is_some(), self.ord.is_some(), self.protos.first().map(|p| p.config().chain), self.swap.is_some(), self.mb.is_some(), self.mw.is_some())
     }
 }
 
@@ -608,7 +623,7 @@ mod tests {
         let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("ltctest", pool.clone(), 1000)));
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
         let idx = Arc::new(index::Index::open(&d).unwrap());
-        let rpc = LtcRpc { view: view.clone(), idx: idx.clone(), omni: None, ord: None, protos: Vec::new(), swap: None, mb: None, tx: None, started: SystemTime::now() };
+        let rpc = LtcRpc { view: view.clone(), idx: idx.clone(), omni: None, ord: None, protos: Vec::new(), swap: None, mb: None, mw: None, tx: None, started: SystemTime::now() };
         let mut script = vec![0x76, 0xa9, 20];
         script.extend([4u8; 20]);
         script.extend([0x88, 0xac]);
@@ -647,7 +662,7 @@ mod tests {
         let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("ltctest", pool.clone(), 1000)));
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress, mem: pool, mempool: mempool.clone(), blocks_out: Default::default() };
         let idx = Arc::new(index::Index::open(&d).unwrap());
-        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, protos: Vec::new(), swap: None, mb: None, tx: None, started: SystemTime::now() };
+        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, protos: Vec::new(), swap: None, mb: None, mw: None, tx: None, started: SystemTime::now() };
         // P2SH of the redeem script OP_TRUE: spendable without a key, and the script check still runs for real
         let mut p2sh = vec![0xa9, 20];
         p2sh.extend(arcade_chain::hash::hash160(&[0x51]));
@@ -700,7 +715,7 @@ mod tests {
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
         let sink = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTCTEST));
         let idx = Arc::new(index::Index::open_with(&d, vec![sink.clone() as Arc<dyn chaind_core::sink::BlockSink>]).unwrap());
-        let rpc = LtcRpc { view, idx, omni: Some(sink), ord: None, protos: Vec::new(), swap: None, mb: None, tx: None, started: SystemTime::now() };
+        let rpc = LtcRpc { view, idx, omni: Some(sink), ord: None, protos: Vec::new(), swap: None, mb: None, mw: None, tx: None, started: SystemTime::now() };
         let shared = rpc.shared();
         assert!(shared.contains(&"getaddresscoins") && shared.contains(&"omni_getinfo") && shared.contains(&"omni_dryrun") && shared.contains(&"omni_createpayload_anydata"));
         assert_eq!(shared.len(), 2 + chaind_omni::rpc::METHODS.len());
@@ -907,7 +922,7 @@ mod tests {
         let proto = Arc::new(ProtocolsSink::new(chaind_protocols::LTC_MAINNET, ord.clone()));
         let sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>> = vec![ord.clone(), proto.clone(), omni.clone()];
         let idx = Arc::new(index::Index::open_with(&d, sinks).unwrap());
-        let rpc = LtcRpc { view, idx, omni: Some(omni), ord: Some(ord), protos: vec![proto], swap: None, mb: None, tx: None, started: SystemTime::now() };
+        let rpc = LtcRpc { view, idx, omni: Some(omni), ord: Some(ord), protos: vec![proto], swap: None, mb: None, mw: None, tx: None, started: SystemTime::now() };
         let shared = rpc.shared();
         assert_eq!(
             shared.len(),
@@ -1023,7 +1038,7 @@ mod tests {
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: store.clone(), progress: progress.clone(), mem: pool, mempool: mempool.clone(), blocks_out: Default::default() };
         let swap = Arc::new(SwapWatch::new(&d).unwrap());
         let idx = Arc::new(index::Index::open_with(&d, vec![swap.clone() as Arc<dyn chaind_core::sink::BlockSink>]).unwrap());
-        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, protos: Vec::new(), swap: Some(swap.clone()), mb: None, tx: None, started: SystemTime::now() };
+        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, protos: Vec::new(), swap: Some(swap.clone()), mb: None, mw: None, tx: None, started: SystemTime::now() };
         assert!(SWAP_METHODS.iter().all(|m| rpc.shared().contains(m)));
 
         // a P2WSH (32-byte program) address is watched; a P2PKH one is not

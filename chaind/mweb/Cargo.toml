@@ -1,0 +1,17 @@
+[package]
+name = "chaind-mweb"
+version = "0.1.0"
+edition = "2021"
+description = "MWEB index inside chaind (Litecoin): every public MWEB output, spend and kernel per block, for wallets that scan it themselves; own RocksDB"
+license = "MIT"
+publish = false
+
+[dependencies]
+chaind-core = { path = "../core" }
+arcade-chain = { path = "../vendor/arcade-chain" }
+serde_json = "1"
+# the hash of MWEB (libmw Hasher.h: BLAKE3); portable code only
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+
+[dev-dependencies]
+hex = "0.4"

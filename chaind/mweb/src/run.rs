@@ -1,0 +1,88 @@
+//! Blocks in and out: the MWEB index follows the chain's txindex (never ahead of it) and reads the raw blocks itself.
+//! It starts at the chain's first MWEB block; a block whose extension block does not parse stops it (with the reason
+//! in the status) instead of being passed over, so nothing goes missing unnoticed.
+
+use crate::store::Store;
+use arcade_chain::{Block, Hash256};
+use std::time::{Duration, Instant};
+
+pub trait Chain {
+    fn stopping(&self) -> bool;
+    /// how far the txindex is
+    fn indexed(&self) -> u32;
+    fn block(&self, h: u32) -> Option<Vec<u8>>;
+    fn id_at(&self, h: u32) -> Option<Hash256>;
+    fn format(&self) -> &arcade_chain::Format;
+    fn say(&self, s: &str);
+    fn wait(&self, d: Duration);
+    fn status(&self, done: u32, error: Option<String>);
+}
+
+const PIECE: u32 = 5_000;
+const PIECE_TIME: Duration = Duration::from_secs(10);
+
+/// One round. Ok(true): it did something.
+pub fn step(s: &Store, first: u32, c: &dyn Chain) -> Result<bool, String> {
+    let r = s.env.read_txn().map_err(crate::store::e)?;
+    let (done, id) = s.done(&r)?;
+    drop(r);
+    if done + 1 < first {
+        let mut w = s.env.write_txn().map_err(crate::store::e)?;
+        s.start_at(&mut w, first - 1)?;
+        w.commit().map_err(crate::store::e)?;
+        return Ok(true);
+    }
+    if id.is_some() && c.id_at(done).map(|x| x.0) != id {
+        let mut w = s.env.write_txn().map_err(crate::store::e)?;
+        s.take_back(&mut w, done)?;
+        w.commit().map_err(crate::store::e)?;
+        c.say(&format!("mweb: block {done} is not on the best chain: taken back"));
+        return Ok(true);
+    }
+    c.status(done, None);
+    let target = c.indexed();
+    if done >= target {
+        return Ok(false);
+    }
+    let t0 = Instant::now();
+    let mut w = s.env.write_txn().map_err(crate::store::e)?;
+    let mut h = done + 1;
+    while h <= target && h <= done + PIECE && t0.elapsed() < PIECE_TIME && !c.stopping() {
+        let raw = c.block(h).ok_or_else(|| format!("block {h} is not on disk"))?;
+        let Some(bid) = c.id_at(h) else { break };
+        let b = Block::parse_with(&raw, c.format()).map_err(|e| format!("block {h} does not parse: {e}"))?;
+        if b.id != bid {
+            break;
+        }
+        if let Some(m) = crate::parse::parse(&b.extra).map_err(|e| format!("block {h}: {e}"))? {
+            if m.height != u64::from(h) {
+                return Err(format!("block {h}: its extension block says height {}", m.height));
+            }
+            s.connect(&mut w, h, b.header.time, &m)?;
+        }
+        s.set_done(&mut w, h, bid.0)?;
+        h += 1;
+    }
+    if h == done + 1 {
+        return Ok(false);
+    }
+    w.commit().map_err(crate::store::e)?;
+    c.status(h - 1, None);
+    Ok(true)
+}
+
+pub fn run(s: &Store, first: u32, c: &dyn Chain) {
+    c.say(&format!("mweb: starts (from block {first})"));
+    while !c.stopping() {
+        match step(s, first, c) {
+            Ok(true) => {}
+            Ok(false) => c.wait(Duration::from_secs(2)),
+            Err(e) => {
+                c.say(&format!("mweb: {e}; again in a minute"));
+                c.status(0, Some(e));
+                c.wait(Duration::from_secs(60));
+            }
+        }
+    }
+    c.say("mweb: stopped");
+}

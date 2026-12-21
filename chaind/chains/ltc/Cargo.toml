@@ -14,6 +14,7 @@ chaind-ord = { path = "../../ord" }
 chaind-protocols = { path = "../../protocols" }
 chaind-prog = { path = "../../prog" }
 chaind-moonbrix = { path = "../../moonbrix" }
+chaind-mweb = { path = "../../mweb" }
 bitcoin = "0.32.7"
 serde_json = "1"
 
