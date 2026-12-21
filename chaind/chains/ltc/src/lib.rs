@@ -218,6 +218,10 @@ fn start_index_with(
     };
     // MWEB (chain.conf mweb=on): its database first (the RPC reads it), its thread behind the txindex
     let mw = if mw { Some(chaind_mweb::open(&view)?) } else { None };
+    // and the mempool takes MWEB transactions, checked against its coins (sending, user 2026-12-21)
+    if let Some(m) = &mw {
+        view.mempool.lock().unwrap().set_mweb(m.clone());
+    }
     // all open: now the threads
     if let Some((o, list)) = &omni {
         let (v, o, list, i) = (view.clone(), o.clone(), list.clone(), idx.clone() as Arc<dyn chaind_core::sink::IndexReader>);
