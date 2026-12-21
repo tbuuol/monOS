@@ -28,12 +28,7 @@
 # Dateien bleiben in /state/web/sites/liteworlds.quest. Die Arcade-Dateien liegen weiter unter sites/arcade.liteworlds.quest.
 # Arcade fuer Nutzer (monos-admin, oeffentlicher Teil auf 127.0.0.1:8091): Konten, @name, Startguthaben.
 # Schluessel bleiben im Browser; daher strenge CSP (nur eigene Skripte, keine fremden Verbindungen).
-# Alte Adresse: arcade.liteworlds.quest leitet seit 2026-12-03 auf die Hauptdomain um (308 behaelt POST).
-# CORS-Kopf, damit fetch-Aufrufe anderer Arcades (Packs, /r) der Umleitung folgen duerfen.
-arcade.liteworlds.quest {
-	header Access-Control-Allow-Origin *
-	redir https://liteworlds.quest{uri} 308
-}
+# Die alte Adresse arcade.liteworlds.quest gibt es seit 2026-12-21 nicht mehr (DNS-Eintrag vom Nutzer geloescht).
 
 liteworlds.quest {
 	import site
@@ -80,6 +75,14 @@ liteworlds.quest {
 	}
 	# LiteWorldsQuest beta: the house (WebSocket, sign-in through the arcade cookie) and the game page
 	handle /lwq/ws {
+		# Sicherheits-Fix 2026-12-21 (A-08): das Haus bekommt nie das 30-Tage-Cookie, nur ein Spiel-Ticket (60 s, nur
+		# fuer /api/me), das Caddy beim Verbinden vom Admin holt (public.rs /api/lwq-ticket). Ohne Sitzung: arcade=none.
+		forward_auth 127.0.0.1:8091 {
+			uri /api/lwq-ticket
+			header_up -Upgrade
+			header_up -Connection
+			copy_headers X-Arcade-Ticket>Cookie
+		}
 		reverse_proxy 127.0.0.1:8097
 	}
 	handle /lwq-beta/* {
@@ -123,6 +126,12 @@ liteworlds.quest {
 # @lan (private Adressen + aktuelles IPv6-Praefix des LANs) schreibt S71web nach /run/web/lan.caddy.
 http:// {
 	import /run/web/lan.caddy
+	# Sicherheits-Fix 2026-12-21 (A-06, DNS-Rebinding): nur IP-Adressen, localhost und der Name des Geraets,
+	# nie ein fremder Domainname (sonst liest eine Webseite im LAN-Browser Monitor und Admin)
+	@foreignhost not vars_regexp {http.request.host} (?i)^([0-9.]+|[0-9a-f:]+|localhost|monos(\.fritz\.box|\.local|\.lan)?)$
+	handle @foreignhost {
+		respond 404
+	}
 	handle @lan {
 		# Arcade einrichten (monos-admin): Seite + API, nur aus dem LAN
 		redir /admin /admin/
@@ -133,9 +142,15 @@ http:// {
 			# Seite aus /state (Aenderungen ohne OS-Update), wie Monitor und Arcade
 			root * /state/web/admin
 			header Cache-Control no-store
+			# A-W04: strenge CSP (nur eigene Skripte, keine fremden Verbindungen); eigener Port folgt im OS-Update
+			header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 			file_server
 		}
-		reverse_proxy 127.0.0.1:8080
+		handle {
+			# A-W04: der Monitor (Inline-Skripte) darf nichts nach aussen schicken und nicht eingebettet werden
+			header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+			reverse_proxy 127.0.0.1:8080
+		}
 	}
 	respond 404
 }
