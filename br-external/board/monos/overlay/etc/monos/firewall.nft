@@ -29,7 +29,7 @@ table inet monos {
 		tcp dport { 80, 443 } accept                  # Web (Caddy)
 		udp dport 443 accept                          # HTTP/3
 		tcp dport 8421 accept                         # Mesh (meshd)
-		tcp dport { 46174, 9333, 19335, 48333 } accept # chaind P2P: Kotia, LTC, tLTC, tBTC
+		tcp dport { 46174, 9333, 19335, 48333, 8333 } accept # chaind P2P: Kotia, LTC, tLTC, tBTC, BTC (8333 seit 2026-12-21)
 	}
 
 	chain forward {
