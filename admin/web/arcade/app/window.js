@@ -60,6 +60,8 @@ async function sealedBlob(note) {
           clearTimeout(t);
           t = setTimeout(() => { bc.close(); rej(new Error('No answer in the Arcade tab – try again.')); }, 120000);
           if (note) note.textContent = 'Switch to your Arcade tab and click "Allow" there …';
+        } else if (e.data.a === 'timeout') {
+          clearTimeout(t); bc.close(); rej(new Error('No answer in the Arcade tab – try again.'));
         } else if (e.data.a === 'denied') {
           clearTimeout(t); bc.close(); rej(new Error('Not allowed in the Arcade tab.'));
         } else if (e.data.a === 'sealed' && e.data.blob) {
