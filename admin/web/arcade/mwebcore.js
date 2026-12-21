@@ -156,7 +156,8 @@ export function scan(rec, a, subs) {
   if (C.bytesToHex(switchCommit(big(hashed('B', t)), value)) !== C.bytesToHex(rec.subarray(33, 66))) return null;
   const s = big(hashed('S', ser(Ai), ser(Bi), u64le(value), nonce));
   if (C.bytesToHex(ser(mul(Bi, s))) !== C.bytesToHex(ke)) return null;
-  return { id: C.bytesToHex(rec.subarray(1, 33)), value, index };
+  // Commitment, Ke und Ko: zum Ausgeben (mwebtx.js makeInput)
+  return { id: C.bytesToHex(rec.subarray(1, 33)), value, index, commit: C.bytesToHex(rec.subarray(33, 66)), ke: C.bytesToHex(ke), ko: C.bytesToHex(ko) };
 }
 
 /** Fuer Tests: einen Ausgang an eine Unteradresse bauen wie Output::Create (ohne Range-Proof und Signatur) */
@@ -172,4 +173,4 @@ export function makeOutputRecord(sub, value, senderKey) {
   const tag = hashed('T', ser(mul(sub.A, s)))[0];
   return C.concatBytes(new Uint8Array([1]), new Uint8Array(32), commit, ser(Ke), ser(Ko), new Uint8Array([tag]), mv, mn);
 }
-export const _t = { commitBytes, big, b32, H, J };
+export const _t = { commitBytes, big, b32, H, J, G, N, mul, ser, point, mod, le64, u64le, u32le };

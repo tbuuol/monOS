@@ -51,14 +51,8 @@ async function card(el, n) {
   try { st = await X.mb('mb_status', [], n.net); } catch (err) { el.innerHTML = `<div class="box"><h2>MoonBrix · ${e(n.name)}</h2><p class="msg err">Status not readable: ${e(err.message)}</p></div>`; return; }
   const a = st?.activation, h = st?.height ?? 0, tip = st?.tip ?? null;
   const caught = tip != null && h >= tip;
-  if (a) {
-    el.innerHTML = `<div class="box"><h2>MoonBrix · ${e(n.name)} <span class="hx">active</span></h2><div class="kv">
-      <span>Active since</span><span>block ${e(a.h)}</span><span>Protocol owner</span><span class="mono brk">${e(a.owner)}</span>
-      <span>Fee address</span><span class="mono brk">${e(a.fee)}</span>${(a.prices || []).map(([l, p], i, arr) => `<span>${i + 1 < arr.length ? `${l}–${arr[i + 1][0] - 1} characters` : `from ${l} characters`}</span><span>${coin(p, n.unit)}</span>`).join('')}
-      ${a.message ? `<span>Message</span><span>${e(a.message)}</span>` : ''}<span>Activation</span><span class="mono brk">${e(a.txid)}</span></div>
-      <p class="muted small">Read up to block ${e(h)}${tip != null ? ` of ${e(tip)}` : ''}. Only you see this card (${OWNER_NAME}).</p></div>`;
-    return;
-  }
+  // aktiviert: keine Karte mehr (Nutzer 2026-12-21: nur zeigen, solange MoonBrix auf der Kette noch nicht aktiv ist)
+  if (a) { el.innerHTML = ''; return; }
   if (el.querySelector('.mblbox')) {   // steht schon: nur den Stand erneuern (Eingaben bleiben)
     el.querySelector('.mblst').textContent = stateText(n, h, tip, caught);
     el.querySelector('.mblgo').disabled = !caught || !n.armed;

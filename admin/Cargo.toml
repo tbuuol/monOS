@@ -25,6 +25,8 @@ arcade-arc = { path = "../chaind/vendor/arcade-arc", features = ["vdf"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 hkdf = "0.12"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+# MWEB senden (Nutzer 2026-12-21): die txid einer reinen MWEB-Transaktion = BLAKE3 ihres MWEB-Teils (wie chaind)
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
 
 [dev-dependencies]
 # Test: HTLC-Ausgaben auf tLTC/tBTC durch Bitcoin Cores Skript-Pruefung

@@ -854,14 +854,24 @@ pub(crate) fn store_offer(app: &App, net: &str, tx: &Value, account: &str) -> St
 /// `fee` als Gebuehr (sat). Geschaetzt wird hier nichts (User 2026-12-01): der Browser baut zuerst mit fee 0, signiert,
 /// liest die Groesse in vByte ab und fragt dann mit (vByte + 1) x Satz noch einmal - erst das sieht der Nutzer.
 /// `all`: alles senden - alle Coins der Adresse, die Gebuehr geht ab, kein Wechselgeld (die Adresse ist danach leer).
-pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amount: u64, all: bool, fee: u64) -> Result<Value, String> {
+/// `pegin` (MWEB, Nutzer 2026-12-21): an eine tmweb1-Adresse - der Browser hat den MWEB-Teil schon gebaut und gibt dessen
+/// Kernel-ID; der Ausgang ist dann OP_9 <Kernel-ID> ueber `amount` (der Peg-in), der MWEB-Teil kommt beim Senden dazu.
+#[allow(clippy::too_many_arguments)]
+pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amount: u64, all: bool, fee: u64, pegin: Option<&str>) -> Result<Value, String> {
     let (p, src) = chain_of(net)?;
     let to_tag = name_parts(to.trim()).map(|_| to.trim().to_lowercase());
-    let to = &pay_to(app, net, to)?;
+    let mweb_to = to.trim().to_ascii_lowercase().starts_with("tmweb1") && crate::mweb::NETS.contains(&net);
+    if mweb_to && (pegin.is_none() || all) {
+        return Err("To an MWEB address: the peg-in is built in the page (kernel id missing).".into());
+    }
+    let to = &if mweb_to { to.trim().to_string() } else { pay_to(app, net, to)? };
     let mine_s = hex::decode(script_to(p, from)?).unwrap_or_default();
     let kind = kind_of(&mine_s).ok_or("Sending from this address type is not possible here.")?;
     let mine = hex::encode(&mine_s);
-    let to_script = script_to(p, to)?;
+    let to_script = match (mweb_to, pegin) {
+        (true, Some(k)) => crate::mweb::pegin_script(k)?,
+        _ => script_to(p, to)?,
+    };
     // Staub je Ausgang (dust_of): die Zahlung an `to`, das Wechselgeld an `from`
     let to_dust = dust_hex(net, &to_script);
     let dust = dust_of(net, &mine_s);
@@ -905,6 +915,9 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
     }
     let fee = total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>();
     let mut tx = json!({"version": if kind == "legacy" { 1 } else { 2 }, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": net, "kind": kind});
+    if mweb_to {
+        tx["pegin"] = json!(to_script[4..]);
+    }
     if p.format.tx_time {
         tx["time"] = json!(now());
     }
@@ -929,7 +942,13 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     let net = tx["chain"].as_str().unwrap_or("").to_string();
     let (p, src) = chain_of(&net)?;
     let raw = hex::decode(hexs).map_err(|_| "not a transaction")?;
-    let t = arcade_chain::Tx::parse_with(&raw, &p.format).map_err(|_| "transaction unreadable")?;
+    // MWEB: ein Peg-in traegt seinen MWEB-Teil; verglichen wird der normale Teil (so steht er im Block, seine txid)
+    let parts = if crate::mweb::NETS.contains(&net.as_str()) { crate::mweb::split(&raw)? } else { None };
+    if parts.is_some() != tx["pegin"].is_string() || parts.as_ref().is_some_and(|x| x.2) {
+        return Err("That is not the offered transaction (MWEB part) – nothing sent.".into());
+    }
+    let canonical = parts.map_or(raw, |x| x.0);
+    let t = arcade_chain::Tx::parse_with(&canonical, &p.format).map_err(|_| "transaction unreadable")?;
     let want_in = tx["inputs"].as_array().cloned().unwrap_or_default();
     let want_out = tx["outputs"].as_array().cloned().unwrap_or_default();
     let same_in = t.inputs.len() == want_in.len() && t.inputs.iter().zip(&want_in).all(|(i, w)| {
