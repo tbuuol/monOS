@@ -17,7 +17,7 @@ import * as MT from './mbtools.js?v=11';
 import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=2';
 import * as N from './notify.js?v=3';
-import * as MW from './mweb.js?v=1';
+import * as MW from './mweb.js?v=2';
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 C.setHome(HOME);
@@ -618,9 +618,17 @@ let chainParams = null;   // /api/chainparams
 const cw = () => (wallets?.wallets || []).find((w) => w.chain === curChain) || null;
 const cp = () => (chainParams?.chains || []).find((c) => c.chain === curChain) || null;
 const typeKey = (c) => `arcade-type:${c}`;
-function curType() {
+// MWEB (Nutzer 2026-12-21): auf tLTC ein vierter Adresstyp neben Legacy / Nested SegWit / Native SegWit (mweb.js); die
+// MWEB-Adresse geht nie an die Box, die Seite scannt den ganzen MWEB-Index selbst mit dem Scan-Key
+function typesHere() {
   const c = cp();
   const types = c ? W.typesOf(c) : ['legacy'];
+  return MW.CHAINS.includes(curChain) ? [...types, 'mweb'] : types;
+}
+const typeName = (t) => (t === 'mweb' ? 'MWEB' : W.TYPE_NAMES[t]);
+const isMw = () => !isAccount() && curType() === 'mweb';
+function curType() {
+  const types = typesHere();
   const t = store.get(typeKey(curChain), types.includes('native') ? 'native' : 'legacy');
   return types.includes(t) ? t : types[0];
 }
@@ -636,21 +644,23 @@ const hasTokens = () => curChain === 'ltctest' || curChain === 'btctest';
 const hasOrd = () => hasTokens() || curChain === 'ltc';
 // MoonBrix-Reiter: Kotia (2026-12-19), Litecoin Testnet4 + Litecoin (Nutzer 2026-12-20: fuer alle, folgt der Wallet-Kette)
 const hasMb = () => curChain === ACC || curChain === 'ltctest' || curChain === 'ltc';
-// MWEB (Nutzer 2026-12-21): erst tLTC; die Seite scannt den ganzen Index der Box selbst (mweb.js)
-const hasMweb = () => curChain === 'ltctest';
-const hasTabs = () => hasTokens() || hasOrd() || hasMb() || hasMweb();
+// mit MWEB gewaehlt keine Protokoll-Reiter (Omni/Ord/MoonBrix leben auf den normalen Adressen)
+const hasTabs = () => (hasTokens() || hasOrd() || hasMb()) && curType() !== 'mweb';
 const tabKey = () => (curChain === ACC ? 'arcade-kot-tab' : 'arcade-ltctest-tab');
 let coinTab = store.get('arcade-ltctest-tab', 'coins');
-if (!['coins', 'tokens', 'ord', 'mb', 'mweb'].includes(coinTab)) coinTab = 'coins';
+if (!['coins', 'tokens', 'ord', 'mb'].includes(coinTab)) coinTab = 'coins';
 let omniReady = false;
 let ordReady = false;
 let mtReady = false;
-let mwReady = false;
+MW.setup({ api, esc, acct: () => acct, changed: () => {
+  if (area() !== 'wallet' || isAccount() || !MW.CHAINS.includes(curChain) || !$('#kbody')) return;
+  drawKonto();
+  if (isMw()) drawCoinsMw();
+} });
 function coinTabs() {
   if (curChain === ACC) return mbTabs();
   mtSetup();
-  if (!['coins', 'tokens', 'ord', 'mb', 'mweb'].includes(coinTab) || (!hasTokens() && coinTab === 'tokens') || (!hasOrd() && coinTab === 'ord') || (!hasMb() && coinTab === 'mb') || (!hasMweb() && coinTab === 'mweb')) coinTab = 'coins';
-  if (!mwReady) { mwReady = true; MW.setup({ api, esc, toast, acct: () => acct }); }
+  if (!['coins', 'tokens', 'ord', 'mb'].includes(coinTab) || (!hasTokens() && coinTab === 'tokens') || (!hasOrd() && coinTab === 'ord') || (!hasMb() && coinTab === 'mb')) coinTab = 'coins';
   if (!omniReady) {
     omniReady = true;
     O.setup({ api, localId: () => localId(), esc, msg, toast, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, chain: () => curChain, setBusy: (on) => { busyNow = on; } });
@@ -663,21 +673,19 @@ function coinTabs() {
     const tok = coinTab === 'tokens';
     const ord = coinTab === 'ord';
     const mbt = coinTab === 'mb';
-    const mw = coinTab === 'mweb';
     const tg = (sel, on) => { const x = $(sel); if (x) x.classList.toggle('hidden', !on); };
     $('#ct').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.t === coinTab));
-    $('#coinspane').classList.toggle('hidden', tok || ord || mbt || mw);
-    tg('#tokens', tok); tg('#ordpane', ord); tg('#mbpane', mbt); tg('#mwpane', mw);
-    $('#sendh').textContent = tok ? 'Omni actions' : ord ? 'Ord actions' : mbt ? 'MoonBrix actions' : mw ? 'MWEB' : 'Send';
-    $('#sendform').classList.toggle('hidden', tok || ord || mbt || mw);
-    tg('#tokact', tok); tg('#ordact', ord); tg('#mbtact', mbt); tg('#mwact', mw);
+    $('#coinspane').classList.toggle('hidden', tok || ord || mbt);
+    tg('#tokens', tok); tg('#ordpane', ord); tg('#mbpane', mbt);
+    $('#sendh').textContent = tok ? 'Omni actions' : ord ? 'Ord actions' : mbt ? 'MoonBrix actions' : 'Send';
+    $('#sendform').classList.toggle('hidden', tok || ord || mbt);
+    tg('#tokact', tok); tg('#ordact', ord); tg('#mbtact', mbt);
     $('#sendbox').querySelector(':scope > .msg')?.remove();
     const pt = (k, t) => { const b = $('#ptabs').querySelector(`[data-p="${k}"]`); if (b) b.textContent = t; };
-    pt('M', tok ? 'Omnilayer' : ord ? 'Ordinals' : mbt ? 'MoonBrix' : mw ? 'MWEB' : 'Coins'); pt('R', tok || ord || mbt ? 'Actions' : mw ? 'MWEB' : 'Send');
+    pt('M', tok ? 'Omnilayer' : ord ? 'Ordinals' : mbt ? 'MoonBrix' : 'Coins'); pt('R', tok || ord || mbt ? 'Actions' : 'Send');
     if (tok) { O.tokensPane($('#tokens')); O.actionsPane($('#tokact')); }
     if (ord) { D.ordPane($('#ordpane')); D.actionsPane($('#ordact')); }
     if (mbt) MT.draw($('#mbpane'), $('#mbtact'));
-    if (mw) MW.pane($('#mwpane'), $('#mwact'));
   };
   $('#ct').querySelectorAll('button').forEach((b) => { b.onclick = () => { coinTab = b.dataset.t; store.set('arcade-ltctest-tab', coinTab); show(); }; });
   show();
@@ -746,11 +754,11 @@ function walletArea() {
       <div class="chips" id="types"></div>
       <div id="kbody"></div><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
     <div id="names"></div><div id="steps"></div>`;
-  P.M.innerHTML = `<div class="box">${hasTabs() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button>${hasTokens() ? '<button type="button" data-t="tokens">Omnilayer</button>' : ''}${hasOrd() ? '<button type="button" data-t="ord">Ordinals</button>' : ''}${hasMb() ? '<button type="button" data-t="mb">MoonBrix</button>' : ''}${hasMweb() ? '<button type="button" data-t="mweb">MWEB</button>' : ''}</div>` : ''}
+  P.M.innerHTML = `<div class="box">${hasTabs() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button>${hasTokens() ? '<button type="button" data-t="tokens">Omnilayer</button>' : ''}${hasOrd() ? '<button type="button" data-t="ord">Ordinals</button>' : ''}${hasMb() ? '<button type="button" data-t="mb">MoonBrix</button>' : ''}</div>` : ''}
       <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coins"><p class="muted">Loading …</p></div>
-      <p class="muted small">The unspent coins of the selected address. History and collection exist only for the account address so far.</p></div>
-      ${hasTokens() ? '<div id="tokens" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordpane" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbpane" class="hidden"></div>' : ''}${hasMweb() ? '<div id="mwpane" class="hidden"></div>' : ''}</div>`;
-  P.R.innerHTML = `<div class="box" id="sendbox"><h2 id="sendh">Send</h2><div id="sendform"></div>${hasTokens() ? '<div id="tokact" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordact" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbtact" class="hidden"></div>' : ''}${hasMweb() ? '<div id="mwact" class="hidden"></div>' : ''}</div>
+      <p class="muted small" id="coinsnote">The unspent coins of the selected address. History and collection exist only for the account address so far.</p></div>
+      ${hasTokens() ? '<div id="tokens" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordpane" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbpane" class="hidden"></div>' : ''}</div>`;
+  P.R.innerHTML = `<div class="box" id="sendbox"><h2 id="sendh">Send</h2><div id="sendform"></div>${hasTokens() ? '<div id="tokact" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordact" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbtact" class="hidden"></div>' : ''}</div>
     <div class="box"><h2>Receive</h2><div id="recv"></div></div>`;
   drawChainSelect();
   drawTypes();
@@ -845,11 +853,11 @@ function drawOffered() {
 
 // Adresstyp (nur bei Ketten mit SegWit)
 function drawTypes() {
-  const el = $('#types'), c = cp();
+  const el = $('#types');
   if (!el) return;
-  const types = c ? W.typesOf(c) : ['legacy'];
+  const types = typesHere();
   el.classList.toggle('hidden', types.length < 2);
-  el.innerHTML = types.map((t) => `<button type="button" data-t="${t}" class="${t === curType() ? 'on' : ''}">${esc(W.TYPE_NAMES[t])}</button>`).join('');
+  el.innerHTML = types.map((t) => `<button type="button" data-t="${t}" class="${t === curType() ? 'on' : ''}">${esc(typeName(t))}</button>`).join('');
   el.querySelectorAll('button').forEach((b) => { b.onclick = () => setType(b.dataset.t); });
 }
 // Adresstyp des Kontos umschalten (Chips oben, auch "Switch to Nested SegWit" im Reiter Tokens): alles neu zeichnen
@@ -861,6 +869,7 @@ function drawKonto() {
   if (!el) return;
   const w = cw(), a = curAddr();
   if (!w) { el.innerHTML = '<p class="muted">Loading …</p>'; return; }
+  if (isMw()) return drawKontoMw(el, w);
   const src = w.source === 'borrowed' ? '<span class="tag wait">borrowed</span>' : '<span class="tag ok">own node</span>';
   const real = !w.testnet ? '<span class="tag warnt">real money</span>' : '<span class="tag">Testnet</span>';
   let body;
@@ -883,10 +892,39 @@ function drawKonto() {
     body = `${bal}<p class="muted small">Index catching up … ${pct}% · block ${at} of ${esc((a.tip || 0).toLocaleString('en-US'))}</p><progress max="100" value="${pct}"></progress>${a.confirmed != null ? `<p class="muted small">As of block ${at}, may still change.${a.sendable ? ' Coins from the latest blocks may be missing; if one is already spent, the network refuses it and nothing is lost.' : ' Sending works again once the index is at most 6 blocks behind.'}</p>` : ''}`;
   }
   const multi = (w.addresses || []).length > 1;
-  const total = multi && w.total != null ? `<div class="kv total"><b>Total</b><span>${pep(w.total)} ${esc(w.unit)}${w.total_unconfirmed ? ` · +${pep(w.total_unconfirmed)}` : ''} <span class="muted small">(all address types)</span></span></div>` : '';
+  const total = multi && w.total != null ? totalLine(w) : '';
   el.innerHTML = `<p class="cname">${esc(w.name)} ${src} ${real}</p>${body}${total}${w.source === 'borrowed' && a?.ready ? '<p class="muted small">Borrowed: the sharer lists the coins and each one is checked here in its block; the sharer says whether it is still unspent.</p>' : ''}`;
   if ($('#unl')) $('#unl').onclick = async () => { busyNow = true; const ok = await unlock($('#acctbox'), 'Password to derive your addresses on all chains:'); busyNow = false; if (ok) { await loadWallets(); walletArea(); } };
-  stats([['Available', a?.confirmed != null ? pep(a.confirmed) : '–', w.unit], ['Total', w.total != null ? pep(w.total) : '–', w.unit], ['Source', w.source === 'borrowed' ? 'borrowed' : 'own node', ''], ['Network', w.testnet ? 'Testnet' : 'Mainnet', '']]);
+  stats([['Available', a?.confirmed != null ? pep(a.confirmed) : '–', w.unit], ['Total', w.total != null ? pep(w.total + mwBal()) : '–', w.unit], ['Source', w.source === 'borrowed' ? 'borrowed' : 'own node', ''], ['Network', w.testnet ? 'Testnet' : 'Mainnet', '']]);
+}
+// MWEB-Guthaben (Satoshi), sobald in diesem Tab gescannt; sonst 0
+function mwBal() {
+  const s = MW.CHAINS.includes(curChain) ? MW.summary(curChain) : null;
+  return s?.ready ? Number(s.balance) : 0;
+}
+// Total der Kette: alle Adresstypen, auf MWEB-Ketten mit dem hier gescannten MWEB-Guthaben
+function totalLine(w) {
+  const s = MW.CHAINS.includes(curChain) ? MW.summary(curChain) : null;
+  const note = !s ? 'all address types' : s.ready ? 'all address types incl. MWEB' : 'all address types, MWEB not scanned yet';
+  return `<div class="kv total"><b>Total</b><span>${pep((w.total || 0) + mwBal())} ${esc(w.unit)}${w.total_unconfirmed ? ` · +${pep(w.total_unconfirmed)}` : ''} <span class="muted small">(${note})</span></span></div>`;
+}
+// Konto mit MWEB gewaehlt: Guthaben aus dem Scan hier im Browser
+function drawKontoMw(el, w) {
+  const real = !w.testnet ? '<span class="tag warnt">real money</span>' : '<span class="tag">Testnet</span>';
+  const s = MW.summary(curChain);
+  let body;
+  if (!s) {
+    body = '<p class="muted">For MWEB the page needs your key once to derive your scan key (it stays in this browser).</p><div class="row"><button type="button" class="alt" id="unl">Unlock</button></div>';
+  } else if (s.error) {
+    body = `<p class="msg err">${esc(s.status)}</p>`;
+  } else if (s.ready) {
+    body = `<p class="big">${MW.amount(s.balance)} <span class="unit">${esc(w.unit)}</span></p><p class="muted">available on MWEB · ${s.coins} coin${s.coins === 1 ? '' : 's'}</p><p class="muted small">${esc(s.status)}</p>`;
+  } else {
+    body = `<p class="msg wait">${esc(s.status)}</p>`;
+  }
+  el.innerHTML = `<p class="cname">${esc(w.name)} <span class="tag ok">own node</span> ${real}</p>${body}${w.total != null ? totalLine(w) : ''}<p class="muted small">The box gives everyone the same whole MWEB index; your scan key finds your coins here – neither scan nor spend key leaves this browser, and nothing is stored.</p>`;
+  if ($('#unl')) $('#unl').onclick = async () => { busyNow = true; const ok = await unlock($('#acctbox'), 'Password to derive your addresses on all chains:'); busyNow = false; if (ok) { await loadWallets(); walletArea(); } };
+  stats([['Available', s?.ready ? MW.amount(s.balance) : '–', w.unit], ['Total', w.total != null ? pep(w.total + mwBal()) : '–', w.unit], ['Source', 'own node', ''], ['Network', w.testnet ? 'Testnet' : 'Mainnet', '']]);
 }
 
 // Empfangen: die gewaehlte Adresse + QR
@@ -894,15 +932,28 @@ function drawRecv() {
   const el = $('#recv');
   if (!el) return;
   const acc = isAccount(), w = cw(), a = curAddr();
+  if (isMw()) return drawRecvMw(el, w);
   const addr = acc ? me.address : a?.address;
   if (!addr) { el.innerHTML = `<p class="muted">${w?.needs_unlock || (w && !a) ? 'Unlock first (in the account on the left), then your address shows here.' : 'Loading …'}</p>`; return; }
   const held = curChain === ACC && me.held;
-  el.innerHTML = `<p class="muted">Your ${esc(acc ? HN : w.name)} address (${esc(W.TYPE_NAMES[curType()])})${held ? ` – or simply ${esc(held)}` : ''}.</p>
+  el.innerHTML = `<p class="muted">Your ${esc(acc ? HN : w.name)} address (${esc(typeName(curType()))})${held ? ` – or simply ${esc(held)}` : ''}.</p>
     <div class="qrbox" id="qr"></div><p class="addr" id="myaddr">${esc(addr)}</p>
     <div class="row"><button type="button" class="alt" id="copy">Copy address</button>${held ? `<button type="button" class="alt" id="copytag">Copy ${esc(held)}</button>` : ''}</div>`;
   try { $('#qr').innerHTML = qrSvg(addr, `QR code of your address ${addr}`); } catch { $('#qr').remove(); }
   $('#copy').onclick = (e) => copy(addr, e.target);
   if ($('#copytag')) $('#copytag').onclick = (e) => copy(held, e.target);
+}
+
+// Empfangen mit MWEB: Unteradresse 2 (wie Litecoin Core; 0 Wechselgeld, 1 Peg-in), nur hier abgeleitet
+function drawRecvMw(el, w) {
+  const addr = MW.address(curChain);
+  if (!addr) { el.innerHTML = '<p class="muted">Unlock first (in the account on the left), then your MWEB address shows here.</p>'; return; }
+  el.innerHTML = `<p class="muted">Your ${esc(w?.name || curChain)} address (MWEB).</p>
+    <div class="qrbox" id="qr"></div><p class="addr" id="myaddr">${esc(addr)}</p>
+    <div class="row"><button type="button" class="alt" id="copy">Copy address</button></div>
+    <p class="muted small">Only wallets with MWEB can pay to it. It is made here from your 12 words and never sent to the box; a name.tld points to your normal addresses.</p>`;
+  try { $('#qr').innerHTML = qrSvg(addr, `QR code of your address ${addr}`); } catch { $('#qr').remove(); }
+  $('#copy').onclick = (e) => copy(addr, e.target);
 }
 
 // "Erste Schritte" als Checkliste, solange nicht alles erledigt ist (je mit Knopf dorthin)
@@ -1001,6 +1052,7 @@ async function loadCoins() {
   if (!el) return;
   coinsTimer = setTimeout(() => { if ($('#coins') && area() === 'wallet' && !busyNow && !document.hidden && !document.querySelector('.ask')) loadCoins(); }, 15000);
   const w = cw(), a = curAddr();
+  if (isMw()) { drawCoinsMw(); MW.update(curChain); return; }
   if (!a) { el.innerHTML = `<p class="muted">${w?.needs_unlock ? 'Unlock first (in the account on the left).' : 'Loading …'}</p>`; return; }
   if (!a.ready && !a.sendable) { el.innerHTML = `<p class="muted">${esc(a.status || a.error || 'Loading …')}</p>`; return; }
   let r;
@@ -1019,6 +1071,16 @@ async function loadCoins() {
     <div class="amt pos">${pep(c.sats)} <small>${esc(unit)}</small></div>${close(c)}`).join('')}</div>`;
 }
 
+// Mitte mit MWEB: eigene Coins + vollstaendige History aus dem Scan hier (neu gezeichnet, waehrend der Scan laeuft)
+function drawCoinsMw() {
+  const el = $('#coins');
+  if (!el) return;
+  el.innerHTML = MW.coinsHtml(curChain, curUnit());
+  const h = $('#coinsh'), n = $('#coinsnote');
+  if (h) h.textContent = 'MWEB coins and history';
+  if (n) n.textContent = 'Your unspent MWEB coins, then every block that touched them: received, spent (incl. fee), peg-in.';
+}
+
 // Block-Explorer fuer eine Transaktion: litecoinspace.org fuer Litecoin und Litecoin-Testnet, sonst keiner.
 function txLink(chain, txid) {
   if (!/^[0-9a-f]{64}$/i.test(String(txid))) return null;
@@ -1032,10 +1094,11 @@ function txLink(chain, txid) {
 // Mempool (eigener Knoten: Median; geliehen: Schaetzung des Teilers). "Alles senden": die ganze Adresse minus Gebuehr.
 function sendFormChain() {
   const el = $('#sendform'), w = cw(), a = curAddr();
+  if (isMw()) { el.innerHTML = '<p class="muted">Sending from MWEB (to MWEB, peg-in, peg-out) comes in a later step.</p>'; return; }
   const unit = curUnit(), name = w?.name || cp()?.name || curChain, mainnet = !(w?.testnet ?? cp()?.testnet);
   const can = (a?.ready || a?.sendable) && a.confirmed > 0;
   let all = false;
-  el.innerHTML = `<p class="muted">${esc(unit)} from your ${esc(W.TYPE_NAMES[curType()])} address to a ${esc(name)} address.${mainnet ? ' <span class="tag warnt">real money</span>' : ''}</p>
+  el.innerHTML = `<p class="muted">${esc(unit)} from your ${esc(typeName(curType()))} address to a ${esc(name)} address.${mainnet ? ' <span class="tag warnt">real money</span>' : ''}</p>
     <label for="cto">To (name.tld or ${esc(name)} address)</label><input id="cto" autocapitalize="none" spellcheck="false" placeholder="name.tld or address">
     <p class="msg muted small" id="ctom"></p>
     <label for="cam">Amount (${esc(unit)})</label><div class="inrow"><input id="cam" inputmode="decimal" placeholder="e.g. 0.5"><button type="button" class="alt sm" id="call" ${can ? '' : 'disabled'}>All</button></div>
