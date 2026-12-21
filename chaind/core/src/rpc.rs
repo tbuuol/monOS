@@ -26,6 +26,8 @@ use std::time::Duration;
 pub const SHARED: &[&str] = &[
     "getblockchaininfo", "getblockcount", "getbestblockhash", "getblockhash", "getblockheader", "getblock", "getnetworkinfo", "getchainstage",
     "sendrawtransaction", "getrawmempool", "getmempoolinfo", "getmempoolentry", "getconnectioncount",
+    // user 2026-12-21: "Mach gettxout und getdifficulty in chaind verfuegbar" (both read only)
+    "gettxout", "getdifficulty",
 ];
 
 /// Security fix 2026-12-21 (B-06): methods that change what the node keeps for somebody (the swap watch set). On the
@@ -75,6 +77,8 @@ pub struct RpcCtx {
     pub mempool: Arc<std::sync::Mutex<crate::mempool::Mempool>>,
     /// None: the module gives no coins, the chain takes no transactions; else the chain's connections (net.rs)
     pub relay: Option<Arc<crate::net::Net>>,
+    /// the module's confirmed coins (its coin index), for gettxout; None: the module gives none
+    pub coins: Option<Arc<dyn crate::mempool::CoinSource>>,
 }
 
 type R = Result<Value, RpcError>;
@@ -329,6 +333,80 @@ fn height_on_chain(c: &Chain, id: &Hash256, top: u32) -> Result<u32, RpcError> {
     }
 }
 
+/// An output script as Core shows it (hex, type, the address)
+fn spk_json(p: &arcade_chain::params::ChainParams, script: &[u8]) -> Value {
+    let mut spk = json!({"hex": script.iter().map(|x| format!("{x:02x}")).collect::<String>()});
+    if let Some((kind, a)) = crate::addr::address_of(p, script) {
+        spk["type"] = json!(kind);
+        spk["address"] = json!(a);
+        spk["addresses"] = json!([a]);
+        spk["reqSigs"] = json!(1);
+    } else if let Some(key) = p2pk_key(script) {
+        // as Kotia Core (Bitcoin Core 0.13 family): a pay-to-pubkey script shows as "pubkey" with the P2PKH address of
+        // its key (only shown here: the indexes keep address_of, which gives P2PK no address)
+        let a = crate::addr::base58check_encode(p.p2pkh_version, &arcade_chain::hash::hash160(key));
+        spk["type"] = json!("pubkey");
+        spk["address"] = json!(a);
+        spk["addresses"] = json!([a]);
+        spk["reqSigs"] = json!(1);
+    } else if script.first() == Some(&0x6a) {
+        spk["type"] = json!("nulldata");
+    } else {
+        spk["type"] = json!("nonstandard");
+    }
+    spk
+}
+
+/// The key of a pay-to-pubkey script (<33 or 65 byte key> OP_CHECKSIG)
+fn p2pk_key(s: &[u8]) -> Option<&[u8]> {
+    match s {
+        [33, k @ .., 0xac] if k.len() == 33 && (k[0] == 2 || k[0] == 3) => Some(k),
+        [65, k @ .., 0xac] if k.len() == 65 && k[0] == 4 => Some(k),
+        _ => None,
+    }
+}
+
+/// Core's gettxout: an unspent output, from the module's coin index and (include_mempool, default true) the mempool.
+/// null when it is spent (with the mempool: also when a mempool transaction spends it) or unknown. Confirmations and
+/// bestblock count from the block the coin index is at.
+fn gettxout(ctx: &RpcCtx, p: &[Value]) -> R {
+    let coins = ctx.coins.as_ref().ok_or((-1, "this chain has no coin index".to_string()))?;
+    let txid = hash_param(p.first())?;
+    let n = p.get(1).and_then(|v| v.as_u64()).filter(|n| *n <= u32::MAX as u64).ok_or((-8, "parameter 2 must be the output number".to_string()))? as u32;
+    let mempool = p.get(2).map_or(true, |v| v.as_bool().unwrap_or(true));
+    let k = crate::mempool::outkey(&txid, n);
+    let (coin, at) = {
+        let mp = ctx.mempool.lock().unwrap();
+        if mempool && mp.spends(&k).is_some() {
+            return Ok(Value::Null);
+        }
+        let at = coins.height();
+        match coins.coin(&txid, n) {
+            Some(c) => (c, at),
+            None => match mempool.then(|| mp.coin(&k)).flatten() {
+                Some(c) => (c, at),
+                None => return Ok(Value::Null),
+            },
+        }
+    };
+    let confirmations = if coin.height == u32::MAX { 0 } else { at.saturating_sub(coin.height) + 1 };
+    let mut o = json!({"bestblock": ctx.chain.store.id_at(at).map(|h| h.to_hex()), "confirmations": confirmations,
+        "value": coin.value as f64 / 1e8, "scriptPubKey": spk_json(ctx.chain.params, &coin.script), "coinbase": coin.coinbase});
+    // a chain with staking (Kotia): the index marks coinbase and coinstake outputs alike (both mature); as Kotia Core,
+    // two fields: a coinbase is the block's first transaction, a coinstake its second
+    if ctx.chain.params.value_rules.is_some_and(|v| v.stake_reward.is_some()) {
+        let stake = coin.coinbase && coin.height != u32::MAX && !first_tx_is(ctx, coin.height, &txid);
+        o["coinbase"] = json!(coin.coinbase && !stake);
+        o["coinstake"] = json!(stake);
+    }
+    Ok(o)
+}
+
+/// Whether `txid` is the first transaction (the coinbase) of the block at `height`
+fn first_tx_is(ctx: &RpcCtx, height: u32, txid: &Hash256) -> bool {
+    ctx.chain.store.block(height).and_then(|raw| Block::parse_with(&raw, &ctx.chain.params.format).ok()).and_then(|b| b.txs.first().map(|t| t.txid == *txid)).unwrap_or(true)
+}
+
 /// A transaction as Core's decoderawtransaction shows it (the fields the box's services read; as chaind-old's tx_json).
 pub fn tx_json(p: &arcade_chain::params::ChainParams, t: &arcade_chain::Tx) -> Value {
     let h = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -347,19 +425,7 @@ pub fn tx_json(p: &arcade_chain::params::ChainParams, t: &arcade_chain::Tx) -> V
         .outputs
         .iter()
         .enumerate()
-        .map(|(n, o)| {
-            let mut spk = json!({"hex": h(&o.script_pubkey)});
-            if let Some((kind, a)) = crate::addr::address_of(p, &o.script_pubkey) {
-                spk["type"] = json!(kind);
-                spk["addresses"] = json!([a]);
-                spk["reqSigs"] = json!(1);
-            } else if o.script_pubkey.first() == Some(&0x6a) {
-                spk["type"] = json!("nulldata");
-            } else {
-                spk["type"] = json!("nonstandard");
-            }
-            json!({"value": o.value as f64 / 1e8, "n": n, "scriptPubKey": spk})
-        })
+        .map(|(n, o)| json!({"value": o.value as f64 / 1e8, "n": n, "scriptPubKey": spk_json(p, &o.script_pubkey)}))
         .collect();
     let mut j = json!({"txid": t.txid.to_hex(), "hash": t.txid.to_hex(), "version": t.version, "size": t.raw.len(),
         "locktime": t.lock_time, "vin": vin, "vout": vout, "hex": h(&t.raw)});
@@ -424,6 +490,8 @@ fn core_call(ctx: &RpcCtx, m: &str, p: &[Value]) -> R {
             }))
         }
         "getchainstage" => Ok(stage_json(ctx)),
+        "getdifficulty" => Ok(json!(difficulty(c.store.header(stored).ok_or((-1, "no tip".to_string()))?.1.bits))),
+        "gettxout" => gettxout(ctx, p),
         "sendrawtransaction" => {
             let relay = ctx.relay.as_ref().ok_or((-1, "this chain takes no transactions".to_string()))?;
             let hex = p.first().and_then(|v| v.as_str()).ok_or((-8, "parameter 1 must be the transaction in hex".to_string()))?;
@@ -553,6 +621,26 @@ mod tests {
     }
 
     #[test]
+    fn pay_to_pubkey_shows_as_kotia_core_shows_it() {
+        let p = &arcade_chain::params::KOTIA_MAIN;
+        let mut key = vec![2u8];
+        key.extend([0x42; 32]);
+        let mut script = vec![33];
+        script.extend(&key);
+        script.push(0xac);
+        assert_eq!(p2pk_key(&script), Some(&key[..]));
+        let spk = spk_json(p, &script);
+        assert_eq!(spk["type"], json!("pubkey"));
+        let a = crate::addr::base58check_encode(p.p2pkh_version, &arcade_chain::hash::hash160(&key));
+        assert_eq!(spk["addresses"], json!([a]));
+        assert!(a.starts_with('K'), "{a}");
+        // not a key: stays nonstandard
+        script[1] = 7;
+        assert_eq!(spk_json(p, &script)["type"], json!("nonstandard"));
+        assert_eq!(p2pk_key(&[65, 4, 0xac]), None);
+    }
+
+    #[test]
     fn difficulty_of_the_easiest_bitcoin_target_is_one() {
         assert!((difficulty(0x1d00ffff) - 1.0).abs() < 1e-9);
         assert!(difficulty(0x1b0404cb) > 16_000.0);
@@ -632,7 +720,7 @@ mod http_tests {
         let (c, d) = chain(3);
         let pool = Arc::new(Pool::new(64 << 20));
         let mempool = Arc::new(std::sync::Mutex::new(crate::mempool::Mempool::new("t", pool.clone(), crate::mempool::DEFAULT_MIN_FEE_PER_KB)));
-        let ctx = Arc::new(RpcCtx { chain: c.clone(), module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None });
+        let ctx = Arc::new(RpcCtx { chain: c.clone(), module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None, coins: None });
         let cookie = write_cookie(&d.join(".cookie")).unwrap();
         let (a1, a2) = (free_port(), free_port());
         let h1 = start(ctx.clone(), &a1, Some(cookie.clone())).unwrap();
@@ -702,5 +790,43 @@ mod http_tests {
         h1.join().unwrap();
         h2.join().unwrap();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gettxout_and_getdifficulty() {
+        use crate::mempool::{Coin, CoinSource};
+        struct Fake;
+        impl CoinSource for Fake {
+            fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin> {
+                // P2PKH to hash160 0x11.. at height 2
+                let mut script = vec![0x76, 0xa9, 0x14];
+                script.extend([0x11; 20]);
+                script.extend([0x88, 0xac]);
+                (txid.0 == [7; 32] && vout == 1).then(|| Coin { value: 150_000_000, height: 2, coinbase: true, pegout: false, script })
+            }
+            fn height(&self) -> u32 {
+                3
+            }
+        }
+        let (c, _d) = chain(3);
+        let pool = Arc::new(Pool::new(64 << 20));
+        let mempool = Arc::new(std::sync::Mutex::new(crate::mempool::Mempool::new("t", pool.clone(), crate::mempool::DEFAULT_MIN_FEE_PER_KB)));
+        let mut ctx = RpcCtx { chain: c.clone(), module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None, coins: None };
+        let id = json!("07".repeat(32));
+        assert_eq!(call(&ctx, "gettxout", &[id.clone(), json!(1)], true).unwrap_err().0, -1, "no coin index: an error, not null");
+        ctx.coins = Some(Arc::new(Fake));
+        let o = call(&ctx, "gettxout", &[id.clone(), json!(1)], true).unwrap();
+        assert_eq!(o["confirmations"], json!(2));
+        assert_eq!(o["value"], json!(1.5));
+        assert_eq!(o["coinbase"], json!(true));
+        assert_eq!(o["scriptPubKey"]["type"], json!("pubkeyhash"));
+        assert_eq!(o["bestblock"], json!(c.store.id_at(3).map(|h| h.to_hex())));
+        assert_eq!(call(&ctx, "gettxout", &[id.clone(), json!(0)], true).unwrap(), Value::Null, "unknown output");
+        assert_eq!(call(&ctx, "gettxout", &[json!("08".repeat(32)), json!(1), json!(false)], true).unwrap(), Value::Null);
+        assert!(call(&ctx, "gettxout", &[json!("zz"), json!(1)], true).is_err());
+        let d = call(&ctx, "getdifficulty", &[], true).unwrap();
+        assert!(d.as_f64().unwrap() > 0.0);
+        // on the share port, as everything in SHARED
+        assert!(SHARED.contains(&"gettxout") && SHARED.contains(&"getdifficulty"));
     }
 }
