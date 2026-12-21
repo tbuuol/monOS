@@ -60,6 +60,8 @@ struct In {
     id: u64,
     ip: IpAddr,
     keep: bool,
+    /// a kept peer's socket (a second handle): a newer connection from the same IP closes it (B-09)
+    stream: Option<TcpStream>,
 }
 
 #[derive(Default)]
@@ -133,7 +135,18 @@ fn accept(c: Arc<Chain>, l: Arc<Listen>, listener: TcpListener) {
             }
         }
         let id = l.next.fetch_add(1, Ordering::Relaxed);
-        l.peers.lock().unwrap().push(In { id, ip, keep });
+        let mut ps = l.peers.lock().unwrap();
+        if keep {
+            // security fix 2026-12-21 (B-09): a kept IP has at most one connection; a new one replaces the old
+            // (still no time limits on it: user 2026-12-16)
+            for p in ps.iter().filter(|p| p.keep && p.ip == ip) {
+                if let Some(old) = &p.stream {
+                    let _ = old.shutdown(std::net::Shutdown::Both);
+                }
+            }
+        }
+        ps.push(In { id, ip, keep, stream: if keep { s.try_clone().ok() } else { None } });
+        drop(ps);
         let (c, l) = (c.clone(), l.clone());
         std::thread::spawn(move || {
             let r = serve(&c, &l, s, addr, ip, id, keep);

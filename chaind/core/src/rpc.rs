@@ -28,6 +28,45 @@ pub const SHARED: &[&str] = &[
     "sendrawtransaction", "getrawmempool", "getmempoolinfo", "getmempoolentry", "getconnectioncount",
 ];
 
+/// Security fix 2026-12-21 (B-06): methods that change what the node keeps for somebody (the swap watch set). On the
+/// share port only the admin service may call them: chaind looks up which uid opened the connection (/proc/net/tcp).
+pub const ADMIN_ONLY: &[&str] = &["watchaddress", "unwatchaddress"];
+/// uid of monos-admin (the service that registers swap addresses)
+const ADMIN_UID: u32 = 1001;
+/// B-06: limits of a request before anything is answered: one line, the number of header lines, the body,
+/// connections at once per endpoint
+const MAX_LINE: u64 = 16 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_BODY: usize = 8 << 20;
+const MAX_CONNS: usize = 64;
+
+/// Which uid opened the local TCP connection `peer` -> `local` (both 127.0.0.1): the client's socket in /proc/net/tcp
+fn local_peer_uid(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> Option<u32> {
+    fn hex(a: std::net::SocketAddr) -> Option<String> {
+        match a.ip() {
+            std::net::IpAddr::V4(ip) => Some(format!("{:08X}:{:04X}", u32::from_le_bytes(ip.octets()), a.port())),
+            _ => None,
+        }
+    }
+    let (p, l) = (hex(peer)?, hex(local)?);
+    let t = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    uid_in(&t, &p, &l)
+}
+
+/// The uid column of the line whose local address is `p` and remote address is `l`
+fn uid_in(table: &str, p: &str, l: &str) -> Option<u32> {
+    table.lines().skip(1).find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        (f.len() > 7 && f[1] == p && f[2] == l).then(|| f[7].parse().ok()).flatten()
+    })
+}
+
+/// One line of at most MAX_LINE bytes (None: the line is too long)
+fn read_line_limited(r: &mut impl BufRead, line: &mut String) -> std::io::Result<Option<usize>> {
+    let n = r.by_ref().take(MAX_LINE).read_line(line)?;
+    Ok(if n as u64 == MAX_LINE && !line.ends_with('\n') { None } else { Some(n) })
+}
+
 pub struct RpcCtx {
     pub chain: Arc<Chain>,
     pub module: Option<Arc<dyn ChainRpc>>,
@@ -82,19 +121,33 @@ pub fn start(ctx: Arc<RpcCtx>, bind: &str, cookie: Option<String>) -> Result<Joi
     l.set_nonblocking(true).map_err(|e| e.to_string())?;
     let auth = cookie.map(|c| format!("Basic {}", b64(c.as_bytes())));
     let name = ctx.chain.name.clone();
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     log(&name, &format!("rpc on {bind}{}", if auth.is_none() { " (share port: chain reads only)" } else { "" }));
     std::thread::Builder::new()
         .name(format!("{name}-rpc"))
         .spawn(move || {
             while !ctx.chain.progress.stop.load(std::sync::atomic::Ordering::Relaxed) {
                 match l.accept() {
-                    Ok((s, _)) => {
-                        let (ctx, auth) = (ctx.clone(), auth.clone());
-                        let _ = std::thread::Builder::new().name(format!("{name}-rpc-c")).spawn(move || {
+                    Ok((s, peer)) => {
+                        use std::sync::atomic::Ordering::SeqCst;
+                        // B-06: at most MAX_CONNS connections at once; more are closed right away
+                        if open.fetch_add(1, SeqCst) >= MAX_CONNS {
+                            open.fetch_sub(1, SeqCst);
+                            drop(s);
+                            continue;
+                        }
+                        let (ctx, auth, mine) = (ctx.clone(), auth.clone(), open.clone());
+                        let spawned = std::thread::Builder::new().name(format!("{name}-rpc-c")).spawn(move || {
                             let _ = s.set_nonblocking(false);
                             let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-                            let _ = handle(&ctx, s, auth.as_deref());
+                            let admin = auth.is_some()
+                                || s.local_addr().ok().and_then(|l| local_peer_uid(peer, l)) == Some(ADMIN_UID);
+                            let _ = handle(&ctx, s, auth.as_deref(), admin);
+                            mine.fetch_sub(1, SeqCst);
                         });
+                        if spawned.is_err() {
+                            open.fetch_sub(1, SeqCst);
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
                     Err(e) => {
@@ -107,21 +160,30 @@ pub fn start(ctx: Arc<RpcCtx>, bind: &str, cookie: Option<String>) -> Result<Joi
         .map_err(|e| e.to_string())
 }
 
-fn handle(ctx: &RpcCtx, s: TcpStream, auth: Option<&str>) -> std::io::Result<()> {
+/// `admin`: the cookie port, or the share port opened by the admin service (may call ADMIN_ONLY)
+fn handle(ctx: &RpcCtx, s: TcpStream, auth: Option<&str>, admin: bool) -> std::io::Result<()> {
     let share = auth.is_none();
     let mut r = BufReader::new(s.try_clone()?);
     let mut w = s;
     loop {
         let mut line = String::new();
-        if r.read_line(&mut line)? == 0 {
-            return Ok(());
+        match read_line_limited(&mut r, &mut line)? {
+            Some(0) => return Ok(()),
+            Some(_) => {}
+            None => return Ok(()),
         }
         let (mut len, mut ok) = (0usize, share);
         let mut close = line.contains("HTTP/1.0");
+        let mut headers = 0usize;
         loop {
             let mut h = String::new();
-            if r.read_line(&mut h)? == 0 {
+            headers += 1;
+            if headers > MAX_HEADERS {
                 return Ok(());
+            }
+            match read_line_limited(&mut r, &mut h)? {
+                Some(0) | None => return Ok(()),
+                Some(_) => {}
             }
             let h = h.trim_end();
             if h.is_empty() {
@@ -135,15 +197,21 @@ fn handle(ctx: &RpcCtx, s: TcpStream, auth: Option<&str>) -> std::io::Result<()>
                 _ => {}
             }
         }
-        let mut body = vec![0u8; len.min(8 << 20)];
+        // B-06: no cookie, or a body over the limit: answered (and closed) before the body is read
+        if !ok || len > MAX_BODY {
+            let code = if ok { 400 } else { 401 };
+            let reason = if ok { "Bad Request" } else { "Unauthorized" };
+            write!(w, "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            w.flush()?;
+            return Ok(());
+        }
+        let mut body = vec![0u8; len];
         r.read_exact(&mut body)?;
-        let (code, out) = if !ok {
-            (401, String::new())
-        } else {
+        let (code, out) = {
             match serde_json::from_slice::<Value>(&body) {
-                Ok(Value::Array(calls)) => (200, Value::Array(calls.iter().take(1000).map(|c| one(ctx, c, share)).collect()).to_string()),
+                Ok(Value::Array(calls)) => (200, Value::Array(calls.iter().take(1000).map(|c| one(ctx, c, share, admin)).collect()).to_string()),
                 Ok(c) => {
-                    let v = one(ctx, &c, share);
+                    let v = one(ctx, &c, share, admin);
                     (if v["error"].is_null() { 200 } else { 500 }, v.to_string())
                 }
                 Err(_) => (400, json!({"result": null, "error": {"code": -32700, "message": "Parse error"}, "id": null}).to_string()),
@@ -163,10 +231,13 @@ fn handle(ctx: &RpcCtx, s: TcpStream, auth: Option<&str>) -> std::io::Result<()>
     }
 }
 
-fn one(ctx: &RpcCtx, c: &Value, share: bool) -> Value {
+fn one(ctx: &RpcCtx, c: &Value, share: bool, admin: bool) -> Value {
     let id = c["id"].clone();
     let p = c["params"].as_array().cloned().unwrap_or_default();
     let m = c["method"].as_str().unwrap_or("");
+    if share && !admin && ADMIN_ONLY.contains(&m) {
+        return json!({"result": null, "error": {"code": -32601, "message": format!("on the share port only the admin service may call {m}")}, "id": id});
+    }
     match call(ctx, m, &p, share) {
         Ok(v) => json!({"result": v, "error": null, "id": id}),
         Err((code, message)) => json!({"result": null, "error": {"code": code, "message": message}, "id": id}),
@@ -445,6 +516,36 @@ fn stage_json(ctx: &RpcCtx) -> Value {
 mod tests {
     use super::*;
 
+    /// B-06: the uid of a local client socket is read from its /proc/net/tcp line
+    #[test]
+    fn uid_of_a_local_client_from_proc_net_tcp() {
+        let t = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:2382 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1014        0 1 1 0 100 0 0 10 0\n\
+   1: 0100007F:D431 0100007F:2382 01 00000000:00000000 00:00000000 00000000  1001        0 2 1 0 20 4 30 10 -1\n\
+   2: 0100007F:D432 0100007F:2382 01 00000000:00000000 00:00000000 00000000  1002        0 3 1 0 20 4 30 10 -1\n";
+        let peer: std::net::SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let local: std::net::SocketAddr = "127.0.0.1:9090".parse().unwrap();
+        assert_eq!(format!("{:04X}", 54321), "D431");
+        assert_eq!(format!("{:04X}", 9090), "2382");
+        let hex = |a: std::net::SocketAddr| match a.ip() {
+            std::net::IpAddr::V4(ip) => format!("{:08X}:{:04X}", u32::from_le_bytes(ip.octets()), a.port()),
+            _ => unreachable!(),
+        };
+        assert_eq!(uid_in(t, &hex(peer), &hex(local)), Some(1001));
+        assert_eq!(uid_in(t, "0100007F:D432", "0100007F:2382"), Some(1002));
+        assert_eq!(uid_in(t, "0100007F:D433", "0100007F:2382"), None);
+    }
+
+    /// B-06: a line over MAX_LINE is refused, a normal one read
+    #[test]
+    fn long_lines_are_refused() {
+        let mut s = String::new();
+        assert_eq!(read_line_limited(&mut std::io::Cursor::new(b"GET / HTTP/1.1\r\n".to_vec()), &mut s).unwrap(), Some(16));
+        let long = vec![b'a'; MAX_LINE as usize + 10];
+        let mut s = String::new();
+        assert_eq!(read_line_limited(&mut std::io::Cursor::new(long), &mut s).unwrap(), None);
+    }
+
     #[test]
     fn base64_as_http_basic_wants_it() {
         assert_eq!(b64(b"__cookie__:ab"), "X19jb29raWVfXzphYg==");
@@ -577,6 +678,19 @@ mod http_tests {
         let (code, v) = ask(&a2, None, r#"{"method":"uptime","params":[],"id":1}"#);
         assert_eq!(code, 500);
         assert!(v["error"]["message"].as_str().unwrap().contains("shared node"));
+        // B-06: the swap watch set is not for every local uid (this test does not run as the admin's uid)
+        let (code, v) = ask(&a2, None, r#"{"method":"unwatchaddress","params":["x"],"id":1}"#);
+        assert_eq!(code, 500);
+        assert!(v["error"]["message"].as_str().unwrap().contains("only the admin service"));
+        // B-06: a header line over the limit closes the connection without an answer
+        {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(&a2).unwrap();
+            let _ = s.write_all(format!("POST / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_LINE as usize)).as_bytes());
+            let mut got = Vec::new();
+            let _ = s.read_to_end(&mut got);
+            assert!(got.is_empty());
+        }
 
         // a batch, and an unknown method
         let (_, v) = ask(&a1, Some(&cookie), r#"[{"method":"getblockcount","params":[],"id":1},{"method":"nope","params":[],"id":2}]"#);

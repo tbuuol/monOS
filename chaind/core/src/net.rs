@@ -1414,7 +1414,8 @@ mod tests {
     }
 
     /// keep_peer (user 2026-12-16): the kept IP is taken past the limits (here PER_IP = 4 from 127.0.0.1) and a wrong
-    /// message does not close it; another peer is closed for the same message.
+    /// message does not close it; another peer is closed for the same message. Since 2026-12-21 (B-09) a kept IP has
+    /// one connection: each new one replaces the one before.
     #[test]
     fn a_kept_peer_has_its_own_place_and_is_never_closed_by_us() {
         let open = |port: u16| {
@@ -1432,15 +1433,29 @@ mod tests {
             wait_for(s, "pong") == n.to_le_bytes()
         };
 
-        // kept: 6 connections from one address (PER_IP 4) all taken, and a wrong message only skipped
+        // kept: 6 connections one after the other from one address, each taken, each replacing the one before
+        // (B-09: one at a time), and a wrong message only skipped
         let (c, _mp, d) = chain("keep", "");
         let port = 41000 + (std::process::id() % 20000) as u16 + 7;
         let lh = crate::listen::start(c.clone(), &format!("127.0.0.1:{port}"), crate::listen::parse_keep("127.0.0.1").unwrap()).unwrap();
         let mut ss: Vec<TcpStream> = (0..6).map(|_| open(port)).collect();
-        assert!(until(Duration::from_secs(5), || c.net.counts().2 == 6));
-        ss[0].write_all(&encode_message(P.magic, "headers", &bad_headers)).unwrap();
-        assert!(ping(&mut ss[0], 41), "the kept peer still answers after a wrong message");
-        assert_eq!(c.net.counts().2, 6);
+        assert!(until(Duration::from_secs(5), || c.net.counts().2 == 1), "one kept connection: the newest");
+        ss[0].set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let closed = |s: &mut TcpStream| {
+            let mut b = [0u8; 4096];
+            loop {
+                match s.read(&mut b) {
+                    Ok(0) => return true,
+                    Ok(_) => continue,
+                    Err(e) => return !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+                }
+            }
+        };
+        assert!(closed(&mut ss[0]), "the first one was closed by the newer ones");
+        let last = ss.len() - 1;
+        ss[last].write_all(&encode_message(P.magic, "headers", &bad_headers)).unwrap();
+        assert!(ping(&mut ss[last], 41), "the kept peer still answers after a wrong message");
+        assert_eq!(c.net.counts().2, 1);
         c.progress.stop.store(true, Ordering::SeqCst);
         c.net.shutdown();
         for h in lh {
