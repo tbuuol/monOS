@@ -80,9 +80,9 @@ try {
     const done = (yes) => {
       clearTimeout(asking); asking = null; t.remove();
       const b = sealed.tab();
-      bc.postMessage(yes && acct && b ? { a: 'sealed', id, blob: b } : { a: 'denied', id });
+      bc.postMessage(yes === true && acct && b ? { a: 'sealed', id, blob: b } : { a: yes === 'timeout' ? 'timeout' : 'denied', id });
     };
-    asking = setTimeout(() => done(false), 115000);
+    asking = setTimeout(() => done('timeout'), 115000);
     t.querySelector('.yes').onclick = () => done(true);
     t.querySelector('.no').onclick = () => done(false);
     $('#toasts').prepend(t);
