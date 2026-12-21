@@ -15,7 +15,8 @@ mod index;
 mod kotia;
 mod owner;
 pub mod stake;
-mod wallet;
+pub mod signer;
+pub mod wallet;
 
 pub use index::{outpoint, Index, OutPoint};
 
@@ -61,6 +62,7 @@ impl ChainModule for Kot {
                 view: view.clone(),
                 idx: idx.clone(),
                 wallet: wallet.clone(),
+                signer: conf.get("signer").map(|s| crate::signer::Client { path: s.to_string() }),
                 mode,
                 watch_file: conf.get("stake_watch").map(String::from),
                 off_file: conf.get("stake_off").map(String::from).unwrap_or_else(|| view.dir.join("stake-off").display().to_string()),

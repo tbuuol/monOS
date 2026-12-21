@@ -10,9 +10,10 @@
 //! the chain's: every unspent output of a wallet script, read per owner from the index (no scan of the whole set).
 //!
 //! RPCs (Kotia Core's names and answer shapes, the subset the box uses): getbalance, getwalletinfo, listunspent,
-//! listtransactions, validateaddress, createrawtransaction, signrawtransaction. sendrawtransaction and
-//! decoderawtransaction are the core's. Nothing here sends: signrawtransaction only signs; a transaction leaves only
-//! through sendrawtransaction.
+//! listtransactions, validateaddress, createrawtransaction. sendrawtransaction and decoderawtransaction are the core's.
+//! signrawtransaction is refused since 2026-12-21 (security review B-04): chaind's wallet file holds only public keys
+//! (`pubkey=<hex> label=...` lines, from `kotsign --export-pub`); the secret keys live in kotsign (signer.rs), which
+//! signs only staked blocks and faucet payments it builds itself.
 
 use crate::index::{outpoint, Index, OutPoint};
 use crate::owner::{owner_of, Owner};
@@ -32,7 +33,8 @@ type R = Result<Value, (i64, String)>;
 pub const HISTORY_BLOCKS: u32 = 100_000;
 
 struct Key {
-    sk: SigningKey,
+    /// None in chaind's public wallet (only kotsign holds the secret keys)
+    sk: Option<SigningKey>,
     pubkey: Vec<u8>,
     label: String,
     address: String,
@@ -92,7 +94,8 @@ fn label_of(line: &str) -> String {
 }
 
 impl Wallet {
-    /// Read the keys from `text` (dumpwallet format).
+    /// Read the keys from `text`: dumpwallet format (the WIF first on a line), or public keys only
+    /// (`pubkey=<hex> label=...`, what `kotsign --export-pub` writes for chaind).
     pub fn from_text(p: &'static ChainParams, text: &str) -> Result<Wallet, String> {
         let mut w = Wallet { keys: Vec::new(), by_script: HashMap::new(), owners: Vec::new() };
         for line in text.lines() {
@@ -100,12 +103,18 @@ impl Wallet {
             if word.is_empty() || word.starts_with('#') {
                 continue;
             }
-            let Some((ver, d)) = chaind_core::addr::base58check_decode(word) else { continue };
-            if ver != p.wif_version || !(d.len() == 32 || d.len() == 33 && d[32] == 1) {
-                continue;
-            }
-            let Ok(sk) = SigningKey::from_slice(&d[..32]) else { continue };
-            let pubkey = sk.verifying_key().to_encoded_point(d.len() == 33).as_bytes().to_vec();
+            let (sk, pubkey) = if let Some(h) = word.strip_prefix("pubkey=") {
+                let Some(pk) = unhex(h).filter(|k| k256::ecdsa::VerifyingKey::from_sec1_bytes(k).is_ok()) else { continue };
+                (None, pk)
+            } else {
+                let Some((ver, d)) = chaind_core::addr::base58check_decode(word) else { continue };
+                if ver != p.wif_version || !(d.len() == 32 || d.len() == 33 && d[32] == 1) {
+                    continue;
+                }
+                let Ok(sk) = SigningKey::from_slice(&d[..32]) else { continue };
+                let pubkey = sk.verifying_key().to_encoded_point(d.len() == 33).as_bytes().to_vec();
+                (Some(sk), pubkey)
+            };
             if w.by_script.contains_key(&p2pkh(&pubkey)) {
                 continue;
             }
@@ -138,9 +147,69 @@ impl Wallet {
         self.by_script.keys().cloned()
     }
 
-    /// The key of a wallet script, with its public key as the script has it (for the staker's signatures).
+    /// The key of a wallet script, with its public key as the script has it (for the staker's signatures). None in
+    /// chaind's public wallet.
     pub fn key_for_script(&self, script: &[u8]) -> Option<(&SigningKey, &[u8])> {
-        self.key(script).map(|k| (&k.sk, k.pubkey.as_slice()))
+        self.key(script).and_then(|k| k.sk.as_ref().map(|sk| (sk, k.pubkey.as_slice())))
+    }
+
+    /// The public key of a wallet script (as the script has it).
+    pub fn pubkey_for_script(&self, script: &[u8]) -> Option<&[u8]> {
+        self.key(script).map(|k| k.pubkey.as_slice())
+    }
+
+    /// Holds secret keys (kotsign's wallet), not only public ones (chaind's).
+    pub fn has_secrets(&self) -> bool {
+        self.keys.iter().any(|k| k.sk.is_some())
+    }
+
+    /// Where change goes: the first key's address (P2PKH).
+    pub fn change_script(&self) -> Vec<u8> {
+        p2pkh(&self.keys[0].pubkey)
+    }
+
+    /// The public wallet file for chaind: `pubkey=<hex> label=<label, %-escaped>` a line, no secret.
+    pub fn export_public(&self) -> String {
+        let mut s = String::from("# Kotia stake wallet, public keys only (kotsign --export-pub); the secret keys are kotsign's\n");
+        for k in &self.keys {
+            let label: String = k.label.bytes().map(|b| if b.is_ascii_graphic() && b != b'%' { (b as char).to_string() } else { format!("%{b:02x}") }).collect();
+            s.push_str(&format!("pubkey={} label={label}\n", hexs(&k.pubkey)));
+        }
+        s
+    }
+
+    /// Sign every input of `tx` (legacy SIGHASH_ALL; Kotia's tx time is part of what is signed): `scripts[i]` is the
+    /// script of the coin input i spends, a script of this wallet. kotsign only (chaind's wallet has no keys).
+    pub(crate) fn sign_legacy(&self, tx: &mut Tx, scripts: &[Vec<u8>]) -> Result<(), String> {
+        if scripts.len() != tx.inputs.len() {
+            return Err("a script for every input".into());
+        }
+        let mut sigs = Vec::new();
+        for (n, script) in scripts.iter().enumerate() {
+            let key = self.key(script).ok_or("an input's coin is not the wallet's")?;
+            let sk = key.sk.as_ref().ok_or("no secret key here")?;
+            let mut pre = tx.clone();
+            for (j, x) in pre.inputs.iter_mut().enumerate() {
+                x.script_sig = if j == n { script.clone() } else { Vec::new() };
+            }
+            let mut b = pre.encode_legacy();
+            b.extend(1u32.to_le_bytes()); // SIGHASH_ALL
+            let d = sha256d(&b);
+            let sig: Signature = sk.sign_prehash(&d.0).map_err(|e| e.to_string())?;
+            let sig = sig.normalize_s().unwrap_or(sig);
+            let mut der = sig.to_der().as_bytes().to_vec();
+            der.push(1);
+            let mut ss = Vec::new();
+            push_data(&mut ss, &der);
+            if *script != p2pk(&key.pubkey) {
+                push_data(&mut ss, &key.pubkey);
+            }
+            sigs.push(ss);
+        }
+        for (i, s) in tx.inputs.iter_mut().zip(sigs) {
+            i.script_sig = s;
+        }
+        Ok(())
     }
 
     fn key(&self, script: &[u8]) -> Option<&Key> {
@@ -187,7 +256,7 @@ fn op_parts(k: &OutPoint) -> (Hash256, u32) {
 /// The RPCs of Kotia's wallet; None when the method is not one of them.
 pub fn call(view: &ChainView, idx: &Index, w: &Wallet, m: &str, p: &[Value]) -> Option<R> {
     let not_yet = || Err((-28, "the chain is still in its first sync (stage init): no index yet, the wallet cannot answer".to_string()));
-    let needs_index = matches!(m, "getbalance" | "getwalletinfo" | "listunspent" | "listtransactions" | "signrawtransaction");
+    let needs_index = matches!(m, "getbalance" | "getwalletinfo" | "listunspent" | "listtransactions");
     if needs_index && !view.is_live() {
         return Some(not_yet());
     }
@@ -203,7 +272,8 @@ pub fn call(view: &ChainView, idx: &Index, w: &Wallet, m: &str, p: &[Value]) -> 
         "listtransactions" => listtransactions(view, idx, w, p),
         "validateaddress" => Ok(validateaddress(view.params, w, p)),
         "createrawtransaction" => createrawtransaction(view.params, p),
-        "signrawtransaction" => signrawtransaction(view, idx, w, p),
+        // the keys are kotsign's (security review B-04): chaind signs nothing
+        "signrawtransaction" => Err((-4, "chaind signs nothing: the Kotia keys live in kotsign, which signs only staked blocks and faucet payments".to_string())),
         _ => return None,
     })
 }
@@ -317,82 +387,6 @@ fn createrawtransaction(params: &ChainParams, p: &[Value]) -> R {
     }
     let t = Tx { version: 1, time: Some(now()), inputs, outputs, lock_time, txid: Hash256::ZERO, raw: Vec::new(), hogex: false };
     Ok(json!(hexs(&t.encode_legacy())))
-}
-
-/// Sign every input whose coin is ours (legacy SIGHASH_ALL; Kotia's tx time is part of what is signed), then check
-/// the whole transaction's scripts as the next block would. Only the plain form is supported (no extra coins, keys
-/// or sighash types). Nothing is sent.
-fn signrawtransaction(view: &ChainView, idx: &Index, w: &Wallet, p: &[Value]) -> R {
-    if p.iter().skip(1).any(|v| !v.is_null()) {
-        return Err((-8, "chaind: only signrawtransaction \"hex\" is supported (the wallet's own coins, SIGHASH_ALL)".into()));
-    }
-    let raw = p.first().and_then(|v| v.as_str()).and_then(unhex).ok_or((-22, "TX decode failed".to_string()))?;
-    let mut tx = Tx::parse_with(&raw, &view.params.format).map_err(|_| (-22, "TX decode failed".to_string()))?;
-    if tx.time.is_none() {
-        return Err((-22, "TX decode failed (no time)".into()));
-    }
-    let tip = idx.indexed();
-    // the coins spent: from the mempool or the chain
-    let spent: Vec<Option<Coin>> = {
-        let mp = view.mempool.lock().unwrap();
-        tx.inputs.iter().map(|i| mp.coin(&outpoint(&i.prevout.txid.0, i.prevout.vout)).or_else(|| idx.coin(&i.prevout.txid, i.prevout.vout))).collect()
-    };
-    let mut errors = Vec::new();
-    let mut sigs: Vec<Option<Vec<u8>>> = vec![None; tx.inputs.len()];
-    for (n, c) in spent.iter().enumerate() {
-        let i = &tx.inputs[n];
-        let fail = |why: &str| json!({"txid": i.prevout.txid.to_hex(), "vout": i.prevout.vout, "scriptSig": hexs(&i.script_sig), "sequence": i.sequence, "error": why});
-        let Some(c) = c else {
-            errors.push(fail("Input not found or already spent"));
-            continue;
-        };
-        let Some(key) = w.key(&c.script) else {
-            errors.push(fail("Unable to sign input, the coin is not the wallet's"));
-            continue;
-        };
-        let mut pre = tx.clone();
-        for (j, x) in pre.inputs.iter_mut().enumerate() {
-            x.script_sig = if j == n { c.script.clone() } else { Vec::new() };
-        }
-        let mut b = pre.encode_legacy();
-        b.extend(1u32.to_le_bytes()); // SIGHASH_ALL
-        let d = sha256d(&b);
-        let sig: Signature = key.sk.sign_prehash(&d.0).map_err(|e| (-1, e.to_string()))?;
-        let sig = sig.normalize_s().unwrap_or(sig);
-        let mut der = sig.to_der().as_bytes().to_vec();
-        der.push(1);
-        let mut ss = Vec::new();
-        push_data(&mut ss, &der);
-        if c.script != p2pk(&key.pubkey) {
-            push_data(&mut ss, &key.pubkey);
-        }
-        sigs[n] = Some(ss);
-    }
-    for (n, s) in sigs.into_iter().enumerate() {
-        if let Some(s) = s {
-            tx.inputs[n].script_sig = s;
-        }
-    }
-    let out = tx.encode_legacy();
-    let mut complete = errors.is_empty();
-    if complete {
-        // check it as the next block would (Kotia's script flags of now)
-        let t = Tx::parse_with(&out, &view.params.format).map_err(|_| (-22, "TX decode failed".to_string()))?;
-        let sp: Vec<chaind_core::consensus::Spent> = spent
-            .iter()
-            .flatten()
-            .map(|c| chaind_core::consensus::Spent { value: c.value, script: &c.script, height: c.height.min(tip), coinbase: c.coinbase, pegout: false })
-            .collect();
-        if let Err(e) = chaind_core::consensus::tx_scripts(view.params, &t, &sp, tip + 1, crate::kotia::script_flags(now())) {
-            complete = false;
-            errors.push(json!({"error": format!("signed, but the check failed: {}", e.why)}));
-        }
-    }
-    let mut v = json!({"hex": hexs(&out), "complete": complete});
-    if !errors.is_empty() {
-        v["errors"] = Value::Array(errors);
-    }
-    Ok(v)
 }
 
 /// Kotia Core's listtransactions ("*" or an account, count, skip): the wallet's entries of the blocks, oldest first,
@@ -582,17 +576,22 @@ mod tests {
         let raw = call(&view, &idx, &w, "createrawtransaction", &[json!([{"txid": cb.txid.to_hex(), "vout": 0}]), json!({other.clone(): 49.99, "data": "abcd"})])
             .unwrap()
             .unwrap();
-        let s = call(&view, &idx, &w, "signrawtransaction", &[raw.clone()]).unwrap().unwrap();
-        assert_eq!(s["complete"], json!(true), "{s}");
-        let t = Tx::parse_with(&unhex(s["hex"].as_str().unwrap()).unwrap(), &p.format).unwrap();
+        // chaind signs nothing (security review B-04): the RPC is refused, with secret keys too
+        assert_eq!(call(&view, &idx, &w, "signrawtransaction", &[raw.clone()]).unwrap().unwrap_err().0, -4);
+        // kotsign's signing (sign_legacy) of it: complete, and it passes the script check
+        let mut t = Tx::parse_with(&unhex(raw.as_str().unwrap()).unwrap(), &p.format).unwrap();
+        w.sign_legacy(&mut t, std::slice::from_ref(&mine)).unwrap();
+        let t = Tx::parse_with(&t.encode_legacy(), &p.format).unwrap();
         assert_eq!(t.outputs[0].value, 4_999_000_000);
         assert_eq!(t.outputs[1].script_pubkey, vec![0x6a, 2, 0xab, 0xcd]);
-        // a coin that is not the wallet's is not signed
-        let raw2 = call(&view, &idx, &w, "createrawtransaction", &[json!([{"txid": Hash256([9; 32]).to_hex(), "vout": 0}]), json!({other: 1})]).unwrap().unwrap();
-        let s2 = call(&view, &idx, &w, "signrawtransaction", &[raw2]).unwrap().unwrap();
-        assert_eq!(s2["complete"], json!(false));
-        // only the plain form
-        assert!(call(&view, &idx, &w, "signrawtransaction", &[raw, json!([])]).unwrap().is_err());
+        let sp = [chaind_core::consensus::Spent { value: 5_000_000_000, script: &mine, height: 10, coinbase: true, pegout: false }];
+        chaind_core::consensus::tx_scripts(p, &t, &sp, 10_000, crate::kotia::script_flags(t.time.unwrap())).unwrap();
+        // a coin that is not the wallet's is not signed; the public wallet signs nothing
+        let mut t2 = t.clone();
+        assert!(w.sign_legacy(&mut t2, &[p2pkh(&[2u8; 33])]).is_err());
+        let pw = Wallet::from_text(p, &w.export_public()).unwrap();
+        assert!(pw.sign_legacy(&mut t2, std::slice::from_ref(&mine)).unwrap_err().contains("no secret"));
+        assert_eq!(call(&view, &idx, &pw, "getbalance", &[]).unwrap().unwrap(), json!(50.00000007), "the public wallet still knows its coins");
         // another module's method is not the wallet's
         assert!(call(&view, &idx, &w, "getblockcount", &[]).is_none());
         let _ = std::fs::remove_dir_all(&d);
