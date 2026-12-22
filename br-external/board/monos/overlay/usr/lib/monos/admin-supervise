@@ -30,7 +30,8 @@ watch_8091() {
 		if wget -q -T 10 -O /dev/null http://127.0.0.1:8091/api/home; then fails=0; else fails=$((fails + 1)); fi
 		if [ "$fails" -ge 3 ]; then
 			logger -t admin "8091 antwortet dreimal nicht - monos-admin wird neu gestartet"
-			pkill -x monos-admin
+			# busybox pkill -x vergleicht den vollen Programmpfad, der kurze Name trifft nie (2026-12-22)
+			pkill -x /usr/sbin/monos-admin
 			fails=0
 			sleep 60
 		fi

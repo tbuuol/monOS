@@ -16,7 +16,7 @@ U=1015 CHAIND=1014 K=/state/kotsign
 install -d -m 0700 -o $U -g $U $K/state
 install -d -m 0750 -o $U -g $CHAIND /run/kotsign
 child=""
-trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; pkill -x kotsign; exit 0' TERM INT
+trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; pkill -x /usr/sbin/kotsign; exit 0' TERM INT
 while :; do
 	/usr/lib/monos/runas $U $U /usr/sbin/kotsign --keys $K/keys/wallet.keys --sock /run/kotsign/sock \
 		--faucet $K/faucet.conf --state $K/state 2>&1 | logger -t kotsign &

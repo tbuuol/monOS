@@ -15,7 +15,8 @@ stop() {
 	printf "Stopping kotsign: "
 	touch /run/kotsign.stop
 	start-stop-daemon -K -q -p /run/kotsign-supervise.pid
-	pkill -x kotsign 2>/dev/null
+	# busybox pkill -x vergleicht den vollen Programmpfad, der kurze Name trifft nie (2026-12-22)
+	pkill -x /usr/sbin/kotsign 2>/dev/null
 	echo "OK"
 }
 
