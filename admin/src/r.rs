@@ -4,8 +4,9 @@
 //!
 //! Jede Frage wird auf der Kette der fragenden App beantwortet (appchain.rs, Nutzer 2026-12-22).
 //!
-//! Noch nicht: Profile (Bio, Bild: nur @name und Adresse), Sammlungen (collection/edition: null),
-//! Tokens, Maerkte, Ords (dafuer fehlt ein Token-Ledger). Besitz: Uebertragungen, Tausch und Buendel (appindex.rs).
+//! tPEP und tARC beantwortet der eigene Ledger (ledger.rs: auch Tokens, Guthaben, Markt, Sammlungen, Profile, Toepfe,
+//! Spielstaende). Die Wege hier darunter gelten fuer MoonBrix-Seiten (Kotia, tLTC, tBTC) und fuer Inschriften, solange der
+//! Ledger nicht antwortet: aus dem App-Index (appnets.rs), ohne Sammlungen und Kaeufe.
 
 use serde_json::{json, Value};
 
@@ -38,6 +39,10 @@ fn describe(app: &App, net: &str, txid: &str, i: &Insc) -> Value {
 /// sie im Verzeichnis stehen (2026-12-22, das Modul zum Entpacken kam sonst nach den gepackten).
 pub fn text(v: &Value) -> String {
     match v {
+        // die Stuecke einer Sammlung: jedes mit seinem JSON
+        Value::Object(o) if o.get("items").is_some_and(Value::is_array) => {
+            format!("{{{}}}", o.iter().map(|(k, v)| format!("{}:{}", json!(k), if k == "items" { text(v) } else { v.to_string() })).collect::<Vec<_>>().join(","))
+        }
         Value::Array(rows) => format!("[{}]", rows.iter().map(text).collect::<Vec<_>>().join(",")),
         Value::Object(o) if o.get("json").is_some_and(|j| !j.is_null()) => {
             let Some(raw) = o.get("rawjson").or(o.get("raw")).and_then(|r| r.as_str()) else { return v.to_string() };
@@ -54,6 +59,14 @@ pub fn text(v: &Value) -> String {
 pub(crate) fn find(net: &str, key: &str) -> Option<(String, Insc)> {
     let k = key.trim().to_ascii_lowercase();
     let k = k.strip_prefix("/content/").unwrap_or(&k).to_string();
+    // Nummer und Besitzer sagt der Ledger: der App-Index kennt keine Kaeufe und zaehlt auf tARC anders
+    if let Some(v) = crate::ledger::read(net, &["inscription", &k], "") {
+        let txid = v["id"].as_str()?.to_string();
+        let mut i = crate::appnets::on(net, &txid)?;
+        i.owner = v["owner"].as_str()?.to_string();
+        i.number = v["number"].as_u64()?;
+        return Some((txid, i));
+    }
     if !k.is_empty() && k.len() < 20 && k.bytes().all(|c| c.is_ascii_digit()) {
         return crate::appnets::by_number(net, k.parse().ok()?);
     }
@@ -119,12 +132,13 @@ fn wallet(app: &App, query: &str, pass: &str, origin: Option<&str>) -> (u16, Val
     let spendable = crate::wallets::coins_on(app, net, &t.address)
         .ok()
         .map(|c| c.iter().filter(|x| !crate::wallets::blocked(x)).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>() as f64 / crate::COIN as f64);
-    let owned = crate::appnets::count(net, |i| i.owner == t.address);
+    let owned = crate::ledger::read(net, &["inscriptions", "count"], &format!("owner={}", t.address)).unwrap_or_else(|| json!(crate::appnets::count(net, |i| i.owner == t.address)));
+    let tokens = crate::ledger::read(net, &["balances", &t.address], "").unwrap_or(json!([]));
     let tag = appchain::tag(app, net, &t.address);
     (200, json!({
         "network": net, "mainnet": !crate::wallets::is_testnet(net), "addresses": [t.address], "tag": tag,
         "coin": {"spendable": spendable, "ticker": crate::wallets::unit(net)}, "spendable": spendable,
-        "tokens": [], "inscriptions": owned, "wallet": "account",
+        "tokens": tokens, "inscriptions": owned, "wallet": "account",
     }))
 }
 
@@ -137,6 +151,12 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
     let p = path.strip_prefix("/r/")?;
     let parts: Vec<&str> = p.split('/').collect();
     let net = appchain::of_request(app, query, pass, origin);
+    match crate::ledger::page(net, &parts, query) {
+        Some(Ok(r)) => return Some(r),
+        // Inschriften kennt auch der App-Index; alles andere waere ohne Ledger eine falsche Antwort
+        Some(Err(e)) if !matches!(parts[0], "inscription" | "inscriptions" | "metadata") => return Some((503, json!({"error": e}))),
+        _ => {}
+    }
     Some(match parts.as_slice() {
         ["inscriptions"] => (200, list(app, net, query, None)),
         ["inscriptions", "count"] => {
@@ -165,6 +185,7 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
                 None => (404, json!({"error": "nobody holds that tag on this chain"})),
             }
         }
+        ["apps"] => (200, crate::apps::page_list(app, query)),
         ["wallet"] => wallet(app, query, pass, origin),
         ["send", id] => crate::sendreq::status(app, id),
         // Ist eine Transaktion im Block? Vom eigenen Knoten der Kette, sonst das Wort der Teiler
@@ -194,6 +215,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), json!([row, {"id": "y", "json": null, "rawjson": "kein json"}]));
         let m = text(&json!({"json": {"a": 1, "b": 2}, "raw": r#"{"b":2,"a":1}"#}));
         assert!(m.starts_with(r#"{"json":{"b":2,"a":1},"#), "{m}");
+        let c = text(&json!({"name": "A", "items": [row], "zz": 1}));
+        assert!(c.contains(&format!("\"json\":{raw},")) && c.ends_with(",\"zz\":1}"), "{c}");
         assert_eq!(text(&json!({"error": "no such inscription"})), r#"{"error":"no such inscription"}"#);
     }
 }

@@ -107,6 +107,8 @@ dependencies = [
  "arcade-ledger",
  "arcade-store",
  "hex",
+ "secp256k1",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "tiny_http",

@@ -23,6 +23,7 @@ pub struct Led {
     pub chain: Chain,
     pub node: Arc<Node>,
     pub db: ChainDb,
+    pub live: crate::live::Live,
     /// (Hoehe des Knotens, letzter Fehler)
     seen: Mutex<(Option<u32>, Option<String>)>,
 }
@@ -43,7 +44,7 @@ impl Led {
             }
             fresh(&db)?;
         }
-        Ok(Led { chain, node, db, seen: Mutex::default() })
+        Ok(Led { chain, node, db, live: Default::default(), seen: Mutex::default() })
     }
 
     pub fn status(&self) -> Value {

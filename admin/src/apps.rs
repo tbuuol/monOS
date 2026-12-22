@@ -203,6 +203,45 @@ pub fn public_list(app: &App) -> Value {
     json!({"apps": list})
 }
 
+/// GET /r/apps?q=&offset=&limit=: die eingeschriebenen Apps, die der Betreiber eingeschaltet hat, nach Namen, in der Form
+/// von arcade-v1 (appsvc.rs page_list). Der Besitzer kommt aus dem Ledger, sonst aus dem App-Index.
+pub fn page_list(app: &App, query: &str) -> Value {
+    let get = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k)?.strip_prefix('=')).map(crate::explorer::pct_decode).unwrap_or_default();
+    let v = settings(app);
+    let mut rows: Vec<Value> = Vec::new();
+    for (net, a, id) in moonbrix().into_iter().filter(|x| is_on(&v, &x.2, false)) {
+        let owner = a["owner"].as_str().unwrap_or("");
+        rows.push(json!({"id": id, "chain": chain_key(net), "chain_name": chain_name_mb(net), "txid": a["txid"], "name": a["name"], "version": a["version"],
+            "category": a["genre"], "about": a["about"], "by": crate::names::tag_of(app, owner), "creator": owner, "owner": owner, "icon": mb_image(&a, "cover")}));
+    }
+    for (net, c, id) in inscribed().into_iter().filter(|x| is_on(&v, &x.2, false)) {
+        let g = &c.game;
+        let owner = crate::r::find(net, &c.txid).map(|(_, i)| i.owner);
+        rows.push(json!({"id": id, "chain": chain_key(net), "chain_name": chain_name(net), "txid": c.txid, "name": g["name"], "version": g["version"],
+            "category": g["genre"], "about": g["description"], "by": crate::appchain::tag(app, net, &c.creator), "creator": c.creator, "owner": owner, "icon": card_images(&c.txid).0}));
+    }
+    page_of(rows, &get("q"), get("offset").parse().unwrap_or(0), get("limit").parse().unwrap_or(100))
+}
+
+/// arcade-v1 nennt tPEP "peptest"
+fn chain_key(net: &'static str) -> &'static str {
+    if net == "test" { "peptest" } else { net }
+}
+
+fn page_of(mut rows: Vec<Value>, q: &str, offset: usize, limit: usize) -> Value {
+    let q = q.trim().to_lowercase();
+    let low = |r: &Value, k: &str| r[k].as_str().unwrap_or("").to_lowercase();
+    rows.retain(|r| q.is_empty() || ["name", "about", "category", "by"].iter().any(|k| low(r, k).contains(&q)));
+    rows.sort_by_key(|r| (low(r, "name"), low(r, "id")));
+    let total = rows.len();
+    let page: Vec<Value> = rows.into_iter().skip(offset).take(limit.clamp(1, 500)).map(|mut r| {
+        r["installed"] = json!(true);
+        r
+    }).collect();
+    let more = total > offset.saturating_add(page.len());
+    json!({"apps": page, "total": total, "more": more})
+}
+
 /// Was der Betreiber signiert: "monos-apps\n<Knoten>\n<Zufallszahl>\napps <id>=1|0 ..." ueber die gesendeten
 /// Schalter, nach id sortiert (so baut die Seite sie auch)
 pub fn message(node: &str, nonce: &str, apps: &Map<String, Value>) -> String {

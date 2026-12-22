@@ -29,6 +29,7 @@ mod borrow;
 mod fees;
 mod apps;
 mod insc;
+mod ledger;
 mod explorer;
 mod content;
 mod r;
@@ -46,7 +47,6 @@ mod appnets;
 mod arcpay;
 mod arcblob;
 mod arcgit;
-mod arcl;
 mod home;
 mod names;
 mod chainwatch;
@@ -298,7 +298,13 @@ impl App {
         if admin["operator"]["address"].as_str().is_none() {
             return;
         }
-        let tag = self.operator_arc().and_then(|a| arcgit::tag_of_address(&a)).unwrap_or_default();
+        let p = self.cfg.state.join("about.json");
+        // antwortet der Ledger gerade nicht, bleibt der Name, der dort steht
+        let tag = match self.operator_arc().map(|a| arcgit::tag_of_address(&a)) {
+            Some(Ok(t)) => t.unwrap_or_default(),
+            Some(Err(_)) => std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()?["tag"].as_str().map(str::to_string)).unwrap_or_default(),
+            None => String::new(),
+        };
         let mut about = json!({"tag": tag, "name": admin["name"], "version": self.version()});
         if !admin["owner"].is_null() {
             about["owner"] = admin["owner"].clone();
@@ -325,7 +331,7 @@ fn err(code: u16, msg: impl Into<String>) -> Resp {
 fn status(app: &App) -> Resp {
     let admin = app.admin.lock().unwrap().clone();
     // der Betreiber und sein @name auf ARCADE (arcgit.rs); die Seite rechnet Adressen in dieser Form ("home")
-    let tag = app.operator_arc().and_then(|a| arcgit::tag_of_address(&a));
+    let tag = app.operator_arc().and_then(|a| arcgit::tag_of_address(&a).ok().flatten());
     let mut operator = admin["operator"].clone();
     if let Some(a) = app.operator_arc() {
         operator["address"] = json!(a);
@@ -453,7 +459,9 @@ fn name_check_for(q: &str, me: Option<&str>) -> Value {
         Ok(t) => t,
         Err(e) => return json!({"ok": false, "reason": e}),
     };
-    if let Some((by, height)) = arcgit::tag_holder(&tag) {
+    let wait = || json!({"ok": false, "tag": tag, "free": true, "reason": "name index not ready yet"});
+    let Ok(held) = arcgit::tag_holder(&tag) else { return wait() };
+    if let Some((by, height)) = held {
         let mine = me.is_some_and(|m| home::key_hash(m).is_some() && home::key_hash(m) == home::key_hash(&by));
         return json!({"ok": mine, "tag": tag, "taken": !mine, "mine": mine, "by": by, "height": height,
             "reason": if mine { "already yours" } else { "taken" }});
@@ -477,7 +485,7 @@ fn claim(app: &App, b: &Value) -> Resp {
 /// Unsignierte Claim-Transaktion fuer `addr` auf ARCADE: Inputs nur von dieser Adresse (Absender = erster Input)
 fn build_claim(app: &App, addr: &str, want: &str) -> Result<Value, (u16, String)> {
     let tag = validate_tag(want).map_err(|e| (400, e))?;
-    match arcgit::tag_holder(&tag) {
+    match arcgit::tag_holder(&tag).map_err(|_| (503, "name index not ready yet".to_string()))? {
         Some((a, _)) if home::key_hash(&a) == home::key_hash(addr) => return Err((409, "already yours".into())),
         Some(_) => return Err((409, "taken".into())),
         None => {}
@@ -717,8 +725,6 @@ fn main() {
         // App-Index aus den Chains (appnets.rs; welche Apps Nutzer sehen, schaltet der Betreiber: apps.rs)
         let a = app.clone();
         std::thread::spawn(move || appnets::run(a));
-        // der @name des Betreibers auf ARCADE (arcgit.rs, nur @names; aus den geliehenen, selbst geprueften Bloecken)
-        arcgit::run();
         // about.json (meshd op/me) bekommt den @name, sobald der Ledger ihn kennt, und jede Aenderung danach
         let a = app.clone();
         std::thread::spawn(move || {
@@ -728,7 +734,8 @@ fn main() {
                 if !arcgit::caught_up() {
                     continue;
                 }
-                let tag = a.operator_arc().and_then(|x| arcgit::tag_of_address(&x)).unwrap_or_default();
+                let Ok(tag) = a.operator_arc().map(|x| arcgit::tag_of_address(&x)).transpose() else { continue };
+                let tag = tag.flatten().unwrap_or_default();
                 if last.as_deref() != Some(tag.as_str()) {
                     a.write_about();
                     log(&format!("about.json: @name {}", if tag.is_empty() { "-".to_string() } else { format!("@{tag}") }));

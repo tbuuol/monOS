@@ -4,6 +4,9 @@
 //!   /digest?net=&at=                     Pruefsummen: d (Bloecke ab der ersten Hoehe bis `at`), s (Gesamtstand), n (@namen);
 //!                                        ohne `at` der Pruefpunkt, den arcade-v1 im Mesh nennt (engine::checkpoint)
 //!   /records?net=&h=                     was ein Block im Ledger geaendert hat (die Zeilen hinter seiner Pruefsumme)
+//!   /r/<...>?net=...                     was eine Seite fragt (page.rs), Status und Antwort wie in arcade-v1
+//!   /explorer/<name>?net=&args=<json>    die Ledger-Seiten des Explorers (explore.rs)
+//!   /holder?net=&tag= | &address=        wer einen @namen auf genau dieser Kette haelt: {tag, address, height} oder null
 //!   /rows?net=&table=&prefix=&after=&limit=   Zeilen einer Tabelle: [Schluessel (hex, ohne Kettennummer), Wert]
 
 use std::sync::Arc;
@@ -11,6 +14,8 @@ use std::sync::Arc;
 use arcade_ledger::{engine, index};
 use serde_json::{json, Value};
 
+use crate::names::Ask;
+use crate::q::{decode, Q};
 use crate::sync::Led;
 
 const MAX_ROWS: usize = 5_000;
@@ -25,10 +30,7 @@ pub fn serve(addr: &str, leds: Vec<Arc<Led>>) -> Result<(), String> {
                 let (code, v) = if *rq.method() != tiny_http::Method::Get {
                     (405, json!({"error": "GET only"}))
                 } else {
-                    match answer(&leds, rq.url()) {
-                        Ok(v) => (200, v),
-                        Err(e) => (400, json!({"error": e})),
-                    }
+                    answer(&leds, rq.url()).unwrap_or_else(|e| (400, json!({"error": e})))
                 };
                 let h = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
                 let _ = rq.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code).with_header(h));
@@ -56,7 +58,29 @@ fn value(table: &str, v: &[u8]) -> Value {
     }
 }
 
-fn answer(leds: &[Arc<Led>], url: &str) -> Result<Value, String> {
+fn answer(leds: &[Arc<Led>], url: &str) -> Result<(u16, Value), String> {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let (page, explorer) = (path.strip_prefix("/r/"), path.strip_prefix("/explorer/"));
+    if page.is_none() && explorer.is_none() {
+        return table(leds, url).map(|v| (200, v));
+    }
+    let q = Q::of(query);
+    let l = leds.iter().find(|l| Some(l.chain.net) == q.get("net")).ok_or("no ledger of that chain here")?;
+    let ask = Ask { l, all: leds };
+    if let Some(p) = page {
+        // ein "+" im Pfad ist ein Plus
+        let seg: Vec<String> = p.split('/').map(|s| decode(&s.replace('+', "%2B"))).collect();
+        let seg: Vec<&str> = seg.iter().map(String::as_str).collect();
+        return Ok(crate::page::route(&ask, &seg, &q).unwrap_or_else(|| (404, json!({"error": "not a read of the ledger"}))));
+    }
+    let args = match q.get("args") {
+        Some(a) => serde_json::from_str(a).map_err(|_| "args must be JSON")?,
+        None => json!({}),
+    };
+    crate::explore::read(&ask, explorer.unwrap_or(""), &args).map(|v| (200, v))
+}
+
+fn table(leds: &[Arc<Led>], url: &str) -> Result<Value, String> {
     let (path, q) = url.split_once('?').unwrap_or((url, ""));
     // Werte sind Zahlen, hex und Tabellennamen: nichts davon ist im Pfad kodiert
     let arg = |k: &str| q.split('&').filter_map(|p| p.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| v);
@@ -84,6 +108,15 @@ fn answer(leds: &[Arc<Led>], url: &str) -> Result<Value, String> {
                 "s": engine::consensus_hash(&l.db, c).map_err(e)?,
                 "n": index::names_digest(&l.db, c).map_err(e)?,
             }))
+        }
+        "/holder" => {
+            let tag = match (arg("tag"), arg("address")) {
+                (Some(t), _) => Some(crate::names::norm(&decode(t))),
+                (_, Some(a)) => index::tag_of(&l.db, c, a).map_err(e)?,
+                _ => return Err("tag or address is missing".into()),
+            };
+            let row = tag.as_ref().map(|t| index::tag_row(&l.db, c, t)).transpose().map_err(e)?.flatten();
+            Ok(row.map_or(Value::Null, |r| json!({"tag": tag, "address": r.address, "height": r.block_height})))
         }
         "/records" => {
             let h = num("h")?.ok_or("h is missing")?;

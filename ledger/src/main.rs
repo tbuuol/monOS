@@ -8,8 +8,16 @@
 //! Aufruf: ARCLEDGER_DIR=<daten> arcledger   (ARCLEDGER_HTTP, ARCLEDGER_TPEP, ARCLEDGER_TARC: Adressen, s. main)
 
 mod chains;
+mod explore;
+mod git;
 mod http;
+mod live;
+mod market;
+mod names;
 mod node;
+mod page;
+mod prize;
+mod q;
 mod sync;
 
 use std::sync::Arc;

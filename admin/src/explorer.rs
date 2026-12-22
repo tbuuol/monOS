@@ -13,8 +13,9 @@
 //!     Transaktionen werden dort geprueft; unverbraucht und das Guthaben einer Adresse sagt der Teiler. Damit Besucher
 //!     die Teiler nicht ueberlasten: Antworten werden kurz gemerkt, wenige Abfragen zugleich, Adressen je Minute begrenzt.
 //!
-//! Gebaut sind summary, blocks, block, tx, address, mempool, search (und chains). Inschriften, Tokens, Namen, Maps und
-//! das Arcade-Ledger nicht: es werden keine Indexe gemeldet, die App blendet diese Seiten dann selbst aus.
+//! Gebaut sind summary, blocks, block, tx, address, mempool, search (und chains); auf tPEP und tARC dazu die Seiten des
+//! Arcade-Ledgers (ledger.rs, seit 2026-12-22): Tokens, Inschriften, @namen, Reaktionen, App-Eintraege. Ord-Inschriften,
+//! BRC-Tokens, Namen und Maps nicht: dafuer wird kein Index gemeldet, die App blendet diese Seiten dann selbst aus.
 //! Eine Transaktion findet der TX-Index des eigenen Knotens. Grenzen (offen gesagt): solange er noch aufbaut, nur in hier
 //! schon gelesenen und den letzten Bloecken; Wartende zeigt chaind nur mit Groesse und Gebuehr. Adressen: Guthaben aus den unverbrauchten Coins, kein Verlauf.
 
@@ -32,6 +33,8 @@ type R = Result<Value, String>;
 
 /// Was die App lesen darf (wie PAGE_READS der Referenz, soweit hier gebaut); alles andere: 404
 const READS: &[&str] = &["chains", "summary", "blocks", "block", "tx", "address", "mempool", "search"];
+/// Dazu, was der eigene Ledger weiss (tPEP, tARC)
+const LEDGER_READS: &[&str] = &["ledger", "ledger_tokens", "ledger_token", "ledger_inscriptions", "ledger_inscription", "tag", "a_reactions", "a_replies", "a_records"];
 
 /// So viele der letzten Bloecke werden nach einer unbekannten Transaktion durchsucht
 const SCAN_BACK: u32 = 12;
@@ -168,7 +171,7 @@ fn address_turn(now: u64) -> bool {
 /// GET /r/explorer/<name>?args=<json>; None fuer jeden anderen Pfad
 pub fn page_read(app: &App, path: &str, query: &str) -> Option<(u16, Value)> {
     let name = path.strip_prefix("/r/explorer/")?;
-    if !READS.contains(&name) {
+    if !READS.contains(&name) && !LEDGER_READS.contains(&name) {
         return Some((404, json!({"ok": false, "error": format!("the explorer has no read called {name} on this arcade")})));
     }
     let args = match query.split('&').find_map(|kv| kv.strip_prefix("args=")) {
@@ -184,7 +187,7 @@ pub fn page_read(app: &App, path: &str, query: &str) -> Option<(u16, Value)> {
     })
 }
 
-fn pct_decode(s: &str) -> String {
+pub(crate) fn pct_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -234,8 +237,59 @@ fn read(app: &App, x: &Ctx, name: &str, a: &Value) -> R {
         "address" => address(x, &s("address").ok_or("give an address")?),
         "mempool" => mempool(x),
         "search" => search(app, x, &s("q").ok_or("type something to search for")?),
+        n if LEDGER_READS.contains(&n) => ledger(x, n, a),
         _ => Err("unknown read".into()),
     }
+}
+
+/// Die Indexe, die die App als vorhanden sieht
+fn indexes(x: &Ctx) -> &'static [&'static str] {
+    if crate::ledger::on(x.net) { &["ledger"] } else { &[] }
+}
+
+/// Eine Ledger-Seite; die Guthaben hinter einem @namen kennt nur der Knoten
+fn ledger(x: &Ctx, name: &str, a: &Value) -> R {
+    if !crate::appchain::is_app_net(x.net) {
+        return Err(format!("{} has no arcade ledger", x.p.name));
+    }
+    let mut v = crate::ledger::explore(x.net, name, a)?;
+    // Vorschauen aus den Dateien, die hier schon geprueft liegen
+    match name {
+        "ledger" => previews(&mut v["latest"], 96 << 10),
+        "ledger_inscriptions" => previews(&mut v["items"], 96 << 10),
+        "ledger_inscription" => v["content"] = preview(v["txid"].as_str().unwrap_or(""), 4 << 20),
+        _ => {}
+    }
+    if name == "tag" {
+        for r in v["addresses"].as_array_mut().into_iter().flatten().take(10) {
+            r["balance"] = r["address"].as_str().and_then(|a| coins(x, a).ok()).map(|c| sum(&c)).into();
+        }
+    }
+    Ok(v)
+}
+
+fn previews(rows: &mut Value, cap: usize) {
+    for r in rows.as_array_mut().into_iter().flatten() {
+        r["content"] = preview(r["txid"].as_str().unwrap_or(""), cap);
+    }
+}
+
+/// Text bis 64 KiB, Bilder bis `cap` ganz, sonst nur Art und Groesse (arcade-v1 explorer.rs ledger_content)
+fn preview(txid: &str, cap: usize) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let Some((i, b)) = crate::appnets::content(txid) else { return json!({"kind": "missing", "error": "its content is not on this arcade"}) };
+    let base = i.ctype.split(';').next().unwrap_or("").trim().to_lowercase();
+    if base.starts_with("text/") || base == "application/json" {
+        json!({"type": i.ctype, "kind": if base == "text/html" { "html" } else { "text" }, "text": String::from_utf8_lossy(&b[..b.len().min(64 << 10)]), "size": b.len()})
+    } else if base.starts_with("image/") && b.len() <= cap {
+        json!({"type": i.ctype, "kind": "image", "data": format!("data:{base};base64,{}", STANDARD.encode(&b)), "size": b.len()})
+    } else {
+        json!({"type": i.ctype, "kind": "other", "size": b.len()})
+    }
+}
+
+fn sum(coins: &[Value]) -> u64 {
+    coins.iter().map(|c| c["sats"].as_u64().or(c["value"].as_u64()).unwrap_or(0)).sum()
 }
 
 // ------------------------------------------------------------------ Ketten
@@ -246,7 +300,7 @@ fn chains() -> Value {
         // geliehen: die Hoehe aus den Angeboten, ohne Anfrage (ARCADE: die gefolgten Koepfe)
         let t = if x.src == Src::Borrowed { crate::borrow::offered_height(x.net) } else { tip(x).ok().map(u64::from) };
         json!({"key": x.key, "name": x.p.name, "installed": !borrowed && t.is_some(), "home": false, "borrowed": borrowed && t.is_some(),
-            "indexes": [], "tip": t, "mode": if borrowed { "borrowed" } else { "own node" }})
+            "indexes": indexes(x), "tip": t, "mode": if borrowed { "borrowed" } else { "own node" }})
     }).collect())
 }
 
@@ -349,13 +403,13 @@ fn summary(x: &Ctx) -> R {
         let rows = borrowed_rows(x, t + 1, 8)?;
         let pool = crate::borrow::pool(x.net);
         let bytes: usize = pool.iter().filter_map(|i| crate::borrow::pool_tx(x.net, &Hash256::from_hex(i).ok()?)).map(|r| r.len()).sum();
-        return Ok(json!({"chain": x.key, "name": x.p.name, "unit": x.unit, "indexes": [], "borrowed": true, "tip": t, "tip_time": rows.first().map(|r| r["time"].clone()),
+        return Ok(json!({"chain": x.key, "name": x.p.name, "unit": x.unit, "indexes": indexes(x), "borrowed": true, "tip": t, "tip_time": rows.first().map(|r| r["time"].clone()),
             "mempool": {"count": pool.len(), "bytes": bytes}, "blocks": rows, "links": 0}));
     }
     let tip_time = hash_at(x, t).ok().and_then(|h| header(x, &h).ok()).map(|h| h.1);
     let m = x.call("getmempoolinfo", json!([]))?;
     let (count, bytes) = (m["size"].as_u64().unwrap_or(0) as usize, m["bytes"].clone());
-    Ok(json!({"chain": x.key, "name": x.p.name, "unit": x.unit, "indexes": [], "tip": t, "tip_time": tip_time,
+    Ok(json!({"chain": x.key, "name": x.p.name, "unit": x.unit, "indexes": indexes(x), "tip": t, "tip_time": tip_time,
         "mempool": {"count": count, "bytes": bytes}, "blocks": blocks(x, t + 1, 8), "links": 0}))
 }
 
@@ -659,11 +713,18 @@ fn address(x: &Ctx, a: &str) -> R {
     let mut v = json!({"address": a, "tag": null, "unit": x.unit});
     match coins(x, a) {
         Ok(list) => {
-            v["balance"] = json!(list.iter().map(|c| c["sats"].as_u64().or(c["value"].as_u64()).unwrap_or(0)).sum::<u64>());
+            v["balance"] = json!(sum(&list));
             v["note"] = json!(format!("Balance from the address's {} unspent coin{}{}. This arcade keeps no history per address.",
                 list.len(), if list.len() == 1 { "" } else { "s" }, if x.src == Src::Borrowed { ", as the sharer lists them" } else { "" }));
         }
         Err(e) => v["note"] = json!(format!("The balance can't be read on {} right now: {e}", x.p.name)),
+    }
+    // Name, Tokens und Inschriften aus dem Ledger
+    if crate::ledger::on(x.net) {
+        if let (Ok(mut l), Some(o)) = (crate::ledger::explore(x.net, "address", &json!({"address": a})), v.as_object_mut()) {
+            previews(&mut l["ledger_inscriptions"], 64 << 10);
+            o.extend(l.as_object().cloned().unwrap_or_default());
+        }
     }
     Ok(v)
 }
@@ -707,6 +768,13 @@ fn mempool(x: &Ctx) -> R {
 fn search(app: &App, x: &Ctx, q: &str) -> R {
     let q = q.trim();
     let hit = |kind: &str, id: String| Ok(json!({"kind": kind, "id": id}));
+    let ledger = crate::ledger::on(x.net);
+    if let Some(t) = q.strip_prefix('@').filter(|_| ledger) {
+        return crate::ledger::explore(x.net, "tag", &json!({"tag": t})).map(|v| hit("tag", v["tag"].as_str().unwrap_or(t).to_string()))?;
+    }
+    if let Some(n) = q.strip_prefix('#').filter(|_| ledger) {
+        return hit("linsc", n.to_string());
+    }
     if q.len() == 64 && q.bytes().all(|b| b.is_ascii_hexdigit()) {
         let h = q.to_ascii_lowercase();
         let is_block = if x.src == Src::Borrowed { x.call("getblockheader", json!([h, false])).is_ok() } else { header(x, &h).is_ok() };
@@ -726,7 +794,13 @@ fn search(app: &App, x: &Ctx, q: &str) -> R {
     if crate::wallets::name_parts(q).is_some() {
         return crate::wallets::pay_to(app, x.net, q).map(|a| hit("address", a))?;
     }
-    Err(format!("nothing matches \"{q}\" (looked in blocks, transactions and addresses)"))
+    if ledger && !q.is_empty() {
+        let found = crate::ledger::explore(x.net, "search", &json!({"q": q}))?;
+        if found.as_array().is_some_and(|f| !f.is_empty()) {
+            return Ok(json!({"kind": "results", "id": q, "items": found}));
+        }
+    }
+    Err(format!("nothing matches \"{q}\" (looked in blocks, transactions{} and addresses)", if ledger { ", arcade tokens, @tags" } else { "" }))
 }
 
 #[cfg(test)]

@@ -207,7 +207,7 @@ fn same_chain(net: &str, said: &str) -> bool {
 
 /// Gehoert die Inschrift auf dieser Kette (noch) dieser Adresse?
 fn owns(net: &str, txid: &str, address: &str) -> bool {
-    crate::appnets::on(net, txid).is_some_and(|i| crate::home::same_key(&i.owner, address))
+    crate::r::find(net, txid).is_some_and(|(_, i)| crate::home::same_key(&i.owner, address))
 }
 
 // ------------------------------------------------------------------ die Seite bittet (r.rs)

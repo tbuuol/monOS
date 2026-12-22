@@ -1,0 +1,199 @@
+//! Fragen an den eigenen Ledger (arcledger, /state/arcledger; Plan v1-apps-ledger Schritt 3, Nutzer 2026-12-22): Tokens,
+//! Guthaben, Markt, Sammlungen, Inschriften, @namen, Profile und Repos von tPEP und tARC. Er liest sie aus unseren
+//! Knoten nach den Regeln von arcade-v1; hier wird nur weitergereicht.
+//!
+//! Zwei Dinge weiss nur der Admin: ob er den Inhalt einer Inschrift hat ("held") und in welcher Schreibweise die Adressen
+//! der Kette stehen (appchain.rs form).
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::appchain;
+use crate::explorer::pct_decode;
+
+type R = Result<Value, String>;
+
+const DOWN: &str = "this arcade's ledger is not answering right now, try again in a moment";
+/// So lange gilt der gelesene Stand
+const FRESH: Duration = Duration::from_secs(3);
+/// So weit darf der Ledger hinter dem Knoten sein und noch antworten; weiter zurueck liest er gerade neu ein
+const NEAR: u64 = 20;
+
+/// Was unter /r/ aus dem Ledger beantwortet wird (erster Teil des Pfads)
+const PAGES: &[&str] = &[
+    "inscription", "inscriptions", "metadata", "balances", "tag", "address", "profile", "token", "tokens", "holders", "ledgertx", "doginals",
+    "collection-item", "collections", "collection", "prizepool", "claimpools", "claimpool", "verified", "state", "pending", "book", "market",
+];
+/// Angaben, die dorthin mitgehen: nie das Ticket des Betrachters (?v=)
+const GIVEN: &[&str] = &[
+    "owner", "creator", "address", "after", "offset", "limit", "ids", "token", "pending", "traits", "referee", "base", "quote", "depth", "pool",
+    "before", "span", "count", "q", "give", "get",
+];
+
+fn addr() -> &'static str {
+    static A: OnceLock<String> = OnceLock::new();
+    // Tests fragen nie den laufenden Ledger
+    A.get_or_init(|| if cfg!(test) { "127.0.0.1:1".into() } else { crate::env("ADMIN_LEDGER", "127.0.0.1:47720") })
+}
+
+pub fn encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// HTTP/1.0: die Antwort kommt am Stueck
+fn get(path: &str, q: &[(&str, &str)]) -> Result<(u16, Value), String> {
+    let down = |_| DOWN.to_string();
+    let q: Vec<String> = q.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect();
+    let mut s = TcpStream::connect_timeout(&addr().parse().map_err(|_| "ADMIN_LEDGER: no address")?, Duration::from_secs(2)).map_err(down)?;
+    s.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    write!(s, "GET {path}?{} HTTP/1.0\r\nHost: {}\r\n\r\n", q.join("&"), addr()).map_err(down)?;
+    let mut r = Vec::new();
+    s.read_to_end(&mut r).map_err(down)?;
+    let at = r.windows(4).position(|w| w == b"\r\n\r\n").ok_or(DOWN)?;
+    let code = std::str::from_utf8(&r[..at]).ok().and_then(|h| h.split(' ').nth(1)?.parse().ok()).ok_or(DOWN)?;
+    Ok((code, serde_json::from_slice(&r[at + 4..]).map_err(|_| DOWN)?))
+}
+
+/// (Hoehe, auf dem obersten Block des Knotens?), wenn der Ledger dieser Kette laeuft und nicht gerade neu einliest
+fn standing(net: &str) -> Option<(u32, bool)> {
+    static S: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+    let mut g = S.lock().unwrap();
+    if g.as_ref().is_none_or(|(at, _)| at.elapsed() > FRESH) {
+        *g = Some((Instant::now(), get("/status", &[]).map(|r| r.1).unwrap_or(Value::Null)));
+    }
+    let l = &g.as_ref()?.1[net];
+    let (h, tip) = (l["height"].as_u64()?, l["tip"].as_u64()?);
+    (h + NEAR >= tip).then_some((h as u32, l["synced"] == true))
+}
+
+/// Antwortet hier ein Ledger fuer diese Kette?
+pub fn on(net: &str) -> bool {
+    appchain::is_app_net(net) && standing(net).is_some()
+}
+
+pub fn height(net: &str) -> Option<u32> {
+    standing(net).map(|s| s.0)
+}
+
+/// Steht er auf dem obersten Block? (vor "der Name ist frei")
+pub fn caught_up(net: &str) -> bool {
+    standing(net).is_some_and(|s| s.1)
+}
+
+fn ask(net: &str, path: &str, q: &[(&str, &str)]) -> Result<(u16, Value), String> {
+    if !on(net) {
+        return Err(DOWN.into());
+    }
+    get(path, &[&[("net", net)][..], q].concat())
+}
+
+/// "held": ob dieser Admin den Inhalt hat (appnets.rs), in Listen und in den Stuecken einer Sammlung
+fn say_held(v: &mut Value, have: &impl Fn(&str) -> bool) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|x| say_held(x, have)),
+        Value::Object(o) => {
+            if o.contains_key("held") {
+                let h = o["id"].as_str().is_some_and(have);
+                o.insert("held".into(), json!(h));
+            }
+            if let Some(i) = o.get_mut("items") {
+                say_held(i, have);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Der Pfad hinter /r/ und die Angaben, Adressen in der Schreibweise der Kette
+fn question(net: &str, parts: &[&str], query: &str) -> (String, Vec<(&'static str, String)>) {
+    // ein "+" im Pfad ist ein Plus
+    let mut seg: Vec<String> = parts.iter().map(|p| pct_decode(&p.replace('+', "%2B"))).collect();
+    if matches!(parts, ["inscriptions" | "balances" | "address" | "pending", _] | ["collection", _, _]) && seg[1] != "count" {
+        seg[1] = appchain::form(net, &seg[1]);
+    }
+    let q = GIVEN.iter().filter_map(|k| {
+        let v = pct_decode(query.split('&').find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))?);
+        Some((*k, if matches!(*k, "owner" | "creator" | "address") && !v.is_empty() { appchain::form(net, &v) } else { v }))
+    }).collect();
+    (seg.iter().map(|s| encode(s)).collect::<Vec<_>>().join("/"), q)
+}
+
+/// GET /r/<parts>?<query> auf `net`; None: nicht aus dem Ledger zu beantworten (andere Kette, anderer Name).
+/// Err: er antwortet gerade nicht
+pub fn page(net: &str, parts: &[&str], query: &str) -> Option<Result<(u16, Value), String>> {
+    if !appchain::is_app_net(net) || !parts.first().is_some_and(|p| PAGES.contains(p)) {
+        return None;
+    }
+    let (path, q) = question(net, parts, query);
+    let q: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    Some(ask(net, &format!("/r/{path}"), &q).map(|(code, mut v)| {
+        say_held(&mut v, &|id| crate::appnets::held(net, id));
+        // die Adresse so nennen, wie gefragt wurde
+        if let (["address" | "pending" | "doginals", a], Some(o)) = (parts, v.as_object_mut()) {
+            o.insert("address".into(), json!(pct_decode(a)));
+        }
+        (code, v)
+    }))
+}
+
+/// Eine Antwort unter /r/, wenn es sie gibt (Status 200)
+pub fn read(net: &str, parts: &[&str], query: &str) -> Option<Value> {
+    page(net, parts, query)?.ok().filter(|r| r.0 == 200).map(|r| r.1)
+}
+
+/// Ein Name des Explorers oder der Repos (arcledger explore.rs)
+pub fn explore(net: &str, name: &str, args: &Value) -> R {
+    let (code, v) = ask(net, &format!("/explorer/{name}"), &[("args", &args.to_string())])?;
+    if code == 200 { Ok(v) } else { Err(v["error"].as_str().unwrap_or(DOWN).to_string()) }
+}
+
+/// Der @name auf genau dieser Kette: (Name, Adresse, Hoehe des Claims); gefragt wird mit `tag` oder `address`
+pub fn holder(net: &str, by: &str, v: &str) -> Result<Option<(String, String, u32)>, String> {
+    match ask(net, "/holder", &[(by, v)])? {
+        (200, r) => Ok((|| Some((r["tag"].as_str()?.to_string(), r["address"].as_str()?.to_string(), r["height"].as_u64()? as u32)))()),
+        (_, r) => Err(r["error"].as_str().unwrap_or(DOWN).to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn questions_go_out_with_the_chains_addresses_and_without_the_ticket() {
+        let h = [7u8; 20];
+        let (kot, tpep) = (appchain::address("kot", &h), appchain::address("test", &h));
+        let (p, q) = question("test", &["inscriptions", &kot], &format!("v={}&limit=5&owner={kot}&creator=&x=1", "ab".repeat(32)));
+        assert_eq!(p, format!("inscriptions/{tpep}"));
+        assert_eq!(q, vec![("owner", tpep.clone()), ("creator", String::new()), ("limit", "5".to_string())]);
+        assert_eq!(question("test", &["inscriptions", "count"], "").0, "inscriptions/count");
+        assert_eq!(question("test", &["collection", &kot, "A%20%26+B"], "traits=1").0, format!("collection/{tpep}/A%20%26%2BB"));
+        assert_eq!(question("test", &["state", "..%2Fx", "y"], "").0, "state/..%2Fx/y");
+    }
+
+    #[test]
+    fn held_is_said_in_lists_and_collections() {
+        let have = |t: &str| t == "a";
+        let mut v = json!({"name": "c", "items": [{"id": "a", "held": false}, {"id": "b", "held": true}]});
+        say_held(&mut v, &have);
+        assert_eq!(v["items"], json!([{"id": "a", "held": true}, {"id": "b", "held": false}]));
+        let mut v = json!({"id": "a", "held": false});
+        say_held(&mut v, &have);
+        assert_eq!(v["held"], true);
+        let mut v = json!({"id": "a", "routes": {}});
+        say_held(&mut v, &have);
+        assert_eq!(v, json!({"id": "a", "routes": {}}));
+    }
+
+    #[test]
+    fn without_a_ledger_there_is_no_answer_but_no_wrong_one() {
+        assert!(!on("test") && height("arctest").is_none() && !caught_up("arctest"));
+        assert!(holder("arctest", "tag", "alice").is_err());
+        assert!(page("test", &["balances", "x"], "").unwrap().is_err());
+        assert!(page("kot", &["balances", "x"], "").is_none() && page("test", &["wallet"], "").is_none());
+    }
+}

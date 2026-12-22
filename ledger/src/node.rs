@@ -5,7 +5,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use arcade_arc::block::Block as ArcBlock;
-use arcade_chain::{Block, Hash256};
+use arcade_chain::{Block, Hash256, OutPoint};
 use serde_json::{json, Value};
 
 use crate::chains::{Chain, Kind};
@@ -99,5 +99,31 @@ impl Node {
             }
             Err(_) => Ok(None),
         }).collect()
+    }
+
+    /// Was im Mempool wartet
+    pub fn waiting(&self) -> Result<Vec<Hash256>, String> {
+        let v = self.one("getrawmempool", json!([]))?;
+        Ok(v.as_array().ok_or("getrawmempool: no list")?.iter().filter_map(|i| Hash256::from_hex(i.as_str()?).ok()).collect())
+    }
+
+    /// Je Ausgabe: steht sie in einem Block und hat sie dort noch niemand ausgegeben?
+    pub fn unspent(&self, outs: &[OutPoint]) -> Result<Vec<bool>, String> {
+        let calls: Vec<Value> = outs.iter().map(|o| json!([o.txid.to_hex(), o.vout, false])).collect();
+        self.ask("gettxout", &calls)?.into_iter().map(|r| r.map(|v| !v.is_null()).map_err(|e| format!("gettxout: {e}"))).collect()
+    }
+
+    /// Die Zeiten von Bloecken
+    pub fn times(&self, ids: &[Hash256]) -> Result<Vec<u32>, String> {
+        let calls: Vec<Value> = ids.iter().map(|i| json!([i.to_hex()])).collect();
+        self.ask("getblockheader", &calls)?.into_iter().map(|r| r?["time"].as_u64().map(|t| t as u32).ok_or_else(|| "getblockheader: no time".into())).collect()
+    }
+
+    /// In welchem Block jede Transaktion steht; None: sie wartet oder ist dem Knoten unbekannt. arcnode nennt die Hoehe
+    /// nur auf Wunsch
+    pub fn heights(&self, chain: &Chain, ids: &[Hash256]) -> Result<Vec<Option<u32>>, String> {
+        let more = matches!(chain.kind, Kind::Arc { .. });
+        let calls: Vec<Value> = ids.iter().map(|i| if more { json!([i.to_hex(), true]) } else { json!([i.to_hex()]) }).collect();
+        Ok(self.ask("getrawtransaction", &calls)?.into_iter().map(|r| r.ok().and_then(|v| v["height"].as_u64()).map(|h| h as u32)).collect())
     }
 }

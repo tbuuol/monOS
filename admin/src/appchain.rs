@@ -3,8 +3,9 @@
 //! ihr Betrachter-Ticket (viewer.rs), oder - bei Gaesten - die Seite selbst, die sich als Pass nennt (?v=<txid>; das ist
 //! kein Geheimnis und oeffnet nichts, was nicht ohnehin jeder lesen darf). Ohne beides: ARCADE, wie bisher.
 //!
-//! @names: der ARCADE-Ledger (arcgit.rs) nach dem Schluessel der Adresse, wie arcade-v1 hometag.rs - ein Schluessel ist
-//! auf tARC und tPEP dieselbe Person. MoonBrix-Seiten (Kotia, tLTC, tBTC) behalten Kotia.
+//! @names: der eigene Ledger (ledger.rs, arcledger names.rs) - zuerst die Namen der Kette selbst, dann die von ARCADE nach
+//! dem Schluessel der Adresse, wie arcade-v1 hometag.rs: ein Schluessel ist auf tARC und tPEP dieselbe Person.
+//! MoonBrix-Seiten (Kotia, tLTC, tBTC) behalten Kotia.
 
 use serde_json::{json, Value};
 
@@ -60,7 +61,7 @@ pub fn tag(app: &App, net: &str, addr: &str) -> Option<String> {
     if !is_app_net(net) {
         return crate::names::tag_of(app, addr);
     }
-    crate::home::key_hash(addr).and_then(|h| crate::arcgit::tag_of_address(&address(crate::arc::NET, &h)))
+    crate::ledger::read(net, &["address", &crate::ledger::encode(addr)], "")?["tag"].as_str().map(str::to_string)
 }
 
 /// Wer den Namen haelt, als Adresse auf `net`
@@ -68,8 +69,7 @@ pub fn holder(app: &App, net: &str, name: &str) -> Option<String> {
     if !is_app_net(net) {
         return crate::names::holder(app, name).map(|h| h.address);
     }
-    let t = name.trim().trim_start_matches('@').to_ascii_lowercase();
-    crate::arcgit::tag_holder(&t).map(|(a, _)| form(net, &a))
+    crate::ledger::read(net, &["tag", &crate::ledger::encode(name.trim())], "")?["address"].as_str().map(str::to_string)
 }
 
 /// Bestaetigungen einer Transaktion auf `net` (0: wartet), None: hier unbekannt
