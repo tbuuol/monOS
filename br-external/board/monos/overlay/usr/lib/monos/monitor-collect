@@ -214,10 +214,10 @@ local CHAIND = { bin = "/state/chaind-ng/bin/chaind", list = "/state/chaind-ng/c
 CHAIND.run = "/usr/lib/monos/runas 1014 1014 " .. CHAIND.bin
 local CHAIN_TABS = {
 	{ tab = "LTC", nets = { { label = "Mainnet", name = "ltcmain" }, { label = "Testnet", name = "ltctest" } } },
-	-- 2026-12-01 (Nutzer: "BTC und KOT in den Monitor"): Bitcoin nur testnet4 (btctest; "btcmain" gibt es nicht, Kachel "aus"),
-	-- Kotia nur Mainnet (kotia; kein Testnet: die eine Kachel nimmt die ganze Zeile, Nutzer 2026-12-01)
 	{ tab = "BTC", nets = { { label = "Mainnet", name = "btcmain" }, { label = "Testnet", name = "btctest" } } },
-	{ tab = "KOT", nets = { { label = "Mainnet", name = "kotia" } } },
+	-- Nutzer 2026-12-22: Kotia, tPEP und tARC in einer Zeile DATA, mit dem Namen der Kette statt Mainnet/Testnet; tARC
+	-- (arcnode, kein chaind) haengt die Seite an
+	{ tab = "DATA", nets = { { label = "Kotia", name = "kotia" }, { label = "tPEP", name = "peptest" } } },
 }
 
 local function chaind_list()

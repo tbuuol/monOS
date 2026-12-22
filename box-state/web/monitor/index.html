@@ -227,11 +227,14 @@ h1 em { font-style:normal; color:var(--pri); }
 .sectors .grp { grid-column:1/-1; display:flex; justify-content:space-between; margin-top:.55em; padding:0 .3em .2em; border-bottom:1px solid rgba(var(--pri-rgb), .28); font-size:.6rem; letter-spacing:.18em; text-transform:uppercase; color:var(--pri); }
 .sectors .grp span:last-child { color:var(--muted); letter-spacing:.08em; }
 @media (max-height:860px) and (min-width:1001px) { .sectors .sector { padding:.22em .5em; font-size:.7rem; } }
-/* Chains: eine Zeile je Kette: Kuerzel, Kachel Mainnet, Kachel Testnet */
-.chainrows { display:grid; grid-template-columns:auto 1fr 1fr; gap:2px; }
+/* Chains: eine Zeile je Kette: Kuerzel, Kachel Mainnet, Kachel Testnet; die Zeile DATA hat drei Kacheln (Kotia, tPEP,
+   tARC; Nutzer 2026-12-22). Sechs Spalten: 2 Kacheln je 3, 3 Kacheln je 2, eine allein alle */
+.chainrows { display:grid; grid-template-columns:auto repeat(6, minmax(0, 1fr)); gap:2px; }
 .chainrows .sector { min-width:0; gap:.5em; padding:.42em .5em; }
 .chainrows .stt { font-size:.6rem; letter-spacing:.06em; }
 .chainrows .cname { display:flex; align-items:center; justify-content:center; padding:0 .7em; font-size:.68rem; letter-spacing:.16em; color:var(--pri); border:1px solid rgba(var(--pri-rgb), .35); background:rgba(var(--pri-rgb), .07); }
+.chainrows .sector.t3 { column-gap:.32em; padding-left:.32em; padding-right:.32em; }
+.chainrows .t3 .nm, .chainrows .t3 .stt, .sector.ctile.t3 .sub { letter-spacing:0; }
 .sector.ctile .sub { grid-column:1/-1; font-size:.58rem; color:var(--muted); letter-spacing:.06em; line-height:1.35; overflow-wrap:anywhere; min-height:1em; }
 .sector { display:grid; grid-template-columns:auto 1fr auto; gap:.7em; align-items:center; font-size:.76rem; padding:.42em .6em; background:linear-gradient(90deg, rgba(var(--pri-rgb), .07), transparent); }
 .sector .dot { width:7px; height:7px; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok); }
@@ -1086,7 +1089,7 @@ function buildChains(d) {
   let down = 0;
   // Kachel = nur das Noetigste (Punkt, Name, Zustand, eine kurze Zeile; Nutzer 2026-12-15), alle Zahlen in der eigenen
   // Infobox (TIPS, Schluessel data-tip) beim Mausdarueber
-  const tile = (n, wide, tab) => {
+  const tile = (n, count, tab) => {
     const s = n.state || {};
     let cls = '', stt = '', sub = '', attrs = '', bars = '';
     const ixs = arr(s.indexes), ixBad = ixs.find(x => x.error), ixBehind = ixs.filter(x => !x.done);
@@ -1136,18 +1139,19 @@ function buildChains(d) {
     if (n.configured && +s.mem_mb > 0) head.push(['Memory', `${s.mem_mb} MB`]);
     const key = `ch:${n.name}`;
     TIPS[key] = n.configured ? chainTip(`${tab} · ${n.label}`, stt, cls, head, rows) : '';
-    if (wide) attrs = attrs ? attrs.replace('style="', 'style="grid-column:span 2;') : ' style="grid-column:span 2"';
-    return `<div class="sector ctile ${cls}"${attrs} data-tip="${esc(key)}"><i class="dot"></i><span class="nm">${esc(n.label)}</span><span class="stt">${stt}</span>` +
+    const span = `grid-column:span ${Math.max(1, Math.floor(6 / count))}`;
+    attrs = attrs ? attrs.replace('style="', `style="${span};`) : ` style="${span}"`;
+    return `<div class="sector ctile${count > 2 ? ' t3' : ''} ${cls}"${attrs} data-tip="${esc(key)}"><i class="dot"></i><span class="nm">${esc(n.label)}</span><span class="stt">${stt}</span>` +
       `<span class="sub">${esc(sub)}</span>${bars}</div>`;
   };
-  // ARCADE-Knoten (arcnode, eigenes Programm): eine eigene Zeile "ARC", dieselbe Kachel wie die chaind-Ketten
+  // ARCADE-Knoten (arcnode, eigenes Programm): Kachel "tARC" in der Zeile DATA, dieselbe Kachel wie die chaind-Ketten
   // (dieselbe Funktion `tile`) mit der Phase, die arcnode meldet (wie chaind): "init" nur beim ersten Sync, "live",
   // solange er Bloecke nachholt, "synchron" an der Spitze mit vollem Index (er traegt jeden Block beim Annehmen ein).
   // Alter arcnode ohne Phase: aus "synced" wie bisher. Eine angekuendigte Regel-Version,
   // die er nicht kennt, faerbt sie rot und kommt einmal ins Protokoll (die Box braucht dann ein Update VOR dem
   // genannten Block). Fehlt der Block (alter Sammler), keine Zeile.
   const arcNet = (a) => {
-    const n = { label: 'Testnet', name: 'arcnode', proc: 'arcnode', configured: !!a.configured, up: !!a.up };
+    const n = { label: 'tARC', name: 'arcnode', proc: 'arcnode', configured: !!a.configured, up: !!a.up };
     if (!a.up && a.disabled) n.configured = false;
     if (!a.configured || !a.up) return n;
     if (a.starting) { n.state = { starting: true }; return n; }
@@ -1166,9 +1170,9 @@ function buildChains(d) {
     }
     return n;
   };
-  const arcRow = d.arcnode ? [{ tab: 'ARC', nets: [arcNet(d.arcnode)] }] : [];
-  $('#chainTiles').innerHTML = rows.concat(arcRow).map(r => `<div class="cname">${esc(r.tab)}</div>` + arr(r.nets).map((n, _, all) => tile(n, all.length === 1, r.tab)).join('')).join('');
-  const conf = rows.concat(arcRow).flatMap(x => arr(x.nets)).filter(n => n.configured);
+  const all = d.arcnode ? rows.map(r => r.tab === 'DATA' ? { ...r, nets: [...arr(r.nets), arcNet(d.arcnode)] } : r) : rows;
+  $('#chainTiles').innerHTML = all.map(r => `<div class="cname">${esc(r.tab)}</div>` + arr(r.nets).map((n, _, of) => tile(n, of.length, r.tab)).join('')).join('');
+  const conf = all.flatMap(x => arr(x.nets)).filter(n => n.configured);
   $('#chainCode').textContent = `${conf.filter(n => n.up).length}/${conf.length}`;
   return down;
 }
@@ -1790,9 +1794,9 @@ function render(d) {
 const arr = x => Array.isArray(x) ? x : [];
 function normalize(d) {
   for (const k of ['disks', 'drives', 'net', 'services', 'audit', 'chains']) d[k] = arr(d[k]);
-  // ARC raus (Nutzer 2026-12-19): arcnode ist abgeschaltet, tARC leiht der Admin -> keine Zeile bei Chains, keine Kachel bei Dienste
+  // arcnode ohne Kachel bei Dienste, solange er abgeschaltet ist (Nutzer 2026-12-19); bei Chains steht tARC in der Zeile
+  // DATA (Nutzer 2026-12-22)
   d.services = d.services.filter(x => x.proc !== 'arcnode');
-  delete d.arcnode;
   d.cpu = d.cpu || {}; d.cpu.load = arr(d.cpu.load);
   d.mem = d.mem || { total_kb: 0, used_kb: 0 };
   d.power = d.power || {};
