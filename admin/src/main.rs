@@ -42,6 +42,7 @@ mod ord;
 mod arc;
 mod appnets;
 mod arcpay;
+mod arcblob;
 mod arcgit;
 mod arcl;
 mod home;

@@ -453,7 +453,7 @@ pub fn run(app: Arc<App>) {
         let path = std::env::var("ADMIN_MESHD_EXT").unwrap_or_else(|_| "/run/meshd/ext.sock".into());
         match UnixStream::connect(&path) {
             Ok(mut s) => {
-                let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["cr"]}), b"").unwrap_or_default());
+                let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["cr", "ac"]}), b"").unwrap_or_default());
                 *writer().lock().unwrap() = s.try_clone().ok();
                 st().lock().unwrap().linked = true;
                 log("teilen: mit meshd verbunden");
@@ -499,6 +499,7 @@ fn session(s: &mut UnixStream) -> std::io::Result<()> {
                     }
                     drop(g);
                     crate::borrow::on_down(peer);
+                    crate::arcblob::on_down(peer);
                 }
             }
             Some("links") => {
@@ -512,8 +513,9 @@ fn session(s: &mut UnixStream) -> std::io::Result<()> {
             }
             Some("frame") => {
                 let (Some(peer), f) = (h["peer"].as_str(), &h["h"]) else { continue };
-                // ARCADE-Rahmen ("ac") nicht: ARCADE wird nur noch ueber "cr" geliehen (MoonBrix S5)
+                // ARCADE-Rahmen ("ac"): nur Antworten auf eigene Blob-Fragen (arcblob.rs); geliehen wird ueber "cr"
                 if f["t"] == "ac" {
+                    crate::arcblob::on_frame(peer, f, blob);
                     continue;
                 }
                 match f["op"].as_str() {
@@ -792,6 +794,11 @@ fn rate_wait(peer: &str, len: usize) {
         start.saturating_duration_since(Instant::now())
     };
     std::thread::sleep(wait);
+}
+
+/// Die Arcades, mit denen meshd gerade verbunden ist (fuer arcblob.rs)
+pub fn peers() -> Vec<String> {
+    st().lock().unwrap().peers.keys().cloned().collect()
 }
 
 #[cfg(test)]

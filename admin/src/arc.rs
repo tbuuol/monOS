@@ -413,6 +413,22 @@ pub fn stored_with_blobs(raw: &[u8]) -> Result<(arcade_chain::Block, Vec<BlobOut
     Ok((arcade_arc::store::stored_block(&b), blobs))
 }
 
+/// Die Kennung eines Blobs aus seinen Bytes (so wie gespeichert, gzip oder nicht), wie die Kette sie bildet
+pub fn blob_id(bytes: &[u8]) -> Hash {
+    arcade_arc::blob::id_of_bytes(&def().net, bytes)
+}
+
+/// Kopf einer "ac"-Frage an andere Arcades (wie arcade-v1 keeper_frame fuer eine nur geliehene Kette):
+/// Block 0, Protokoll, Regelversionen dieser Kette
+pub fn ac_head(op: &str, mut head: Value) -> Value {
+    head["t"] = json!("ac");
+    head["op"] = json!(op);
+    head["g"] = json!(def().zero.to_hex());
+    head["pv"] = json!(arcade_arc::params::PROTOCOL);
+    head["rules"] = json!(def().net.rules.iter().map(|(v, h)| [*v as u64, *h]).collect::<Vec<_>>());
+    head
+}
+
 /// Fuer die Admin-Oberflaeche und /api/wallets
 pub fn status() -> Value {
     let g = st().lock().unwrap();

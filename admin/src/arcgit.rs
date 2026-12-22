@@ -851,6 +851,85 @@ fn repo_full(name: &str) -> Result<String, String> {
 
 
 
+pub fn repos_of(owner: Option<&str>) -> Result<Value, String> {
+    let l = led().lock().unwrap();
+    ready(&l)?;
+    let mut pre = k();
+    if let Some(o) = owner {
+        pre.extend_from_slice(format!("{}/", o.trim_start_matches('@').to_lowercase()).as_bytes());
+    }
+    let list: Vec<Value> = l.scan(REPO, &pre).into_iter().filter_map(|(key, v)| {
+        let v: Value = serde_json::from_slice(&v).ok()?;
+        Some(json!({"repo": format!("@{}", String::from_utf8_lossy(&key[2..])), "manifest": v["m"], "fork": v["fork"], "pushes": v["n"]}))
+    }).collect();
+    Ok(json!({"repos": list}))
+}
+
+pub fn repo_of(name: &str) -> Result<Value, String> {
+    let full = repo_full(name)?;
+    let l = led().lock().unwrap();
+    ready(&l)?;
+    let row = l.jget(REPO, &Led::tkey(&full)).ok_or_else(|| format!("no repository @{full} on the ARCADE chain"))?;
+    let pre = repo_pre(&full);
+    let maint: Vec<String> = l.scan(REPO_MAINT, &pre).into_iter().map(|(key, _)| String::from_utf8_lossy(&key[pre.len()..]).into_owned()).collect();
+    let log: Vec<Value> = l.scan(REPO_LOG, &pre).into_iter().filter_map(|(key, v)| {
+        let mut e: Value = serde_json::from_slice(&v).ok()?;
+        e["height"] = json!(u32::from_be_bytes(key.get(pre.len()..pre.len() + 4)?.try_into().ok()?));
+        Some(e)
+    }).collect();
+    Ok(json!({"repo": format!("@{full}"), "manifest": row["m"], "fork": row["fork"], "pushes": row["n"], "by": row["by"], "height": row["h"], "maintainers": maint, "log": log}))
+}
+
+/// Der Text eines Eintrags: sein Blob als JSON (nur was hier liegt; items_of holt vorher, was fehlt)
+fn body_of(hash: &str) -> Value {
+    crate::appnets::blob(hash).and_then(|b| serde_json::from_slice(&b.2).ok()).unwrap_or(Value::Null)
+}
+
+pub fn items_of(repo: &str, only: Option<u32>) -> Result<Value, String> {
+    let full = repo_full(repo)?;
+    // erst die Zeilen (unter der Sperre), dann die Texte (die ein Holen ueber das Mesh brauchen koennen)
+    let rows: Vec<(u32, Value, Vec<Value>)> = {
+        let l = led().lock().unwrap();
+        ready(&l)?;
+        let pre = repo_pre(&full);
+        let mut out = Vec::new();
+        for (key, v) in l.scan(REPO_ITEM, &pre) {
+            let Some(n) = key.get(pre.len()..pre.len() + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes) else { continue };
+            if only.is_some_and(|o| o != n) {
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&v).unwrap_or(Value::Null);
+            let epre = item_key(&full, n);
+            let events: Vec<Value> = l.scan(REPO_EVENT, &epre).into_iter().filter_map(|(ek, ev)| {
+                let mut e: Value = serde_json::from_slice(&ev).ok()?;
+                e["height"] = json!(u32::from_be_bytes(ek.get(epre.len()..epre.len() + 4)?.try_into().ok()?));
+                Some(e)
+            }).collect();
+            out.push((n, v, events));
+        }
+        out
+    };
+    let shown = |w: &Value| matches!(w.as_str(), Some("comment" | "review" | "open"));
+    let mut texts: Vec<String> = Vec::new();
+    for (_, v, events) in &rows {
+        texts.extend(v["b"].as_str().map(String::from));
+        texts.extend(events.iter().filter(|e| shown(&e["w"])).filter_map(|e| e["b"].as_str().map(String::from)));
+    }
+    crate::arcblob::fetch_all(texts);
+    let mut items = Vec::new();
+    for (n, v, mut events) in rows {
+        for e in events.iter_mut() {
+            if shown(&e["w"]) {
+                e["text"] = body_of(e["b"].as_str().unwrap_or(""));
+            }
+        }
+        let state = ["", "open", "closed", "merged"].get(v["s"].as_u64().unwrap_or(0) as usize).copied().unwrap_or("");
+        items.push(json!({"number": n, "kind": if v["k"] == 2 { "pull" } else { "issue" }, "by": v["by"], "state": state,
+                          "height": v["h"], "txid": v["txid"], "text": body_of(v["b"].as_str().unwrap_or("")), "events": events}));
+    }
+    Ok(json!({"repo": format!("@{full}"), "items": items}))
+}
+
 fn decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -873,10 +952,101 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// GET /r/git/<repos|repo|items>: (Status, Antwort). None fuer jeden anderen Pfad.
+pub fn page_read(path: &str, query: &str) -> Option<(u16, Value)> {
+    let rest = path.strip_prefix("/r/git/")?;
+    let s = |key: &str| query.split('&').find_map(|kv| kv.strip_prefix(key).and_then(|r| r.strip_prefix('='))).map(decode).filter(|v| !v.is_empty());
+    let r = match rest {
+        "repos" => repos_of(s("owner").as_deref()),
+        "repo" => match s("name") {
+            Some(n) => repo_of(&n),
+            None => Err("name required (@owner/name)".into()),
+        },
+        "items" => match s("repo") {
+            Some(r) => items_of(&r, s("number").and_then(|n| n.parse().ok())),
+            None => Err("repo required (@owner/name)".into()),
+        },
+        _ => return Some((404, json!({"ok": false, "error": "no such git read"}))),
+    };
+    Some(match r {
+        Ok(v) => (200, json!({"ok": true, "result": v})),
+        Err(e) => (if e.contains("no repository") { 404 } else { 400 }, json!({"ok": false, "error": e})),
+    })
+}
 
 // ------------------------------------------------------------------ git clone (Gits einfaches HTTP-Protokoll)
 
+/// Groesste aus mehreren Blobs zusammengesetzte Datei
+const MAX_FILE: usize = 64 << 20;
 
+/// Die Bytes eines Blobs, ungepackt: hier gespeichert oder von den verbundenen Arcades geholt; eine Datei aus mehreren
+/// Blobs (Datei-Manifest {"arcade": "file", "parts": [[id, Laenge], ...]}, arcade-v1 arcblob.rs) zusammengesetzt
+fn blob_bytes(id: &str, depth: u8) -> Result<Vec<u8>, String> {
+    let get = || crate::appnets::blob(id);
+    let (_, enc, bytes) = get().or_else(|| crate::arcblob::fetch(id).ok().and_then(|_| get())).ok_or_else(|| format!("blob {id} isn't here nor at the arcades linked to this one"))?;
+    if enc != 0 {
+        return Err(format!("blob {id} is compressed, which this arcade can't serve to git yet"));
+    }
+    if depth == 0 && bytes.first() == Some(&b'{') {
+        if let Ok(m) = serde_json::from_slice::<Value>(&bytes) {
+            if m["arcade"] == "file" {
+                let mut out = Vec::new();
+                for p in m["parts"].as_array().into_iter().flatten() {
+                    out.extend(blob_bytes(p[0].as_str().unwrap_or(""), 1)?);
+                    if out.len() > MAX_FILE {
+                        return Err("file too large".into());
+                    }
+                }
+                return Ok(out);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// GET /git/@owner/name/<info/refs | HEAD | objects/info/packs | objects/pack/pack-<sha>.(pack|idx)>:
+/// (Status, Typ, Bytes). Wie arcade-v1 arcgit.rs: jedes git klont damit, ohne etwas auf der Arcade ausser Dateien.
+pub fn git_http(path: &str) -> Option<(u16, &'static str, Vec<u8>)> {
+    let rest = path.strip_prefix("/git/@")?;
+    let mut it = rest.splitn(3, '/');
+    let (owner, name, file) = (it.next()?, it.next()?, it.next().unwrap_or(""));
+    let text = |code: u16, s: String| Some((code, "text/plain; charset=utf-8", s.into_bytes()));
+    let Ok(full) = repo_full(&format!("{owner}/{name}")) else { return text(404, "no such repository\n".into()) };
+    let Some((mid, _)) = repo_info(&full) else { return text(404, format!("no repository @{full} on the ARCADE chain\n")) };
+    let m: Value = match blob_bytes(&mid, 1).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())) {
+        Ok(m) if m["git"] == "manifest" => m,
+        Ok(_) => return text(502, "the repository's manifest isn't a git manifest\n".into()),
+        Err(e) => return text(502, format!("{e}\n")),
+    };
+    match file {
+        "info/refs" => {
+            let mut out = String::new();
+            let refs = m["refs"].as_object().cloned().unwrap_or_default();
+            for (r, sha) in refs.iter().filter(|(r, _)| r.as_str() != "HEAD") {
+                out.push_str(&format!("{}\t{r}\n", sha.as_str().unwrap_or("")));
+            }
+            text(200, out)
+        }
+        "HEAD" => text(200, format!("ref: {}\n", m["head"].as_str().unwrap_or("refs/heads/main"))),
+        "objects/info/packs" => {
+            let mut out = String::new();
+            for p in m["packs"].as_array().into_iter().flatten() {
+                out.push_str(&format!("P pack-{}.pack\n", p["name"].as_str().unwrap_or("")));
+            }
+            out.push('\n');
+            text(200, out)
+        }
+        f => {
+            let Some(p) = f.strip_prefix("objects/pack/pack-") else { return text(404, "not found\n".into()) };
+            let (sha, kind) = if let Some(s) = p.strip_suffix(".pack") { (s, "pack") } else if let Some(s) = p.strip_suffix(".idx") { (s, "idx") } else { return text(404, "not found\n".into()) };
+            let Some(entry) = m["packs"].as_array().into_iter().flatten().find(|x| x["name"].as_str() == Some(sha)) else { return text(404, "not found\n".into()) };
+            match blob_bytes(entry[kind].as_str().unwrap_or(""), 0) {
+                Ok(b) => Some((200, "application/octet-stream", b)),
+                Err(e) => text(502, format!("{e}\n")),
+            }
+        }
+    }
+}
 
 // ------------------------------------------------------------------ Abfragen
 

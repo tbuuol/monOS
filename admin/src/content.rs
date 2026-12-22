@@ -105,6 +105,27 @@ pub fn serve(app: Arc<App>, listen: String) {
                     .with_header(h("Cache-Control: no-store")));
                 continue;
             }
+            // Arcade Git, nur lesen (arcgit.rs, arcblob.rs): jede Frage in einem eigenen Faden, weil Blobs erst von den
+            // verbundenen Arcades kommen koennen (bis ~60 s); hoechstens GIT_AT_ONCE zugleich
+            if (path.starts_with("/r/git/") || path.starts_with("/git/@")) && matches!(req.method().as_str(), "GET" | "HEAD") {
+                let (path, query) = (path.to_string(), url.split_once('?').map(|x| x.1.to_string()).unwrap_or_default());
+                let slot = GitSlot::take();
+                let job = move || {
+                    let h = |s: &str| s.parse::<tiny_http::Header>().unwrap_or_else(|_| "X-Header-Dropped: 1".parse().unwrap());
+                    let a = if slot.is_some() { git_answer(&path, &query) } else { GitAnswer::text(503, "busy, try again in a moment\n") };
+                    let mut r = tiny_http::Response::from_data(a.bytes).with_status_code(a.code)
+                        .with_header(h(&format!("Content-Type: {}", a.ct)))
+                        .with_header(h("X-Content-Type-Options: nosniff"))
+                        .with_header(h("Access-Control-Allow-Origin: *"))
+                        .with_header(h(if a.keep { "Cache-Control: public, max-age=31536000, immutable" } else { "Cache-Control: no-store" }));
+                    if a.gz {
+                        r = r.with_header(h("Content-Encoding: gzip"));
+                    }
+                    let _ = req.respond(r);
+                };
+                std::thread::spawn(job);
+                continue;
+            }
             // Explorer (explorer.rs): in einem eigenen Faden, geliehene Ketten antworten erst nach einer Frage ans Mesh
             if path.starts_with("/r/explorer/") && req.method().as_str() == "GET" {
                 let (app, path, query) = (app.clone(), path.to_string(), url.split_once('?').map(|x| x.1.to_string()).unwrap_or_default());
@@ -160,6 +181,80 @@ pub fn serve(app: Arc<App>, listen: String) {
             };
             let _ = req.respond(resp);
         });
+    }
+}
+
+/// Fragen an Arcade Git, die zugleich beantwortet werden
+const GIT_AT_ONCE: usize = 16;
+static GIT_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct GitSlot;
+
+impl GitSlot {
+    fn take() -> Option<GitSlot> {
+        use std::sync::atomic::Ordering::SeqCst;
+        GIT_BUSY.fetch_update(SeqCst, SeqCst, |n| (n < GIT_AT_ONCE).then_some(n + 1)).ok().map(|_| GitSlot)
+    }
+}
+
+impl Drop for GitSlot {
+    fn drop(&mut self) {
+        GIT_BUSY.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct GitAnswer {
+    code: u16,
+    ct: &'static str,
+    bytes: Vec<u8>,
+    gz: bool,
+    /// unveraenderlich (ein Blob heisst nach seinem Inhalt): darf im Cache bleiben
+    keep: bool,
+}
+
+impl GitAnswer {
+    fn text(code: u16, s: &str) -> GitAnswer {
+        GitAnswer { code, ct: "text/plain; charset=utf-8", bytes: s.as_bytes().to_vec(), gz: false, keep: false }
+    }
+}
+
+/// GET /r/git/blob/<id> (roh; als gzip gespeicherte mit Content-Encoding), /r/git/<repos|repo|items>, /git/@owner/name/...
+fn git_answer(path: &str, query: &str) -> GitAnswer {
+    if let Some(id) = path.strip_prefix("/r/git/blob/") {
+        let got = crate::appnets::blob(id).or_else(|| crate::arcblob::fetch(id).ok().and_then(|_| crate::appnets::blob(id)));
+        return match got {
+            Some((_, enc, bytes)) => GitAnswer { code: 200, ct: "application/octet-stream", bytes, gz: enc == 1, keep: true },
+            None => GitAnswer::text(404, "no such blob here nor at the arcades linked to this one"),
+        };
+    }
+    if let Some((code, v)) = crate::arcgit::page_read(path, query) {
+        return GitAnswer { code, ct: "application/json; charset=utf-8", bytes: v.to_string().into_bytes(), gz: false, keep: false };
+    }
+    match crate::arcgit::git_http(path) {
+        Some((code, ct, bytes)) => GitAnswer { code, ct, bytes, gz: false, keep: false },
+        None => GitAnswer::text(404, "not found\n"),
+    }
+}
+
+#[cfg(test)]
+mod git_tests {
+    use super::*;
+
+    #[test]
+    fn git_slots_are_limited_and_come_back() {
+        let v: Vec<GitSlot> = std::iter::from_fn(GitSlot::take).collect();
+        assert_eq!(v.len(), GIT_AT_ONCE);
+        assert!(GitSlot::take().is_none());
+        drop(v);
+        assert!(GitSlot::take().is_some());
+    }
+
+    #[test]
+    fn bad_git_paths_are_refused() {
+        assert_eq!(git_answer("/r/git/blob/../../secret", "").code, 404);
+        assert_eq!(git_answer("/r/git/nothing", "").code, 404);
+        assert_eq!(git_answer("/git/@", "").code, 404);
+        assert_eq!(git_answer("/git/@a/../../etc/passwd", "").code, 404);
     }
 }
 

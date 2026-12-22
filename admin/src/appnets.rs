@@ -163,6 +163,21 @@ pub(crate) fn save_blob(x: &crate::arc::BlobOut) -> Result<(), String> {
 }
 
 
+/// Ein Blob der ARCADE-Chain fuer /r/git/blob/<id>: (Typ, Kodierung, Bytes wie gespeichert)
+pub fn blob(id: &str) -> Option<(String, u8, Vec<u8>)> {
+    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+        return None;
+    }
+    let bytes = std::fs::read(blob_dir().join(id)).ok()?;
+    let meta: Value = std::fs::read_to_string(blob_dir().join(format!("{id}.json"))).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    Some((meta["type"].as_str().unwrap_or("").to_string(), meta["encoding"].as_u64().unwrap_or(0) as u8, bytes))
+}
+
+/// Bytes aller gespeicherten Blobs (Obergrenze fuer das Holen, arcblob.rs)
+pub fn blobs_size() -> u64 {
+    std::fs::read_dir(blob_dir()).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
+}
+
 /// Ein Block in der Form, die appindex.rs liest (Inputs: Vorgaenger + scriptSig; Ausgaben: Betrag + Skript)
 pub(crate) fn txs_of(b: &Block) -> Vec<crate::txread::Tx<'_>> {
     b.txs.iter().map(|t| crate::txread::Tx {
