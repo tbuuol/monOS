@@ -657,6 +657,9 @@ MW.setup({ api, esc, acct: () => acct, changed: () => {
   if (area() !== 'wallet' || isAccount() || !MW.CHAINS.includes(curChain) || !$('#kbody')) return;
   drawKonto();
   if (isMw()) drawCoinsMw();
+  // Senden-Formular neu, sobald Senden moeglich/unmoeglich wird (Scan fertig, Guthaben da/weg); sonst bleibt es stehen
+  const sf = $('#sendform'), sm = isMw() && MW.summary(curChain);
+  if (sf && sm && sf.dataset.mwcan !== String(!!(sm.ready && sm.balance > 0n))) sendFormChain();
 } });
 function coinTabs() {
   if (curChain === ACC) return mbTabs();
@@ -924,7 +927,7 @@ function drawKontoMw(el, w) {
   } else {
     body = `<p class="msg wait">${esc(s.status)}</p>`;
   }
-  el.innerHTML = `<p class="cname">${esc(w.name)} <span class="tag ok">own node</span> ${real}</p>${body}${w.total != null ? totalLine(w) : ''}<p class="muted small">The box gives everyone the same whole MWEB index; your scan key finds your coins here – neither scan nor spend key leaves this browser, and nothing is stored.</p>`;
+  el.innerHTML = `<p class="cname">${esc(w.name)} <span class="tag ok">own node</span> ${real}</p>${body}${w.total != null ? totalLine(w) : ''}<p class="muted small">The box gives everyone the same whole MWEB index; your scan key finds your coins here – neither scan nor spend key leaves this browser. The box stores nothing about you; the scan result is kept only in this browser, encrypted.</p>`;
   if ($('#unl')) $('#unl').onclick = async () => { busyNow = true; const ok = await unlock($('#acctbox'), 'Password to derive your addresses on all chains:'); busyNow = false; if (ok) { await loadWallets(); walletArea(); } };
   if ($('#mwresync')) $('#mwresync').onclick = () => { MW.resync(curChain); };
   stats([['Available', s?.ready ? MW.amount(s.balance) : '–', w.unit], ['Total', w.total != null ? pep(w.total + mwBal()) : '–', w.unit], ['Source', 'own node', ''], ['Network', w.testnet ? 'Testnet' : 'Mainnet', '']]);
@@ -1220,6 +1223,7 @@ function sendFormMw(el) {
   const unit = curUnit(), name = cw()?.name || cp()?.name || curChain, mainnet = !(cw()?.testnet ?? cp()?.testnet);
   const s = MW.summary(curChain);
   const can = !!(s?.ready && s.balance > 0n);
+  el.dataset.mwcan = String(can);
   let all = false;
   el.innerHTML = `<p class="muted">${esc(unit)} from your MWEB coins: to an MWEB address (stays private), or to a normal ${esc(name)} address or name.tld (peg-out: arrives in the next block, spendable there after 6 blocks).${mainnet ? ' <span class="tag warnt">real money</span>' : ''}</p>
     <label for="mto">To (MWEB address, name.tld or ${esc(name)} address)</label><input id="mto" autocapitalize="none" spellcheck="false" placeholder="tmweb1… / name.tld / address">
