@@ -882,7 +882,8 @@ function drawKonto() {
   } else if (a.ready) {
     body = `<p class="big">${pep(a.confirmed)} <span class="unit">${esc(w.unit)}</span></p>
       <p class="muted">available on this address${a.unconfirmed ? ` · +${pep(a.unconfirmed)} pending` : ''}${a.unchecked ? ` · ${a.unchecked} coin${a.unchecked === 1 ? '' : 's'} ${a.busy ? 'still being checked' : 'not checked'} (not counted)` : ''}</p>
-      ${a.immature ? `<p class="muted">+${pep(a.immature)} ${esc(w.unit)} mined, not mature yet (can be sent later)</p>` : ''}`;
+      ${a.immature ? `<p class="muted">+${pep(a.immature)} ${esc(w.unit)} mined, not mature yet (can be sent later)</p>` : ''}
+      ${a.maturing ? `<p class="muted">+${pep(a.maturing)} ${esc(w.unit)} from an MWEB peg-out, maturing (${esc(a.maturing_confirmations)}/${esc(a.pegout_maturity)} confirmations) – can be sent after ${esc(a.pegout_maturity)}</p>` : ''}`;
   } else if (a.error) {
     body = `<p class="msg err">${esc(a.error)}</p>`;
   } else if (w.source === 'borrowed') {
@@ -1035,7 +1036,7 @@ async function loadWallets() {
   drawTypes();
   if (!isAccount()) {
     const before = $('#kbody')?.dataset.sig, w = cw(), a = curAddr();
-    const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.immature, a?.unchecked, a?.busy, a?.status, a?.address, a?.error, a?.sendable, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
+    const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.immature, a?.maturing, a?.maturing_confirmations, a?.unchecked, a?.busy, a?.status, a?.address, a?.error, a?.sendable, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
     if (before !== sig) {
       drawKonto(); drawRecv();
       if ($('#kbody')) $('#kbody').dataset.sig = sig;
@@ -1073,7 +1074,10 @@ async function loadCoins() {
   // Klick auf eine Muenze: ihre Transaktion auf litecoinspace.org, neuer Tab (User 2026-12-01; nur die Litecoin-Ketten)
   const open = (c) => { const u = txLink(curChain, c.txid); return u ? `<a class="li" href="${esc(u)}" target="_blank" rel="noopener noreferrer" title="View transaction on litecoinspace.org">` : '<div class="li">'; };
   const close = (c) => (txLink(curChain, c.txid) ? '</a>' : '</div>');
-  el.innerHTML = `<div class="list log">${rows.map((c) => `${open(c)}<div><b>Coin</b> ${c.confirmations === 0 ? '<span class="tag wait">unconfirmed</span>' : ''}<div class="muted small"><span class="mono">${c.height ? `Block ${esc(Number(c.height).toLocaleString('en-US'))}` : c.confirmations ? `${esc(c.confirmations)} confirmations` : 'waiting for the block'}</span> · <span class="mono">${esc(String(c.txid).slice(0, 16))}…:${esc(c.vout)}</span></div></div>
+  // MWEB-Peg-out (Nutzer 2026-12-22): reift 6 Bloecke ("Peg-out · n/6 confirmations"), danach bleibt das Schild "Peg-out"
+  const pegTag = (c) => (!c.pegout ? '' : c.confirmations < c.pegout_maturity
+    ? `<span class="tag wait">Peg-out · ${esc(c.confirmations)}/${esc(c.pegout_maturity)} confirmations</span>` : '<span class="tag">Peg-out</span>');
+  el.innerHTML = `<div class="list log">${rows.map((c) => `${open(c)}<div><b>Coin</b> ${c.confirmations === 0 ? '<span class="tag wait">unconfirmed</span>' : ''}${pegTag(c)}<div class="muted small"><span class="mono">${c.height ? `Block ${esc(Number(c.height).toLocaleString('en-US'))}` : c.confirmations ? `${esc(c.confirmations)} confirmations` : 'waiting for the block'}</span> · <span class="mono">${esc(String(c.txid).slice(0, 16))}…:${esc(c.vout)}</span></div></div>
     <div class="amt pos">${pep(c.sats)} <small>${esc(unit)}</small></div>${close(c)}`).join('')}</div>`;
 }
 

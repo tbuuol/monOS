@@ -281,12 +281,55 @@ fn own_stage(port: &str) -> Result<Result<(), (u64, u64)>, String> {
     Ok(Err((indexed, st["network_height"].as_u64().unwrap_or(blocks).max(blocks))))
 }
 
-/// Coins einer Adresse am eigenen Knoten
-fn own_coins(port: &str, address: &str) -> Result<Vec<Value>, String> {
+/// Coins einer Adresse am eigenen Knoten. `pegout` (MWEB, Nutzer 2026-12-22, Plan mweb-pegout-reife-plan-2026-12-22.md):
+/// ein Peg-out aus der HogEx, erst nach `pegout_maturity` Bloecken ausgebbar (Litecoin 6); die Seite zeigt
+/// "Peg-out · n/6 confirmations", danach "Peg-out"
+fn own_coins(port: &str, address: &str, pegout_maturity: u32) -> Result<Vec<Value>, String> {
     let r = share_rpc(port, "getaddresscoins", json!([address]))?;
     Ok(r.as_array().cloned().or_else(|| r["coins"].as_array().cloned()).unwrap_or_default().into_iter()
-        .map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"], "confirmations": c["confirmations"], "height": c["height"], "coinbase": c["coinbase"]}))
+        .map(|c| {
+            let mut o = json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"], "confirmations": c["confirmations"], "height": c["height"], "coinbase": c["coinbase"]});
+            if c["pegout"] == true {
+                o["pegout"] = json!(true);
+                o["pegout_maturity"] = json!(pegout_maturity);
+            }
+            o
+        })
         .collect())
+}
+
+/// Die Reife eines MWEB-Peg-outs auf der Kette (Litecoin PEGOUT_MATURITY = 6, aus den Kettenregeln); 0 ohne MWEB
+fn pegout_maturity_of(p: &ChainParams) -> u32 {
+    p.value_rules.map_or(0, |v| v.pegout_maturity)
+}
+
+/// Ein Peg-out-Coin, der noch reift (weniger als `pegout_maturity` Bestaetigungen): nicht verfuegbar, nicht ausgebbar
+fn maturing(c: &Value, pegout_maturity: u32) -> bool {
+    c["pegout"] == true && c["confirmations"].as_u64().unwrap_or(0) < u64::from(pegout_maturity)
+}
+
+/// Fuer andere Sender (Omni, MoonBrix): ein Coin aus coins_on, der als Peg-out noch reift (die Reife steht am Coin)
+pub fn pegout_maturing(c: &Value) -> bool {
+    c["pegout"] == true && c["confirmations"].as_u64().unwrap_or(0) < c["pegout_maturity"].as_u64().unwrap_or(6)
+}
+
+/// Kontostand aus den Coins am eigenen Knoten: verfuegbar (bestaetigt, ohne reifende Peg-outs), unbestaetigt,
+/// reifende Peg-outs (Summe) und die wenigsten Bestaetigungen unter ihnen (fuer "n/6")
+fn own_sums(cs: &[Value], pegout_maturity: u32) -> (u64, u64, u64, Option<u64>) {
+    let sats = |x: &Value| x["sats"].as_u64().unwrap_or(0);
+    let conf = |x: &Value| x["confirmations"].as_u64().unwrap_or(0);
+    let ripe = cs.iter().filter(|x| conf(x) > 0 && !maturing(x, pegout_maturity));
+    let young: Vec<&Value> = cs.iter().filter(|x| conf(x) > 0 && maturing(x, pegout_maturity)).collect();
+    (ripe.map(sats).sum(), cs.iter().filter(|x| conf(x) == 0).map(sats).sum(), young.iter().map(|x| sats(x)).sum(), young.iter().map(|x| conf(x)).min())
+}
+
+/// Die Reife-Felder fuer die Seite (nur wenn ein Peg-out reift)
+fn maturing_fields(item: &mut Value, maturing: u64, least: Option<u64>, pegout_maturity: u32) {
+    if maturing > 0 {
+        item["maturing"] = json!(maturing);
+        item["maturing_confirmations"] = json!(least.unwrap_or(0));
+        item["pegout_maturity"] = json!(pegout_maturity);
+    }
 }
 
 // ------------------------------------------------------------------ geliehene Ketten (Teiler im Mesh)
@@ -581,11 +624,13 @@ pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
                 // bleibt false (Senden erst, wenn synchron). Liefert der Knoten keine Muenzen: nur der Fortschritt.
                 Ok(Err((h, tip))) => {
                     for (t, a, _) in &ns {
-                        match own_coins(port, a) {
+                        match own_coins(port, a, pegout_maturity_of(p)) {
                             Ok(cs) => {
-                                let sum = |conf: bool| cs.iter().filter(|x| (x["confirmations"].as_u64().unwrap_or(0) > 0) == conf).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>();
-                                items.push(json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip, "confirmed": sum(true), "unconfirmed": sum(false), "coins": cs.len(),
-                                    "sendable": tip.saturating_sub(h) <= SEND_LAG}));
+                                let (confirmed, unconfirmed, young, least) = own_sums(&cs, pegout_maturity_of(p));
+                                let mut item = json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip, "confirmed": confirmed, "unconfirmed": unconfirmed, "coins": cs.len(),
+                                    "sendable": tip.saturating_sub(h) <= SEND_LAG});
+                                maturing_fields(&mut item, young, least, pegout_maturity_of(p));
+                                items.push(item);
                             }
                             Err(_) => items.push(json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip})),
                         }
@@ -593,10 +638,12 @@ pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
                 }
                 Ok(Ok(())) => {
                     for (t, a, _) in &ns {
-                        match own_coins(port, a) {
+                        match own_coins(port, a, pegout_maturity_of(p)) {
                             Ok(cs) => {
-                                let sum = |conf: bool| cs.iter().filter(|x| (x["confirmations"].as_u64().unwrap_or(0) > 0) == conf).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>();
-                                items.push(json!({"type": t, "address": a, "ready": true, "confirmed": sum(true), "unconfirmed": sum(false), "coins": cs.len()}));
+                                let (confirmed, unconfirmed, young, least) = own_sums(&cs, pegout_maturity_of(p));
+                                let mut item = json!({"type": t, "address": a, "ready": true, "confirmed": confirmed, "unconfirmed": unconfirmed, "coins": cs.len()});
+                                maturing_fields(&mut item, young, least, pegout_maturity_of(p));
+                                items.push(item);
                             }
                             Err(e) => items.push(json!({"type": t, "address": a, "ready": false, "error": e})),
                         }
@@ -785,8 +832,8 @@ pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, Stri
     kind_of(&script).ok_or("This address type is not kept here.")?;
     match src {
         Src::Own(port) => match own_stage(port)? {
-            Ok(()) => own_coins(port, address),
-            Err((h, tip)) if tip.saturating_sub(h) <= SEND_LAG => own_coins(port, address),
+            Ok(()) => own_coins(port, address, pegout_maturity_of(p)),
+            Err((h, tip)) if tip.saturating_sub(h) <= SEND_LAG => own_coins(port, address, pegout_maturity_of(p)),
             Err(_) => Err("The index of this chain is still building.".into()),
         },
         Src::Borrowed => {
@@ -880,7 +927,8 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
     }
     let mut coins = coins_on(app, net, from)?;
     coins.retain(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
-        && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100));
+        && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
+        && !maturing(c, pegout_maturity_of(p)));
     coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
     let left = if src == Src::Borrowed { coins.len().saturating_sub(MAX_INPUTS) } else { 0 };
     coins.truncate(coins.len() - left);
@@ -997,6 +1045,26 @@ mod tests {
         assert_eq!(scanners("xnet"), vec!["neu".to_string(), "alt".to_string()]);
         assert_eq!(scanners("ynet"), vec!["andere".to_string()]);
         assert!(scanners("znet").is_empty());
+    }
+
+    #[test]
+    fn a_young_pegout_is_neither_available_nor_spendable() {
+        let c = |sats: u64, conf: u64, pegout: bool| {
+            let mut v = json!({"txid": format!("{sats:064x}"), "vout": 1, "sats": sats, "confirmations": conf, "coinbase": false});
+            if pegout { v["pegout"] = json!(true); v["pegout_maturity"] = json!(6); }
+            v
+        };
+        let cs = vec![c(100, 3, false), c(200, 2, true), c(400, 5, true), c(800, 6, true), c(1600, 0, false)];
+        assert_eq!(own_sums(&cs, 6), (100 + 800, 1600, 200 + 400, Some(2)));
+        assert!(maturing(&cs[1], 6) && maturing(&cs[2], 6) && !maturing(&cs[3], 6) && !maturing(&cs[0], 6));
+        assert!(pegout_maturing(&cs[2]) && !pegout_maturing(&cs[3]));
+        assert_eq!((pegout_maturity_of(&arcade_chain::params::LITECOIN_TEST), pegout_maturity_of(&arcade_chain::params::LITECOIN_MAIN)), (6, 6));
+        let mut item = json!({});
+        maturing_fields(&mut item, 600, Some(2), 6);
+        assert_eq!((item["maturing"].clone(), item["maturing_confirmations"].clone(), item["pegout_maturity"].clone()), (json!(600), json!(2), json!(6)));
+        let mut none = json!({});
+        maturing_fields(&mut none, 0, None, 6);
+        assert!(none.get("maturing").is_none());
     }
 
     #[test]
