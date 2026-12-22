@@ -15,8 +15,8 @@
 //!
 //! Gebaut sind summary, blocks, block, tx, address, mempool, search (und chains). Inschriften, Tokens, Namen, Maps und
 //! das Arcade-Ledger nicht: es werden keine Indexe gemeldet, die App blendet diese Seiten dann selbst aus.
-//! Grenzen (offen gesagt): chaind hat keinen Index txid -> Block. Eine Transaktion wird gefunden, wenn sie in einem hier
-//! schon gelesenen Block oder in den letzten Bloecken steht; Wartende zeigt chaind nur mit Groesse und Gebuehr. Adressen: Guthaben aus den unverbrauchten Coins, kein Verlauf.
+//! Eine Transaktion findet der TX-Index des eigenen Knotens. Grenzen (offen gesagt): solange er noch aufbaut, nur in hier
+//! schon gelesenen und den letzten Bloecken; Wartende zeigt chaind nur mit Groesse und Gebuehr. Adressen: Guthaben aus den unverbrauchten Coins, kein Verlauf.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -112,7 +112,10 @@ fn all() -> Vec<Ctx> {
 }
 
 fn ctx(key: &str) -> Result<Ctx, String> {
-    all().into_iter().find(|x| x.key == key || x.net == key).ok_or_else(|| format!("{key} is not a chain on this arcade"))
+    // zuletzt der Schluessel aus den Regeln: alte Links auf eine frueher geliehene Kette (peptest) bleiben gueltig
+    let v = all();
+    let at = v.iter().position(|x| x.key == key || x.net == key).or_else(|| v.iter().position(|x| x.p.key == key));
+    at.and_then(|i| v.into_iter().nth(i)).ok_or_else(|| format!("{key} is not a chain on this arcade"))
 }
 
 /// Laufende Abfragen an Teiler; gibt den Platz beim Verlassen wieder frei
@@ -387,7 +390,8 @@ fn block(x: &Ctx, id: &str) -> R {
 
 // ------------------------------------------------------------------ Transaktionen
 
-/// Eine Transaktion und ihre Hoehe (None: wartet); nur hier gelesene Bloecke und die letzten SCAN_BACK
+/// Eine Transaktion und ihre Hoehe (None: wartet): hier gelesene Bloecke, der TX-Index des eigenen Knotens (geliehen: der
+/// Teiler), sonst die letzten SCAN_BACK Bloecke
 fn find_tx(x: &Ctx, txid: &Hash256, scan: bool) -> Result<Option<(Tx, Option<u32>)>, String> {
     let mut at = known().lock().unwrap().get(&(x.key, txid.0)).copied();
     if !matches!(x.src, Src::Own(_)) && at.is_none() {
@@ -395,6 +399,10 @@ fn find_tx(x: &Ctx, txid: &Hash256, scan: bool) -> Result<Option<(Tx, Option<u32
             return Ok(Some((t, None)));
         }
         at = borrowed_tx_height(x, txid);
+    }
+    // eigener Knoten: sein TX-Index nennt den Block (chaind getrawtransaction {height, hex}; Nutzer 2026-12-22, tPEP selbst)
+    if matches!(x.src, Src::Own(_)) && at.is_none() {
+        at = x.call("getrawtransaction", json!([txid.to_hex()])).ok().and_then(|v| tx_height(&v));
     }
     let in_block = |h: u32| -> Result<Option<(Tx, Option<u32>)>, String> {
         let b = raw_block(x, &hash_at(x, h)?, h)?;
@@ -418,6 +426,11 @@ fn find_tx(x: &Ctx, txid: &Hash256, scan: bool) -> Result<Option<(Tx, Option<u32
         }
     }
     Ok(None)
+}
+
+/// Die Hoehe aus chainds getrawtransaction (None: sie wartet noch oder ist nicht bekannt)
+fn tx_height(v: &Value) -> Option<u32> {
+    v["height"].as_u64().and_then(|h| u32::try_from(h).ok())
 }
 
 fn tx_from(x: &Ctx, hexs: Option<&str>) -> Option<Tx> {
@@ -744,6 +757,13 @@ mod tests {
         let b = Block::parse_with(&hex::decode(raw).unwrap(), &arcade_chain::params::PEPECOIN_TEST.format).unwrap();
         assert_eq!(raw_time(raw), Some(b.header.time));
         assert_eq!(crate::borrow::coinbase_height(&arcade_chain::params::PEPECOIN_TEST, &b), Some(1_570_000));
+    }
+
+    #[test]
+    fn the_own_nodes_index_names_the_block_of_a_transaction() {
+        assert_eq!(tx_height(&json!({"height": 1565428, "hex": "01"})), Some(1_565_428));
+        assert_eq!(tx_height(&json!({"height": null, "hex": "01"})), None, "waiting");
+        assert_eq!(tx_height(&json!("01")), None, "a sharer's answer: only the hex");
     }
 
     #[test]

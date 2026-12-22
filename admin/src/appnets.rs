@@ -24,10 +24,12 @@ use crate::{log, App};
 /// Bloecke je Schritt (geliehen, ueber das Mesh)
 const BATCH_BORROWED: u32 = 20;
 
-/// Woher die Bloecke kommen. Eigene chaind-Knoten gibt es hier nicht mehr (seit 2026-12-19 INSC nur noch auf tARC und
-/// tPEP, beide geliehen); die feste Liste der eigenen Knoten ist seit 2026-12-21 weg (Nutzer: "Liste raus").
+/// Woher die Bloecke kommen (seit 2026-12-19 INSC nur noch auf tARC und tPEP). Ob ein Knoten hier laeuft, sagt chaind
+/// (share::chains), eine feste Liste gibt es seit 2026-12-21 nicht mehr (Nutzer: "Liste raus").
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Src {
+    /// der eigene Knoten: sein Lese-Port (Nutzer 2026-12-22: tPEP wieder selbst)
+    Own(&'static str),
     Borrowed,
     Arc,
 }
@@ -41,7 +43,7 @@ pub struct Net {
 }
 
 /// Die Chains, deren INSC-Apps gelesen werden (Nutzer 2026-12-19, MoonBrix S4): nur noch ARCADE Testnet und Pepecoin
-/// Testnet, beide geliehen, wenn ihr Leihen an ist (S5: arcnode aus). Apps auf Kotia, tLTC und tBTC kommen aus
+/// Testnet: tPEP vom eigenen Knoten, wenn er hier laeuft, sonst geliehen, wenn das Leihen an ist (S5: arcnode aus). Apps auf Kotia, tLTC und tBTC kommen aus
 /// MoonBrix (Befehl 27, mbx.rs); das INSC-Format wird dort nicht mehr gelesen.
 pub fn nets() -> Vec<Net> {
     let mut v = Vec::new();
@@ -49,8 +51,12 @@ pub fn nets() -> Vec<Net> {
         if l.net == crate::arc::NET && crate::wallets::borrow_on(l.net) {
             v.push(Net { net: l.net, name: "ARCADE Testnet", params: l.params, src: Src::Arc });
         }
-        if l.net == "test" && crate::wallets::borrow_on(l.net) {
-            v.push(Net { net: l.net, name: l.name, params: l.params, src: Src::Borrowed });
+        if l.net == "test" {
+            if let Some(port) = crate::wallets::own_port(l.net) {
+                v.push(Net { net: l.net, name: l.name, params: l.params, src: Src::Own(port) });
+            } else if crate::wallets::borrow_on(l.net) {
+                v.push(Net { net: l.net, name: l.name, params: l.params, src: Src::Borrowed });
+            }
         }
     }
     v
@@ -98,6 +104,10 @@ fn one(n: &Net) -> Arc<One> {
 
 /// Aufrufe an der Quelle der Chain: Antworten in Reihenfolge (geliehen: von borrow.rs geprueft)
 fn ask(n: &Net, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
+    if let Src::Own(port) = n.src {
+        let calls: Vec<(&str, Value)> = calls.iter().map(|(m, p)| (m.as_str(), p.clone())).collect();
+        return crate::wallets::share_batch(port, &calls)?.into_iter().collect();
+    }
     let (_, answers) = crate::borrow::call(n.net, calls)?;
     answers.into_iter().map(|a| a.get("r").cloned().ok_or_else(|| a["e"][1].as_str().unwrap_or("error at the sharer").to_string())).collect()
 }
@@ -199,8 +209,9 @@ fn step(n: &Net, o: &One, marker: &[u8]) -> Result<bool, String> {
         return Ok(false);
     }
     if tip < height {
-        // ARCADE vom eigenen Knoten: er synchronisiert noch (z.B. nach einem Neustart) -> warten, nicht zuruecknehmen
-        if n.src == Src::Arc {
+        // ein eigener Knoten synchronisiert noch (z.B. nach einem Neustart) -> warten, nicht zuruecknehmen; einen Reorg
+        // zeigt danach der Anschluss an den vorigen Block
+        if matches!(n.src, Src::Arc | Src::Own(_)) {
             return Ok(false);
         }
         // die Quelle steht tiefer (Reorg oder anderer Teiler): ein Stueck zurueck und neu anschliessen
@@ -261,13 +272,17 @@ fn running() -> &'static Mutex<std::collections::HashSet<&'static str>> {
 
 /// Ein Faden je Chain (keine wartet auf eine andere, auch nicht auf einen langsamen Teiler); er endet, wenn die Chain
 /// nicht mehr gelesen wird (Leihen aus)
-fn follow(n: Net) {
+fn follow(mut n: Net) {
     let marker = crate::msgs::marker();
     let o = one(&n);
     loop {
-        if !nets().iter().any(|x| x.net == n.net) {
-            running().lock().unwrap().remove(n.net);
-            return;
+        // jede Runde neu: die Quelle kann wechseln (geliehen -> eigener Knoten), der Index bleibt derselbe
+        match nets().into_iter().find(|x| x.net == n.net) {
+            Some(now) => n = now,
+            None => {
+                running().lock().unwrap().remove(n.net);
+                return;
+            }
         }
         match step(&n, &o, &marker) {
             Ok(more) => {

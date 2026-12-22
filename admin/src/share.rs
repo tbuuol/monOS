@@ -133,10 +133,14 @@ fn learn(node: &str, rpc: &str, network: String) {
     }
 }
 
-/// Der Mesh-Name: das Modul, bei einem anderen Netz als main dessen Name dahinter
+/// Der Mesh-Name: das Modul, bei einem anderen Netz als main dessen Name dahinter. Pepecoin (Modul pep) heisst im Mesh seit
+/// arcade-v1 anders: main und test (arcade-chain params.rs `net`)
 pub fn mesh_net(module: &str, network: &str) -> Option<String> {
     if network.is_empty() || network.len() > 16 || !network.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
         return None;
+    }
+    if module == "pep" {
+        return Some(network.to_string());
     }
     Some(if network == "main" { module.to_string() } else { format!("{module}{network}") })
 }
@@ -1045,6 +1049,8 @@ mod tests {
         assert_eq!(mesh_net("ltc", "test").as_deref(), Some("ltctest"));
         assert_eq!(mesh_net("btc", "main").as_deref(), Some("btc"));
         assert_eq!(mesh_net("btc", "Test x"), None);
+        assert_eq!(mesh_net("pep", "test").as_deref(), Some("test"), "Pepecoin's names in the mesh");
+        assert_eq!(mesh_net("pep", "main").as_deref(), Some("main"));
 
         let path = std::env::temp_dir().join(format!("chaind-share-{}", std::process::id()));
         std::fs::write(&path, text).unwrap();

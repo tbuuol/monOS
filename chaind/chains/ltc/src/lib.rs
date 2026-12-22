@@ -1,5 +1,5 @@
 //! chaind chain modules: Litecoin (`ltcmain`, `ltctest` = Litecoin testnet4) and, on the same index, Bitcoin (`btctest`
-//! = Bitcoin testnet4, since 2026-12-01; `btcmain` since 2026-12-07).
+//! = Bitcoin testnet4, since 2026-12-01; `btcmain` since 2026-12-07) and Pepecoin testnet (`peptest`, 2026-12-22).
 //!
 //! What is Litecoin's own and not the core's: its parameters (here: the data in `arcade-chain`'s `LITECOIN_*`), its
 //! index run (the UTXO set, grouped by address, in a database of its own: `index.rs`) and the RPC methods that read
@@ -15,7 +15,7 @@ pub use chaind_core::txindex;
 pub mod ordrun;
 pub use swapwatch::SwapWatch;
 
-use arcade_chain::params::{ChainParams, BITCOIN_MAIN, BITCOIN_TEST4, LITECOIN_MAIN, LITECOIN_TEST};
+use arcade_chain::params::{ChainParams, BITCOIN_MAIN, BITCOIN_TEST4, LITECOIN_MAIN, LITECOIN_TEST, PEPECOIN_TEST};
 use chaind_core::config::ChainConf;
 use chaind_core::module::{ChainRpc, ModuleRun, RpcError};
 use chaind_core::{ChainModule, ChainView};
@@ -156,6 +156,28 @@ impl ChainModule for Btc {
         let swap = swapwatch_for(chain, &view, &mut sinks)?;
         let mb = chaind_moonbrix::hook::wanted(&view, conf)?;
         start_index_with(view, sinks, sink, parts, swap, mb, false)
+    }
+}
+
+/// chaind chain module: Pepecoin, only `peptest` (testnet, user 2026-12-22: our own tPEP node again; Pepecoin mainnet is
+/// borrowed over the mesh). Pepecoin is Dogecoin 1.14: no SegWit, merge-mined blocks (AuxPoW between header and
+/// transactions, known to the core and to `arcade-chain`). The plain index: coins by address and transactions, no more.
+pub struct Pep;
+
+impl ChainModule for Pep {
+    fn name(&self) -> &'static str {
+        "pep"
+    }
+
+    fn params(&self, chain: &str) -> Option<&'static ChainParams> {
+        match chain {
+            "peptest" => Some(&PEPECOIN_TEST),
+            _ => None,
+        }
+    }
+
+    fn start(&self, _chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
+        start_index_with(view, Vec::new(), None, None, None, None, false)
     }
 }
 
@@ -1192,6 +1214,24 @@ mod tests {
         assert_eq!(Btc.params("btcmain").unwrap().p2p_port, 8333);
         assert!(Btc.params("ltcmain").is_none());
         assert!(Ltc.params("btcmain").is_none());
+    }
+
+    #[test]
+    fn the_pepecoin_module_knows_the_testnet_only_and_finds_transactions_behind_the_auxpow() {
+        assert_eq!(Pep.name(), "pep");
+        assert_eq!(Pep.params("peptest").map(|p| p.genesis), Some(PEPECOIN_TEST.genesis));
+        assert!(Pep.params("pepmain").is_none() && Pep.params("btctest").is_none());
+        // block 1,570,000 of the testnet, merge-mined
+        let hex = include_str!("../../../../admin/src/testdata/peptest-1570000.hex").trim();
+        let raw: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+        let b = arcade_chain::Block::parse_with(&raw, &PEPECOIN_TEST.format).unwrap();
+        assert_eq!(b.id.to_hex(), include_str!("../../../../admin/src/testdata/peptest-1570000.hash").trim());
+        assert!(b.auxpow.is_some());
+        let at = txindex::tx_offsets(&b, raw.len()).unwrap();
+        assert_eq!(at.len(), b.txs.len());
+        for (o, t) in at.iter().zip(&b.txs) {
+            assert_eq!(&raw[*o as usize..*o as usize + t.raw.len()], &t.raw[..]);
+        }
     }
 }
 

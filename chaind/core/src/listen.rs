@@ -347,8 +347,18 @@ fn inv(ids: &[Hash256]) -> Vec<u8> {
     p
 }
 
+/// What stands between a header and its transactions: the AuxPoW of a merge-mined block (`block` reads it raw), nothing
+/// else. None: the block can't be read, the header can't be told.
+fn auxpow_bytes(fmt: &arcade_chain::format::Format, h: &arcade_chain::Header, block: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if !fmt.has_auxpow(h) {
+        return Some(Vec::new());
+    }
+    arcade_chain::Block::parse_with(&block()?, fmt).ok()?.auxpow.map(|a| a.raw)
+}
+
 /// The answer to getheaders: up to MAX_HEADERS headers after the fork point (or just `stop` with no locator, Core's
-/// rule), each with a tx count of 0 and, on chains whose blocks carry a signature, an empty one.
+/// rule), each with a tx count of 0 and, on chains whose blocks carry a signature, an empty one. A merge-mined header goes
+/// out with its AuxPoW, as Dogecoin and Pepecoin Core write it (2026-12-22); it is read from the block on disk.
 fn headers_answer(c: &Chain, loc: &[Hash256], stop: &Hash256, tip: u32) -> Vec<u8> {
     let from = if loc.is_empty() { on_chain(c, stop, tip).unwrap_or(tip + 1) } else { fork_point(c, loc, tip) };
     let mut body = Vec::new();
@@ -356,7 +366,9 @@ fn headers_answer(c: &Chain, loc: &[Hash256], stop: &Hash256, tip: u32) -> Vec<u
     let mut h = from;
     while h <= tip && n < MAX_HEADERS as u64 {
         let Some((hid, hd)) = c.store.header(h) else { break };
+        let Some(aux) = auxpow_bytes(&c.params.format, &hd, || c.store.block(h)) else { break };
         body.extend_from_slice(&hd.encode());
+        body.extend_from_slice(&aux);
         body.push(0); // tx count
         if c.params.format.block_sig {
             body.push(0); // block signature (not in headers)
@@ -536,6 +548,28 @@ mod tests {
         assert!(parse_locator(&long).is_none());
     }
 
+
+    #[test]
+    fn a_merge_mined_header_goes_out_with_its_auxpow() {
+        use arcade_chain::params::{LITECOIN_TEST, PEPECOIN_TEST};
+        let hex = include_str!("../../../admin/src/testdata/peptest-1570000.hex").trim();
+        let raw: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+        let fmt = &PEPECOIN_TEST.format;
+        let b = arcade_chain::Block::parse_with(&raw, fmt).unwrap();
+        let aux = auxpow_bytes(fmt, &b.header, || Some(raw.clone())).unwrap();
+        assert_eq!(aux, b.auxpow.as_ref().unwrap().raw);
+        assert_eq!(raw[80..80 + aux.len()], aux[..]);
+        // what a peer reads from it: one header, its AuxPoW whole
+        let mut p = vec![1u8];
+        p.extend(b.header.encode());
+        p.extend(&aux);
+        p.push(0);
+        let got = arcade_chain::p2p::parse_headers(&p, fmt).unwrap();
+        assert_eq!((got.len(), got[0].header, got[0].auxpow.as_ref().map(|a| a.raw.clone())), (1, b.header, Some(aux)));
+        // the block is not on disk: not told; a chain without AuxPoW never reads the block
+        assert!(auxpow_bytes(fmt, &b.header, || None).is_none());
+        assert_eq!(auxpow_bytes(&LITECOIN_TEST.format, &b.header, || panic!("read")), Some(Vec::new()));
+    }
 
     #[test]
     fn a_peer_shakes_hands_gets_headers_and_the_listener_ends_with_the_chain() {
