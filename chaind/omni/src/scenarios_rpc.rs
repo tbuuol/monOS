@@ -309,6 +309,9 @@ fn r4_crowdsale_grants_sto_dex_and_nfts() {
     assert_eq!(c.ok("omni_getnonfungibletokens", json!([addr(B)])), json!([{"propertyid": NFT, "tokens": [{"tokenstart": 1, "tokenend": 3, "amount": 3}]}]));
     assert_eq!(c.ok("omni_getnonfungibletokenranges", json!([NFT])), json!([{"address": addr(B), "tokenstart": 1, "tokenend": 3, "amount": 3}]));
     assert_eq!(c.ok("omni_getnonfungibletokendata", json!([NFT, 2])), json!([{"index": 2, "owner": addr(B), "grantdata": "g", "issuerdata": "", "holderdata": "h"}]));
+    // immer genau eine NFT: ohne Nummer oder mit einem Bereich ein Fehler
+    assert!(c.q("omni_getnonfungibletokendata", json!([NFT])).is_err());
+    assert!(c.q("omni_getnonfungibletokendata", json!([NFT, 1, 3])).is_err());
 }
 
 /// omni_createpayload_* ueber den Aufruf: Teilbarkeit aus dem Stand, Fehler wie OmniLite

@@ -1689,47 +1689,25 @@ impl Rpc<'_> {
         })
     }
 
+    /// Immer genau eine NFT (Nutzer 2026-12-22). OmniLite nimmt auch einen Bereich oder die ganze Property; auf LTC main
+    /// gibt es Test-Sammlungen mit 252 Milliarden Nummern, so eine Abfrage fuellt den RAM.
     fn getnonfungibletokendata(&self, p: &[Value]) -> Res {
-        arity("omni_getnonfungibletokendata", p, 1, 3, "propertyid tokenidstart tokenidend")?;
+        arity("omni_getnonfungibletokendata", p, 2, 2, "propertyid tokenid")?;
         let prop = parse_property_id(arg(p, 0))?;
+        let id = get_int(arg(p, 1))? as i64;
         self.view(|v| {
             Self::require_nft(v, prop)?;
             let ranges = v.nft_ranges(prop, crate::nft::RANGE)?;
             let Some(last) = ranges.last().map(|x| x.1) else { return Ok(Value::Null) };
-            let mut start: i64 = 1;
-            let mut end = last;
-            if !arg(p, 1).is_null() {
-                start = get_int(arg(p, 1))? as i64;
-                if start < 1 {
-                    start = 1;
-                } else if start > end {
-                    start = end;
-                }
-                if arg(p, 2).is_null() {
-                    end = start;
-                }
-            }
-            if !arg(p, 2).is_null() {
-                end = get_int(arg(p, 2))? as i64;
-                if end < start {
-                    end = start;
-                } else if end > last {
-                    end = last;
-                }
-            }
-            let mut out = Vec::new();
-            let mut i = start;
-            while i <= end {
-                out.push(json!({
-                    "index": i,
-                    "owner": v.nft_value(prop, i, crate::nft::RANGE)?,
-                    "grantdata": v.nft_value(prop, i, crate::nft::GRANT)?,
-                    "issuerdata": v.nft_value(prop, i, crate::nft::ISSUER)?,
-                    "holderdata": v.nft_value(prop, i, crate::nft::HOLDER)?,
-                }));
-                i += 1;
-            }
-            Ok(json!(out))
+            // wie OmniLite: unter 1 die erste, ueber der letzten die letzte
+            let id = if id < 1 { 1 } else { id.min(last) };
+            Ok(json!([{
+                "index": id,
+                "owner": v.nft_value(prop, id, crate::nft::RANGE)?,
+                "grantdata": v.nft_value(prop, id, crate::nft::GRANT)?,
+                "issuerdata": v.nft_value(prop, id, crate::nft::ISSUER)?,
+                "holderdata": v.nft_value(prop, id, crate::nft::HOLDER)?,
+            }]))
         })
     }
 

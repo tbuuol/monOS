@@ -844,7 +844,7 @@ const TOOLS = [
   { k: 'sto', t: 'Send-to-owners recipients', m: 'omni_getsto', p: [['txid', 'Transaction ID'], ['str', 'Recipient filter (* = all)', '*']], h: 'Lists who received how much from a send-to-owners transaction. Filter by address or use * for all.' },
   { k: 'props', t: 'All properties', m: 'omni_listproperties', p: [], h: 'Lists every token (property) that exists on Litecoin testnet, with its ID and name.' },
   { k: 'crowds', t: 'Active crowdsales', m: 'omni_getactivecrowdsales', p: [], h: 'Lists all crowdsales that are still running, with price and deadline.' },
-  { k: 'nftdata', t: 'NFT data', m: 'omni_getnonfungibletokendata', p: [['int', 'Property ID'], ['optint', 'First token (optional)'], ['optint', 'Last token (optional)']], h: 'Shows owner, issuer data and holder data of the NFTs of a property – all or only a range of token numbers.' },
+  { k: 'nftdata', t: 'NFT data', m: 'omni_getnonfungibletokendata', p: [['int', 'Property ID'], ['int', 'Token number']], h: 'Shows owner, grant data, issuer data and holder data of one NFT.' },
   { k: 'pending', t: 'Unconfirmed Omni transactions', m: 'omni_listpendingtransactions', p: [['optstr', 'Address filter (optional)', '']], h: 'Lists Omni transactions that were sent but are not yet in a block. Optionally only those of one address.' },
   { k: 'info', t: 'Omni state info', m: 'omni_getinfo', p: [], h: 'Shows the state of the Omni layer: version, current block, last transactions, alerts.' },
   { k: 'bhash', t: 'Balances hash of a property', m: 'omni_getbalanceshash', p: [['int', 'Property ID']], h: 'A checksum over all balances of one property at the current block. Two nodes with the same hash agree on all balances.' },
