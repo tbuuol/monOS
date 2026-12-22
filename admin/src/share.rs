@@ -343,14 +343,22 @@ pub fn status() -> Value {
 
 // ------------------------------------------------------------------ meshd-Schnittstelle
 
-fn encode(h: &Value, blob: &[u8]) -> Vec<u8> {
+/// Groesster Rahmen, den meshd von uns liest (meshd/src/ext.rs MAX_LOCAL)
+const MAX_LOCAL: usize = 72 * 1024;
+
+/// None: passt nicht in einen Rahmen (die Kopflaenge ist ein u16). Uebergelaufen gesendet haelt meshd den Kopf fuer
+/// kaputt und trennt - dann ist 10 s lang keine geliehene Chain erreichbar.
+fn encode(h: &Value, blob: &[u8]) -> Option<Vec<u8>> {
     let head = serde_json::to_vec(h).unwrap();
+    if head.len() > u16::MAX as usize || 2 + head.len() + blob.len() > MAX_LOCAL {
+        return None;
+    }
     let mut v = Vec::with_capacity(6 + head.len() + blob.len());
     v.extend_from_slice(&((2 + head.len() + blob.len()) as u32).to_be_bytes());
     v.extend_from_slice(&(head.len() as u16).to_be_bytes());
     v.extend_from_slice(&head);
     v.extend_from_slice(blob);
-    v
+    Some(v)
 }
 
 fn read_local(r: &mut UnixStream) -> std::io::Result<(Value, Vec<u8>)> {
@@ -376,7 +384,11 @@ pub fn send(peer: &str, h: Value, blob: &[u8]) -> bool {
     let w = writer().lock().unwrap();
     let Some(s) = w.as_ref() else { return false };
     let mut s: &UnixStream = s;
-    s.write_all(&encode(&json!({"op": "send", "peer": peer, "h": h}), blob)).is_ok()
+    let Some(b) = encode(&json!({"op": "send", "peer": peer, "h": h}), blob) else {
+        log(&format!("teilen: Rahmen zu gross, nicht gesendet ({})", h["op"].as_str().unwrap_or("")));
+        return false;
+    };
+    s.write_all(&b).is_ok()
 }
 
 // ------------------------------------------------------------------ Knoten fragen (nur der Share-Port)
@@ -441,7 +453,7 @@ pub fn run(app: Arc<App>) {
         let path = std::env::var("ADMIN_MESHD_EXT").unwrap_or_else(|_| "/run/meshd/ext.sock".into());
         match UnixStream::connect(&path) {
             Ok(mut s) => {
-                let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["cr"]}), b""));
+                let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["cr"]}), b"").unwrap_or_default());
                 *writer().lock().unwrap() = s.try_clone().ok();
                 st().lock().unwrap().linked = true;
                 log("teilen: mit meshd verbunden");
@@ -706,10 +718,12 @@ fn on_sub(peer: &str, nets: &Value) {
 }
 
 const POOL_EVERY: Duration = Duration::from_secs(2);
+/// Kennungen je gone-Rahmen: sie stehen im Kopf (67 Bytes je Kennung, Kopf hoechstens 65.535 Bytes)
+const GONE_IDS: usize = 500;
 
 /// Alle POOL_EVERY: der Mempool jeder geteilten Chain mit Bestellern; was neu ist, geht roh an jeden Besteller
 /// (tx), was verschwunden ist, als gone. Wie die Arcades: Transaktionen ueber CHUNK nicht (die holt ein Leiher bei
-/// Bedarf), hoechstens 1000 Kennungen je gone-Rahmen.
+/// Bedarf), hoechstens GONE_IDS Kennungen je gone-Rahmen.
 fn pool_loop() {
     let mut seen: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     loop {
@@ -728,7 +742,7 @@ fn pool_loop() {
                 None => (pool.iter().cloned().collect(), Vec::new()),
             };
             seen.insert(net.clone(), pool);
-            for ids in left.chunks(1000) {
+            for ids in left.chunks(GONE_IDS) {
                 for p in &peers {
                     send(p, json!({"t": "cr", "op": "gone", "net": net, "ids": ids}), b"");
                 }
@@ -783,6 +797,21 @@ fn rate_wait(peer: &str, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_gone_frame_fits_and_an_oversized_head_is_never_sent() {
+        let gone = |n: usize| {
+            let ids = vec!["f".repeat(64); n];
+            json!({"op": "send", "peer": "f".repeat(64), "h": {"t": "cr", "op": "gone", "net": "btctest", "ids": ids}})
+        };
+        let b = encode(&gone(GONE_IDS), b"").expect("fits");
+        let hl = u16::from_be_bytes([b[4], b[5]]) as usize;
+        assert_eq!(serde_json::from_slice::<Value>(&b[6..6 + hl]).unwrap(), gone(GONE_IDS));
+        // 1000 Kennungen (Bitcoin-Block, 2026-12-22): Kopf ueber 65.535 Bytes
+        assert!(encode(&gone(1000), b"").is_none());
+        // ein voller Datenrahmen passt weiter
+        assert!(encode(&json!({"op": "send", "peer": "f".repeat(64), "h": {"t": "cr", "op": "a", "id": 1, "seq": 0, "end": true}}), &vec![0; CHUNK]).is_some());
+    }
 
     #[test]
     fn index_reads_are_served_the_swap_watch_never() {
