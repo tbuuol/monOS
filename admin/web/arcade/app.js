@@ -17,7 +17,7 @@ import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=2';
 import * as N from './notify.js?v=3';
 import * as MBL from './mbltc.js?v=12';
-import * as MW from './mweb.js?v=9';
+import * as MW from './mweb.js?v=10';
 import * as OT from './ordtx.js?v=2';
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
@@ -925,10 +925,10 @@ function drawKontoMw(el, w) {
   } else if (s.error) {
     body = `<p class="msg err">${esc(s.status)}</p>`;
   } else if (s.ready) {
-    body = `<p class="big">${MW.amount(s.balance)} <span class="unit">${esc(w.unit)}</span></p><p class="muted">available on MWEB · ${s.coins} coin${s.coins === 1 ? '' : 's'}</p><p class="muted small">${esc(s.status)}</p>
+    body = `<p class="big">${MW.amount(s.balance)} <span class="unit">${esc(w.unit)}</span></p><p class="muted">available on MWEB · ${s.coins} coin${s.coins === 1 ? '' : 's'}</p><p class="muted small">${esc(s.status)}</p>${s.progress ? `<progress max="100" value="${s.progress.pct}"></progress>` : ''}
       <div class="row"><button type="button" class="alt sm" id="mwresync" ${MW.busyNow() ? 'disabled' : ''} title="Delete the saved MWEB state in this browser and scan the whole index again">Resync</button></div>`;
   } else {
-    body = `<p class="msg wait">${esc(s.status)}</p>`;
+    body = `<p class="msg wait">${esc(s.status)}</p>${s.progress ? `<progress max="100" value="${s.progress.pct}"></progress>` : ''}`;
   }
   el.innerHTML = `<p class="cname">${esc(w.name)} <span class="tag ok">own node</span> ${real}</p>${body}${w.total != null ? totalLine(w) : ''}<p class="muted small">The box gives everyone the same whole MWEB index; your scan key finds your coins here – neither scan nor spend key leaves this browser. The box stores nothing about you; the scan result is kept only in this browser, encrypted.</p>`;
   if ($('#unl')) $('#unl').onclick = async () => { busyNow = true; const ok = await unlock($('#acctbox'), 'Password to derive your addresses on all chains:'); busyNow = false; if (ok) { await loadWallets(); walletArea(); } };

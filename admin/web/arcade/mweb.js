@@ -119,13 +119,18 @@ function pool(a, subs) {
   };
 }
 
+const PART = 500; // Ausgaenge je Paket an einen Worker
 /** Seiten ab Block `from` laden und scannen */
+// Fortschritt (Nutzer 2026-12-22): s.run = {base, total} nur waehrend des Laufs. Die Gesamtzahl der Ausgaenge nennt die
+// Box jedem gleich (op=status); davon ab geht, was dieser Browser schon geprueft hat. Kommt alles auf einer Seite (neue
+// Bloecke), ist die Zahl schon da und es wird nichts extra gefragt
 // 'reorg': der gespeicherte Stand liegt nicht mehr auf der besten Kette; 'behind': der Index der Box ist noch nicht so
 // weit wie der gespeicherte Stand (z. B. nach einem Neuaufbau) – dann bleibt alles, wie es ist
 async function load(s, from) {
   let p = null;
   const jobs = [];
   let after = '', height = s.height, hash = s.hash;
+  const base = s.scanned, run = s.run = { base, total: 0 };
   try {
     for (;;) {
       const r = await X.api(`/api/mweb?chain=${s.chain}&op=data&from=${from}&after=${after}`);
@@ -147,13 +152,16 @@ async function load(s, from) {
         else if (kind === 'I' && len === 32) { const x = new Uint8Array(36); x.set(v); x.set([h & 255, (h >>> 8) & 255, (h >>> 16) & 255, (h >>> 24) & 255], 32); s.inputs.push(x); }
         else if (kind === 'T' && len === 4) s.times.set(h, (v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24)) >>> 0);
       }
-      s.outputs += recs.length;
+      if (!after) {
+        if (r.next) X.api(`/api/mweb?chain=${s.chain}&op=status`).then((q) => { run.total = Math.max(0, (q.outputs || 0) - base); tick(); }, () => { /* dann ohne Balken */ });
+        else run.total = recs.length;
+      }
       if (recs.length && !p) p = pool(s.a, s.subs);
-      for (let k = 0; k < recs.length; k += 500) {
-        const part = recs.slice(k, k + 500);
+      for (let k = 0; k < recs.length; k += PART) {
+        const part = recs.slice(k, k + PART);
         const buf = new Uint8Array(part.length * REC);
         part.forEach((x, j) => buf.set(x, j * REC));
-        jobs.push(p.scan(buf, hs.slice(k, k + 500)).then((m) => {
+        jobs.push(p.scan(buf, hs.slice(k, k + PART)).then((m) => {
           s.scanned += m.n;
           m.found.forEach((f) => s.coins.set(f.id, { ...f, value: BigInt(f.value) }));
           tick();
@@ -163,7 +171,11 @@ async function load(s, from) {
       after = r.next;
     }
     await Promise.all(jobs);
+  } catch (e) {
+    s.scanned = base; // abgebrochen: der naechste Lauf prueft dieselben Ausgaenge noch einmal
+    throw e;
   } finally {
+    s.run = null;
     p?.close();
   }
   s.height = height; s.hash = hash;
@@ -237,10 +249,14 @@ export function summary(chain) {
   const ready = s.height > 0;
   const n = (x) => x.toLocaleString('en-US');
   const building = s.tip && s.height + 6 < s.tip ? ` The box is still building its MWEB index (block ${n(s.height)} of ${n(s.tip)}); the balance may still change.` : '';
+  // Balken: beim ersten Scan immer, danach nur, wenn die neuen Ausgaenge mehr als ein Paket sind (sonst flackert er nur)
+  const total = s.run?.total || 0, done = s.run ? Math.min(total, s.scanned - s.run.base) : 0;
+  const progress = total && (!s.height || total > PART) ? { done, total, pct: Math.floor((100 * done) / total) } : null;
   const status = s.error ? s.error
+    : progress ? `${s.height ? 'Scanning new MWEB outputs' : 'Scanning the MWEB index'} here in this browser … ${n(done)} of ${n(total)} outputs · ${progress.pct}%`
     : !s.started || (busy && !s.height) ? `Scanning the MWEB index here in this browser … ${n(s.scanned)} outputs checked`
       : `Scanned ${n(s.scanned)} MWEB outputs up to block ${n(s.height)} here in this browser, with your scan key.${s.saved ? ' The result is kept encrypted in this browser; next time only new blocks.' : ''}${building}`;
-  return { ready, balance, coins: free.length, status, error: !!s.error, pending: s.pending.length };
+  return { ready, balance, coins: free.length, status, progress, error: !!s.error, pending: s.pending.length };
 }
 
 /** Coins, die ausgegeben werden koennen: nicht ausgegeben und nicht in einer ausstehenden Sendung */
