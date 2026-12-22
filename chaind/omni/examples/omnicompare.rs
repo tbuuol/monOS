@@ -374,7 +374,7 @@ fn compare_rpc(c: &Rpc, o: &Rpc, h: u32, ids: &BTreeSet<u32>, txs: &[String], re
         }
         if sp["non-fungibletoken"] == true {
             check("omni_getnonfungibletokenranges", json!([id]), rep);
-            check("omni_getnonfungibletokendata", json!([id]), rep);
+            check("omni_getnonfungibletokendata", json!([id, 1]), rep);
         }
     }
     let mut addrs: BTreeSet<String> = BTreeSet::new();
