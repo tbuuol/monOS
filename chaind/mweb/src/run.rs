@@ -74,11 +74,24 @@ pub fn step(s: &Store, c: &dyn Chain) -> Result<bool, String> {
     Ok(true)
 }
 
+/// After a round that took `took`: while it catches up (a long round, hundreds of blocks read from the disk) it rests as
+/// long as it worked, so the disk keeps half its time for the chain's own new blocks (user 2026-12-22, LTC main: "the
+/// HDD should keep some air"); at the tip a round takes milliseconds and there is no rest
+pub fn rest_after(took: Duration) -> Duration {
+    if took >= Duration::from_secs(1) { took } else { Duration::ZERO }
+}
+
 pub fn run(s: &Store, c: &dyn Chain) {
     c.say("mweb: starts (from block 0, finds the first MWEB block itself)");
     while !c.stopping() {
+        let t0 = Instant::now();
         match step(s, c) {
-            Ok(true) => {}
+            Ok(true) => {
+                let rest = rest_after(t0.elapsed());
+                if !rest.is_zero() {
+                    c.wait(rest);
+                }
+            }
             Ok(false) => c.wait(Duration::from_secs(2)),
             Err(e) => {
                 c.say(&format!("mweb: {e}; again in a minute"));
@@ -88,4 +101,16 @@ pub fn run(s: &Store, c: &dyn Chain) {
         }
     }
     c.say("mweb: stopped");
+}
+
+#[cfg(test)]
+mod rest_tests {
+    use std::time::Duration;
+
+    #[test]
+    fn it_rests_as_long_as_it_read_while_catching_up_and_never_at_the_tip() {
+        assert_eq!(super::rest_after(Duration::from_secs(10)), Duration::from_secs(10));
+        assert_eq!(super::rest_after(Duration::from_millis(1500)), Duration::from_millis(1500));
+        assert_eq!(super::rest_after(Duration::from_millis(40)), Duration::ZERO);
+    }
 }
