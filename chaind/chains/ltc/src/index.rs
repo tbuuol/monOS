@@ -354,8 +354,9 @@ impl Index {
         (utxos, owners)
     }
 
-    /// The UTXOs of an owner: (outpoint, value, height, coinbase), read in one transaction (a consistent picture).
-    pub fn utxos_of(&self, owner: &Owner) -> Vec<(OutPoint, u64, u32, bool)> {
+    /// The UTXOs of an owner: (outpoint, value, height, coinbase, pegout), read in one transaction (a consistent
+    /// picture); pegout = an MWEB peg-out (HogEx output after the first), which matures like a coinbase, sooner
+    pub fn utxos_of(&self, owner: &Owner) -> Vec<(OutPoint, u64, u32, bool, bool)> {
         let Ok(r) = self.env.read_txn() else { return vec![] };
         let Ok(it) = self.addr.prefix_iter(&r, &owner[..]) else { return vec![] };
         it.flatten()
@@ -364,14 +365,14 @@ impl Index {
                 let op: OutPoint = v.get(..36)?.try_into().ok()?;
                 let value = u64::from_be_bytes(v.get(36..44)?.try_into().ok()?);
                 let height = u32::from_be_bytes(v.get(44..48)?.try_into().ok()?);
-                let coinbase = self.out.get(&r, &op[..]).ok().flatten().and_then(|rec| rec.get(OUT_LEN - 1).copied()).is_some_and(|f| f & COINBASE != 0);
-                Some((op, value, height, coinbase))
+                let flags = self.out.get(&r, &op[..]).ok().flatten().and_then(|rec| rec.get(OUT_LEN - 1).copied()).unwrap_or(0);
+                Some((op, value, height, flags & COINBASE != 0, flags & PEGOUT != 0))
             })
             .collect()
     }
 
     /// The UTXOs paying to an output script (its owner), as `utxos_of`; none for a script nobody can spend.
-    pub fn utxos_of_script(&self, script: &[u8]) -> Vec<(OutPoint, u64, u32, bool)> {
+    pub fn utxos_of_script(&self, script: &[u8]) -> Vec<(OutPoint, u64, u32, bool, bool)> {
         match crate::owner::owner_of(script) {
             Some(owner) => self.utxos_of(&owner),
             None => Vec::new(),

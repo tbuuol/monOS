@@ -492,7 +492,7 @@ impl chaind_ord::rpc::OrdChain for OrdView<'_> {
             .idx
             .utxos_of_script(script)
             .into_iter()
-            .map(|(op, value, _, _)| (op[..32].try_into().unwrap(), u32::from_be_bytes(op[32..].try_into().unwrap()), value))
+            .map(|(op, value, _, _, _)| (op[..32].try_into().unwrap(), u32::from_be_bytes(op[32..].try_into().unwrap()), value))
             .collect()
     }
     fn started(&self) -> SystemTime {
@@ -539,14 +539,16 @@ impl LtcRpc {
             let script = chaind_core::addr::script_of(self.view.params, a).ok_or_else(|| (-5, format!("Invalid address {a}")))?;
             let owner = owner::owner_of(&script).ok_or_else(|| (-5, format!("Invalid address {a}")))?;
             let script_hex: String = script.iter().map(|x| format!("{x:02x}")).collect();
-            for (op, sats, height, coinbase) in self.idx.utxos_of(&owner) {
+            // pegout (user 2026-12-22, plan /state/log/mweb-pegout-reife-plan-2026-12-22.md): an MWEB peg-out, spendable
+            // only after pegout_maturity blocks (6), like Litecoin; the arcade shows "Peg-out · n/6 confirmations"
+            for (op, sats, height, coinbase, pegout) in self.idx.utxos_of(&owner) {
                 if with_mempool && mp.spends(&op).is_some() {
                     continue;
                 }
                 let txid = arcade_chain::Hash256(op[..32].try_into().unwrap());
                 let vout = u32::from_be_bytes(op[32..].try_into().unwrap());
                 out.push(json!({"address": a, "txid": txid.to_hex(), "vout": vout, "sats": sats, "height": height,
-                    "confirmations": at.saturating_sub(height) + 1, "coinbase": coinbase, "scriptPubKey": script_hex}));
+                    "confirmations": at.saturating_sub(height) + 1, "coinbase": coinbase, "pegout": pegout, "scriptPubKey": script_hex}));
             }
             if with_mempool {
                 for id in &mp.order {
@@ -555,7 +557,7 @@ impl LtcRpc {
                         let k = chaind_core::mempool::outkey(id, v as u32);
                         if owner::owner_of(&o.script_pubkey) == Some(owner) && mp.spends(&k).is_none() {
                             out.push(json!({"address": a, "txid": id.to_hex(), "vout": v, "sats": o.value, "height": null,
-                                "confirmations": 0, "coinbase": false, "scriptPubKey": script_hex}));
+                                "confirmations": 0, "coinbase": false, "pegout": false, "scriptPubKey": script_hex}));
                         }
                     }
                 }
@@ -617,6 +619,24 @@ mod tests {
         Tx::parse(&v).unwrap()
     }
 
+    /// A transaction spending `prev`:0 to `outputs` (for a HogEx in the tests)
+    fn spending(prev: &Tx, outputs: &[(u64, Vec<u8>)]) -> Tx {
+        let mut v = 2i32.to_le_bytes().to_vec();
+        v.push(1);
+        v.extend(prev.txid.0);
+        v.extend(0u32.to_le_bytes());
+        v.push(0);
+        v.extend(0xffff_ffffu32.to_le_bytes());
+        v.push(outputs.len() as u8);
+        for (val, s) in outputs {
+            v.extend(val.to_le_bytes());
+            v.push(s.len() as u8);
+            v.extend(s);
+        }
+        v.extend(0u32.to_le_bytes());
+        Tx::parse(&v).unwrap()
+    }
+
     #[test]
     fn getaddresscoins_answers_as_the_first_generation_did_and_only_when_live() {
         let d = std::env::temp_dir().join(format!("chaind-ltc-rpc-{}", std::process::id()));
@@ -647,11 +667,25 @@ mod tests {
         assert_eq!(c["address"], json!(addr));
         assert_eq!(c["txid"], json!(cb.txid.to_hex()));
         assert_eq!((c["vout"].clone(), c["sats"].clone(), c["height"].clone(), c["coinbase"].clone()), (json!(0), json!(1234), json!(5), json!(true)));
+        assert_eq!(c["pegout"], json!(false));
         assert_eq!(c["scriptPubKey"], json!(script.iter().map(|x| format!("{x:02x}")).collect::<String>()));
         // a list of addresses, a wrong address, another module's method
         assert_eq!(rpc.call("getaddresscoins", &[json!([addr.clone(), addr])]).unwrap().unwrap()["coins"].as_array().unwrap().len(), 2);
         assert_eq!(rpc.call("getaddresscoins", &[json!("nonsense")]).unwrap().unwrap_err().0, -5);
         assert!(rpc.call("getblockcount", &[]).is_none());
+
+        // a HogEx at height 6: output 0 (the MWEB pot) is no peg-out, output 1 to the address is one
+        let mut hx = spending(&cb, &[(1000, vec![0x51]), (200, script.clone())]);
+        hx.hogex = true;
+        let mut u = index::Undo::default();
+        let mut w = idx.env.write_txn().unwrap();
+        idx.apply_tx(&mut w, &hx, 6, &mut u).unwrap();
+        w.commit().unwrap();
+        let v = rpc.call("getaddresscoins", &[json!(addr)]).unwrap().unwrap();
+        let cs = v["coins"].as_array().unwrap();
+        assert_eq!(cs.len(), 1, "the coinbase coin was spent");
+        assert_eq!((cs[0]["txid"].clone(), cs[0]["vout"].clone(), cs[0]["sats"].clone()), (json!(hx.txid.to_hex()), json!(1), json!(200)));
+        assert_eq!((cs[0]["pegout"].clone(), cs[0]["coinbase"].clone()), (json!(true), json!(false)));
         let _ = std::fs::remove_dir_all(&d);
     }
 
