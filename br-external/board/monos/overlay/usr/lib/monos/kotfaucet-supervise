@@ -1,0 +1,30 @@
+#!/bin/sh
+# Haelt kotfaucet am Laufen (Neustart nach 10 s): das Kotia-Faucet (Nutzer 2026-12-22) mit eigenem Schluessel, uid 1021.
+# monos-admin fragt ueber /run/kotfaucet/sock (Ordner 1021:1001, 0750: ausser root nur der Admin), jede Anfrage mit HMAC.
+# Gruppe 1014 nur, um an /run/kotsign/sock zu kommen: kotsign zahlt dort allein an die Adresse aus
+# /state/kotsign/faucet.conf, hoechstens per_day am Tag.
+#   /state/kotfaucet/keys/faucet.keys  der Schluessel des Faucets (1021, 0600, Ordner 0700)
+#   /state/kotfaucet/keys/web.key      gemeinsamer HMAC-Schluessel; Kopie fuer den Admin: /state/arcade/faucet.key
+#   /state/kotfaucet/stake.pub         oeffentliche Schluessel der Stake-Wallet, aus deren Muenzen aufgefuellt wird
+#   /state/kotfaucet/state/            Sperren (nur HMACs, 24 h), letzter Auffuell-Tag (1021, 0700)
+# Aus: /state/kotfaucet/disabled
+. /usr/lib/monos/common.sh
+U=1021 ADMIN=1001 CHAIND=1014 K=/state/kotfaucet
+BIN=${KOTFAUCET_BIN:-/usr/sbin/kotfaucet}
+[ -f $K/disabled ] && { logger -t kotfaucet "aus ($K/disabled)"; exit 0; }
+[ -f $K/keys/faucet.keys ] || { logger -t kotfaucet "kein Schluessel ($K/keys/faucet.keys)"; exit 1; }
+[ "$(stat -c %u:%a $K/keys)" = "$U:700" ] && [ "$(stat -c %u:%a $K/keys/faucet.keys)" = "$U:600" ] \
+	|| { logger -t kotfaucet "$K/keys muss 1021 mit 0700, faucet.keys 1021 mit 0600 sein - Start verweigert"; exit 1; }
+install -d -m 0700 -o $U -g $U $K/state
+install -d -m 0750 -o $U -g $ADMIN /run/kotfaucet
+child=""
+trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; pkill -x "$BIN"; exit 0' TERM INT
+while :; do
+	/usr/lib/monos/runas $U $CHAIND "$BIN" --keys $K/keys/faucet.keys --web-key $K/keys/web.key --state $K/state \
+		--stake-keys $K/stake.pub --sock /run/kotfaucet/sock 2>&1 | logger -t kotfaucet &
+	child=$!
+	wait "$child"
+	child=""
+	[ -f /run/kotfaucet.stop ] && exit 0
+	sleep 10
+done
