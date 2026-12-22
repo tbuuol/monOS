@@ -20,8 +20,8 @@ let X = null;
 /** helpers: {api, esc, acct, changed} – changed(): Konto und Coins neu zeichnen, wenn MWEB gerade gewaehlt ist */
 export function setup(helpers) { X = helpers; }
 
-/** Ketten mit MWEB-Index auf dieser Box (erst tLTC) */
-export const CHAINS = ['ltctest'];
+/** Ketten mit MWEB-Index auf dieser Box: tLTC, seit 2026-12-22 auch LTC main (Nutzer, Plan mweb-ltcmain-plan-2026-12-22.md) */
+export const CHAINS = ['ltctest', 'ltc'];
 /** Unteradressen, die gescannt werden: 0 Wechselgeld, 1 Peg-in, ab 2 Empfang (wie Litecoin Core) */
 const LOOK = 100;
 const RECEIVE = 2;
@@ -44,7 +44,7 @@ function state(chain) {
     const subs = [];
     for (let i = 0; i < LOOK; i++) subs.push([C.bytesToHex(M.subaddress(keys, i).B.toBytes(true)), i]);
     const a32 = M._t.b32(keys.a);
-    st = { words: a.words, chain, a: keys.a, subs, address: M.addressOf(M.subaddress(keys, RECEIVE)), height: 0, hash: null, tip: 0, coins: new Map(), inputs: [], times: new Map(), scanned: 0, error: '', started: false, saved: false, pending: [],
+    st = { words: a.words, chain, a: keys.a, subs, address: M.addressOf(M.subaddress(keys, RECEIVE), HRP[chain]), height: 0, hash: null, tip: 0, coins: new Map(), inputs: [], times: new Map(), scanned: 0, error: '', started: false, saved: false, pending: [],
       slot: `arcade-mweb:${chain}:${C.bytesToHex(C.sha256(C.concatBytes(TXT.encode('arcade-mweb-slot'), a32)).subarray(0, 8))}`,
       key: C.sha256(C.concatBytes(TXT.encode('arcade-mweb-state'), a32)), restored: null };
   }
@@ -288,7 +288,8 @@ export function coinsHtml(chain, unit) {
 const show = (v) => amount(v);
 const KIND = { mweb: 'Sending (MWEB → MWEB)', pegout: 'Peg-out (MWEB → normal address)', pegin: 'Peg-in (to MWEB)' };
 const WASM = new URL('./mweb.wasm?v=1', import.meta.url).href;
-const HRP = { ltctest: 'tmweb', ltcmain: 'ltcmweb' };
+// Litecoin chainparams: testnet4 tmweb, main ltcmweb - der Schluessel ist der Kettenname dieser Seite (ltc, nicht ltcmain)
+export const HRP = { ltctest: 'tmweb', ltc: 'ltcmweb' };
 
 /** Ist `to` eine MWEB-Adresse dieser Kette? */
 export const isAddress = (chain, to) => String(to).trim().toLowerCase().startsWith(`${HRP[chain]}1`);

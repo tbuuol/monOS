@@ -17,7 +17,7 @@ import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=2';
 import * as N from './notify.js?v=3';
 import * as MBL from './mbltc.js?v=12';
-import * as MW from './mweb.js?v=8';
+import * as MW from './mweb.js?v=9';
 import * as OT from './ordtx.js?v=2';
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
@@ -1125,7 +1125,7 @@ function sendFormChain() {
     const el = $('#ctom'), v = $('#cto')?.value.trim();
     if (!el) return;
     clearTimeout(ctoTimer);
-    if (MW.CHAINS.includes(chainNow) && MW.isAddress(chainNow, v)) { el.className = 'msg muted small'; el.textContent = 'MWEB address: this is a peg-in – the coins move into MWEB (the MWEB fee comes off the amount).'; return; }
+    if (MW.CHAINS.includes(chainNow) && MW.isAddress(chainNow, v)) { el.className = 'msg muted small'; el.textContent = 'MWEB address: this is a peg-in – the coins move into MWEB (the MWEB fee comes on top).'; return; }
     if (!splitName(v)) { el.textContent = ''; return; }
     ctoTimer = setTimeout(async () => {
       try {
@@ -1232,7 +1232,7 @@ function sendFormMw(el) {
   el.dataset.mwcan = String(can);
   let all = false;
   el.innerHTML = `<p class="muted">${esc(unit)} from your MWEB coins: to an MWEB address (stays private), or to a normal ${esc(name)} address or name.tld (peg-out: arrives in the next block, spendable there after 6 blocks).${mainnet ? ' <span class="tag warnt">real money</span>' : ''}</p>
-    <label for="mto">To (MWEB address, name.tld or ${esc(name)} address)</label><input id="mto" autocapitalize="none" spellcheck="false" placeholder="tmweb1… / name.tld / address">
+    <label for="mto">To (MWEB address, name.tld or ${esc(name)} address)</label><input id="mto" autocapitalize="none" spellcheck="false" placeholder="${esc(MW.HRP[curChain] || 'tmweb')}1… / name.tld / address">
     <p class="msg muted small" id="mtom"></p>
     <label for="mam">Amount (${esc(unit)})</label><div class="inrow"><input id="mam" inputmode="decimal" placeholder="e.g. 0.5"><button type="button" class="alt sm" id="mall" ${can ? '' : 'disabled'}>All</button></div>
     <label for="mfee">Fee (sat/vByte)</label><div class="inrow"><input id="mfee" inputmode="decimal" value=""><button type="button" class="link hidden" id="mfeeuse">Use suggestion</button></div>
