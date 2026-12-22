@@ -757,7 +757,7 @@ function walletArea() {
       <label id="chainlbl">Chain</label><div id="chainsel" class="csel"></div>
       <div class="chips" id="types"></div>
       <div id="kbody"></div><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
-    <div id="names"></div><div id="steps"></div>`;
+    <div id="faucet"></div><div id="names"></div><div id="steps"></div>`;
   P.M.innerHTML = `<div class="box">${hasTabs() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button>${hasTokens() ? '<button type="button" data-t="tokens">Omnilayer</button>' : ''}${hasOrd() ? '<button type="button" data-t="ord">Ordinals</button>' : ''}${hasMb() ? '<button type="button" data-t="mb">MoonBrix</button>' : ''}</div>` : ''}
       <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coins"><p class="muted">Loading …</p></div>
       <p class="muted small" id="coinsnote">The unspent coins of the selected address. History and collection exist only for the account address so far.</p></div>
@@ -780,6 +780,7 @@ function walletArea() {
     showPanel('R'); ($('#pam') || $('#cam')).focus();
   }
   namesBox();
+  faucetBox();
   actCard();
   ltcActCard();
 }
@@ -790,6 +791,7 @@ function walletRefresh() {
   if (!$('#chainsel')) return home();
   if ($('#coins')) loadCoins();
   if (!$('#names')?.contains(document.activeElement)) namesBox();
+  faucetBox();
   if (!$('#mbact')?.contains(document.activeElement)) actCard();
   if (!$('#mbltc')?.contains(document.activeElement)) ltcActCard();
   firstSteps();
@@ -1609,6 +1611,47 @@ async function mbSend(box, c, { target = '', pay = [], what = 'Send?', lines = [
 // ------------------------------------------------------------------ Namen: TLDs und IPs (ersetzen die @names)
 // Der gezeigte Name eines Kontos = die IP, die es am laengsten haelt ("Ab Besitz", Nutzer 2026-12-19), als name.tld.
 // Nachrichten gehen nur an IPs: ohne IP bekommt ein Konto keine (F1).
+// Kotia-Faucet (Nutzer 2026-12-22): 0,1 KOT je Claim, Konto und Netz (IP) warten danach 24 h; Betrag, Sperre und
+// Auffuellen entscheidet das Faucet-Programm der Box, die Seite zeigt nur seinen Stand
+let faucetTimer = 0, faucetBusy = false;
+const inTime = (s) => { const m = Math.max(1, Math.ceil(s / 60)); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
+async function faucetBox() {
+  const el = $('#faucet');
+  clearTimeout(faucetTimer);
+  if (!el) return;
+  if (!me || curChain !== ACC) { el.innerHTML = ''; return; }
+  if (faucetBusy) return;
+  let f;
+  try { f = await api('/api/faucet'); if (f.error) throw new Error(f.error); } catch (e) { f = { off: e.message }; }
+  if (!el.isConnected || curChain !== ACC || faucetBusy) return;
+  faucetDraw(el, f);
+  faucetTimer = setTimeout(faucetBox, 60000);
+}
+function faucetDraw(el, f) {
+  if (f.off) { el.innerHTML = `<div class="box"><h2>Faucet <span class="hx">${esc(HN)}</span></h2><p class="msg err">${esc(f.off)}</p></div>`; return; }
+  const known = f.balance != null, wait = f.wait_until ? f.wait_until - f.now : 0;
+  const empty = known && f.balance < f.claim + 1e4;
+  const next = `${inTime(f.next_fill - f.now)} (0:00 UTC)`;
+  const note = wait > 0 ? `Next claim in ${inTime(wait)}. One claim every 24 hours per account and per internet connection.`
+    : empty ? `The faucet is empty. Next refill in ${next}.`
+      : `Free ${HU} for your ${HN} address, once every 24 hours per account and per internet connection.`;
+  el.innerHTML = `<div class="box" id="faucetbox"><h2>Faucet <span class="hx">${esc(HN)}</span></h2>
+    <p class="big">${known ? pep(f.balance) : '–'} <span class="unit">${esc(HU)}</span></p>
+    <p class="muted">in the faucet${known && f.balance < f.low ? ` · +${pep(f.fill)} ${esc(HU)} in ${next}` : ''}</p>
+    ${known ? `<progress max="${f.low}" value="${Math.min(f.balance, f.low)}" aria-label="Fill level"></progress>` : `<p class="msg wait">The ${esc(HN)} node does not answer right now.</p>`}
+    <p class="muted small">${esc(note)}</p>
+    <div class="row"><button type="button" id="fclaim" ${wait > 0 || empty || !known ? 'disabled' : ''}>Claim ${pep(f.claim)} ${esc(HU)}</button></div></div>`;
+  $('#fclaim').onclick = async (e) => {
+    const box = $('#faucetbox');
+    faucetBusy = true; e.target.disabled = true;
+    let r;
+    try { r = await api('/api/faucet', {}); } catch (x) { r = { error: x.message }; }
+    faucetBusy = false;
+    if (r.txid) { toast(`${pep(r.amount)} ${HU} are on their way to you.`); loadWallets(); if ($('#coins')) loadCoins(); return faucetBox(); }
+    if (r.code === 'cooldown') return faucetBox();
+    if (box.isConnected) { msg(box, r.code === 'empty' ? 'The faucet is empty right now.' : r.error || 'That did not work.'); e.target.disabled = false; }
+  };
+}
 async function namesBox() {
   const el = $('#names');
   if (!el) return;

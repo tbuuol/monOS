@@ -565,6 +565,22 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                         Err(e) => bad(400, e),
                     }
                 }
+                // Kotia-Faucet (faucet.rs, Nutzer 2026-12-22): Stand bzw. 0,1 KOT an die Adresse dieser Anmeldung
+                ("GET", "/api/faucet") | ("POST", "/api/faucet") => {
+                    let claim = r.method == "POST";
+                    let (key, n) = if claim { (format!("faucet-claim:{pk}"), 20) } else { (format!("faucet:{pk}"), 1200) };
+                    if !p.limit(&key, n, 3600) {
+                        return bad(429, "too many requests");
+                    }
+                    let addr = crate::home::norm(p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or(""));
+                    if addr.is_empty() || r.ip == "lokal" {
+                        return bad(409, "The faucet needs your Kotia address and your network.");
+                    }
+                    match crate::faucet::ask(app, if claim { "claim" } else { "status" }, &addr, &r.ip) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(503, e),
+                    }
+                }
                 // name.tld auf jeder Coin (wallets.rs pay_to: Kotia = IP-Besitzer, sonst sein Wallet-Beweis)
                 // die echte Staubgrenze fuer eine Adresse (wallets::dust_of), fuer die Preis-Pruefung der Seite (Nutzer 2026-12-20)
                 // MWEB (mweb.rs, Nutzer 2026-12-21): der ganze Index fuer jeden gleich, die Seite scannt selbst
