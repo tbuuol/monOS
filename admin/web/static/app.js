@@ -215,7 +215,7 @@ function fundAndName() {
       if (!confirm(`@${offer.tag} beanspruchen?\nKette: ARCADE (Namen gelten dort im ganzen Netz), bezahlt von ${offer.tx.from}\nGebühr: ${pep(offer.tx.fee)} tARC (Testnet)`)) { msg(box, 'Abgebrochen.', 'muted'); upd(); return; }
       const hex = C.signTx(offer.tx, acct);                 // signiert hier im Browser
       const sent = await api('/send', { offer: offer.offer, hex });
-      await publishOwner($('#nm').value);
+      await publishOwner($('#nm').value, offer.tag);
       msg(box, `Gesendet: ${sent.txid}`, 'ok');
       await refresh();
     } catch (e) { msg(box, e.message); upd(); }
@@ -223,10 +223,13 @@ function fundAndName() {
 }
 
 // Besitz-Nachweis (dogecoin-arcade owner.py): "arcade-owner\n<netz>\n<knoten>\n<adresse>\n<ablauf>", signiert wie signmessage
-async function publishOwner(name) {
+// Dazu der Beweis fuer andere Arcades (arcade-v1 handlegate.rs): der Schluessel des @namens unterschreibt diese Knoten-ID
+async function publishOwner(name, tag) {
   const expires = Math.floor(Date.now() / 1000) + 400 * 86400 - 3600;
   const words = `arcade-owner\n${(S.home && S.home.net) || 'arctest'}\n${S.node_id}\n${acct.address}\n${expires}`;
-  await api('/owner', { expires, sig: C.signMessage(acct.priv, words), name });
+  const t = String(tag || S.tag || '').trim().replace(/^@/, '').toLowerCase();
+  const proof = t ? { proof_tag: t, proof_sig: C.signMessage(acct.priv, `arcade operator\nnode ${S.node_id}\nhandle @${t}\nchain peptest`) } : {};
+  await api('/owner', { expires, sig: C.signMessage(acct.priv, words), name, ...proof });
 }
 
 function pending() {
@@ -243,7 +246,8 @@ function done() {
   const exp = new Date(S.owner.x * 1000).toLocaleDateString('de-DE');
   view.innerHTML = `<div class="box"><h2>Fertig</h2><p class="big">@${esc(S.tag)}</p>
     <div class="kv"><b>Arcade</b><span>${esc(S.name || '–')}</span><b>Admin-Konto</b><span>${esc(S.operator.address)}</span>
-      <b>Knoten</b><span>${esc(S.node_id)}</span><b>Besitz-Nachweis</b><span>gültig bis ${esc(exp)}</span></div>
+      <b>Knoten</b><span>${esc(S.node_id)}</span><b>Besitz-Nachweis</b><span>gültig bis ${esc(exp)}</span>
+      <b>Beweis für andere Arcades</b><span>${S.proof ? 'unterschrieben' : 'fehlt – bitte den Besitz-Nachweis erneuern'}</span></div>
     <p class="muted">Die anderen Arcades sehen diese Arcade ab jetzt als <b>@${esc(S.tag)}</b> (beim nächsten Austausch, spätestens nach einer Minute).</p>
     <div class="row"><button class="alt" id="ren">Besitz-Nachweis erneuern</button><button class="alt" id="out">Abmelden</button></div></div>`;
   $('#ren').onclick = async () => { try { await publishOwner(S.name); await refresh(); } catch (e) { msg($('#ren').closest('.box'), e.message); } };

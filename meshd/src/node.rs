@@ -1748,6 +1748,11 @@ fn about_to_frame(v: &Value) -> Value {
     if o["a"].is_string() && o["x"].is_u64() && o["s"].is_string() {
         f["owner"] = json!({"a": o["a"], "x": o["x"], "s": o["s"]});
     }
+    // Beweis des Betreibers (arcade-v1 handlegate.rs): sein @name-Schluessel hat diese Knoten-ID unterschrieben
+    let p = &v["proof"];
+    if p["net"].is_string() && p["addr"].is_string() && p["sig"].is_string() {
+        f["proof"] = json!({"net": p["net"], "addr": p["addr"], "sig": p["sig"]});
+    }
     f
 }
 
@@ -1838,15 +1843,17 @@ mod tests {
     #[test]
     fn about_frame_like_the_arcades() {
         let f = about_to_frame(&json!({"tag": "liteworlds", "name": "LiteWorlds Arcade", "version": "monOS x",
-            "owner": {"a": "nZVm", "x": 1800000000u64, "s": "sig"}}));
+            "owner": {"a": "nZVm", "x": 1800000000u64, "s": "sig"},
+            "proof": {"net": "peptest", "addr": "nZVm", "sig": "sig2", "mehr": 1}}));
         assert_eq!(f["t"], "op");
         assert_eq!(f["op"], "me");
         assert_eq!(f["tag"], "liteworlds");
         assert_eq!(f["name"], "LiteWorlds Arcade");
         assert_eq!(f["owner"]["x"], 1800000000u64);
+        assert_eq!(f["proof"], json!({"net": "peptest", "addr": "nZVm", "sig": "sig2"}));
         // falsche Form wird weggelassen, nicht weitergegeben
-        let g = about_to_frame(&json!({"tag": "Bad-Tag", "owner": {"a": 1}}));
-        assert!(g.get("tag").is_none() && g.get("owner").is_none() && g.get("name").is_none());
+        let g = about_to_frame(&json!({"tag": "Bad-Tag", "owner": {"a": 1}, "proof": {"net": "peptest"}}));
+        assert!(g.get("tag").is_none() && g.get("owner").is_none() && g.get("proof").is_none() && g.get("name").is_none());
     }
 
     #[test]

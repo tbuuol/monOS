@@ -309,7 +309,9 @@ impl App {
         if !admin["owner"].is_null() {
             about["owner"] = admin["owner"].clone();
         }
-        let p = self.cfg.state.join("about.json");
+        if let Some(p) = proof_frame(&admin["proof"], self.node_id().as_deref(), about["tag"].as_str().unwrap_or("")) {
+            about["proof"] = p;
+        }
         let tmp = p.with_extension("new");
         if std::fs::write(&tmp, about.to_string()).is_ok() {
             // meshd (group of this service) reads about.json for op/me; everything else stays 0600 (umask 077)
@@ -348,6 +350,7 @@ fn status(app: &App) -> Resp {
         "tag": tag,
         "pending": admin["pending"],
         "owner": admin["owner"],
+        "proof": proof_frame(&admin["proof"], app.node_id().as_deref(), tag.as_deref().unwrap_or("")).is_some(),
         "arcade": arc::status(),
     }))
 }
@@ -540,6 +543,21 @@ fn send_offer(app: &App, addr: &str, b: &Value) -> Result<(String, String), (u16
     Ok((v["txid"].as_str().unwrap_or("").to_string(), tag))
 }
 
+/// Der Beweis fuer andere Arcades (arcade-v1 handlegate.rs, dort seit 2026-11-13): der Schluessel, dem der @name gehoert,
+/// unterschreibt, dass er diesen Knoten betreibt. Ohne ihn geben sie keine Index-Daten heraus. Netz und Adressform wie bei
+/// v1 (PEPtest); wer den Namen haelt, prueft der Empfaenger ueber den Schluessel, auf ARCADE wie auf PEPtest
+const PROOF_NET: &str = "peptest";
+const PROOF_PKH: u8 = 113;
+
+fn proof_words(node: &str, tag: &str) -> String {
+    format!("arcade operator\nnode {node}\nhandle @{tag}\nchain {PROOF_NET}")
+}
+
+/// Den Beweis fuer meshd, wenn er fuer genau diesen Knoten und diesen @namen unterschrieben ist
+fn proof_frame(proof: &Value, node: Option<&str>, tag: &str) -> Option<Value> {
+    (!tag.is_empty() && proof["tag"] == tag && node.is_some_and(|n| proof["node"] == n)).then(|| json!({"net": PROOF_NET, "addr": proof["addr"], "sig": proof["sig"]}))
+}
+
 fn owner(app: &App, b: &Value) -> Resp {
     let Some(addr) = app.operator_arc() else { return err(409, "noch kein Betreiber") };
     let Some(node) = app.node_id() else { return err(503, "meshd laeuft nicht") };
@@ -552,8 +570,26 @@ fn owner(app: &App, b: &Value) -> Resp {
     if !verify_message(sig, &words, &addr) {
         return err(400, "Signatur passt nicht zum Betreiber");
     }
+    let proof = match (b["proof_tag"].as_str(), b["proof_sig"].as_str()) {
+        (Some(t), Some(s)) => {
+            let tag = match validate_tag(t) {
+                Ok(t) => t,
+                Err(e) => return err(400, e),
+            };
+            let Some(h) = home::key_hash(&addr) else { return err(409, "noch kein Betreiber") };
+            let a = b58check(PROOF_PKH, &h);
+            if !verify_message(s, &proof_words(&node, &tag), &a) {
+                return err(400, "Unterschrift fuer den Knoten passt nicht zum Betreiber");
+            }
+            Some(json!({"tag": tag, "node": node, "addr": a, "sig": s}))
+        }
+        _ => None,
+    };
     let mut admin = app.admin.lock().unwrap();
     admin["owner"] = json!({"a": addr, "x": expires, "s": sig});
+    if let Some(p) = proof {
+        admin["proof"] = p;
+    }
     if let Some(n) = b["name"].as_str() {
         admin["name"] = json!(clean_name(n));
     }
@@ -825,6 +861,23 @@ fn selftest() {
 /// Eine eingeschriebene Inschrift auf der Heimat ARCADE (appnets.rs "arctest")
 pub(crate) fn home_inscription(txid: &str) -> Option<insc::Insc> {
     appnets::inscription(txid).filter(|(net, _)| *net == arc::NET).map(|(_, i)| i)
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    /// Text wie arcade-v1 handlegate.rs words(); er geht nur fuer den Knoten und den Namen hinaus, fuer die er gilt
+    #[test]
+    fn the_operator_proof_is_for_this_node_and_name_only() {
+        assert_eq!(proof_words("ab12", "atlantis"), "arcade operator\nnode ab12\nhandle @atlantis\nchain peptest");
+        let p = json!({"tag": "atlantis", "node": "ab12", "addr": "nX", "sig": "s"});
+        assert_eq!(proof_frame(&p, Some("ab12"), "atlantis"), Some(json!({"net": "peptest", "addr": "nX", "sig": "s"})));
+        assert!(proof_frame(&p, Some("cd34"), "atlantis").is_none());
+        assert!(proof_frame(&p, None, "atlantis").is_none());
+        assert!(proof_frame(&p, Some("ab12"), "other").is_none());
+        assert!(proof_frame(&Value::Null, Some("ab12"), "").is_none());
+    }
 }
 
 #[cfg(test)]
