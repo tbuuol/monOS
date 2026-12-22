@@ -273,6 +273,12 @@ fn fetch_any(id: &[u8; 32], until: Instant) -> Result<(), String> {
     if crate::appnets::blobs_size() > MAX_STORED {
         return Err("Speicher fuer Blobs voll".into());
     }
+    // der eigene Knoten haelt die Blobs der Kette schon (Nutzer 2026-12-22: Arcade Git von dort)
+    if crate::arc::own() {
+        if let Ok(x) = crate::arc::node_blob(id) {
+            return crate::appnets::save_blob(&x);
+        }
+    }
     let mut peers = order(crate::share::peers());
     if peers.is_empty() {
         return Err("keine Arcade verbunden".into());

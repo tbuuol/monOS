@@ -1,6 +1,7 @@
-//! ARCADE Testnet (arctest, ArcadeCoin) nur noch geliehen (MoonBrix S5, Nutzer 2026-12-19: arcnode aus, eigene
-//! Kopfpruefung wie vor dem 2026-12-08 zurueck), wie arcade-v1 es leiht (crates/arcaded/src/arcborrow.rs,
-//! docs/ARCADECHAIN.md §14.14; Nutzer 2026-12-01 "mach Plan C").
+//! ARCADE Testnet (arctest, ArcadeCoin): vom eigenen Knoten (arcnode; Nutzer 2026-12-22: tARC wieder selbst), sonst, wenn
+//! er hier nicht laeuft und das Leihen an ist, geliehen, wie arcade-v1 es leiht (crates/arcaded/src/arcborrow.rs,
+//! docs/ARCADECHAIN.md §14.14). Wer gefragt wird, entscheidet `call`; den Koepfen folgt dieser Dienst in beiden Faellen
+//! selbst (die Kennungen je Hoehe bleiben so dieselben, wenn die Quelle wechselt).
 //!
 //! Die Kette hat keine Arbeit, an der man einen Block pruefen koennte: wer schreibt, entscheidet ein Los (VRF) ueber
 //! gepruefte Speicher, dazu ein Zeitbeweis (Chias Klassengruppen-VDF). Diese Regeln brauchen die Koepfe davor, also folgt
@@ -37,6 +38,9 @@ pub const NET: &str = "arctest";
 /// So viele Koepfe gibt ein Teiler auf einmal (arcade-v1 arcsvc LENT_HEADERS)
 pub const LENT_HEADERS: u64 = 500;
 const EVERY: Duration = Duration::from_secs(30);
+/// arcnode: voller Port (nur fuer diesen Dienst: status, Coins einer Adresse, Blobs) und Share-Port (Lesen + Weitergeben)
+const NODE: &str = "127.0.0.1:47710";
+pub const NODE_SHARE: &str = "127.0.0.1:47711";
 
 /// Die Kette, wie arcade-v1 sie eingebaut hat (crates/arcaded/arctest.json, Stand 2026-11-30)
 const SETTINGS: &str = include_str!("arctest.json");
@@ -247,7 +251,7 @@ fn header(hex_text: &Value) -> Result<Header, String> {
 
 impl Source for Lender {
     fn headers(&self, from: u64) -> Result<Vec<Header>, String> {
-        let (_, a) = crate::borrow::call(NET, &[("arcade_headers".into(), json!([from, LENT_HEADERS]))])?;
+        let a = call(&[("arcade_headers".into(), json!([from, LENT_HEADERS]))])?;
         let list = answer(a.first().ok_or("no answer")?)?.as_array().ok_or("bad headers")?;
         if list.len() as u64 > LENT_HEADERS {
             return Err("more headers than asked for".into());
@@ -255,7 +259,7 @@ impl Source for Lender {
         list.iter().map(header).collect()
     }
     fn id_at(&self, height: u64) -> Result<Hash256, String> {
-        let (_, a) = crate::borrow::call(NET, &[("getblockhash".into(), json!([height]))])?;
+        let a = call(&[("getblockhash".into(), json!([height]))])?;
         Hash256::from_hex(answer(a.first().ok_or("no answer")?)?.as_str().ok_or("bad block id")?).map_err(|e| e.to_string())
     }
 }
@@ -434,6 +438,7 @@ pub fn status() -> Value {
     let g = st().lock().unwrap();
     json!({
         "net": NET,
+        "own": own(),
         "block0": def().zero.to_hex(),
         "headers": g.light.as_ref().map(|l| l.tip().height),
         "lender_height": g.their,
@@ -445,7 +450,7 @@ pub fn status() -> Value {
 }
 
 fn round_once() -> Result<(), String> {
-    let (_, a) = crate::borrow::call(NET, &[("getblockcount".into(), json!([]))])?;
+    let a = call(&[("getblockcount".into(), json!([]))])?;
     let their = answer(a.first().ok_or("no answer")?)?.as_u64().ok_or("bad height")?;
     st().lock().unwrap().their = their;
     loop {
@@ -456,11 +461,11 @@ fn round_once() -> Result<(), String> {
     }
 }
 
-/// Alle EVERY, solange der Betreiber arctest leiht: den Koepfen folgen
+/// Alle EVERY, solange arcnode hier laeuft oder der Betreiber arctest leiht: den Koepfen folgen
 pub fn run() {
     let mut last_err: Option<String> = None;
     loop {
-        if crate::borrow::is_on(NET) {
+        if own() || crate::borrow::is_on(NET) {
             let r = round_once();
             let mut g = st().lock().unwrap();
             g.at = crate::now();
@@ -545,6 +550,16 @@ mod tests {
     }
 
     #[test]
+    fn the_own_nodes_answers_read_like_chainds() {
+        assert_eq!(stage_of(&json!({"stage": "synchron", "height": 9, "net_height": 9})), Ok(()));
+        assert_eq!(stage_of(&json!({"stage": "live", "height": 8, "net_height": 9})), Err((8, 9)));
+        assert_eq!(stage_of(&json!({"stage": "init", "height": 8, "net_height": 3})), Err((8, 8)));
+        let c = |t: &str, by: Value| json!({"address": "a", "txid": t, "vout": 1, "value": 5, "height": 7, "confirmations": 3, "coinbase": true, "script": "76", "spent_in_mempool": by});
+        assert_eq!(coins_of(&json!({"height": 9, "coins": [c("aa", Value::Null), c("bb", json!("cc"))]})),
+            vec![json!({"txid": "aa", "vout": 1, "sats": 5, "confirmations": 3, "height": 7, "coinbase": true})]);
+    }
+
+    #[test]
     fn a_block_not_on_the_followed_branch_is_refused() {
         // ohne gefolgte Koepfe gibt es keine Kennung ueber 0
         assert!(check_block(b"\x00\x01", &Hash256([7; 32])).is_err());
@@ -552,10 +567,67 @@ mod tests {
     }
 }
 
-/// Aufrufe [(method, params)] an die Teiler (borrow.rs prueft jede Antwort gegen die gefolgten Koepfe): je Aufruf
-/// {"r": ...} oder {"e": [code, message]}, in Reihenfolge (Wallet, App-Index, Explorer fragen so)
+/// Laeuft ARCADE hier selbst (arcnode)?
+pub fn own() -> bool {
+    crate::wallets::own_port(NET).is_some()
+}
+
+/// Aufrufe [(method, params)] an den eigenen Knoten (er hat jeden Block voll geprueft), sonst an die Teiler (borrow.rs
+/// prueft jede Antwort gegen die gefolgten Koepfe): je Aufruf {"r": ...} oder {"e": [code, message]}, in Reihenfolge
+/// (Wallet, App-Index, Explorer fragen so)
 pub fn call(calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
+    if own() {
+        return node(calls);
+    }
     crate::borrow::call(NET, calls).map(|(_, a)| a)
+}
+
+/// Ueber share::ask_node (HTTP/1.0), nicht wallets::share_batch: arcnode (tiny_http) schickt HTTP/1.1-Antworten ab 32 KiB
+/// in Stuecken (chunked), ein groesserer Block kaeme dort nicht an
+fn node(calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
+    crate::share::ask_node(NODE, calls).map_err(|e| format!("ARCADE node: {e}"))
+}
+
+fn node_one(method: &str, params: Value) -> Result<Value, String> {
+    let a = node(&[(method.to_string(), params)])?;
+    let a = a.first().ok_or("no answer")?;
+    match a.get("r") {
+        Some(r) => Ok(r.clone()),
+        None => Err(a["e"][1].as_str().unwrap_or("error").to_string()),
+    }
+}
+
+/// Der eigene Knoten wie wallets::own_stage: Ok(()) an der Spitze, sonst (Hoehe, Hoehe im Netz)
+pub fn node_stage() -> Result<Result<(), (u64, u64)>, String> {
+    Ok(stage_of(&node_one("status", json!([]))?))
+}
+
+fn stage_of(s: &Value) -> Result<(), (u64, u64)> {
+    let h = s["height"].as_u64().unwrap_or(0);
+    if s["stage"] == "synchron" { Ok(()) } else { Err((h, s["net_height"].as_u64().unwrap_or(h).max(h))) }
+}
+
+/// Die Coins einer Adresse am eigenen Knoten, in der Form von chainds getaddresscoins
+pub fn node_coins(address: &str) -> Result<Vec<Value>, String> {
+    Ok(coins_of(&node_one("getaddresscoins", json!([[address]]))?))
+}
+
+/// Ohne die Coins, die eine wartende Transaktion schon ausgibt
+fn coins_of(r: &Value) -> Vec<Value> {
+    r["coins"].as_array().into_iter().flatten().filter(|c| c["spent_in_mempool"].is_null())
+        .map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["value"], "confirmations": c["confirmations"], "height": c["height"], "coinbase": c["coinbase"]}))
+        .collect()
+}
+
+/// Ein Blob vom eigenen Knoten, wenn er dort liegt: Bytes, geprueft an der Kennung
+pub fn node_blob(id: &Hash) -> Result<BlobOut, String> {
+    let r = node_one("getblob", json!([hex::encode(id), false]))?;
+    let bytes = r["hex"].as_str().and_then(|s| hex::decode(s).ok()).ok_or("blob is not hex")?;
+    if blob_id(&bytes) != *id {
+        return Err("the bytes are not this blob's".into());
+    }
+    Ok(BlobOut { id: *id, bytes, kind: r["kind"].as_str().unwrap_or("").to_string(), encoding: (r["gz"] == true) as u8,
+        class: r["class"].as_u64().and_then(|c| u8::try_from(c).ok()).unwrap_or(255) })
 }
 
 /// Ein Aufruf: das Ergebnis oder der Fehler als Text
@@ -564,14 +636,18 @@ pub fn one(method: &str, params: Value) -> Result<Value, String> {
     answer(a.first().ok_or("no answer")?).cloned()
 }
 
-/// Eine signierte Transaktion an die Teiler (sie pruefen sie und geben sie weiter)
+/// Eine signierte Transaktion an den eigenen Knoten oder die Teiler (sie pruefen sie und geben sie weiter)
 pub(crate) fn broadcast(hexs: &str) -> Result<String, String> {
     one("sendrawtransaction", json!([hexs])).map(|r| r.as_str().unwrap_or("").to_string())
 }
 
-/// Bestaetigungen einer gesendeten Transaktion (das Wort des Teilers): 0 = im Mempool; sonst die einer ihrer noch
-/// unverbrauchten Ausgaben (gettxout, die ersten vier); None = unbekannt (oder alle Ausgaben schon verbraucht)
+/// Bestaetigungen einer gesendeten Transaktion, 0 = im Mempool. Der eigene Knoten weiss es genau (TX-Index); geliehen
+/// (das Wort des Teilers) die einer ihrer noch unverbrauchten Ausgaben (gettxout, die ersten vier); None = unbekannt
+/// (geliehen auch: alle Ausgaben schon verbraucht)
 pub fn confirmations(txid: &str) -> Option<u64> {
+    if own() {
+        return node_one("gettxheight", json!([txid])).ok()?["confirmations"].as_u64();
+    }
     if one("getrawmempool", json!([])).ok()?.as_array()?.iter().any(|t| t.as_str() == Some(txid)) {
         return Some(0);
     }

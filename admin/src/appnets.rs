@@ -28,9 +28,10 @@ const BATCH_BORROWED: u32 = 20;
 /// (share::chains), eine feste Liste gibt es seit 2026-12-21 nicht mehr (Nutzer: "Liste raus").
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Src {
-    /// der eigene Knoten: sein Lese-Port (Nutzer 2026-12-22: tPEP wieder selbst)
+    /// der eigene chaind-Knoten: sein Lese-Port (Nutzer 2026-12-22: tPEP wieder selbst)
     Own(&'static str),
     Borrowed,
+    /// ARCADE: eigener Knoten (arcnode) oder geliehen, das entscheidet arc.rs
     Arc,
 }
 
@@ -43,12 +44,12 @@ pub struct Net {
 }
 
 /// Die Chains, deren INSC-Apps gelesen werden (Nutzer 2026-12-19, MoonBrix S4): nur noch ARCADE Testnet und Pepecoin
-/// Testnet: tPEP vom eigenen Knoten, wenn er hier laeuft, sonst geliehen, wenn das Leihen an ist (S5: arcnode aus). Apps auf Kotia, tLTC und tBTC kommen aus
+/// Testnet, je vom eigenen Knoten, wenn er hier laeuft, sonst geliehen, wenn das Leihen an ist. Apps auf Kotia, tLTC und tBTC kommen aus
 /// MoonBrix (Befehl 27, mbx.rs); das INSC-Format wird dort nicht mehr gelesen.
 pub fn nets() -> Vec<Net> {
     let mut v = Vec::new();
     for l in crate::borrow::lendable() {
-        if l.net == crate::arc::NET && crate::wallets::borrow_on(l.net) {
+        if l.net == crate::arc::NET && (crate::arc::own() || crate::wallets::borrow_on(l.net)) {
             v.push(Net { net: l.net, name: "ARCADE Testnet", params: l.params, src: Src::Arc });
         }
         if l.net == "test" {
@@ -108,7 +109,7 @@ fn ask(n: &Net, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
         let calls: Vec<(&str, Value)> = calls.iter().map(|(m, p)| (m.as_str(), p.clone())).collect();
         return crate::wallets::share_batch(port, &calls)?.into_iter().collect();
     }
-    let (_, answers) = crate::borrow::call(n.net, calls)?;
+    let answers = if n.src == Src::Arc { crate::arc::call(calls)? } else { crate::borrow::call(n.net, calls)?.1 };
     answers.into_iter().map(|a| a.get("r").cloned().ok_or_else(|| a["e"][1].as_str().unwrap_or("error at the sharer").to_string())).collect()
 }
 
@@ -133,7 +134,7 @@ fn blocks(n: &Net, from: u32, to: u32) -> Result<Vec<Block>, String> {
     let mut out = Vec::with_capacity(raws.len());
     for (id, r) in ids.iter().zip(raws) {
         let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("getblock: no hex")?;
-        // ARCADE: borrow.rs hat den Block schon gegen die gefolgten Koepfe geprueft (arc::check_block)
+        // ARCADE: gefragt nach der Kennung der gefolgten Koepfe; geprueft hat ihn arcnode oder borrow.rs (arc::check_block)
         let b = if n.src == Src::Arc {
             // dazu die Blobs (Arcade Git: Manifeste und Git-Packs liegen dort), jeder als Datei
             let (b, blobs) = crate::arc::stored_with_blobs(&raw)?;
@@ -307,6 +308,13 @@ fn follow(mut n: Net) {
 
 pub fn run(app: Arc<App>) {
     let _ = state_dir().set(app.cfg.state.clone());
+    // die eigenen Knoten kennt share.rs erst nach dem ersten Blick auf sie: sonst fehlten ihre Apps die ersten 30 s
+    for _ in 0..60 {
+        if crate::share::probed() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
     loop {
         for n in nets() {
             if running().lock().unwrap().insert(n.net) {
@@ -475,7 +483,7 @@ pub(crate) fn arc_on() -> bool {
 
 /// Die ARCADE-Bloecke `from..=to` (geprueft wie fuer den App-Index, ihre Blobs gespeichert) fuer arcgit.rs
 pub(crate) fn arc_blocks(from: u32, to: u32) -> Result<Vec<Block>, String> {
-    let n = nets().into_iter().find(|n| n.src == Src::Arc).ok_or("ARCADE is not borrowed")?;
+    let n = nets().into_iter().find(|n| n.src == Src::Arc).ok_or("ARCADE is neither an own node nor borrowed")?;
     blocks(&n, from, to)
 }
 

@@ -97,10 +97,12 @@ fn all() -> Vec<Ctx> {
     // Netz (kot, ltc, ltctest, btc, btctest wie bisher), Regeln wie wallets.rs params
     let mut v: Vec<Ctx> = crate::wallets::own_nets().into_iter().filter_map(|(net, port)| {
         let p = crate::wallets::params(net)?;
-        Some(Ctx { key: net, net, unit: crate::wallets::unit(net), src: Src::Own(port), p })
+        // ARCADE: arcnode antwortet anders als chaind, dafuer ist arc.rs da
+        let src = if net == crate::arc::NET { Src::Arc } else { Src::Own(port) };
+        Some(Ctx { key: net, net, unit: crate::wallets::unit(net), src, p })
     }).collect();
-    // ARCADE (MoonBrix S5): nur geliehen, Kennungen aus den Koepfen, denen arc.rs folgt
-    if crate::wallets::borrow_on(crate::arc::NET) {
+    // ARCADE geliehen, wenn arcnode hier nicht laeuft: Kennungen aus den Koepfen, denen arc.rs folgt
+    if v.iter().all(|x| x.net != crate::arc::NET) && crate::wallets::borrow_on(crate::arc::NET) {
         v.push(Ctx { key: crate::arc::NET, net: crate::arc::NET, unit: crate::wallets::unit(crate::arc::NET), src: Src::Arc, p: crate::arc::params() });
     }
     for l in crate::borrow::lendable() {
@@ -240,12 +242,17 @@ fn read(app: &App, x: &Ctx, name: &str, a: &Value) -> R {
 
 fn chains() -> Value {
     Value::Array(all().iter().map(|x| {
-        let borrowed = !matches!(x.src, Src::Own(_));
+        let borrowed = !own_node(x);
         // geliehen: die Hoehe aus den Angeboten, ohne Anfrage (ARCADE: die gefolgten Koepfe)
         let t = if x.src == Src::Borrowed { crate::borrow::offered_height(x.net) } else { tip(x).ok().map(u64::from) };
         json!({"key": x.key, "name": x.p.name, "installed": !borrowed && t.is_some(), "home": false, "borrowed": borrowed && t.is_some(),
             "indexes": [], "tip": t, "mode": if borrowed { "borrowed" } else { "own node" }})
     }).collect())
+}
+
+/// Laeuft die Kette hier selbst (chaind oder, ARCADE, arcnode)?
+fn own_node(x: &Ctx) -> bool {
+    matches!(x.src, Src::Own(_)) || (x.src == Src::Arc && crate::arc::own())
 }
 
 fn tip(x: &Ctx) -> Result<u32, String> {
@@ -393,6 +400,11 @@ fn block(x: &Ctx, id: &str) -> R {
 /// Eine Transaktion und ihre Hoehe (None: wartet): hier gelesene Bloecke, der TX-Index des eigenen Knotens (geliehen: der
 /// Teiler), sonst die letzten SCAN_BACK Bloecke
 fn find_tx(x: &Ctx, txid: &Hash256, scan: bool) -> Result<Option<(Tx, Option<u32>)>, String> {
+    if x.src == Src::Arc && own_node(x) {
+        // arcnode kennt jede Transaktion, auch die wartenden
+        let Ok(v) = x.call("getrawtransaction", json!([txid.to_hex(), true])) else { return Ok(None) };
+        return Ok(tx_from(x, v["hex"].as_str()).map(|t| (t, tx_height(&v))));
+    }
     let mut at = known().lock().unwrap().get(&(x.key, txid.0)).copied();
     if !matches!(x.src, Src::Own(_)) && at.is_none() {
         if let Some(t) = crate::borrow::pool_tx(x.net, txid).and_then(|r| Tx::parse_with(&r, &x.p.format).ok()) {
@@ -463,13 +475,14 @@ fn prevs(x: &Ctx, t: &Tx) -> HashMap<[u8; 32], Tx> {
         .filter_map(|r| tx_from(x, r.ok()?.as_str())).map(|t| (t.txid.0, t)).collect()
 }
 
-/// Wer die ersten 20 Ausgaben ausgab: geliehen (auch ARCADE) sagt der Teiler nur, dass es geschah
+/// Wer die ersten 20 Ausgaben ausgab: arcnode sagt es genau; geliehen sagt der Teiler nur, dass es geschah
 fn spends(x: &Ctx, t: &Tx) -> Vec<Value> {
     let id = t.txid.to_hex();
     let n = t.outputs.len().min(20);
     let ask = |m: &str, f: &dyn Fn(usize) -> Value| x.many((0..n).map(|k| (m.to_string(), f(k))).collect()).unwrap_or_default();
     match x.src {
         Src::Own(_) => Vec::new(),
+        Src::Arc if own_node(x) => ask("getspender", &|k| json!([id, k])).into_iter().map(|r| r.unwrap_or(Value::Null)).collect(),
         Src::Arc | Src::Borrowed => ask("gettxout", &|k| json!([id, k, true])).into_iter().enumerate()
             .map(|(k, r)| if matches!(r, Ok(Value::Null)) && t.outputs[k].script_pubkey.first() != Some(&0x6a) { json!({"txid": null, "vin": null}) } else { Value::Null }).collect(),
     }
@@ -632,6 +645,9 @@ fn coins(x: &Ctx, a: &str) -> Result<Vec<Value>, String> {
             return Err("the sharer is reading this address for the first time – try again in a few minutes".into());
         }
         return Ok(r["coins"][a].as_array().cloned().unwrap_or_default().iter().map(|c| json!({"txid": c[0], "vout": c[1], "sats": c[2], "height": c[3]})).collect());
+    }
+    if x.src == Src::Arc {
+        return if own_node(x) { crate::arc::node_coins(a) } else { Err("ARCADE coins are read by the wallet only".into()) };
     }
     let r = x.call("getaddresscoins", json!([a]))?;
     Ok(r.as_array().cloned().or_else(|| r["coins"].as_array().cloned()).unwrap_or_default())

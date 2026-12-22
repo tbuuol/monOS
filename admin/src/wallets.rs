@@ -292,7 +292,10 @@ pub(crate) fn share_batch(port: &str, calls: &[(&str, Value)]) -> Result<Vec<Res
 const SEND_LAG: u64 = 6;
 
 /// Stand eines eigenen Knotens: Ok(()) wenn synchron, sonst Err((indexed, tip))
-fn own_stage(port: &str) -> Result<Result<(), (u64, u64)>, String> {
+fn own_stage(net: &str, port: &str) -> Result<Result<(), (u64, u64)>, String> {
+    if net == crate::arc::NET {
+        return crate::arc::node_stage();
+    }
     let st = share_rpc(port, "getchainstage", json!([]))?;
     let (indexed, blocks) = (st["indexed"].as_u64().unwrap_or(0), st["blocks_on_disk"].as_u64().unwrap_or(0));
     if st["stage"] == "synchron" {
@@ -305,6 +308,9 @@ fn own_stage(port: &str) -> Result<Result<(), (u64, u64)>, String> {
 /// ein Peg-out aus der HogEx, erst nach `pegout_maturity` Bloecken ausgebbar (Litecoin 6); die Seite zeigt
 /// "Peg-out · n/6 confirmations", danach "Peg-out"
 fn own_coins(net: &str, port: &str, address: &str, pegout_maturity: u32) -> Result<Vec<Value>, String> {
+    if net == crate::arc::NET {
+        return crate::arc::node_coins(address);
+    }
     let r = share_rpc(port, "getaddresscoins", json!([address]))?;
     let mut list: Vec<Value> = r.as_array().cloned().or_else(|| r["coins"].as_array().cloned()).unwrap_or_default().into_iter()
         .map(|c| {
@@ -703,7 +709,7 @@ pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
         }
         let mut items = Vec::new();
         match src {
-            Src::Own(port) => match own_stage(port) {
+            Src::Own(port) => match own_stage(&net, port) {
                 Err(e) => items.extend(ns.iter().map(|(t, a, _)| json!({"type": t, "address": a, "ready": false, "error": e}))),
                 // Index zieht nach (User 2026-12-02): den Kontostand bis zur indizierten Hoehe trotzdem zeigen; "ready"
                 // bleibt false (Senden erst, wenn synchron). Liefert der Knoten keine Muenzen: nur der Fortschritt.
@@ -875,11 +881,16 @@ pub fn fee_hint(net: &str) -> Value {
     let Ok((_, src)) = chain_of(net) else { return json!({"min": min}) };
     let round = |x: f64| (x * 10.0).ceil() / 10.0;
     match src {
+        // ARCADE: feste Saetze der Kette (arcnode estimatesmartfee), der Mempool sagt nichts dazu
+        Src::Own(port) if net == crate::arc::NET => match share_rpc(port, "estimatesmartfee", json!([2])) {
+            Ok(r) => json!({"min": min, "suggest": round((r["feerate"].as_f64().unwrap_or(0.0) * 1e8 / 1000.0).max(min)), "note": "ARCADE's usual fee (own node)."}),
+            Err(e) => json!({"min": min, "note": e}),
+        },
         Src::Own(port) => {
             // nur ein Mempool, der mithoert, sagt etwas: Relay-Verbindungen da und der Index fertig (sonst nimmt der Knoten
             // keine fremden Transaktionen an). Sonst kein Wert, sondern der Hinweis (User 2026-12-01).
             let info = share_rpc(port, "getmempoolinfo", json!([])).unwrap_or(Value::Null);
-            let synced = own_stage(port).map(|r| r.is_ok()).unwrap_or(false);
+            let synced = own_stage(net, port).map(|r| r.is_ok()).unwrap_or(false);
             if info["relay_peers"].as_u64().unwrap_or(0) == 0 || !synced {
                 let why = if !synced { "the node's index is still building" } else { "it has no relay connection right now" };
                 return json!({"min": min, "incomplete": true, "note": format!("Our mempool is incomplete ({why}) – no reliable suggestion.")});
@@ -918,7 +929,7 @@ pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, Stri
     let script = hex::decode(script_to(p, address)?).unwrap_or_default();
     kind_of(&script).ok_or("This address type is not kept here.")?;
     match src {
-        Src::Own(port) => match own_stage(port)? {
+        Src::Own(port) => match own_stage(net, port)? {
             Ok(()) => own_coins(net, port, address, pegout_maturity_of(p)),
             Err((h, tip)) if tip.saturating_sub(h) <= SEND_LAG => own_coins(net, port, address, pegout_maturity_of(p)),
             Err(_) => Err("The index of this chain is still building.".into()),

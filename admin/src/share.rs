@@ -79,7 +79,18 @@ fn parse_share_list(text: &str) -> Vec<(String, String, String, String)> {
 }
 
 fn share_list() -> Vec<(String, String, String, String)> {
-    parse_share_list(&std::fs::read_to_string(share_list_path()).unwrap_or_default())
+    let mut v = parse_share_list(&std::fs::read_to_string(share_list_path()).unwrap_or_default());
+    if arcnode_on(std::path::Path::new("/state/arcnode")) {
+        v.push((ARCNODE.into(), "arc".into(), crate::arc::NODE_SHARE.into(), "ARCADE Testnet".into()));
+    }
+    v
+}
+
+/// Der eigene ARCADE-Knoten (arcnode, kein chaind; Nutzer 2026-12-22: tARC wieder selbst): er steht nicht in chains.list,
+/// darum hier dazu, wenn er eingerichtet (Startskript) und nicht abgeschaltet ist, wie S62arcnode es entscheidet
+const ARCNODE: &str = "arcnode";
+fn arcnode_on(dir: &std::path::Path) -> bool {
+    dir.join("start").exists() && !dir.join("disabled").exists()
 }
 
 /// Welches Netz der Knoten ist ("chain" aus getblockchaininfo: main, test, ...), gemerkt je (kette, port). Auch in
@@ -134,12 +145,12 @@ fn learn(node: &str, rpc: &str, network: String) {
 }
 
 /// Der Mesh-Name: das Modul, bei einem anderen Netz als main dessen Name dahinter. Pepecoin (Modul pep) heisst im Mesh seit
-/// arcade-v1 anders: main und test (arcade-chain params.rs `net`)
+/// arcade-v1 anders: main und test (arcade-chain params.rs `net`); arcnode (Modul arc) nennt sein Netz schon so (arctest)
 pub fn mesh_net(module: &str, network: &str) -> Option<String> {
     if network.is_empty() || network.len() > 16 || !network.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
         return None;
     }
-    if module == "pep" {
+    if module == "pep" || module == "arc" {
         return Some(network.to_string());
     }
     Some(if network == "main" { module.to_string() } else { format!("{module}{network}") })
@@ -477,7 +488,7 @@ fn post(addr: &str, body: &[u8], wait: Duration) -> Result<Vec<u8>, String> {
 }
 
 /// Aufrufe [(method, params)] am Share-Port: je Aufruf {"r": ...} oder {"e": [code, message]}
-fn ask_node(rpc: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
+pub(crate) fn ask_node(rpc: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
     let batch: Vec<Value> = calls.iter().enumerate().map(|(i, (m, p))| json!({"jsonrpc": "1.0", "id": i, "method": m, "params": p})).collect();
     let raw = post(rpc, Value::Array(batch).to_string().as_bytes(), Duration::from_secs(60))?;
     let got: Value = serde_json::from_slice(&raw).map_err(|_| "the node's answer is not JSON".to_string())?;
@@ -787,6 +798,10 @@ fn offer_loop() {
             if share.get(&c.net) == Some(&true) {
                 if let Some(t) = tip {
                     let mut t = t;
+                    // ARCADE nennt im Angebot seinen Block 0 (wie die Arcades)
+                    if c.net == crate::arc::NET {
+                        t["g"] = json!(crate::arc::block0_hex());
+                    }
                     // wohin uns ein Leiher seinen Anteil zahlt (wie die Arcades: "p")
                     if let Some(a) = payto.get(&c.net) {
                         t["p"] = json!(a);
@@ -1034,6 +1049,20 @@ mod tests {
         }
     }
 
+    /// arcnode antwortet mit tiny_http: grosse Antworten (Bloecke) muessen ganz ankommen (2026-12-22: Block 21444 fehlte)
+    #[test]
+    fn big_answers_of_a_tiny_http_node_arrive_whole() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_string();
+        let big = "ab".repeat(100_000);
+        let body = json!([{"id": 0, "result": big, "error": null}, {"id": 1, "result": null, "error": {"code": -5, "message": "Block not found"}}]).to_string();
+        let t = std::thread::spawn(move || server.recv().unwrap().respond(tiny_http::Response::from_string(body)).unwrap());
+        let a = ask_node(&addr, &[("getblock".into(), json!([])), ("getblock".into(), json!([]))]).unwrap();
+        t.join().unwrap();
+        assert_eq!(a[0]["r"].as_str().map(str::len), Some(200_000));
+        assert_eq!(a[1]["e"], json!([-5, "Block not found"]));
+    }
+
     #[test]
     fn chains_come_from_the_share_list_and_the_nodes_network() {
         // so schreibt sie admin-supervise; kaputte Zeilen fallen weg (Port nicht 127.0.0.1, Gross-/Sonderzeichen, doppelt)
@@ -1051,6 +1080,15 @@ mod tests {
         assert_eq!(mesh_net("btc", "Test x"), None);
         assert_eq!(mesh_net("pep", "test").as_deref(), Some("test"), "Pepecoin's names in the mesh");
         assert_eq!(mesh_net("pep", "main").as_deref(), Some("main"));
+        assert_eq!(mesh_net("arc", "arctest").as_deref(), Some(crate::arc::NET));
+        let d = std::env::temp_dir().join(format!("arcnode-on-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(!arcnode_on(&d), "not set up");
+        std::fs::write(d.join("start"), "").unwrap();
+        assert!(arcnode_on(&d));
+        std::fs::write(d.join("disabled"), "").unwrap();
+        assert!(!arcnode_on(&d), "switched off");
+        let _ = std::fs::remove_dir_all(&d);
 
         let path = std::env::temp_dir().join(format!("chaind-share-{}", std::process::id()));
         std::fs::write(&path, text).unwrap();

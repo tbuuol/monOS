@@ -405,7 +405,7 @@ fn clean_name(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_string()
 }
 
-/// Die Coins eines Kontos auf ARCADE (MoonBrix S5: geliehen, wallets.rs coins_on; jede in ihrem geprueften Block
+/// Die Coins eines Kontos auf ARCADE (wallets.rs coins_on: vom eigenen Knoten; geliehen jede in ihrem geprueften Block
 /// nachgesehen): {txid, vout, sats, confirmations (1 = im Block), scriptPubKey}
 pub(crate) fn utxos(app: &App, addr: &str) -> Result<Vec<Value>, String> {
     let h = home::key_hash(addr).ok_or("P2PKH addresses only")?;
