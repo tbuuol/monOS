@@ -551,40 +551,47 @@ mod transfer_tests {
         Insc { ctype: "text/html".into(), total: 1, sha: [0; 32], creator: owner.into(), h: 1, pieces: vec![], number: 7, owner: owner.into(), json: String::new(), pos: 0 }
     }
 
+    /// Auf jeder Kette, auf der Apps Inschriften senden (Nutzer 2026-12-22: tARC und tPEP)
     #[test]
     fn built_transfer_moves_the_inscription_to_the_recipient() {
-        let pk = [2u8; 33];
-        let sender = crate::b58check(crate::home::arcade().pkh, &crate::hash160(&pk));
-        let to = crate::b58check(crate::home::arcade().pkh, &[9u8; 20]);
-        let piece = format!("{}{}", "ab".repeat(31), "01");
-        let marker = crate::msgs::marker();
-        let own = crate::p2pkh_script(&crate::hash160(&pk));
+        for net in [crate::arc::NET, "test"] {
+            let p = crate::wallets::params(net).unwrap();
+            let ver = crate::msgs::Ver { pkh: p.p2pkh_version, p2sh: p.p2sh_version };
+            let pk = [2u8; 33];
+            let sender = crate::b58check(ver.pkh, &crate::hash160(&pk));
+            let to = crate::b58check(ver.pkh, &[9u8; 20]);
+            let piece = format!("{}{}", "ab".repeat(31), "01");
+            let marker = crate::msgs::marker();
+            let own = crate::p2pkh_script(&crate::hash160(&pk));
+            let fresh = |owner: &str| {
+                let mut ix = Idx { ver: crate::msgs::Ver { pkh: ver.pkh, p2sh: ver.p2sh }, ..Default::default() };
+                ix.insc.insert(piece.clone(), held_by(owner));
+                ix
+            };
 
-        // mit Wechselgeld an den Absender (der Normalfall von fund())
-        let mut outs = crate::sendreq::outputs("inscription", &to, 0, &piece).unwrap();
-        outs.push((5 * crate::COIN, own.clone()));
-        let raw = raw_tx(&pk, &outs);
-        let tx = crate::txread::parse_tx(&raw).unwrap();
-        assert_eq!(reference(&tx, &sender, &marker, &crate::msgs::home_ver()), Some(to.clone()));
-        let mut ix = Idx::default();
-        ix.insc.insert(piece.clone(), held_by(&sender));
-        ix.apply(&tx, &marker, 10, 1, &mut |_, _| None);
-        assert_eq!(ix.insc[&piece].owner, to);
+            // mit Wechselgeld an den Absender (der Normalfall von fund())
+            let mut outs = crate::sendreq::outputs(net, "inscription", &to, 0, &piece).unwrap();
+            outs.push((5 * crate::COIN, own.clone()));
+            let raw = raw_tx(&pk, &outs);
+            let tx = crate::txread::parse_tx(&raw).unwrap();
+            assert_eq!(reference(&tx, &sender, &marker, &ver), Some(to.clone()), "{net}");
+            let mut ix = fresh(&sender);
+            ix.apply(&tx, &marker, 10, 1, &mut |_, _| None);
+            assert_eq!(ix.insc[&piece].owner, to, "{net}");
 
-        // ohne Wechselgeld
-        let outs = crate::sendreq::outputs("inscription", &to, 0, &piece).unwrap();
-        let raw = raw_tx(&pk, &outs);
-        let tx = crate::txread::parse_tx(&raw).unwrap();
-        let mut ix = Idx::default();
-        ix.insc.insert(piece.clone(), held_by(&sender));
-        ix.apply(&tx, &marker, 10, 1, &mut |_, _| None);
-        assert_eq!(ix.insc[&piece].owner, to);
+            // ohne Wechselgeld
+            let outs = crate::sendreq::outputs(net, "inscription", &to, 0, &piece).unwrap();
+            let raw = raw_tx(&pk, &outs);
+            let tx = crate::txread::parse_tx(&raw).unwrap();
+            let mut ix = fresh(&sender);
+            ix.apply(&tx, &marker, 10, 1, &mut |_, _| None);
+            assert_eq!(ix.insc[&piece].owner, to, "{net}");
 
-        // wer nicht besitzt, uebertraegt nichts
-        let mut ix = Idx::default();
-        ix.insc.insert(piece.clone(), held_by("nSomebodyElse"));
-        ix.apply(&tx, &marker, 10, 1, &mut |_, _| None);
-        assert_eq!(ix.insc[&piece].owner, "nSomebodyElse");
+            // wer nicht besitzt, uebertraegt nichts
+            let mut ix = fresh("nSomebodyElse");
+            ix.apply(&tx, &marker, 10, 1, &mut |_, _| None);
+            assert_eq!(ix.insc[&piece].owner, "nSomebodyElse", "{net}");
+        }
     }
 }
 

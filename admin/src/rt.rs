@@ -161,10 +161,15 @@ fn the_app() -> &'static OnceLock<Arc<App>> {
     &A
 }
 
+/// Die Kette der App, der ein Raum gehoert ("<Seite>/<Raum>", appchain.rs)
+fn net_of_room(mesh_room: &str) -> &'static str {
+    crate::appchain::of_page(mesh_room.split('/').next().unwrap_or(""))
+}
+
 /// Ein Mitglied, wie die App es sieht (web/realtime.py who): {id, node, address, tag, guest}
-fn member_of(m: &str, node: &str, cred: Option<&Value>) -> Value {
+fn member_of(m: &str, node: &str, cred: Option<&Value>, mesh_room: &str) -> Value {
     let address = cred.and_then(|c| c["a"].as_str()).map(String::from);
-    let tag = address.as_ref().and_then(|a| the_app().get().and_then(|app| crate::names::tag_of(app, a)));
+    let tag = address.as_ref().and_then(|a| the_app().get().and_then(|app| crate::appchain::tag(app, net_of_room(mesh_room), a)));
     json!({"id": m, "node": &node[..16.min(node.len())], "address": address, "tag": tag, "guest": address.is_none()})
 }
 
@@ -178,7 +183,7 @@ fn deliver(h: &Value, blob: &[u8]) {
     if h["type"] != "leave" && !vouch(node, member, cred) {
         return;
     }
-    let who = member_of(member, node, cred);
+    let who = member_of(member, node, cred, room);
     let mut g = st().lock().unwrap();
     let me = g.node.clone();
     for s in g.seats.values_mut().filter(|s| s.mesh_room == room && !(s.member == member && node == me)) {
@@ -266,16 +271,18 @@ fn token() -> String {
 }
 
 /// GET /rt/hello: ist das Mesh da, wer waere ich, was waere zu signieren (web/realtime.py realtime_hello)
-fn hello(cookie: &str) -> (u16, Value) {
+/// ?page=<txid>: man spielt als die Adresse auf der Kette dieser App (Nutzer 2026-12-22)
+fn hello(query: &str, cookie: &str) -> (u16, Value) {
+    let net = crate::appchain::of_page(query.split('&').find_map(|kv| kv.strip_prefix("page=")).unwrap_or(""));
     let node = st().lock().unwrap().node.clone();
     if node.is_empty() {
         return (200, json!({"ok": true, "online": false, "why": "the mesh is not reachable from this arcade right now"}));
     }
     let x = expiry(crate::now());
     let mut out = json!({"ok": true, "online": true, "cert": {"network": NETWORK, "node": node, "expires": x}});
-    match crate::public::account_of(cookie) {
+    match crate::public::account_of(cookie, net) {
         Some((_, address)) => {
-            let tag = the_app().get().and_then(|app| crate::names::tag_of(app, &address));
+            let tag = the_app().get().and_then(|app| crate::appchain::tag(app, net, &address));
             out["who"] = json!({"kind": "account", "address": address, "tag": tag});
             out["sign"] = json!({"message": cert_message(&node, &address, x), "expires": x});
         }
@@ -302,7 +309,7 @@ fn join(app: &App, b: &Value, cookie: &str) -> (u16, Value) {
     // mit Nachweis: nur das angemeldete Konto, nur seine Adresse, und die Signatur muss stimmen
     let mut cred: Option<Value> = None;
     if b["sig"].as_str().is_some_and(|s| !s.is_empty()) {
-        let Some((_, mine)) = crate::public::account_of(cookie) else { return (401, json!({"ok": false, "error": "sign in to play as yourself"})) };
+        let Some((_, mine)) = crate::public::account_of(cookie, crate::appchain::of_page(&page)) else { return (401, json!({"ok": false, "error": "sign in to play as yourself"})) };
         let address = mine.clone();
         if b["address"].as_str().is_some_and(|a| !crate::home::same_key(a, &mine)) {
             return (403, json!({"ok": false, "error": "that is not the address of the account signed in here"}));
@@ -335,12 +342,13 @@ fn join(app: &App, b: &Value, cookie: &str) -> (u16, Value) {
     let members: Vec<Value> = said["members"].as_array().into_iter().flatten()
         .filter_map(|m| {
             let (id, n, c) = (m["member"].as_str().unwrap_or(""), m["node"].as_str().unwrap_or(&node), m.get("cred").filter(|c| c.is_object()));
-            vouch(n, id, c).then(|| member_of(id, n, c))
+            vouch(n, id, c).then(|| member_of(id, n, c, &mesh_room))
         })
         .collect();
+    let me = member_of(&member, &node, cred.as_ref(), &mesh_room);
     let t = token();
     st().lock().unwrap().seats.insert(t.clone(), Seat { mesh_room, room: room.to_string(), member: member.clone(), cred: cred.clone(), events: VecDeque::new(), polled: Instant::now() });
-    (200, json!({"ok": true, "online": true, "token": t, "me": member_of(&member, &node, cred.as_ref()), "members": members}))
+    (200, json!({"ok": true, "online": true, "token": t, "me": me, "members": members}))
 }
 
 fn seat_of(b: &Value) -> Option<(String, String)> {
@@ -350,7 +358,7 @@ fn seat_of(b: &Value) -> Option<(String, String)> {
 
 fn handle(app: &App, method: &str, path: &str, query: &str, b: &Value, cookie: &str) -> (u16, Value) {
     match (method, path) {
-        ("GET", "/rt/hello") => hello(cookie),
+        ("GET", "/rt/hello") => hello(query, cookie),
         ("POST", "/rt/join") => join(app, b, cookie),
         ("POST", "/rt/send") => {
             let Some((room, member)) = seat_of(b) else { return (404, json!({"ok": false, "error": "no such seat"})) };

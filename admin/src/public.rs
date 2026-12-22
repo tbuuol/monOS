@@ -235,6 +235,15 @@ fn login(app: &App, p: &Pub, r: &Req) -> Out {
     if !take_nonce(app, nonce) || !ed_verify(pk, &m, sig) || !verify_message(coinsig, &m, &addr) {
         return bad(400, "sign-in signature does not match (reload the page)");
     }
+    // der Schluessel der Test-Ketten (m/44'/1'/0'/0/0: derselbe fuer tPEP und tARC), fuer die Apps dieser Ketten
+    // (Nutzer 2026-12-22: jede App sieht das Wallet ihrer Kette): mit derselben Zufallszahl bewiesen
+    let test_key = match (b["testpub"].as_str(), b["testsig"].as_str()) {
+        (Some(k), Some(s)) => match test_key_of(k, s, &m) {
+            Some(h) => Some(h),
+            None => return bad(400, "sign-in signature does not match (reload the page)"),
+        },
+        _ => None,
+    };
     let known_pk = p.accounts.lock().unwrap().get(pk).is_some();
     if !known_pk && !p.room_for_account() {
         return bad(503, "this arcade is full right now, please try again later");
@@ -252,10 +261,30 @@ fn login(app: &App, p: &Pub, r: &Req) -> Out {
                 json!({"address": addr, "coinpub": coinpub, "tag": null, "pending": null, "history": hist})
             }
         };
+        if let Some(h) = &test_key {
+            a[pk]["test_key"] = json!(h);
+        }
     }
     crate::viewer::set_all(pk, &b["grants"]);
     let tok = p.new_session(pk);
     (200, json!({"ok": true}), Some(tok))
+}
+
+/// hash160 (hex) eines oeffentlichen Schluessels, wenn er `message` unterschrieben hat
+fn test_key_of(pubkey: &str, sig: &str, message: &str) -> Option<String> {
+    let k = hex::decode(pubkey).ok().filter(|k| k.len() == 33)?;
+    let h = hash160(&k);
+    verify_message(sig, message, &crate::appchain::address("test", &h)).then(|| hex::encode(h))
+}
+
+/// Die Adresse eines Kontos auf der Kette einer App (appchain.rs): tPEP und tARC aus dem Schluessel der Test-Ketten,
+/// sonst die Kotia-Adresse. None: der Browser hat den Schluessel nicht bewiesen (Seite von vor dem 2026-12-22)
+fn address_on(account: &Value, net: &str) -> Option<String> {
+    if !crate::appchain::is_app_net(net) {
+        return account["address"].as_str().filter(|a| !a.is_empty()).map(String::from);
+    }
+    let h: [u8; 20] = hex::decode(account["test_key"].as_str()?).ok()?.try_into().ok()?;
+    Some(crate::appchain::address(net, &h))
 }
 
 /// Anzeige-Name ohne eingeschriebenen @name: guest + 6 Ziffern aus der Adresse (immer gleich, nichts gespeichert)
@@ -279,7 +308,8 @@ fn me(app: &App, p: &Pub, pk: &str) -> Out {
     };
     let guest = if held.is_none() { json!(guest_name(&addr)) } else { Value::Null };
     ok(json!({"pubkey": pk, "tag": held, "held": held, "guest": guest, "address": addr, "confirmed": conf, "unconfirmed": unconf,
-        "names_ready": crate::names::ready(app), "home": crate::home::describe()}))
+        "names_ready": crate::names::ready(app), "home": crate::home::describe(),
+        "apps": {"test": address_on(&a, "test"), "arctest": address_on(&a, crate::arc::NET)}}))
 }
 
 
@@ -486,12 +516,12 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 }
                 let card = r.body["card"].as_str().unwrap_or("").to_ascii_lowercase();
                 let Some((_, page)) = crate::viewer::enabled_app(app, &card) else { return bad(404, "this app is not enabled here") };
-                let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
-                if addr.is_empty() {
-                    return bad(409, "this account has no address");
-                }
-                let (ticket, exp) = crate::viewer::mint(app, &pk, &addr, &card, &page);
-                return ok(json!({"ok": true, "ticket": ticket, "page": page, "expires": exp}));
+                let net = crate::appchain::of_page(&page);
+                let Some(addr) = address_on(&p.accounts.lock().unwrap()[pk.as_str()], net) else {
+                    return bad(409, "reload the Arcade tab and sign in again: this app needs your wallet of its own chain");
+                };
+                let (ticket, exp) = crate::viewer::mint(app, &pk, &addr, net, &card, &page);
+                return ok(json!({"ok": true, "ticket": ticket, "page": page, "expires": exp, "net": net, "address": addr}));
             }
             // Ordinals on tLTC and tBTC (ord.rs, user 2026-12-11): what the tab shows, previews; offers follow
             if let Some(op) = path.strip_prefix("/api/ord/") {
@@ -720,16 +750,31 @@ fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http:
 static PUB: std::sync::OnceLock<Arc<Pub>> = std::sync::OnceLock::new();
 
 /// Das angemeldete Konto zu diesem Cookie-Kopf: (Anmeldeschluessel, Pepecoin-Testnet-Adresse)
-pub fn account_of(cookie: &str) -> Option<(String, String)> {
+/// Das angemeldete Konto: (Schluessel, Adresse auf der Kette `net`)
+pub fn account_of(cookie: &str, net: &str) -> Option<(String, String)> {
     let p = PUB.get()?;
     let pk = p.session(cookie)?;
-    let addr = p.accounts.lock().unwrap().get(&pk)?["address"].as_str()?.to_string();
+    let addr = address_on(p.accounts.lock().unwrap().get(&pk)?, net)?;
     Some((pk, addr))
 }
 
 #[cfg(test)]
 mod login_tests {
     use super::*;
+
+    #[test]
+    fn an_app_sees_the_address_of_its_own_chain() {
+        let h = [9u8; 20];
+        let a = json!({"address": crate::home::address(&[1; 20]), "test_key": hex::encode(h)});
+        assert_eq!(address_on(&a, "test"), Some(crate::b58check(113, &h)));
+        assert_eq!(address_on(&a, crate::arc::NET), Some(crate::b58check(crate::arc::params().p2pkh_version, &h)));
+        assert_eq!(address_on(&a, "kot"), Some(crate::home::address(&[1; 20])));
+        // ohne bewiesenen Schluessel: keine Adresse, nie die von Kotia
+        let old = json!({"address": crate::home::address(&[1; 20])});
+        assert_eq!(address_on(&old, "test"), None);
+        assert_eq!(address_on(&old, "kot"), Some(crate::home::address(&[1; 20])));
+        assert_eq!(test_key_of(&"02".repeat(33), "AAAA", "m"), None);
+    }
 
     #[test]
     fn guest_number_comes_from_the_address() {

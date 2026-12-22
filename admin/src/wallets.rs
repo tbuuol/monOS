@@ -1083,6 +1083,44 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         "held": held_sats, "held_coins": held_n, "held_unchecked": unchecked_n}))
 }
 
+/// Eine unsignierte Transaktion auf `net` mit diesen Ausgaben (in dieser Reihenfolge), Coins nur von der P2PKH-Adresse
+/// `from` (die auch der Eigentuemer des Angebots ist), genau `fee` Gebuehr, Wechselgeld zuletzt zurueck. Fuer Bitten der
+/// Apps auf tPEP (sendreq.rs); dieselben Coins wie pay_offer: bestaetigt, reif, ohne Inscription oder Runes
+pub fn fund_on(app: &App, from: &str, net: &str, mut outputs: Vec<Value>, fee: u64) -> Result<Value, String> {
+    let (p, _) = chain_of(net)?;
+    let mine = script_to(p, from)?;
+    let dust = dust_hex(net, &mine);
+    let need = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>() + fee;
+    read_borrowed(net, from);
+    let mut coins = coins_on(app, net, from)?;
+    coins.retain(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
+        && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
+        && !maturing(c, pegout_maturity_of(p)) && !blocked(c));
+    coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
+    let (mut inputs, mut total) = (Vec::new(), 0u64);
+    for c in &coins {
+        inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]}));
+        total += c["sats"].as_u64().unwrap_or(0);
+        if total >= need + dust || total == need {
+            break;
+        }
+    }
+    if inputs.is_empty() || total < need {
+        return Err(format!("Not enough {} on {from}: {} needed (with fee).", unit(net), fmt_pep(need)));
+    }
+    let change = total - need;
+    if change >= dust {
+        outputs.push(json!({"value": change, "script": mine}));
+    }
+    let fee = total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>();
+    let mut tx = json!({"version": 1, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": net, "kind": "legacy"});
+    if p.format.tx_time {
+        tx["time"] = json!(now());
+    }
+    let id = store_offer(app, net, &tx, from);
+    Ok(json!({"offer": id, "tx": tx, "from": from, "unit": unit(net), "min_rate": min_rate(net)}))
+}
+
 /// Die signierte Transaktion zum Angebot: pruefen (dieselben Eingaenge und Ausgaenge) und weitergeben
 pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     let (Some(id), Some(hexs)) = (b["offer"].as_str(), b["hex"].as_str()) else { return Err("offer and hex missing".into()) };

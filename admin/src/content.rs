@@ -143,7 +143,7 @@ pub fn serve(app: Arc<App>, listen: String) {
             if req.method().as_str() == "GET" {
                 let query = url.split_once('?').map(|x| x.1).unwrap_or("");
                 if let Some((code, v)) = crate::r::handle(&app, path, query, &pass, origin.as_deref()) {
-                    let _ = req.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code)
+                    let _ = req.respond(tiny_http::Response::from_string(crate::r::text(&v)).with_status_code(code)
                         .with_header(h("Content-Type: application/json; charset=utf-8"))
                         .with_header(h("Access-Control-Allow-Origin: *"))
                         .with_header(h("Cache-Control: no-store")));
@@ -168,7 +168,7 @@ pub fn serve(app: Arc<App>, listen: String) {
                         // das Ticket steht in der Adresse der Seite: es geht als Pass-Kopfzeile mit, nie als Referer
                         .with_header(h("Referrer-Policy: no-referrer"))
                         .with_header(h("Access-Control-Allow-Origin: *"))
-                        .with_header(h(if ticket.is_empty() {
+                        .with_header(h(if ticket.is_empty() || ticket == t {
                             "Cache-Control: public, max-age=31536000, immutable"
                         } else {
                             "Cache-Control: private, no-store" // das Ticket eines Betrachters gehoert in keinen Cache

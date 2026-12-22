@@ -345,20 +345,53 @@ pub fn inscription(txid: &str) -> Option<(&'static str, Insc)> {
     a.into_iter().find_map(|(net, o)| o.ix.lock().unwrap().insc.get(txid).cloned().map(|i| (net, i)))
 }
 
+/// Auf welcher Chain eine Inschrift steht (tARC oder tPEP)
+pub fn net_of(txid: &str) -> Option<&'static str> {
+    let a: Vec<(&'static str, Arc<One>)> = all().lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
+    a.into_iter().find(|(_, o)| o.ix.lock().unwrap().insc.contains_key(txid)).map(|(net, _)| net)
+}
+
+/// Eine Inschrift genau dieser Chain
+pub fn on(net: &str, txid: &str) -> Option<Insc> {
+    let o = all().lock().unwrap().iter().find(|(k, _)| **k == net).map(|(_, v)| v.clone())?;
+    let ix = o.ix.lock().unwrap();
+    ix.insc.get(txid).cloned()
+}
+
+/// Die Inschriften einer Chain, die `want` nimmt, neueste zuerst: nur `take` nach den ersten `skip` (geklont wird nur,
+/// was herausgeht: tPEP hat Tausende)
+pub fn select(net: &str, want: impl Fn(&Insc) -> bool, skip: usize, take: usize) -> Vec<(String, Insc)> {
+    let Some(o) = all().lock().unwrap().iter().find(|(k, _)| **k == net).map(|(_, v)| v.clone()) else { return Vec::new() };
+    let ix = o.ix.lock().unwrap();
+    let mut v: Vec<(&String, &Insc)> = ix.insc.iter().filter(|(_, i)| want(i)).collect();
+    v.sort_by(|a, b| b.1.number.cmp(&a.1.number));
+    v.into_iter().skip(skip).take(take).map(|(t, i)| (t.clone(), i.clone())).collect()
+}
+
+/// Wie viele Inschriften einer Chain `want` nimmt
+pub fn count(net: &str, want: impl Fn(&Insc) -> bool) -> usize {
+    let Some(o) = all().lock().unwrap().iter().find(|(k, _)| **k == net).map(|(_, v)| v.clone()) else { return 0 };
+    let ix = o.ix.lock().unwrap();
+    ix.insc.values().filter(|i| want(i)).count()
+}
+
+/// Liegt der Inhalt hier (arcade-v1: `held`)?
+pub fn held(net: &str, txid: &str) -> bool {
+    content_dir(net).join(txid).is_file()
+}
+
+/// Die Zeit des letzten gelesenen Blocks einer Chain
+pub fn block_time(net: &str) -> Option<u32> {
+    let n = nets().into_iter().find(|n| n.net == net)?;
+    let h = height(net);
+    blocks(&n, h, h).ok()?.first().map(|b| b.header.time)
+}
+
 /// Eine Inschrift einer Chain nach ihrer laufenden Nummer: (txid, Inschrift)
 pub fn by_number(net: &str, n: u64) -> Option<(String, Insc)> {
     let o = all().lock().unwrap().iter().find(|(k, _)| **k == net).map(|(_, v)| v.clone())?;
     let ix = o.ix.lock().unwrap();
     ix.insc.iter().find(|(_, i)| i.number == n).map(|(t, i)| (t.clone(), i.clone()))
-}
-
-/// Alle Inschriften einer Chain, neueste zuerst: (txid, Inschrift)
-pub fn all_newest_first(net: &str) -> Vec<(String, Insc)> {
-    let Some(o) = all().lock().unwrap().iter().find(|(k, _)| **k == net).map(|(_, v)| v.clone()) else { return Vec::new() };
-    let ix = o.ix.lock().unwrap();
-    let mut v: Vec<(String, Insc)> = ix.insc.iter().map(|(t, i)| (t.clone(), i.clone())).collect();
-    v.sort_by(|a, b| b.1.number.cmp(&a.1.number));
-    v
 }
 
 /// Bis zu welchem Block der Index einer Chain gelesen hat (0: noch keiner)

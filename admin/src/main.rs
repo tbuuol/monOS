@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 
 mod public;
+mod appchain;
 mod txread;
 mod msgs;
 mod share;
@@ -857,16 +858,6 @@ mod offer_tests {
         no_time.as_object_mut().unwrap().remove("time");
         assert!(!is_offered(&no_time, &got));
     }
-}
-
-/// Eine Inschrift der Heimat nach ihrer laufenden Nummer: (txid, Inschrift)
-pub(crate) fn home_inscription_by_number(n: u64) -> Option<(String, insc::Insc)> {
-    appnets::by_number(arc::NET, n)
-}
-
-/// Alle Inschriften der Heimat, neueste zuerst
-pub(crate) fn home_inscriptions() -> Vec<(String, insc::Insc)> {
-    appnets::all_newest_first(arc::NET)
 }
 
 /// Bis wohin der Inschriften-Index der Heimat gelesen hat

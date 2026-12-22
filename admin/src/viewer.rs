@@ -29,7 +29,8 @@ const MAX_GRANTS: usize = 200;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ticket {
     pub account: String, // Ed25519-Anmeldeschluessel (hex)
-    pub address: String, // Pepecoin-Testnet-Adresse des Kontos
+    pub address: String, // Adresse des Kontos auf der Kette der App (appchain.rs)
+    pub net: &'static str, // die Kette der App
     pub card: String,    // Karte der App (txid)
     pub page: String,    // die gerahmte Seite (txid)
     pub exp: u64,
@@ -55,7 +56,7 @@ fn hashed(tok: &str) -> String {
 }
 
 /// Ein neues Ticket fuer dieses Konto und diese Seite (Text fuer ?v=)
-pub fn mint(app: &App, account: &str, address: &str, card: &str, page: &str) -> (String, u64) {
+pub fn mint(app: &App, account: &str, address: &str, net: &'static str, card: &str, page: &str) -> (String, u64) {
     let mut b = [0u8; 18];
     getrandom::getrandom(&mut b).ok();
     let tok = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b);
@@ -71,7 +72,7 @@ pub fn mint(app: &App, account: &str, address: &str, card: &str, page: &str) -> 
                 s.tickets.remove(&k);
             }
         }
-        s.tickets.insert(hashed(&tok), Ticket { account: account.into(), address: address.into(), card: card.into(), page: page.into(), exp });
+        s.tickets.insert(hashed(&tok), Ticket { account: account.into(), address: address.into(), net, card: card.into(), page: page.into(), exp });
     });
     (tok, exp)
 }
@@ -121,7 +122,8 @@ pub fn viewer_of(app: &App, query: &str, pass: &str, origin: Option<&str>) -> Op
 
 /// Gilt dieses Ticket fuer diese Seite (txid)? Nur dann bekommt die Seite es als Pass (content.rs).
 pub fn ticket_for_page(app: &App, ticket: &str, page: &str) -> bool {
-    with_store(app, |s| check(&s.tickets, ticket, now()).is_some_and(|t| t.page == page))
+    // ein Gast: die Seite nennt sich selbst (appchain.rs), das ist kein Geheimnis
+    ticket == page || with_store(app, |s| check(&s.tickets, ticket, now()).is_some_and(|t| t.page == page))
 }
 
 /// Eine HTML-Seite mit ihrem Pass: das Skript shims/page.js gleich nach dem <!doctype ...> (sonst ganz vorn), damit
@@ -221,7 +223,7 @@ mod tests {
 
     fn store(tok: &str, exp: u64) -> HashMap<String, Ticket> {
         let mut m = HashMap::new();
-        m.insert(hashed(tok), Ticket { account: "pk".into(), address: "nAddr".into(), card: "card".into(), page: PAGE.into(), exp });
+        m.insert(hashed(tok), Ticket { account: "pk".into(), address: "nAddr".into(), net: "test", card: "card".into(), page: PAGE.into(), exp });
         m
     }
 

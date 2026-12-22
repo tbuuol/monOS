@@ -2,13 +2,15 @@
 //! der Form der Arcades (dogecoin-arcade web/app.py r_*, content.py describe). Nur Lesen, nur oeffentliche Daten der
 //! Chain: Inschriften, @names, Blockhoehe. Ohne Anmeldung; jede Seite darf fragen (CORS *).
 //!
+//! Jede Frage wird auf der Kette der fragenden App beantwortet (appchain.rs, Nutzer 2026-12-22).
+//!
 //! Noch nicht: Profile (Bio, Bild: nur @name und Adresse), Sammlungen (collection/edition: null),
 //! Tokens, Maerkte, Ords (dafuer fehlt ein Token-Ledger). Besitz: Uebertragungen, Tausch und Buendel (appindex.rs).
 
 use serde_json::{json, Value};
 
 use crate::insc::Insc;
-use crate::App;
+use crate::{appchain, App};
 
 fn q<'a>(query: &'a str, k: &str) -> Option<&'a str> {
     query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
@@ -18,46 +20,64 @@ fn num(query: &str, k: &str, d: i64) -> i64 {
     q(query, k).and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
-/// Eine Inschrift, wie eine Seite sie sieht (content.py describe); nie die Bytes
-fn describe(app: &App, txid: &str, i: &Insc) -> Value {
-    let names = &crate::names::all_by_addr(app);
+/// Eine Inschrift, wie eine Seite sie sieht (arcade-v1 walletsvc.rs describe); nie die Bytes
+fn describe(app: &App, net: &str, txid: &str, i: &Insc) -> Value {
     let parsed: Value = serde_json::from_str(&i.json).unwrap_or(Value::Null);
     json!({
         "id": txid, "number": i.number, "creator": i.creator, "owner": i.owner,
-        "creatortag": names.get(&i.creator), "ownertag": names.get(&i.owner),
+        "creatortag": appchain::tag(app, net, &i.creator), "ownertag": appchain::tag(app, net, &i.owner),
         "block": i.h, "contenttype": i.ctype, "length": i.total, "sha256": hex::encode(i.sha),
-        "transactions": i.pieces.len(), "held": false,
+        "transactions": i.pieces.len(), "held": crate::appnets::held(net, txid),
         "json": if i.json.is_empty() { Value::Null } else { parsed }, "rawjson": i.json,
         "collection": null, "edition": null,
     })
 }
 
-fn find(key: &str) -> Option<(String, Insc)> {
-    let k = key.trim().to_ascii_lowercase();
-    let k = k.strip_prefix("/content/").unwrap_or(&k).to_string();
-    if !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) {
-        return crate::home_inscription_by_number(k.parse().ok()?);
+/// Die Antwort als Text: das eingeschriebene JSON Wort fuer Wort, wie arcade-v1 (walletsvc.rs text). Neu geschrieben
+/// waeren seine Schluessel alphabetisch, und Apps verlassen sich auf ihre Reihenfolge: ASHVALE laedt seine Module so, wie
+/// sie im Verzeichnis stehen (2026-12-22, das Modul zum Entpacken kam sonst nach den gepackten).
+pub fn text(v: &Value) -> String {
+    match v {
+        Value::Array(rows) => format!("[{}]", rows.iter().map(text).collect::<Vec<_>>().join(",")),
+        Value::Object(o) if o.get("json").is_some_and(|j| !j.is_null()) => {
+            let Some(raw) = o.get("rawjson").or(o.get("raw")).and_then(|r| r.as_str()) else { return v.to_string() };
+            let mut o = o.clone();
+            o.insert("json".into(), json!("\u{1}"));
+            // in einem Text stuende das Anfuehrungszeichen mit \ davor: getroffen wird nur das Feld selbst
+            Value::Object(o).to_string().replacen("\"json\":\"\\u0001\"", &format!("\"json\":{raw}"), 1)
+        }
+        _ => v.to_string(),
     }
-    crate::home_inscription(&k).map(|i| (k, i))
 }
 
-fn list(app: &App, query: &str, owner: Option<&str>, default_limit: i64) -> Value {
-    // Sicherheits-Fix 2026-12-21 (A-05): hoechstens 200 Zeilen je Anfrage (je Zeile zwei Namensabfragen)
-    let limit = num(query, "limit", default_limit).clamp(1, 200) as usize;
+/// Eine Inschrift der Kette `net` nach txid oder laufender Nummer
+pub(crate) fn find(net: &str, key: &str) -> Option<(String, Insc)> {
+    let k = key.trim().to_ascii_lowercase();
+    let k = k.strip_prefix("/content/").unwrap_or(&k).to_string();
+    if !k.is_empty() && k.len() < 20 && k.bytes().all(|c| c.is_ascii_digit()) {
+        return crate::appnets::by_number(net, k.parse().ok()?);
+    }
+    crate::appnets::on(net, &k).map(|i| (k, i))
+}
+
+/// Die Filter creator= und owner= in der Schreibweise der Kette (so stehen die Adressen im Index)
+fn who(net: &str, query: &str, owner: Option<&str>) -> (Option<String>, Option<String>) {
+    let given = |k: &str| q(query, k).filter(|s| !s.is_empty());
+    (given("creator").map(|a| appchain::form(net, a)), owner.or(given("owner")).map(|a| appchain::form(net, a)))
+}
+
+fn matches(i: &Insc, creator: &Option<String>, owner: &Option<String>) -> bool {
+    creator.as_ref().is_none_or(|c| i.creator == *c) && owner.as_ref().is_none_or(|o| i.owner == *o)
+}
+
+fn list(app: &App, net: &str, query: &str, owner: Option<&str>) -> Value {
+    // hoechstens 500 Zeilen je Anfrage wie arcade-v1 (die Apps fragen 300 und 500); die @names liegen im RAM
+    let limit = num(query, "limit", 100).clamp(1, 500) as usize;
     let offset = num(query, "offset", 0).max(0) as usize;
-    let after = num(query, "after", -1);
-    let creator = q(query, "creator").filter(|s| !s.is_empty());
-    let owner = owner.or(q(query, "owner").filter(|s| !s.is_empty()));
-    let (creator, owner) = (creator.map(crate::home::norm), owner.map(crate::home::norm));
-    let (creator, owner) = (creator.as_deref(), owner.as_deref());
-    let rows: Vec<Value> = crate::home_inscriptions()
-        .into_iter()
-        .filter(|(_, i)| creator.is_none_or(|c| i.creator == c) && owner.is_none_or(|o| i.owner == o) && i.number as i64 > after)
-        .skip(offset)
-        .take(limit)
-        .map(|(t, i)| describe(app, &t, &i))
-        .collect();
-    Value::Array(rows)
+    let after = num(query, "after", 0);
+    let (creator, owner) = who(net, query, owner);
+    let rows = crate::appnets::select(net, |i| matches(i, &creator, &owner) && (after <= 0 || i.number as i64 > after), offset, limit);
+    Value::Array(rows.iter().map(|(t, i)| describe(app, net, t, i)).collect())
 }
 
 /// GET /r/wallet: die Wallet, die diese Seite anschaut (Stufe E1, viewer.rs), im Format der Arcades (app.py
@@ -93,16 +113,17 @@ fn wallet(app: &App, query: &str, pass: &str, origin: Option<&str>) -> (u16, Val
         Ok(t) => t,
         Err(e) => return e,
     };
-    // Coins auf ARCADE (bestaetigt und unbestaetigt), in ganzen Coins; null solange die Quelle sie nicht kennt
-    let spendable = crate::utxos(app, &t.address)
+    // Wallet, Coins und Inschriften auf der Kette der App; spendable null, solange die Quelle die Coins nicht kennt
+    let net = t.net;
+    crate::wallets::read_borrowed(net, &t.address);
+    let spendable = crate::wallets::coins_on(app, net, &t.address)
         .ok()
-        .map(|c| c.iter().map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>() as f64 / crate::COIN as f64);
-    let owned = crate::home_inscriptions().iter().filter(|(_, i)| crate::home::same_key(&i.owner, &t.address)).count();
-    let h = crate::home::home();
-    let tag = crate::names::tag_of(app, &t.address);
+        .map(|c| c.iter().filter(|x| !crate::wallets::blocked(x)).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>() as f64 / crate::COIN as f64);
+    let owned = crate::appnets::count(net, |i| i.owner == t.address);
+    let tag = appchain::tag(app, net, &t.address);
     (200, json!({
-        "network": h.net, "mainnet": false, "addresses": [t.address], "tag": tag,
-        "coin": {"spendable": spendable, "ticker": h.unit}, "spendable": spendable,
+        "network": net, "mainnet": !crate::wallets::is_testnet(net), "addresses": [t.address], "tag": tag,
+        "coin": {"spendable": spendable, "ticker": crate::wallets::unit(net)}, "spendable": spendable,
         "tokens": [], "inscriptions": owned, "wallet": "account",
     }))
 }
@@ -115,60 +136,64 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
     }
     let p = path.strip_prefix("/r/")?;
     let parts: Vec<&str> = p.split('/').collect();
+    let net = appchain::of_request(app, query, pass, origin);
     Some(match parts.as_slice() {
-        ["inscriptions"] => (200, list(app, query, None, 100)),
+        ["inscriptions"] => (200, list(app, net, query, None)),
         ["inscriptions", "count"] => {
-            let creator = q(query, "creator").filter(|s| !s.is_empty());
-            let owner = q(query, "owner").filter(|s| !s.is_empty());
-            let (creator, owner) = (creator.map(crate::home::norm), owner.map(crate::home::norm));
-            let n = crate::home_inscriptions().iter().filter(|(_, i)| creator.as_deref().is_none_or(|c| i.creator == c) && owner.as_deref().is_none_or(|o| i.owner == o)).count();
-            (200, json!({"count": n}))
+            let (creator, owner) = who(net, query, None);
+            (200, json!(crate::appnets::count(net, |i| matches(i, &creator, &owner))))
         }
-        ["inscriptions", address] => (200, list(app, query, Some(address), 200)),
-        ["inscription", key] => match find(key) {
-            Some((t, i)) => (200, describe(app, &t, &i)),
+        ["inscriptions", address] => (200, list(app, net, query, Some(address))),
+        ["inscription", key] => match find(net, key) {
+            Some((t, i)) => (200, describe(app, net, &t, &i)),
             None => (404, json!({"error": "no such inscription"})),
         },
-        ["metadata", key] => match find(key) {
-            Some((_, i)) => (200, serde_json::from_str(&i.json).unwrap_or(Value::String(i.json))),
+        ["metadata", key] => match find(net, key) {
+            Some((_, i)) => (200, json!({"json": serde_json::from_str::<Value>(&i.json).unwrap_or(Value::Null), "raw": i.json})),
             None => (404, json!({"error": "no such inscription"})),
         },
         ["tag", name] => {
             let t = name.trim().trim_start_matches('@').to_ascii_lowercase();
-            let addr = crate::names::holder(app, &t).map(|h| h.address);
+            let addr = appchain::holder(app, net, &t);
             (200, json!({"tag": t, "address": addr}))
         }
-        ["address", address] => {
-            let tag = crate::names::tag_of(app, *address);
-            (200, json!({"address": address, "tag": tag}))
-        }
+        ["address", address] => (200, json!({"address": address, "tag": appchain::tag(app, net, address)})),
         ["profile", tag] => {
             let t = tag.trim().trim_start_matches('@').to_ascii_lowercase();
-            match crate::names::holder(app, &t).map(|h| h.address) {
+            match appchain::holder(app, net, &t) {
                 Some(addr) => (200, json!({"tag": t, "address": addr, "pending": false, "mainnet": "", "bio": "", "url": "", "picture": null, "content": ""})),
                 None => (404, json!({"error": "nobody holds that tag on this chain"})),
             }
         }
         ["wallet"] => wallet(app, query, pass, origin),
         ["send", id] => crate::sendreq::status(app, id),
-        // Ist eine Transaktion im Block? - beim geliehenen ARCADE (das Wort des Teilers, arc.rs confirmations)
+        // Ist eine Transaktion im Block? Vom eigenen Knoten der Kette, sonst das Wort der Teiler
         ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) => {
             let t = txid.to_ascii_lowercase();
-            match crate::arc::confirmations(&t) {
+            match appchain::confirmations(net, &t) {
                 Some(c) => (200, json!({"txid": t, "known": true, "confirmed": c > 0, "confirmations": c, "conflicted": false})),
                 None => (200, json!({"txid": t, "known": false, "confirmed": false, "confirmations": 0, "conflicted": false})),
             }
         }
-        ["blockheight"] => (200, json!(crate::home_index_height())),
-        ["blocktime"] => {
-            let t = crate::arc::one("getblockcount", json!([]))
-                .and_then(|n| crate::arc::one("getblockhash", json!([n])))
-                .and_then(|h| crate::arc::one("getblock", json!([h, 0])))
-                .and_then(|r| crate::arc::stored(&hex::decode(r.as_str().unwrap_or("")).map_err(|e| e.to_string())?))
-                .map(|b| json!(b.header.time))
-                .unwrap_or(Value::Null);
-            (200, t)
-        }
+        ["blockheight"] => (200, json!(crate::appnets::height(net))),
+        ["blocktime"] => (200, json!(crate::appnets::block_time(net))),
         _ => (404, json!({"error": "not answered by this arcade yet"})),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inscribed_json_keeps_its_words_and_its_order() {
+        let raw = r#"{"z":1,"modules":{"netretry":{"id":"b"},"data":{"a":2}},"a":"\"json\":\"\u0001\""}"#;
+        let row = json!({"id": "x", "contenttype": "\"json\":\"\u{1}\"", "json": serde_json::from_str::<Value>(raw).unwrap(), "rawjson": raw, "number": 7});
+        let t = text(&json!([row, {"id": "y", "json": null, "rawjson": "kein json"}]));
+        assert!(t.contains(&format!("\"json\":{raw},")), "{t}");
+        assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), json!([row, {"id": "y", "json": null, "rawjson": "kein json"}]));
+        let m = text(&json!({"json": {"a": 1, "b": 2}, "raw": r#"{"b":2,"a":1}"#}));
+        assert!(m.starts_with(r#"{"json":{"b":2,"a":1},"#), "{m}");
+        assert_eq!(text(&json!({"error": "no such inscription"})), r#"{"error":"no such inscription"}"#);
+    }
 }
