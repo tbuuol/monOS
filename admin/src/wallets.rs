@@ -901,13 +901,13 @@ pub(crate) fn store_offer(app: &App, net: &str, tx: &Value, account: &str) -> St
 /// `fee` als Gebuehr (sat). Geschaetzt wird hier nichts (User 2026-12-01): der Browser baut zuerst mit fee 0, signiert,
 /// liest die Groesse in vByte ab und fragt dann mit (vByte + 1) x Satz noch einmal - erst das sieht der Nutzer.
 /// `all`: alles senden - alle Coins der Adresse, die Gebuehr geht ab, kein Wechselgeld (die Adresse ist danach leer).
-/// `pegin` (MWEB, Nutzer 2026-12-21): an eine tmweb1-Adresse - der Browser hat den MWEB-Teil schon gebaut und gibt dessen
+/// `pegin` (MWEB, Nutzer 2026-12-21): an eine MWEB-Adresse der Kette (tmweb1 / ltcmweb1) - der Browser hat den MWEB-Teil schon gebaut und gibt dessen
 /// Kernel-ID; der Ausgang ist dann OP_9 <Kernel-ID> ueber `amount` (der Peg-in), der MWEB-Teil kommt beim Senden dazu.
 #[allow(clippy::too_many_arguments)]
 pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amount: u64, all: bool, fee: u64, pegin: Option<&str>) -> Result<Value, String> {
     let (p, src) = chain_of(net)?;
     let to_tag = name_parts(to.trim()).map(|_| to.trim().to_lowercase());
-    let mweb_to = to.trim().to_ascii_lowercase().starts_with("tmweb1") && crate::mweb::NETS.contains(&net);
+    let mweb_to = crate::mweb::is_address(net, to);
     if mweb_to && (pegin.is_none() || all) {
         return Err("To an MWEB address: the peg-in is built in the page (kernel id missing).".into());
     }

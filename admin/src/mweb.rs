@@ -4,8 +4,23 @@
 
 use serde_json::{json, Value};
 
-/// Chains whose chaind keeps the MWEB index (chain.conf mweb=on); testnet first
-pub const NETS: &[&str] = &["ltctest"];
+/// Chains whose chaind keeps the MWEB index (chain.conf mweb=on); testnet first, LTC main since 2026-12-22 (user, plan
+/// /state/log/mweb-ltcmain-plan-2026-12-22.md)
+pub const NETS: &[&str] = &["ltctest", "ltc"];
+
+/// The bech32 part before the 1 of an MWEB address on `net` (Litecoin chainparams: testnet4 tmweb, main ltcmweb)
+pub fn hrp(net: &str) -> Option<&'static str> {
+    match net {
+        "ltctest" => Some("tmweb"),
+        "ltc" => Some("ltcmweb"),
+        _ => None,
+    }
+}
+
+/// `to` is an MWEB address of `net` (one with an MWEB index here); a tmweb1 address on LTC main is not, nor the other way
+pub fn is_address(net: &str, to: &str) -> bool {
+    NETS.contains(&net) && hrp(net).is_some_and(|h| to.trim().to_ascii_lowercase().starts_with(&format!("{h}1")))
+}
 
 pub fn api(query: &str) -> Result<Value, String> {
     let q = |k: &str| query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or_default().to_string();
@@ -128,6 +143,18 @@ pub fn pegin_script(kernel_hex: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_mweb_address_belongs_to_its_own_chain_only() {
+        let t = "tmweb1qqwkvxv0q0kuftw9amggx7e2cz4vy54grnhc8dtrxqyv6zcau3vqzuq6ug35n64nfstxjuamgrfnj84pln4nz8t6hvkm2s87xkzfygemphvnn5ltp";
+        let m = "ltcmweb1qq0000";
+        assert!(super::is_address("ltctest", t) && super::is_address("ltctest", &format!(" {} ", t.to_uppercase())));
+        assert!(!super::is_address("ltc", t));
+        assert!(super::is_address("ltc", m) && !super::is_address("ltctest", m));
+        assert!(!super::is_address("btctest", t) && !super::is_address("kot", m));
+        assert!(!super::is_address("ltc", "ltc1qnt2ya07afcxu2c7hpzs0zvdh2z67utjrtxq3fu"));
+        assert!(super::NETS.iter().all(|n| super::hrp(n).is_some()));
+    }
+
     use super::*;
 
     #[test]
