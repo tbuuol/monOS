@@ -339,12 +339,18 @@ impl Lent {
 }
 
 impl Source for Lent {
-    /// die hoechste Hoehe, die ein Teiler nennt: nur ein Ziel, gezaehlt wird jeder Block einzeln
+    /// die Hoehe, die mindestens zwei Teiler haben: nur ein Ziel, gezaehlt wird jeder Block einzeln
     fn best(&self) -> Result<u32, String> {
-        self.one("getblockcount", json!([]))?.as_u64().map(|h| h as u32).ok_or_else(|| "no height".into())
+        crate::borrow::agreed_height(self.0).map(|h| h as u32)
     }
+    /// der Block, den die Mehrheit der Teiler dort nennt
     fn hash_at(&self, h: u32) -> Result<Hash256, String> {
-        hash_of(&self.one("getblockhash", json!([h]))?)
+        let a = crate::borrow::call_agreed(self.0, &[("getblockhash".to_string(), json!([h]))])?;
+        let a = a.first().ok_or("no answer")?;
+        if let Some(e) = a.get("e").filter(|e| !e.is_null()) {
+            return Err(e.as_str().map(String::from).unwrap_or_else(|| e.to_string()));
+        }
+        hash_of(&a["r"])
     }
     fn block(&self, id: &Hash256) -> Result<Block, String> {
         let r = self.one("getblock", json!([id.to_hex(), 0]))?;
@@ -353,17 +359,17 @@ impl Source for Lent {
     }
     fn anchor(&self, h: u32) -> Result<Hash256, String> {
         let votes = crate::borrow::hashes_at(self.0, h);
-        agreed(&votes).ok_or_else(|| format!("{} sharers name block {h}: two that agree (and none that differs) are needed", votes.len()))
+        agreed(&votes).ok_or_else(|| format!("{} sharers name block {h}: two that agree, and more than half, are needed", votes.len()))
     }
     fn foreign(&self) -> bool {
         true
     }
 }
 
-/// Mindestens zwei Teiler, alle mit demselben Block
+/// Der Block, den mindestens zwei Teiler und mehr als die Haelfte nennen
 fn agreed(votes: &[String]) -> Option<Hash256> {
-    let f = votes.first()?;
-    (votes.len() >= 2 && votes.iter().all(|v| v == f)).then(|| Hash256::from_hex(f).ok()).flatten()
+    let n = |v: &String| votes.iter().filter(|x| *x == v).count();
+    votes.iter().find(|v| n(v) >= 2 && 2 * n(v) > votes.len()).and_then(|v| Hash256::from_hex(v).ok())
 }
 
 // ------------------------------------------------------------------ Betrieb
@@ -774,7 +780,9 @@ mod tests {
         let (a, b) = ("11".repeat(32), "22".repeat(32));
         assert_eq!(agreed(&[a.clone()]), None);
         assert!(agreed(&[a.clone(), a.clone()]).is_some());
-        assert_eq!(agreed(&[a.clone(), a, b]), None);
+        assert!(agreed(&[a.clone(), b.clone(), a.clone()]).is_some(), "zwei gegen einen");
+        assert_eq!(agreed(&[a.clone(), b.clone()]), None);
+        assert_eq!(agreed(&[a.clone(), a, b.clone(), b]), None);
     }
 
     /// Gegen den laufenden Kotia-Knoten (nur lesen): cargo test live_kotia -- --ignored --nocapture

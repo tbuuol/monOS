@@ -14,10 +14,14 @@
 //!   - Alles andere (Hoehe, Block an einer Hoehe, Mempool, unverbrauchte Coins, Gebuehren) ist das Wort des
 //!     Teilers. Ausfuehrliche Formen (getblock h 1/2, getrawtransaction t 1) werden nicht gefragt: sie liessen sich
 //!     nicht pruefen.
+//! Teiler vergleichen (Nutzer 2026-12-22): jedes Netz soll MIN_SHARERS Teiler haben (meshd sucht sie, node.rs WANTED).
+//! tips_loop vergleicht einen Block-Hash: wer von der Mehrheit abweicht, wird fuer dieses Netz nicht mehr gefragt; ohne
+//! Mehrheit ruht das Netz (Senden geht weiter: send_all, sonst haenge eine Swap-Rueckzahlung). Guthaben und Swaps
+//! fragen mehrere Teiler dasselbe (call_agreed), es gilt die Antwort der Mehrheit.
 //! Senden (sendrawtransaction) geht nur mit einer bereits signierten Transaktion; Schluessel kennt dieser Dienst
 //! nicht.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -60,6 +64,11 @@ pub fn lendable() -> &'static [Lendable] {
     })
 }
 
+/// Nur diese Netze werden geliehen, die wichtigsten zuerst (Nutzer 2026-12-22; dieselbe Liste wie meshd node.rs WANTED)
+pub const WANTED: [&str; 5] = ["doge", "main", "dgb", "test", "arctest"];
+/// So viele Teiler soll jedes Netz haben: ab drei entscheidet die Mehrheit
+pub const MIN_SHARERS: usize = 3;
+
 /// Ob der Betreiber das Leihen dieser Chain freigeschaltet hat
 pub fn is_on(net: &str) -> bool {
     st().lock().unwrap().borrow.get(net) == Some(&true)
@@ -93,6 +102,10 @@ struct St {
     chain_hdrs: HashMap<String, HashMap<Hash256, (u32, Header)>>,
     /// Vergleich der Teiler je Chain (tips_loop)
     tips: BTreeMap<String, Value>,
+    /// Teiler, die dabei von der Mehrheit abwichen: net -> Kennungen; nicht gefragt, bis sie wieder uebereinstimmen
+    out: HashMap<String, HashSet<String>>,
+    /// Chains ohne Mehrheit: sie ruhen
+    paused: BTreeSet<String>,
 }
 
 /// Transaktionen, die Teiler gepusht haben: geprueft (sie parsen; die Kennung ist ihr Hash), je Teiler gemerkt,
@@ -124,6 +137,7 @@ pub fn set_settings(borrow: BTreeMap<String, bool>) {
         let on: Vec<String> = g.borrow.iter().filter(|(_, v)| **v).map(|(k, _)| k.clone()).collect();
         g.pool.retain(|n, _| on.contains(n));
         g.tips.retain(|n, _| on.contains(n));
+        g.paused.retain(|n| on.contains(n));
         g.offers.keys().cloned().collect()
     };
     for p in peers {
@@ -210,7 +224,7 @@ pub fn pool_tx(net: &str, txid: &Hash256) -> Option<Vec<u8>> {
 }
 
 pub fn settings_from(v: &Value) -> BTreeMap<String, bool> {
-    lendable().iter().map(|l| (l.net.to_string(), v["borrow"][l.net].as_bool() == Some(true))).collect()
+    WANTED.iter().map(|n| (n.to_string(), v["borrow"][*n].as_bool() == Some(true))).collect()
 }
 
 // ------------------------------------------------------------------ was meshd meldet (aus share.rs)
@@ -272,14 +286,28 @@ pub fn on_down(peer: &str) {
     }
 }
 
+/// meshd ist weg: niemand ist mehr verbunden
+pub fn all_down() {
+    let peers: Vec<String> = st().lock().unwrap().offers.keys().cloned().collect();
+    peers.iter().for_each(|p| on_down(p));
+}
+
 pub fn on_rtt(peer: &str, rtt_ms: Option<f64>) {
     if let Some(r) = rtt_ms {
         st().lock().unwrap().rtt.insert(peer.to_string(), r);
     }
 }
 
-/// Die Teiler einer Chain in der Reihenfolge, in der sie gefragt werden
+/// Die Teiler einer Chain in der Reihenfolge, in der sie gefragt werden (ohne die, die der Mehrheit widersprachen)
 pub(crate) fn sharers(net: &str) -> Vec<String> {
+    let mut v = sharers_all(net);
+    if let Some(out) = st().lock().unwrap().out.get(net) {
+        v.retain(|p| !out.contains(p));
+    }
+    v
+}
+
+fn sharers_all(net: &str) -> Vec<String> {
     let g = st().lock().unwrap();
     // ARCADE: nur Teiler mit unserem Block 0 (eine lokale Test-Chain nennt im Angebot einen anderen, "g")
     let zero = (net == crate::arc::NET).then(crate::arc::block0_hex);
@@ -469,6 +497,7 @@ pub fn call_pick(net: &str, calls: &[(String, Value)], skip: &[String], prefer: 
     if st().lock().unwrap().borrow.get(net) != Some(&true) {
         return Err(format!("borrowing {} is off (Admin: Chains)", l.name));
     }
+    not_paused(net, l.name)?;
     // eine schon gepushte (gepruefte) Transaktion roh: ohne Frage an einen Teiler
     if let [(m, p)] = calls {
         if m == "getrawtransaction" && allowed(m, p).is_ok() {
@@ -517,6 +546,113 @@ pub fn call_pick(net: &str, calls: &[(String, Value)], skip: &[String], prefer: 
         }
     }
     Err(if tried.is_empty() { format!("no linked arcade shares {}", l.name) } else { format!("no arcade sharing {} answered ({})", l.name, tried.join("; ")) })
+}
+
+fn not_paused(net: &str, name: &str) -> Result<(), String> {
+    if st().lock().unwrap().paused.contains(net) {
+        return Err(format!("{name} rests: the arcades sharing it name different blocks and none has the majority"));
+    }
+    Ok(())
+}
+
+/// Dieselben Aufrufe an mehrere Teiler zugleich (drei; antwortet einer nicht, der naechste, hoechstens sechs), bis
+/// `done` die Antworten genuegen oder niemand mehr gefragt werden kann
+fn ask_some(net: &str, calls: &[(String, Value)], done: impl Fn(&[Vec<Value>]) -> bool) -> Result<Vec<Vec<Value>>, String> {
+    let l = lendable().iter().find(|l| l.net == net).ok_or("unknown chain")?;
+    if !is_on(net) {
+        return Err(format!("borrowing {} is off (Admin: Chains)", l.name));
+    }
+    not_paused(net, l.name)?;
+    for (m, p) in calls {
+        allowed(m, p)?;
+    }
+    let mut next = sharers(net).into_iter().take(2 * MIN_SHARERS);
+    let (tx, rx) = mpsc::channel();
+    let ask = |peer: String| {
+        let (net, calls, tx) = (net.to_string(), calls.to_vec(), tx.clone());
+        std::thread::spawn(move || {
+            let a = ask_once(&peer, &net, &calls);
+            let _ = tx.send((peer, a));
+        });
+    };
+    let mut open = 0;
+    for peer in next.by_ref().take(MIN_SHARERS) {
+        ask(peer);
+        open += 1;
+    }
+    if open == 0 {
+        return Err(format!("no linked arcade shares {}", l.name));
+    }
+    let (mut got, mut why) = (Vec::new(), String::new());
+    while open > 0 {
+        let Ok((peer, a)) = rx.recv() else { break };
+        open -= 1;
+        match a {
+            Ok(a) => {
+                got.push(a);
+                if done(&got) {
+                    break;
+                }
+            }
+            Err(e) => {
+                fail(&peer, 1);
+                why = e;
+                if let Some(p) = next.next() {
+                    ask(p);
+                    open += 1;
+                }
+            }
+        }
+    }
+    if got.is_empty() { Err(format!("no arcade sharing {} answered ({why})", l.name)) } else { Ok(got) }
+}
+
+/// Woran zwei Antworten verglichen werden. None: ein Fehler, keine Stimme. gettxout: nur ob und was dort liegt (die
+/// Bestaetigungen wachsen mit jedem Block und duerfen sich unterscheiden).
+fn vote(m: &str, a: &Value) -> Option<String> {
+    let r = a.get("r")?;
+    Some(match m {
+        "gettxout" if !r.is_null() => format!("{:?} {}", r["value"].as_f64(), r["scriptPubKey"]["hex"]),
+        "getblockhash" => r.as_str()?.to_ascii_lowercase(),
+        _ => r.to_string(),
+    })
+}
+
+/// Je Aufruf die Antwort, die mehr als die Haelfte der Teiler gab, die etwas sagten; haben mehrere geantwortet,
+/// braucht sie zwei Stimmen. None: keine Mehrheit.
+fn majority(calls: &[(String, Value)], got: &[Vec<Value>]) -> Vec<Option<Value>> {
+    let need = got.len().min(2);
+    calls.iter().enumerate().map(|(i, (m, _))| {
+        let votes: Vec<(String, &Value)> = got.iter().filter_map(|a| Some((vote(m, &a[i])?, &a[i]))).collect();
+        votes.iter().find(|(k, _)| {
+            let n = votes.iter().filter(|(x, _)| x == k).count();
+            n >= need && 2 * n > votes.len()
+        }).map(|(_, a)| (*a).clone())
+    }).collect()
+}
+
+/// Fuer Guthaben und Swaps, wo nur das Wort der Teiler zaehlt (gettxout, getblockhash): mehrere fragen, je Aufruf gilt die
+/// Mehrheit; ohne sie {"e"}. Teilt nur einer, gilt seine Antwort (die Admin-Seite warnt).
+pub fn call_agreed(net: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
+    let got = ask_some(net, calls, |got| got.len() >= MIN_SHARERS || got.len() >= 2 && majority(calls, got).iter().all(Option::is_some))?;
+    Ok(majority(calls, &got).into_iter().enumerate().map(|(i, a)| {
+        a.unwrap_or_else(|| {
+            let same = got.iter().all(|g| g[i].get("r").is_none());
+            if same { got[0][i].clone() } else { json!({"e": "the arcades sharing this chain do not agree"}) }
+        })
+    }).collect())
+}
+
+/// Die Hoehe, die mindestens zwei Teiler haben (die mittlere von dreien, die kleinere von zweien)
+pub fn agreed_height(net: &str) -> Result<u64, String> {
+    let calls = [("getblockcount".to_string(), json!([]))];
+    let got = ask_some(net, &calls, |got| got.iter().filter(|a| a[0]["r"].is_u64()).count() >= 2)?;
+    middle(got.iter().filter_map(|a| a[0]["r"].as_u64()).collect()).ok_or_else(|| "no height".to_string())
+}
+
+fn middle(mut v: Vec<u64>) -> Option<u64> {
+    v.sort_unstable();
+    v.get(v.len().saturating_sub(1) / 2).copied()
 }
 
 /// Die Schwierigkeits-Regel der Arcades (MAX_EASIER, arcade-chain too_easy: mit den Ausnahmen fuer Testnetze und
@@ -665,10 +801,14 @@ fn ask_all(net: &str, m: &str, params: Value) -> Vec<Value> {
     if st().lock().unwrap().borrow.get(net) != Some(&true) {
         return Vec::new();
     }
+    ask_each(net, sharers(net), m, params).into_iter().map(|(_, a)| a).collect()
+}
+
+fn ask_each(net: &str, peers: Vec<String>, m: &str, params: Value) -> Vec<(String, Value)> {
     let calls = vec![(m.to_string(), params)];
-    let threads: Vec<_> = sharers(net).into_iter().take(8).map(|peer| {
+    let threads: Vec<_> = peers.into_iter().take(8).map(|peer| {
         let (net, calls) = (net.to_string(), calls.clone());
-        std::thread::spawn(move || ask_once(&peer, &net, &calls).ok().and_then(|a| a.into_iter().next()))
+        std::thread::spawn(move || ask_once(&peer, &net, &calls).ok().and_then(|a| a.into_iter().next()).map(|a| (peer, a)))
     }).collect();
     threads.into_iter().filter_map(|t| t.join().ok().flatten()).collect()
 }
@@ -705,75 +845,98 @@ fn sent(answers: &[Value], want: &str) -> Result<String, String> {
     Err(why)
 }
 
+/// Ein Fork von ein paar Bloecken ist kein Widerspruch: so weit unter der Spitze wird verglichen, und nach so langer Zeit
+/// noch einmal, bevor eine Abweichung zaehlt
+const TIPS_BELOW: u64 = 6;
+const TIPS_AGAIN: Duration = Duration::from_secs(20);
+
 /// Alle TIPS_EVERY, nur fuer geliehene Chains mit mindestens zwei Teilern: alle nach dem Block an derselben Hoehe
-/// fragen (etwas unter dem niedrigsten Angebot, damit alle ihn haben) und vergleichen. Abweichungen stehen in der
-/// Admin-Oberflaeche und im Protokoll; wer recht hat, laesst sich daraus nicht sagen.
+/// fragen und vergleichen. Wer der Mehrheit widerspricht, ist fuer diese Chain draussen; ohne Mehrheit ruht sie.
 pub fn tips_loop() {
     loop {
         std::thread::sleep(TIPS_EVERY);
-        let nets: Vec<String> = st().lock().unwrap().borrow.iter().filter(|(_, v)| **v).map(|(k, _)| k.clone()).collect();
-        for net in nets {
-            let peers = sharers(&net);
-            if peers.len() < 2 {
-                st().lock().unwrap().tips.remove(&net);
-                continue;
+        for net in WANTED.iter().filter(|n| is_on(n)) {
+            let mut seen = tips_of(net);
+            if seen.as_ref().is_some_and(|(_, by)| by.values().collect::<BTreeSet<_>>().len() > 1) {
+                std::thread::sleep(TIPS_AGAIN);
+                seen = tips_of(net);
             }
-            let low = {
-                let g = st().lock().unwrap();
-                peers.iter().filter_map(|p| g.offers.get(p)?.get(&net)?["h"].as_u64()).min().unwrap_or(0)
-            };
-            if low < 10 {
-                continue;
-            }
-            let height = low - 3;
-            let mut by: BTreeMap<String, String> = BTreeMap::new();
-            for p in peers.iter().take(6) {
-                if let Ok(a) = ask_once(p, &net, &[("getblockhash".into(), json!([height]))]) {
-                    if let Some(h) = a[0]["r"].as_str() {
-                        by.insert(p[..16].to_string(), h.to_string());
-                    }
+            // weniger als zwei Antworten: nichts zu vergleichen, was vorher galt, gilt weiter
+            match seen {
+                Some((height, by)) => judge(net, height, &by),
+                None => {
+                    st().lock().unwrap().tips.remove(*net);
                 }
             }
-            let distinct: std::collections::BTreeSet<&String> = by.values().collect();
-            let agree = distinct.len() <= 1;
-            if !agree {
-                crate::log(&format!("leihen: Teiler von {net} sind sich bei Hoehe {height} nicht einig: {by:?}"));
-            }
-            st().lock().unwrap().tips.insert(net.clone(), json!({"height": height, "agree": agree, "hashes": by, "at": crate::now()}));
         }
     }
 }
 
-/// Anzeigename einer angebotenen Chain, deren Regeln wir nicht haben (sonst der Schluessel, wie er im Angebot steht)
-fn offered_name(net: &str) -> String {
-    match net {
-        "arc" => "ARCADE",
-        "arctest" => "ARCADE Testnet",
-        "btc" => "Bitcoin",
-        "dgbtest" => "DigiByte Testnet",
-        "shic" => "Shibacoin",
-        "jkc" => "Junkcoin",
-        _ => net,
-    }
-    .to_string()
+/// (Hoehe, Teiler -> sein Block dort), wenn mindestens zwei antworten. Die mittlere Hoehe: ein Teiler, der eine viel zu
+/// kleine nennt, zieht den Vergleich nicht dorthin, wo alle gleich sind.
+fn tips_of(net: &str) -> Option<(u64, BTreeMap<String, String>)> {
+    let peers = sharers_all(net);
+    let heights = {
+        let g = st().lock().unwrap();
+        peers.iter().filter_map(|p| g.offers.get(p)?.get(net)?["h"].as_u64()).collect()
+    };
+    let height = middle(heights).filter(|h| peers.len() >= 2 && *h > TIPS_BELOW)? - TIPS_BELOW;
+    let by: BTreeMap<String, String> = ask_each(net, peers, "getblockhash", json!([height])).into_iter()
+        .filter_map(|(p, a)| Some((p, vote("getblockhash", &a)?))).collect();
+    (by.len() >= 2).then_some((height, by))
 }
 
-/// Fuer die Admin-Oberflaeche. Die Liste entsteht aus den Angeboten der verbundenen Arcades (Wunsch Nutzer 2026-11-30):
-/// eine Chain, deren Regeln wir haben (lendable), steht drin, wenn sie jemand anbietet oder wir sie leihen ("checkable":
-/// true, mit Schalter); eine angebotene Chain ohne Regeln hier steht nur zur Ansicht drin ("checkable": false, leihen geht
-/// nicht, weil wir ihre Bloecke nicht pruefen koennten). Bekannte zuerst in fester Reihenfolge, dann die anderen nach Name.
+/// Der Block der Mehrheit. Wer schon draussen ist, stimmt nicht mit, solange andere antworten; sonst zaehlen zwei gleiche.
+fn winner(by: &BTreeMap<String, String>, out: &HashSet<String>) -> Option<String> {
+    let mut votes: Vec<&String> = by.iter().filter(|(p, _)| !out.contains(*p)).map(|(_, h)| h).collect();
+    let need = if votes.is_empty() { 2 } else { 1 };
+    if votes.is_empty() {
+        votes = by.values().collect();
+    }
+    votes.iter().find(|h| {
+        let n = votes.iter().filter(|x| x == h).count();
+        n >= need && 2 * n > votes.len()
+    }).map(|h| h.to_string())
+}
+
+fn judge(net: &str, height: u64, by: &BTreeMap<String, String>) {
+    let mut g = st().lock().unwrap();
+    let out = g.out.entry(net.to_string()).or_default();
+    let win = winner(by, out);
+    let before = out.clone();
+    if let Some(w) = &win {
+        for (p, h) in by {
+            if h == w {
+                out.remove(p);
+            } else {
+                out.insert(p.clone());
+            }
+        }
+    }
+    let changed = *out != before;
+    let now_out: Vec<String> = out.iter().map(|p| p[..16.min(p.len())].to_string()).collect();
+    let rested = if win.is_some() { g.paused.remove(net) } else { !g.paused.insert(net.to_string()) };
+    let short: BTreeMap<&str, &String> = by.iter().map(|(p, h)| (&p[..16.min(p.len())], h)).collect();
+    if win.is_none() && !rested {
+        crate::log(&format!("leihen: Teiler von {net} sind sich bei Hoehe {height} nicht einig, keine Mehrheit, das Netz ruht: {short:?}"));
+    } else if win.is_some() && rested {
+        crate::log(&format!("leihen: Teiler von {net} haben wieder eine Mehrheit bei Hoehe {height}"));
+    }
+    if changed {
+        crate::log(&format!("leihen: {net} Hoehe {height}: gegen die Mehrheit {now_out:?} ({short:?})"));
+    }
+    let agree = by.values().collect::<BTreeSet<_>>().len() == 1;
+    g.tips.insert(net.to_string(), json!({"height": height, "agree": agree, "majority": win.is_some(), "hashes": short, "at": crate::now()}));
+}
+
+/// Fuer die Admin-Oberflaeche: immer die Netze in WANTED, in dieser Reihenfolge (Nutzer 2026-12-22: "Der Rest kann komplett
+/// ignoriert werden"), ausser denen, die hier selbst laufen.
 pub fn status() -> Value {
-    let known: Vec<(&Lendable, Vec<String>, Option<(String, String)>)> =
-        lendable().iter().map(|l| (l, sharers(l.net), payee(l.net))).collect();
-    let others: Vec<(String, Vec<String>)> = {
-        let g = st().lock().unwrap();
-        let nets: std::collections::BTreeSet<String> = g.offers.values().flat_map(|m| m.keys().cloned()).collect();
-        drop(g);
-        nets.into_iter().filter(|n| !lendable().iter().any(|l| l.net == n)).map(|n| {
-            let s = sharers(&n);
-            (n, s)
-        }).collect()
-    };
+    let known: Vec<(&Lendable, Vec<String>, Option<(String, String)>)> = WANTED
+        .iter()
+        .filter_map(|n| lendable().iter().find(|l| l.net == *n))
+        .map(|l| (l, sharers(l.net), payee(l.net)))
+        .collect();
     // vor der Sperre: arc.rs fragt beim Folgen selbst ueber diese Datei
     let arc = crate::arc::status();
     let own = crate::share::own_nets();
@@ -784,28 +947,17 @@ pub fn status() -> Value {
     };
     // Chains, die hier selbst laufen, nicht (Nutzer 2026-12-01: "alle Chains, die das Arcade-Netzwerk anbietet, ausser die,
     // die wir eh selber laufen haben, dynamisch")
-    let mut chains: Vec<Value> = known
+    let chains: Vec<Value> = known
         .iter()
         .filter(|(l, _, _)| !own.iter().any(|o| o == l.net))
-        .filter(|(l, peers, _)| !peers.is_empty() || g.borrow.get(l.net) == Some(&true))
         .map(|(l, peers, pay)| {
             json!({"net": l.net, "name": l.name, "checkable": true, "borrow": g.borrow.get(l.net).copied().unwrap_or(false),
                    "sharers": list(l.net, peers), "mempool": g.pool.get(l.net).map_or(0, |p| p.txs.len()), "sharers_agree": g.tips.get(l.net),
+                   "want_sharers": MIN_SHARERS, "paused": g.paused.contains(l.net), "excluded": g.out.get(l.net).map_or(0, |o| o.iter().filter(|p| g.offers.contains_key(*p)).count()),
                    "sharer_paid_at": pay.as_ref().map(|(p, a)| json!({"peer": &p[..16.min(p.len())], "address": a})),
                    "arc": if l.net == crate::arc::NET { arc.clone() } else { Value::Null }})
         })
         .collect();
-    let mut rest: Vec<Value> = others
-        .iter()
-        .filter(|(n, peers)| !peers.is_empty() && !own.iter().any(|o| o == n))
-        .map(|(n, peers)| {
-            // ARCADE nennt im Angebot seinen Block 0 ("g"): eine lokale Test-Chain hat einen anderen
-            let genesis = peers.iter().find_map(|p| g.offers.get(p)?.get(n)?["g"].as_str().map(str::to_string));
-            json!({"net": n, "name": offered_name(n), "checkable": false, "borrow": false, "sharers": list(n, peers), "mempool": 0, "genesis": genesis})
-        })
-        .collect();
-    rest.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    chains.extend(rest);
     json!({"chains": chains, "asked": g.asked, "wrong_answers": g.refused, "pushed_unreadable": g.pushed_bad})
 }
 
@@ -823,6 +975,57 @@ mod tests {
         let mut b = hex::decode(hex_s).unwrap();
         b[at] ^= 1;
         hex::encode(b)
+    }
+
+    #[test]
+    fn the_majority_of_the_sharers_counts() {
+        let calls = vec![("gettxout".to_string(), json!(["aa", 0, true])), ("getblockhash".to_string(), json!([5]))];
+        let coin = |v: f64, conf: u64| json!({"r": {"value": v, "confirmations": conf, "scriptPubKey": {"hex": "51"}}});
+        let spent = json!({"r": null});
+        let (h1, h2, err) = (json!({"r": "ab"}), json!({"r": "cd"}), json!({"e": [-8, "Block height out of range"]}));
+        let got = |v: Vec<Vec<&Value>>| majority(&calls, &v.into_iter().map(|a| a.into_iter().cloned().collect()).collect::<Vec<_>>());
+        // zwei gegen einen: die Bestaetigungen duerfen sich unterscheiden, der Betrag nicht
+        let m = got(vec![vec![&coin(1.5, 7), &h1], vec![&spent, &h2], vec![&coin(1.5, 8), &h1]]);
+        assert_eq!((m[0].as_ref().unwrap()["r"]["value"].as_f64(), m[1].clone()), (Some(1.5), Some(h1.clone())));
+        // zwei sagen verbraucht: null ist eine Antwort
+        assert_eq!(got(vec![vec![&spent, &h1], vec![&spent, &h1], vec![&coin(1.5, 7), &h1]])[0], Some(spent.clone()));
+        // eins gegen eins, und einer mit Fehler: keine Mehrheit
+        assert_eq!(got(vec![vec![&spent, &h1], vec![&coin(1.5, 7), &h2]]), vec![None, None]);
+        assert_eq!(got(vec![vec![&spent, &h1], vec![&spent, &err]]), vec![Some(spent.clone()), None]);
+        assert_eq!(got(vec![vec![&coin(1.5, 7), &h1], vec![&coin(2.5, 7), &h1]])[0], None);
+        // teilt nur einer, gilt er
+        assert_eq!(got(vec![vec![&spent, &h1]]), vec![Some(spent.clone()), Some(h1.clone())]);
+        assert_eq!((middle(vec![9, 5, 7]), middle(vec![9, 5]), middle(vec![9]), middle(vec![])), (Some(7), Some(5), Some(9), None));
+    }
+
+    #[test]
+    fn a_sharer_against_the_majority_is_left_out_and_a_tie_rests() {
+        let by = |v: &[(&str, &str)]| -> BTreeMap<String, String> { v.iter().map(|(p, h)| (p.repeat(64), h.to_string())).collect() };
+        let offers = |v: &[&str]| v.iter().for_each(|p| on_offer(&p.repeat(64), &json!({"dgb": {"h": 100}})));
+        let who = || { let mut v: Vec<String> = sharers("dgb").iter().map(|p| p[..1].to_string()).collect(); v.sort(); v.concat() };
+        offers(&["1", "2", "3"]);
+        judge("dgb", 90, &by(&[("1", "x"), ("2", "x"), ("3", "y")]));
+        assert_eq!(who(), "12");
+        assert!(not_paused("dgb", "DigiByte").is_ok());
+        // die beiden Guten gehen: der Ausgeschlossene wird davon nicht glaubwuerdig, auch nicht gegen einen neuen
+        on_down(&"1".repeat(64));
+        on_down(&"2".repeat(64));
+        assert_eq!(who(), "");
+        offers(&["4"]);
+        judge("dgb", 91, &by(&[("3", "y"), ("4", "x")]));
+        assert_eq!(who(), "4");
+        // stimmt er wieder ueberein, ist er wieder dabei
+        judge("dgb", 92, &by(&[("3", "x"), ("4", "x")]));
+        assert_eq!(who(), "34");
+        // eins gegen eins: das Netz ruht, bis es eine Mehrheit gibt
+        judge("dgb", 93, &by(&[("3", "y"), ("4", "x")]));
+        assert!(not_paused("dgb", "DigiByte").is_err());
+        assert_eq!(status()["chains"].as_array().unwrap().iter().find(|c| c["net"] == "dgb").unwrap()["paused"], true);
+        offers(&["5"]);
+        judge("dgb", 94, &by(&[("3", "y"), ("4", "x"), ("5", "x")]));
+        assert!(not_paused("dgb", "DigiByte").is_ok());
+        assert_eq!(who(), "45");
+        ["3", "4", "5"].iter().for_each(|p| on_down(&p.repeat(64)));
     }
 
     #[test]

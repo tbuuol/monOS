@@ -296,20 +296,25 @@ const sharePills = (x) => x.offered ? '<span class="pill on">wird angeboten</spa
 const borrowPills = (x, here) => `${x.borrow ? '<span class="pill on">geliehen</span>' : ''}${here[x.net] ? '<span class="pill">läuft hier</span>' : ''}`;
 function borrowInfo(x) {
   const best = x.sharers[0];
-  const agree = x.sharers_agree ? (x.sharers_agree.agree
-    ? `<span class="ok">${Object.keys(x.sharers_agree.hashes).length} Teiler einig bei Block ${nf(x.sharers_agree.height)}</span>`
-    : `<span class="bad">Teiler uneinig bei Block ${nf(x.sharers_agree.height)}</span>`) : '';
+  const agree = x.sharers_agree ? (x.sharers_agree.majority
+    ? `<span class="ok">${x.sharers_agree.agree ? `${Object.keys(x.sharers_agree.hashes).length} Teiler einig` : 'Mehrheit einig'} bei Block ${nf(x.sharers_agree.height)}</span>`
+    : `<span class="bad">Teiler uneinig bei Block ${nf(x.sharers_agree.height)}, keine Mehrheit</span>`) : '';
+  const few = x.borrow && x.sharers.length && x.sharers.length < x.want_sharers ? ` · <span class="warn">nur ${x.sharers.length} von ${x.want_sharers} Teilern</span>` : '';
+  const out = (x.paused ? ' · <span class="bad">ruht, bis sich eine Mehrheit einig ist</span>' : '')
+    + (x.excluded ? ` · <span class="warn">${x.excluded} Arcade${x.excluded > 1 ? 's' : ''} ausgeschlossen (anderer Block als die Mehrheit)</span>` : '');
   const who = x.sharers.length
     ? `${x.sharers.length} Arcade${x.sharers.length > 1 ? 's' : ''} teilen sie${best && best.rtt_ms != null ? ` · schnellste ${nf(Math.round(best.rtt_ms))} ms` : ''}`
     : '<span class="warn">gerade teilt sie keine verbundene Arcade</span>';
-  return `${who}${agree ? ' · ' + agree : ''}${x.borrow && x.mempool ? ` · ${nf(x.mempool)} Transaktionen im Mempool` : ''}`;
+  return `${who}${few}${agree ? ' · ' + agree : ''}${out}${x.borrow && x.mempool ? ` · ${nf(x.mempool)} Transaktionen im Mempool` : ''}`;
 }
 const shareCount = (c) => `Bisher ${nf(c.answers)} Antworten an andere Arcades, ${nf(c.refused)} abgelehnt, ${nf(c.mempool_pushed)} Mempool-Transaktionen weitergegeben.${c.mesh ? '' : ' <span style="color:var(--warn)">meshd nicht verbunden.</span>'}`;
+const netCount = (x) => `${nf(x.answers || 0)} Anfragen anderer Arcades beantwortet (seit dem letzten Neustart des Dienstes)`;
 const borrowCount = (c) => `Bisher ${nf(c.borrow.asked)} Anfragen, ${nf(c.borrow.wrong_answers)} falsche Antworten abgewiesen.`;
 const setHtml = (id, html) => { const e = document.getElementById(id); if (e && e.innerHTML !== html) e.innerHTML = html; };
 const shareRow = (x) => `<div class="chain" id="shr-${esc(x.net)}">
       <div class="name">${esc(x.name)}<span id="shp-${esc(x.net)}">${sharePills(x)}</span></div>${sw(`sh-${x.net}`, x.share, !(x.node && x.node.running) && !x.share)}
       <div class="info" id="shi-${esc(x.net)}">${nodeInfo(x.node)}</div>
+      <div class="info" id="shc-${esc(x.net)}">${netCount(x)}</div>
       <div class="info" id="shn-${esc(x.net)}"></div>
       <input class="pay" id="pt-${esc(x.net)}" placeholder="Zahladresse für den Anteil der Leiher (optional)" value="${esc(x.payto || '')}" autocomplete="off" spellcheck="false">
     </div>`;
@@ -351,7 +356,7 @@ async function chainsView(quiet = false) {
     // vorhandene Zeilen: nur Statuszeilen und Zaehler (Schalter und Zahladressen bleiben, wie sie sind); neue: anhaengen
     c.chains.forEach((x) => {
       if (!document.getElementById(`shr-${x.net}`)) $('#sh-list').insertAdjacentHTML('beforeend', shareRow(x));
-      back("sh", x.net);       setHtml(`shp-${x.net}`, sharePills(x)); setHtml(`shi-${x.net}`, nodeInfo(x.node));
+      back("sh", x.net);       setHtml(`shp-${x.net}`, sharePills(x)); setHtml(`shi-${x.net}`, nodeInfo(x.node)); setHtml(`shc-${x.net}`, netCount(x));
     });
     c.borrow.chains.forEach((x) => {
       if (!document.getElementById(`brr-${x.net}`)) $('#br-list').insertAdjacentHTML('beforeend', borrowRow(x, here));

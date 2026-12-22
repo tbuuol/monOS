@@ -97,7 +97,7 @@ Unbekannte Arten werden **ignoriert**, nicht als Fehler behandelt.
 ## Grenzen (wie die Arcades)
 
 Nutzlast 512 Byte, 5 Nachrichten/s je Mitglied (Burst 10), Weiterleiter erlauben das Doppelte.
-6 ausgehende Verbindungen als Ziel, bis 32 eingehende (meshd: TCP 8421, IPv6 und IPv4; `listen` im AUTH nennt den Port).
+9 Verbindungen, höchstens 6 je Richtung, alle nur mit Arcades, die doge, main, dgb, test oder arctest anbieten (hinter einem Tunnel mindestens 3 davon), je IP eine; jedes dieser Netze soll mindestens 3 Teiler haben, weitere zählen auch: Mainnet vor Testnet, doge zuerst. Wer mehr hilft, löst eine andere ab; Unbekannte kommen einzeln zur Probe. Einmal nach dem Start eine Sichtung: höchstens 10 min lang bis 40 ausgehende und 60 eingehende Verbindungen, auch mehrere je IP, danach bleibt die beste Auswahl (meshd: TCP 8421, IPv6 und IPv4; `listen` im AUTH nennt den Port).
 
 ## Gemessen (2026-10-26, gegen Live-Arcades)
 

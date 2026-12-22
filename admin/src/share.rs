@@ -10,17 +10,17 @@
 //! im Knoten selbst). Dieser Dienst kennt keine Cookies anderer Knoten und keine Schluessel. Zusaetzlich sperrt er
 //! selbst NEVER (was chaind nur ihm selbst erlaubt) und Namen, die keine Methoden sind.
 //!
-//! Grenzen wie die Arcades: hoechstens AT_ONCE_PER_PEER Anfragen einer Arcade zugleich, CORE_AT_ONCE fuer alle
+//! Grenzen: hoechstens PER_MINUTE Anfragen je Arcade und Minute (Swap-Einloesungen und -Rueckzahlungen ausgenommen), AT_ONCE_PER_PEER einer Arcade zugleich, CORE_AT_ONCE fuer alle
 //! zusammen (der Knoten arbeitet fuer uns selbst weiter), MAX_CALLS Aufrufe je Anfrage, MAX_ASKED Bytes je
-//! Anfrage, RATE Bytes/s Antwort je Arcade, Antwort hoechstens MAX_ANSWER. Antworten unkomprimiert (ohne `z`:
-//! so liest sie jede Arcade).
+//! Anfrage, RATE Bytes/s hinaus fuer ALLE Arcades zusammen (Antworten + Mempool-Strom), Antwort hoechstens
+//! MAX_ANSWER. Antworten unkomprimiert (ohne `z`: so liest sie jede Arcade).
 //!
 //! Auf dem Mesh (ueber meshd, /run/meshd/ext.sock):
 //!   offer {nets: {net: {h, b, l}}}         beim Verbindungsaufbau und wenn sich das Angebot aendert
 //!   q {id, net, seq, end} + Aufrufe        -> a {id, seq, end[, err]} + Antworten (Stuecke zu CHUNK)
 //!   sub / tx / gone (Mempool-Strom)        noch nicht: wird ignoriert
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
@@ -182,7 +182,13 @@ fn served(_net: &str, m: &str) -> bool {
 }
 
 const CHUNK: usize = 48 * 1024;
-const RATE: f64 = 512.0 * 1024.0;
+/// Was das Teilen ins Mesh hochlaedt, alle Arcades zusammen: 0,1 MB/s (Nutzer 2026-12-22; vorher 512 KiB/s je Arcade)
+const RATE: f64 = 100_000.0;
+/// Davon hoechstens so viel fuer den Mempool-Strom. Er wartet nur auf sich selbst, nicht hinter grossen Antworten
+/// (ein Faden fuer alle Chains), wird den Antworten aber angerechnet: ihnen bleibt mindestens der Rest.
+const POOL_RATE: f64 = RATE / 2.0;
+/// Anfragen (Pakete mit bis zu MAX_CALLS Aufrufen) je Arcade in 60 Sekunden (Nutzer 2026-12-22)
+const PER_MINUTE: usize = 10;
 const AT_ONCE_PER_PEER: usize = 4;
 const CORE_AT_ONCE: usize = 2;
 const MAX_CALLS: usize = 500;
@@ -194,9 +200,66 @@ const OFFER_EVERY: Duration = Duration::from_secs(20);
 struct Peer {
     rtt_ms: Option<f64>,
     busy: usize,
-    /// Zeitpunkt, ab dem wieder gesendet werden darf (Ratenbegrenzung)
-    free_at: Option<Instant>,
     served: u64,
+}
+
+/// Ratenbegrenzung fuer alle Arcades zusammen: ab wann wieder gesendet werden darf
+#[derive(Default)]
+struct Rate {
+    all: Option<Instant>,
+    pool: Option<Instant>,
+}
+
+impl Rate {
+    /// `len` Bytes einer Antwort: so lange warten, dann senden
+    fn answer(&mut self, len: usize, now: Instant) -> Duration {
+        Self::take(&mut self.all, len, RATE, now)
+    }
+
+    /// `len` Bytes Mempool-Strom
+    fn pool(&mut self, len: usize, now: Instant) -> Duration {
+        Self::take(&mut self.all, len, RATE, now);
+        Self::take(&mut self.pool, len, POOL_RATE, now)
+    }
+
+    fn take(free: &mut Option<Instant>, len: usize, rate: f64, now: Instant) -> Duration {
+        let start = free.filter(|t| *t > now).unwrap_or(now);
+        *free = Some(start + Duration::from_secs_f64(len as f64 / rate));
+        start - now
+    }
+}
+
+/// Angenommene Anfragen der letzten 60 Sekunden je Arcade. Eigene Liste, nicht in St::peers: eine getrennte und neu
+/// verbundene Arcade faengt nicht wieder bei null an.
+#[derive(Default)]
+struct Asks(HashMap<String, VecDeque<Instant>>);
+
+impl Asks {
+    /// Darf diese Arcade noch eine Anfrage stellen? Wenn ja, zaehlt sie.
+    fn take(&mut self, peer: &str, now: Instant) -> bool {
+        self.0.retain(|_, q| {
+            while q.front().is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(60)) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        let q = self.0.entry(peer.to_string()).or_default();
+        if q.len() >= PER_MINUTE {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+}
+
+fn asks() -> &'static Mutex<Asks> {
+    static A: OnceLock<Mutex<Asks>> = OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+fn rate() -> &'static Mutex<Rate> {
+    static R: OnceLock<Mutex<Rate>> = OnceLock::new();
+    R.get_or_init(Default::default)
 }
 
 #[derive(Default)]
@@ -211,6 +274,8 @@ struct St {
     node: BTreeMap<String, Value>,
     linked: bool,
     served_total: u64,
+    /// dieselben Antworten je Chain (net), seit dem Start des Dienstes (Nutzer 2026-12-22)
+    served_net: BTreeMap<String, u64>,
     refused_total: u64,
     /// wer den Mempool-Strom einer geteilten Chain bestellt hat (sub): net -> Arcades
     subs: HashMap<String, std::collections::HashSet<String>>,
@@ -324,7 +389,8 @@ pub fn status() -> Value {
         .map(|c| {
             json!({"net": c.net, "name": c.name, "share": s.share.get(&c.net).copied().unwrap_or(false),
                    "node": s.node.get(&c.net).cloned().unwrap_or(json!({"running": false})),
-                   "offered": s.offered.contains_key(&c.net), "payto": s.payto.get(&c.net)})
+                   "offered": s.offered.contains_key(&c.net), "payto": s.payto.get(&c.net),
+                   "answers": s.served_net.get(&c.net).copied().unwrap_or(0)})
         })
         .collect();
     let borrowers: Vec<Value> = s.peers.iter().filter(|(_, p)| p.served > 0)
@@ -465,6 +531,8 @@ pub fn run(app: Arc<App>) {
                     g.peers.clear();
                     g.asked.clear();
                 }
+                // auch die Teiler vergessen: wer nach dem Neustart von meshd noch da ist, meldet sich neu
+                crate::borrow::all_down();
                 log(&format!("teilen: meshd getrennt ({})", r.err().map(|e| e.to_string()).unwrap_or_default()));
             }
             Err(_) => {}
@@ -540,6 +608,54 @@ fn answer_err(peer: &str, id: i64, msg: &str) {
     send(peer, json!({"t": "cr", "op": "a", "id": id, "seq": 0, "end": true, "err": msg}), b"");
 }
 
+/// Ist `s` das Skript eines Swaps (HTLC), Byte fuer Byte in der Form dieser Box (swaps.rs htlc_script) oder der
+/// Arcades (htlc.py / arcade-wallet htlc.rs)?
+///   IF [SIZE 32 EQUALVERIFY] SHA256 <32> EQUALVERIFY <33> [CHECKSIG] ELSE <Zeit> CLTV DROP <33> (ENDIF CHECKSIG | CHECKSIG ENDIF)
+fn swap_script(s: &[u8]) -> bool {
+    fn rest(s: &[u8]) -> Option<bool> {
+        let s = s.strip_prefix(&[0x63])?;
+        let s = s.strip_prefix(&[0x82, 0x01, 0x20, 0x88]).unwrap_or(s);
+        let s = s.strip_prefix(&[0xa8, 32])?.get(32..)?.strip_prefix(&[0x88, 33])?.get(33..)?;
+        let (s, end): (&[u8], [u8; 2]) = match s.strip_prefix(&[0xac]) {
+            Some(s) => (s, [0xac, 0x68]),
+            None => (s, [0x68, 0xac]),
+        };
+        let s = s.strip_prefix(&[0x67])?;
+        let s = match *s.first()? {
+            0x51..=0x60 => &s[1..],
+            n @ 1..=5 => s.get(1 + n as usize..)?,
+            _ => return None,
+        };
+        Some(s.strip_prefix(&[0xb1, 0x75, 33])?.get(33..)? == end)
+    }
+    rest(s) == Some(true)
+}
+
+/// Loest diese Transaktion einen Swap ein oder zahlt ihn zurueck? Das Skript steht dann offen im Eingang: als letztes
+/// Stueck des scriptSig (P2SH) oder des Witness (P2WSH). Die Einzahlung in einen Swap ist von aussen nicht zu erkennen.
+fn swap_spend(tx: &arcade_chain::Tx) -> bool {
+    // laengstes Skript: 1+4+2+32+2+33+2+6+3+33+2 = 120 Bytes; ab 76 steht OP_PUSHDATA1 davor
+    let last_push = |sig: &[u8]| {
+        (80..=120usize.min(sig.len().saturating_sub(2))).any(|n| {
+            let at = sig.len() - n;
+            sig[at - 2] == 0x4c && sig[at - 1] as usize == n && swap_script(&sig[at..])
+        })
+    };
+    tx.inputs.iter().any(|i| last_push(&i.script_sig) || i.witness.last().is_some_and(|w| swap_script(w)))
+}
+
+/// Eine Anfrage, die nur Swaps einloest oder zurueckzahlt, zaehlt nicht fuer PER_MINUTE (Nutzer 2026-12-22): diese
+/// Transaktionen haben eine Frist.
+fn only_swap_spends(net: &str, calls: &[(String, Value)]) -> bool {
+    if calls.is_empty() || calls.iter().any(|(m, _)| m != "sendrawtransaction") {
+        return false;
+    }
+    let Some(p) = crate::wallets::params(net) else { return false };
+    calls.iter().all(|(_, a)| {
+        a[0].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| arcade_chain::Tx::parse_with(&b, &p.format).ok()).is_some_and(|t| swap_spend(&t))
+    })
+}
+
 fn on_request(peer: &str, f: &Value, blob: Vec<u8>) {
     let Some(id) = f["id"].as_i64() else { return };
     let net = f["net"].as_str().unwrap_or("").to_string();
@@ -576,6 +692,10 @@ fn on_request(peer: &str, f: &Value, blob: Vec<u8>) {
         drop(g);
         return answer_err(peer, id, "not a batch");
     };
+    if !only_swap_spends(&net, &calls) && !asks().lock().unwrap().take(peer, Instant::now()) {
+        drop(g);
+        return answer_err(peer, id, "busy: too many requests this minute");
+    }
     p.busy += 1;
     drop(g);
     let peer = peer.to_string();
@@ -623,14 +743,7 @@ fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
     let parts: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(CHUNK).collect() };
     let n = parts.len();
     for (seq, part) in parts.into_iter().enumerate() {
-        // Ratenbegrenzung je Arcade
-        let wait = {
-            let mut g = st().lock().unwrap();
-            let p = g.peers.entry(peer.to_string()).or_default();
-            let start = p.free_at.filter(|t| *t > Instant::now()).unwrap_or_else(Instant::now);
-            p.free_at = Some(start + Duration::from_secs_f64(part.len() as f64 / RATE));
-            start.saturating_duration_since(Instant::now())
-        };
+        let wait = rate().lock().unwrap().answer(part.len(), Instant::now());
         std::thread::sleep(wait);
         if !send(peer, json!({"t": "cr", "op": "a", "id": id, "seq": seq, "end": seq + 1 == n}), part) {
             return;
@@ -638,6 +751,7 @@ fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
     }
     let mut g = st().lock().unwrap();
     g.served_total += 1;
+    *g.served_net.entry(net.to_string()).or_default() += 1;
     if let Some(p) = g.peers.get_mut(peer) {
         p.served += 1;
     }
@@ -746,6 +860,7 @@ fn pool_loop() {
             seen.insert(net.clone(), pool);
             for ids in left.chunks(GONE_IDS) {
                 for p in &peers {
+                    pool_wait(ids.len() * 67);
                     send(p, json!({"t": "cr", "op": "gone", "net": net, "ids": ids}), b"");
                 }
             }
@@ -758,7 +873,7 @@ fn pool_loop() {
                         continue;
                     }
                     for p in &peers {
-                        rate_wait(p, data.len());
+                        pool_wait(data.len());
                         send(p, json!({"t": "cr", "op": "tx", "net": net}), &data);
                     }
                     st().lock().unwrap().pushed_total += 1;
@@ -784,15 +899,9 @@ fn core_ask(chain: &Chain, calls: &[(String, Value)]) -> Result<Vec<Value>, Stri
     r
 }
 
-/// Ratenbegrenzung je Arcade (RATE Bytes/s), fuer Antworten und Mempool-Strom zusammen
-fn rate_wait(peer: &str, len: usize) {
-    let wait = {
-        let mut g = st().lock().unwrap();
-        let p = g.peers.entry(peer.to_string()).or_default();
-        let start = p.free_at.filter(|t| *t > Instant::now()).unwrap_or_else(Instant::now);
-        p.free_at = Some(start + Duration::from_secs_f64(len as f64 / RATE));
-        start.saturating_duration_since(Instant::now())
-    };
+/// Warten, bis `len` Bytes Mempool-Strom hinaus duerfen
+fn pool_wait(len: usize) {
+    let wait = rate().lock().unwrap().pool(len, Instant::now());
     std::thread::sleep(wait);
 }
 
@@ -804,6 +913,97 @@ pub fn peers() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swap_claims_and_refunds_are_not_counted() {
+        let ours = crate::swaps::htlc_script(&[1; 32], &[2; 33], &[3; 33], 3_000_000);
+        let theirs = |sized: bool| {
+            let mut s = vec![0x63];
+            if sized {
+                s.extend([0x82, 0x01, 0x20, 0x88]);
+            }
+            s.extend([0xa8, 32]);
+            s.extend([1; 32]);
+            s.extend([0x88, 33]);
+            s.extend([2; 33]);
+            s.extend([0xac, 0x67, 4, 0, 0, 0, 0x65, 0xb1, 0x75, 33]);
+            s.extend([3; 33]);
+            s.extend([0xac, 0x68]);
+            s
+        };
+        for s in [ours.clone(), theirs(true), theirs(false)] {
+            assert!(swap_script(&s));
+            assert!(!swap_script(&s[..s.len() - 1]) && !swap_script(&[&s[..], &[0]].concat()));
+        }
+        assert!(!swap_script(&[]) && !swap_script(&[0x63, 0xa8, 32]) && !swap_script(&[2; 33]));
+
+        // Bitcoin transactions, one input, one output: the script last in the scriptSig, or in the witness
+        let tx = |sig: &[u8], wit: Option<&[u8]>| {
+            let mut t = vec![2, 0, 0, 0];
+            if wit.is_some() {
+                t.extend([0, 1]);
+            }
+            t.push(1);
+            t.extend([7; 36]);
+            t.push(sig.len() as u8);
+            t.extend(sig);
+            t.extend([0xfe, 0xff, 0xff, 0xff, 1]);
+            t.extend(1000u64.to_le_bytes());
+            t.extend([1, 0x51]);
+            if let Some(w) = wit {
+                t.extend([2, 1, 9, w.len() as u8]);
+                t.extend(w);
+            }
+            t.extend([0; 4]);
+            json!([hex::encode(t)])
+        };
+        let sig = |s: &[u8]| [&[2, 9, 9, 0x00, 0x4c, s.len() as u8][..], s].concat();
+        let send = |a: Value| ("sendrawtransaction".to_string(), a);
+        let free = |calls: &[(String, Value)]| only_swap_spends("btctest", calls);
+        assert!(free(&[send(tx(&sig(&ours), None))]) && free(&[send(tx(&sig(&theirs(true)), None)), send(tx(&sig(&theirs(false)), None))]));
+        assert!(free(&[send(tx(&[], Some(&ours)))]));
+        // a plain payment, a mixed request, reads, rubbish: counted
+        let plain = send(tx(&[2, 9, 9], None));
+        assert!(!free(&[plain.clone()]) && !free(&[send(tx(&sig(&ours), None)), plain]));
+        assert!(!free(&[send(tx(&sig(&ours), None)), ("getblockcount".into(), json!([]))]));
+        assert!(!free(&[send(json!(["zz"]))]) && !free(&[send(json!([]))]) && !free(&[]));
+    }
+
+    #[test]
+    fn an_arcade_gets_ten_requests_a_minute() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut a = Asks::default();
+        for i in 0..10 {
+            assert!(a.take("a", at(i / 2)), "{i}");
+        }
+        assert!(!a.take("a", at(31)) && !a.take("a", at(59)), "the 11th waits");
+        assert!(a.take("b", at(31)), "another arcade has its own ten");
+        // the two of second 0 are a minute old: exactly two more
+        assert!(a.take("a", at(60)) && a.take("a", at(60)) && !a.take("a", at(60)));
+        assert!(a.take("a", at(200)));
+        assert_eq!(a.0.len(), 1, "idle arcades are forgotten");
+    }
+
+    #[test]
+    fn all_arcades_together_stay_under_the_rate() {
+        let t0 = Instant::now();
+        let near = |d: Duration, s: f64| (d.as_secs_f64() - s).abs() < 0.001;
+        // answers only: 1 MB, whoever asks -> the next byte after 10 s
+        let mut r = Rate::default();
+        for _ in 0..20 {
+            r.answer(50_000, t0);
+        }
+        assert!(near(r.answer(1, t0), 10.0));
+        // the mempool stream does not queue behind them, keeps to half, and is charged to the answers
+        assert!(near(r.pool(100_000, t0), 0.0));
+        assert!(near(r.pool(1, t0), 2.0));
+        assert!(near(r.answer(1, t0), 11.0));
+        // after a pause nothing is saved up
+        let later = t0 + Duration::from_secs(60);
+        assert!(near(r.answer(100_000, later), 0.0));
+        assert!(near(r.answer(1, later), 1.0));
+    }
 
     #[test]
     fn a_full_gone_frame_fits_and_an_oversized_head_is_never_sent() {

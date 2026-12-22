@@ -17,6 +17,7 @@
 //!   {"op":"hello","node":<eigene id>,"kinds":[...]}   was gewaehrt ist
 //!   {"op":"up","peer":<id>,"inbound":b}               Verbindung steht (nach hello fuer alle bestehenden)
 //!   {"op":"down","peer":<id>}
+//!   nach hello auch das letzte Angebot (cr offer) jeder Verbindung als frame: Arcades sagen es nur einmal
 //!   {"op":"links","links":[{"peer","rtt_ms","inbound"}]}   alle 15 s (fuer die Wahl des schnellsten)
 //!   {"op":"frame","peer":<id>,"h":{...}}              + Anhang: ein empfangener Rahmen einer bestellten Art
 
@@ -67,6 +68,8 @@ pub trait Links: Send + Sync + 'static {
     fn send_to(&self, peer: &str, h: Value, blob: Vec<u8>) -> bool;
     /// (peer, inbound, rtt in s)
     fn links(&self) -> Vec<(String, bool, Option<f64>)>;
+    /// das letzte Angebot (cr offer) jeder Verbindung
+    fn offers(&self) -> Vec<(String, Value)>;
     fn node_id(&self) -> String;
     /// Raum-Befehl (rooms.rs): join, leave, send, touch, members; die Antwort
     fn room(&self, h: &Value, blob: Vec<u8>) -> Value;
@@ -210,6 +213,12 @@ impl Ext {
         ev("info", "ext_client", json!({"client": id, "kinds": sorted}));
         let reply_tx = tx.clone();
         self.clients.lock().unwrap().push(Client { id, kinds: kinds.clone(), tx });
+        // erst jetzt, wo neue schon ankommen: so geht keins dazwischen verloren
+        if kinds.contains("cr") {
+            for (p, h) in node.offers() {
+                let _ = reply_tx.try_send(encode(&json!({"op": "frame", "peer": p, "h": h}), b""));
+            }
+        }
         let writer = tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
                 if w.write_all(&m).await.is_err() {
@@ -267,6 +276,9 @@ mod tests {
         fn room(&self, _: &Value, _: Vec<u8>) -> Value {
             json!({"ok": true})
         }
+        fn offers(&self) -> Vec<(String, Value)> {
+            vec![("aa".repeat(32), json!({"t": "cr", "op": "offer", "nets": {"dgb": {"h": 1}}}))]
+        }
         fn node_id(&self) -> String {
             "bb".repeat(32)
         }
@@ -292,6 +304,9 @@ mod tests {
         assert_eq!(h["kinds"], json!(["cr"]));
         let (h, _) = read_local(&mut r).await.unwrap();
         assert_eq!(h["op"], "up");
+        // was die Verbindung vorher angeboten hat, kommt nach
+        let (h, _) = read_local(&mut r).await.unwrap();
+        assert_eq!((h["op"].as_str(), h["h"]["op"].as_str(), &h["h"]["nets"]["dgb"]["h"]), (Some("frame"), Some("offer"), &json!(1)));
         // a received cr frame comes through with its attachment; an op frame does not
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(e.wants("cr") && !e.wants("op"));

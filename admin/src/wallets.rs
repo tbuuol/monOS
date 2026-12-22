@@ -353,9 +353,9 @@ fn cache() -> &'static Mutex<HashMap<(String, String), Entry>> {
     static C: OnceLock<Mutex<HashMap<(String, String), Entry>>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
-/// schon gepruefte Coins (Netz, txid, vout) -> gemint?: ihr Block muss nicht noch einmal geholt werden
-fn checked() -> &'static Mutex<HashMap<(String, String, u32), bool>> {
-    static C: OnceLock<Mutex<HashMap<(String, String, u32), bool>>> = OnceLock::new();
+/// schon gepruefte Coins (Netz, Coin mit Betrag und Hoehe) -> gemint?: ihr Block muss nicht noch einmal geholt werden
+fn checked() -> &'static Mutex<HashMap<(String, Coin), bool>> {
+    static C: OnceLock<Mutex<HashMap<(String, Coin), bool>>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
@@ -388,13 +388,54 @@ fn scanners(net: &str) -> Vec<String> {
 
 /// arcade_coinscan bei einem Teiler, der es kann (wer ablehnt, wird fuer diese Kette 6 h uebersprungen)
 pub(crate) fn coinscan(net: &str, addresses: &[String]) -> Result<Value, String> {
+    coinscan_but(net, addresses, &[]).map(|(_, r)| r)
+}
+
+/// Dasselbe bei bis zu drei Teilern, alle genannten Coins zusammen: verschweigt einer welche, nennen sie die anderen
+/// (jeder Coin wird danach im Block nachgesehen, erfundene fallen dort heraus). Wer noch liest ("waiting"), zaehlt nur,
+/// wenn keiner fertig ist.
+fn coinscan_all(net: &str, addresses: &[String]) -> Result<Value, String> {
+    let reading = |r: &Value| r["waiting"].as_array().is_some_and(|w| w.iter().any(|x| x.as_str().is_some_and(|s| addresses.iter().any(|n| n == s))));
+    let (mut peers, mut done, mut waits) = (Vec::new(), Vec::new(), None);
+    for _ in 0..crate::borrow::MIN_SHARERS {
+        match coinscan_but(net, addresses, &peers) {
+            Ok((p, r)) => {
+                peers.push(p);
+                if reading(&r) {
+                    waits.get_or_insert(r);
+                } else {
+                    done.push(r);
+                }
+            }
+            Err(e) if peers.is_empty() => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(if done.is_empty() { waits.unwrap_or_default() } else { union(addresses, &done) })
+}
+
+/// Die Coins aller Antworten je Adresse, jeder einmal. Nennen zwei denselben mit anderem Betrag oder anderer Hoehe, bleiben
+/// beide stehen: im Block besteht nur der richtige.
+fn union(addresses: &[String], done: &[Value]) -> Value {
+    let mut coins = serde_json::Map::new();
+    for a in addresses {
+        let mut seen = std::collections::HashSet::new();
+        let list: Vec<Value> = done.iter().flat_map(|r| r["coins"][a.as_str()].as_array().cloned().unwrap_or_default())
+            .filter(|c| seen.insert(format!("{} {} {} {}", c[0].as_str().unwrap_or("").to_ascii_lowercase(), c[1], c[2], c[3])))
+            .collect();
+        coins.insert(a.clone(), json!(list));
+    }
+    json!({"coins": coins})
+}
+
+fn coinscan_but(net: &str, addresses: &[String], asked: &[String]) -> Result<(String, Value), String> {
     let mut last = String::new();
     for _ in 0..8 {
         let now = now();
         let skip: Vec<String> = {
             let mut g = no_scan().lock().unwrap();
             g.retain(|_, t| *t > now);
-            g.keys().filter(|(_, n)| n == net).map(|(p, _)| p.clone()).collect()
+            g.keys().filter(|(_, n)| n == net).map(|(p, _)| p.clone()).chain(asked.iter().cloned()).collect()
         };
         let prefer = scanners(net);
         let (peer, a) = crate::borrow::call_pick(net, &[("arcade_coinscan".into(), json!([{"addresses": addresses}]))], &skip, &prefer).map_err(|e| {
@@ -408,8 +449,8 @@ pub(crate) fn coinscan(net: &str, addresses: &[String]) -> Result<Value, String>
         })?;
         match a.first().map(answer) {
             Some(Ok(r)) => {
-                can_scan().lock().unwrap().insert((peer, net.to_string()), now);
-                return Ok(r.clone());
+                can_scan().lock().unwrap().insert((peer.clone(), net.to_string()), now);
+                return Ok((peer, r.clone()));
             }
             Some(Err(x)) if x.contains("too often") => return Err(format!("sharer: {x}")),
             Some(Err(x)) => {
@@ -442,7 +483,7 @@ fn check_in_blocks(net: &str, p: &ChainParams, script: &[u8], coins: &[Coin]) ->
         by_h.entry(c.3).or_default().push(c);
     }
     let asks: Vec<(String, Value)> = by_h.keys().map(|h| ("getblockhash".to_string(), json!([h]))).collect();
-    let Ok((_, hashes)) = crate::borrow::call(net, &asks) else { return (Vec::new(), coins.len()) };
+    let Ok(hashes) = crate::borrow::call_agreed(net, &asks) else { return (Vec::new(), coins.len()) };
     let (mut good, mut failed) = (Vec::new(), 0usize);
     for (cs, hash) in by_h.values().zip(&hashes) {
         let raw = answer(hash).ok().and_then(Value::as_str).and_then(|hash| {
@@ -456,7 +497,7 @@ fn check_in_blocks(net: &str, p: &ChainParams, script: &[u8], coins: &[Coin]) ->
         for c in cs {
             let t = Hash256::from_hex(&c.0).ok().and_then(|t| b.txs.iter().find(|x| x.txid == t));
             if let Some(t) = t.filter(|t| t.outputs.get(c.1 as usize).is_some_and(|o| o.value == c.2 && o.script_pubkey == script)) {
-                checked().lock().unwrap().insert((net.to_string(), c.0.clone(), c.1), t.is_coinbase());
+                checked().lock().unwrap().insert((net.to_string(), (*c).clone()), t.is_coinbase());
                 good.push((*c).clone());
             }
         }
@@ -464,16 +505,16 @@ fn check_in_blocks(net: &str, p: &ChainParams, script: &[u8], coins: &[Coin]) ->
     (good, failed)
 }
 
-/// Gepruefte Coins zaehlen: unverbraucht sagt der Teiler (gettxout); geminte erst ab der Reife. Err: nicht gefragt worden
+/// Gepruefte Coins zaehlen: unverbraucht sagt die Mehrheit der Teiler (gettxout); geminte erst ab der Reife. Err: nicht gefragt worden
 fn count_unspent(net: &str, p: &ChainParams, good: &[Coin], e: &mut Entry) -> Result<usize, String> {
     let mut failed = 0;
     for part in good.chunks(ASK_OUTS) {
         let calls: Vec<(String, Value)> = part.iter().map(|c| ("gettxout".to_string(), json!([c.0, c.1, true]))).collect();
-        let (_, a) = crate::borrow::call(net, &calls)?;
+        let a = crate::borrow::call_agreed(net, &calls)?;
         for (c, x) in part.iter().zip(&a) {
             match answer(x) {
                 Ok(r) if !r.is_null() => {
-                    let mined = checked().lock().unwrap().get(&(net.to_string(), c.0.clone(), c.1)) == Some(&true);
+                    let mined = checked().lock().unwrap().get(&(net.to_string(), c.clone())) == Some(&true);
                     add_coin(e, c, mined, r["confirmations"].as_u64().unwrap_or(0), p.coinbase_maturity);
                 }
                 Ok(_) => {}
@@ -500,7 +541,7 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)], progress: &dyn Fn(&str, Entry)) 
     let fail = |status: String, at: u64| addrs.iter().map(|_| Entry { at, status: status.clone(), ..Default::default() }).collect::<Vec<_>>();
     let Some(p) = params(net) else { return fail("unknown chain".into(), now()) };
     let names: Vec<String> = addrs.iter().map(|a| a.0.clone()).collect();
-    let found = match coinscan(net, &names) {
+    let found = match coinscan_all(net, &names) {
         Ok(r) => r,
         Err(x) => return fail(x, now()),
     };
@@ -516,7 +557,7 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)], progress: &dyn Fn(&str, Entry)) 
             Some((c.first()?.as_str()?.to_ascii_lowercase(), c.get(1)?.as_u64()? as u32, c.get(2)?.as_u64()?, c.get(3)?.as_u64()?))
         }).collect();
         e.coins = list.len();
-        let (old, new, over) = { let g = checked().lock().unwrap(); split_coins(list, |c| g.contains_key(&(net.to_string(), c.0.clone(), c.1))) };
+        let (old, new, over) = { let g = checked().lock().unwrap(); split_coins(list, |c| g.contains_key(&(net.to_string(), c.clone()))) };
         // Muenzen, die der Teiler gerade nicht (geprueft) lieferte: der Stand gilt, aber in RETRY nochmal (User 2026-12-02)
         let mut failed = match count_unspent(net, p, &old, &mut e) {
             Ok(n) => n,
@@ -1033,6 +1074,17 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coins_of_several_sharers_are_joined_once() {
+        let who = ["A".to_string(), "B".to_string()];
+        let r = union(&who, &[
+            json!({"coins": {"A": [["AA", 0, 5, 10]]}}),
+            json!({"coins": {"A": [["aa", 0, 5, 10], ["bb", 1, 7, 11]], "X": [["cc", 0, 1, 1]]}}),
+            json!({"coins": {"A": [["aa", 0, 900, 10]]}}),
+        ]);
+        assert_eq!(r, json!({"coins": {"A": [["AA", 0, 5, 10], ["bb", 1, 7, 11], ["aa", 0, 900, 10]], "B": []}}));
+    }
 
     #[test]
     fn sharers_that_scanned_are_asked_first_newest_first() {

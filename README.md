@@ -261,7 +261,7 @@ Werkzeuge: `system_status`, `logs` (Audit-Log/Syslog), `update_confirm`, `update
 ## Mesh
 
 Im Image läuft `meshd` und verbindet sich mit den Live-Arcades (keine Chain-Ankündigung). Er nimmt auch
-Verbindungen an: TCP **8421** auf IPv6 und IPv4, bis 32 eingehende (zusätzlich zu den 6 ausgehenden), und nennt den
+Verbindungen an: TCP **8421** auf IPv6 und IPv4, bis 3 eingehende (zusätzlich zu den 6 ausgehenden, je IP eine Arcade), und nennt den
 Port im Handshake – so können andere Knoten ihn ohne Tunnel erreichen. Dafür am Router Port 8421 (TCP) an das
 Gerät freigeben (IPv4: Portweiterleitung; IPv6: Freigabe für das Gerät, z.B. Fritzbox „Portfreigaben“).
 Anderer Port: Zahl in `/state/mesh/listen`, `0` = nur ausgehend; danach `/etc/init.d/S60meshd restart`.
