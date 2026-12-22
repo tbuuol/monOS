@@ -1,0 +1,11 @@
+[package]
+name = "arcade-chaindb"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "monOS: what the vendored arcade ledger rules need of a chain (blocks come from our own nodes), with the calls of arcade-v1's crate of that name"
+publish = false
+
+[dependencies]
+arcade-chain = { path = "../../chaind/vendor/arcade-chain" }
+arcade-store = { path = "../store" }

@@ -292,6 +292,46 @@ local function chain_state(name, up, now)
 	return v
 end
 
+-- Ledger der Arcade fuer tPEP und tARC (arcledger, eigenes Programm neben dem Admin; Plan v1-apps-ledger Schritt 2):
+-- sein Stand alle SYNC_EVERY s von 127.0.0.1:47720/status (nur lokal; nur Hoehen). Er steht als ein weiterer Index in
+-- der Kachel seiner Kette. Nicht eingerichtet (kein Startskript): keine Zeile.
+local LEDGER = { start = "/state/arcledger/start", disabled = "/state/arcledger/disabled", ask = "timeout 5 curl -s --max-time 4 http://127.0.0.1:47720/status" }
+local ledger_cache
+local function ledger(net, now)
+	local f = io.open(LEDGER.start, "r")
+	if not f then return nil end
+	f:close()
+	f = io.open(LEDGER.disabled, "r")
+	if f then f:close(); return nil end
+	if not ledger_cache or now - ledger_cache.t >= SYNC_EVERY then
+		local ok, d = pcall(json.decode, sh(LEDGER.ask) or "")
+		ok = ok and type(d) == "table"
+		-- antwortet er einmal nicht, bleibt der letzte Stand; ab dem zweiten Mal gilt er als stehend
+		local miss = ok and 0 or (ledger_cache and ledger_cache.miss or 0) + 1
+		ledger_cache = { t = now, miss = miss, v = ok and d or ledger_cache and ledger_cache.v or {} }
+	end
+	local s = ledger_cache.v[net]
+	if ledger_cache.miss > 1 or type(s) ~= "table" then
+		return ledger_cache.miss > 1 and { name = "ledger", height = 0, target = 0, pct = 0, done = false, error = "arcledger does not answer" } or nil
+	end
+	local start, tip = tonumber(s.start) or 0, tonumber(s.tip) or 0
+	local h = tonumber(s.height) or math.max(start - 1, 0)
+	local span = tip - start + 1
+	return { name = "ledger", height = h, target = tip, pct = round(span > 0 and math.max(0, math.min(100, 100 * (h - start + 1) / span)) or 0, 1),
+		done = tip > 0 and h + 2 >= tip }
+end
+-- eine Kopie des Standes mit dem Ledger als weiterem Index (der gemerkte Stand bleibt, wie er ist)
+local function with_ledger(state, net, now)
+	local l = type(state) == "table" and ledger(net, now)
+	if not l then return state end
+	local v = {}
+	for k, x in pairs(state) do v[k] = x end
+	v.indexes = {}
+	for i, x in ipairs(state.indexes or {}) do v.indexes[i] = x end
+	v.indexes[#v.indexes + 1] = l
+	return v
+end
+
 local function chains(now, running)
 	local list = chaind_list()
 	local core_up = running["chaind"] == true
@@ -302,6 +342,7 @@ local function chains(now, running)
 			local configured = list[n.name] ~= nil
 			nets[#nets + 1] = { label = n.label, name = n.name, configured = configured, up = configured and core_up,
 				state = configured and chain_state(n.name, core_up, now) or nil }
+			if n.name == "peptest" then nets[#nets].state = with_ledger(nets[#nets].state, "test", now) end
 		end
 		out[#out + 1] = { tab = t.tab, nets = nets }
 	end
@@ -542,7 +583,7 @@ local function collect()
 		mem = mem, disks = disks, drives = drives, state_mode = state_mode or "?",
 		temp_c = temp and round(temp, 1) or nil, power = power(),
 		net = net, gateway = gw, rx_bps = round(rx_rate), tx_bps = round(tx_rate),
-		services = services, chains = chains(now, running), arcnode = arcnode(now, running), stake = staking(now), mesh = mesh(), audit = audit(14), hist = hist,
+		services = services, chains = chains(now, running), arcnode = with_ledger(arcnode(now, running), "arctest", now), stake = staking(now), mesh = mesh(), audit = audit(14), hist = hist,
 	}
 end
 

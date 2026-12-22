@@ -932,13 +932,14 @@ const TIPS = window.__tips = {};   // die Infobox (eigenes Skript unten) liest s
 // Gruppen der Infobox (Nutzer 2026-12-20): Ueberschriften ohne Zahl, jede Zahl eine Zeile mit Balken; Omni und MoonBrix
 // je eine Zeile "Progress"; Ordinals = Inschriften, Runen, dann die Protokolle (BTC und LTC an derselben Stelle).
 // "ord" (wie weit Ord als Ganzes antwortet = der langsamere Teil) steht nicht mehr da, zaehlt aber fuer die Kachel.
-const IX_GROUPS = ['Core', 'Omni', 'MoonBrix', 'Ordinals', 'Other'];
-const ixGroup = n => n === 'coins' || n === 'txindex' || n === 'mweb' ? 'Core' : n === 'omni' ? 'Omni' : n === 'moonbrix' ? 'MoonBrix'
+// Arcade = der Ledger der Arcade fuer tPEP und tARC (arcledger, 2026-12-22).
+const IX_GROUPS = ['Core', 'Arcade', 'Omni', 'MoonBrix', 'Ordinals', 'Other'];
+const ixGroup = n => n === 'coins' || n === 'txindex' || n === 'mweb' ? 'Core' : n === 'ledger' ? 'Arcade' : n === 'omni' ? 'Omni' : n === 'moonbrix' ? 'MoonBrix'
   : n.startsWith('ord-') || n.startsWith('protocols-') ? 'Ordinals' : 'Other';
 const IX_ORDER = ['coins', 'txindex', 'mweb', 'ord-inscriptions', 'ord-runes', 'ord-sats', 'protocols-brc20', 'protocols-ltc20', 'protocols-brc20-prog',
   'protocols-sns', 'protocols-names', 'protocols-bitmap', 'protocols-litemaps'];
 const ixRank = n => { const i = IX_ORDER.indexOf(n); return i < 0 ? IX_ORDER.length : i; };
-const IX_LABEL = { coins: 'Coins', txindex: 'TX', mweb: 'MWEB', omni: 'Progress', ord: 'Ord', moonbrix: 'Progress', 'ord-inscriptions': 'Inscriptions', 'ord-runes': 'Runes', 'ord-sats': 'Sats',
+const IX_LABEL = { coins: 'Coins', txindex: 'TX', mweb: 'MWEB', ledger: 'Ledger', omni: 'Progress', ord: 'Ord', moonbrix: 'Progress', 'ord-inscriptions': 'Inscriptions', 'ord-runes': 'Runes', 'ord-sats': 'Sats',
   'protocols-brc20': 'BRC-20', 'protocols-brc20-prog': 'BRC2.0', 'protocols-sns': 'SNS', 'protocols-bitmap': 'Bitmap',
   'protocols-ltc20': 'LTC-20', 'protocols-names': 'Names', 'protocols-litemaps': 'Litemaps' };
 const ixLabel = n => IX_LABEL[n] || n.replace(/^protocols-/, '');
@@ -1160,6 +1161,7 @@ function buildChains(d) {
     n.state = stage === 'init'
       ? { stage: 'init', phase: 'blocks', headers: net, blocks: a.height, net, hpct: 100, bpct: pct }
       : { stage, blocks: a.height, indexed: a.height, net, bpct: stage === 'synchron' ? 100 : pct, ipct: 100 };
+    if (arr(a.indexes).length) n.state.indexes = a.indexes;
     if (a.update) {
       n.state.alarm = 'rule update';
       n.state.alarm_sub = `version ${a.update.version} from block ${a.update.from_block} · update needed`;

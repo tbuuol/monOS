@@ -1,0 +1,11 @@
+[package]
+name = "arcade-store"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "monOS: storage under the vendored arcade ledger rules (LMDB), with the calls of arcade-v1's crate of that name"
+publish = false
+
+[dependencies]
+heed = { version = "0.20", default-features = false, features = ["longer-keys", "read-txn-no-tls"] }
+thiserror = "1"

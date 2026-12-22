@@ -1,0 +1,8 @@
+#!/bin/sh
+# Startskript von arcledger (Ledger der Arcade fuer tPEP und tARC) fuer /etc/init.d/S65arcledger (ueber
+# node-supervise). Laeuft im Vordergrund; 3 = Programm oder Daten fehlen. Kerne 0-2 (taskset 7) und nice 10 wie arcnode.
+# Eigener Nutzer 1032: braucht nur 127.0.0.1 (Lese-Ports von chaind und arcnode) und sein Verzeichnis. Argumente von
+# node-supervise (-printtoconsole=0) werden ignoriert. Daten: /state/arcledger/data (NVMe), aus den Bloecken neu lesbar.
+D=/state/arcledger
+[ -x $D/bin/arcledger ] && [ -d $D/data ] || exit 3
+exec nice -n 10 taskset 7 /usr/lib/monos/runas 1032 1032 env ARCLEDGER_DIR=$D/data $D/bin/arcledger >> $D/arcledger.log 2>&1

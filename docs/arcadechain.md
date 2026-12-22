@@ -118,6 +118,11 @@ Bei Widerspruch gilt der Code von arcade-v1. „Martin“ in den Quellen ist der
 - Query-Werte kommen URL-kodiert (`%40owner%2Fname`).
 
 **Bewusst nicht (Entscheidungen des Users):**
+- **Ledger von tPEP und tARC** (seit 2026-12-22): eigenes Programm `arcledger` (Verzeichnis `ledger/`, Dienst S65arcledger,
+  Daten /state/arcledger/data, lesen auf 127.0.0.1:47720). Die Regeln in `ledger/vendor/` sind die Dateien aus arcade-v1,
+  unverändert; nach einer Regel-Änderung dort: Dateien neu kopieren, Höhen in `ledger/src/chains.rs` nachziehen, `RULES`
+  hochzählen (dann liest er neu ein, tPEP rund 6 Minuten, tARC Sekunden). Vergleichen: `/digest?net=test` gegen den
+  Rahmen `ix tip` anderer Arcades (d = Blöcke bis `at`, s = Gesamtstand).
 - ~~Selbst hosten der ARCADE-Chain~~: seit 2026-12-08 läuft der eigene Knoten `arcnode` (RPC 127.0.0.1:47710).
 - Unsere Blobs an andere ausliefern (`bq` beantworten): noch nicht.
 - Schreiben (Push, Fork, Issues): Stufe 3, eigener Plan nötig.

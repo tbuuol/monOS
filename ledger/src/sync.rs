@@ -1,0 +1,242 @@
+//! Ein Faden je Kette: Bloecke vom eigenen Knoten holen, die Regeln anwenden, einem Reorg des Knotens folgen
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use arcade_chain::{Block, Hash256, Tx};
+use arcade_chaindb::{undo, ChainDb, Indexer, Prevout, STATE};
+use arcade_ledger::extract::{class_b_marker, detect_class};
+use serde_json::{json, Value};
+
+use crate::chains::{self, Chain, Kind};
+use crate::node::Node;
+
+/// Bloecke je Schreibung beim Aufholen
+const STEP: u32 = 500;
+const EVERY: Duration = Duration::from_secs(5);
+
+pub const INDEXERS: [&dyn Indexer; 3] = [&arcade_ledger::engine::LedgerIndexer, &arcade_ledger::index::ProfileIndexer, &arcade_ledger::messages::MessageIndexer];
+
+pub struct Led {
+    pub chain: Chain,
+    pub node: Arc<Node>,
+    pub db: ChainDb,
+    /// (Hoehe des Knotens, letzter Fehler)
+    seen: Mutex<(Option<u32>, Option<String>)>,
+}
+
+fn e(x: impl std::fmt::Display) -> String {
+    x.to_string()
+}
+
+impl Led {
+    pub fn open(dir: &Path, chain: Chain, node: Node) -> Result<Led, String> {
+        let node = Arc::new(node);
+        let n = node.clone();
+        let db = ChainDb::open(&dir.join(chain.net), &INDEXERS, Box::new(move |id: &Hash256| Ok(n.txs(&[*id])?.remove(0)))).map_err(e)?;
+        let have = db.store(0).read(|r| r.get(STATE, b"rules")).map_err(e)?;
+        if have.as_deref() != Some(chains::RULES.as_bytes()) {
+            if have.is_some() {
+                eprintln!("arcledger: {}: other rules than before, reading again from block {}", chain.net, chain.start());
+            }
+            fresh(&db)?;
+        }
+        Ok(Led { chain, node, db, seen: Mutex::default() })
+    }
+
+    pub fn status(&self) -> Value {
+        let (tip, error) = self.seen.lock().unwrap().clone();
+        let height = self.db.height().ok().flatten();
+        json!({
+            "start": self.chain.start(), "height": height, "tip": tip, "error": error,
+            "synced": height.is_some() && height == tip && error.is_none(), "bytes": self.db.store(0).bytes(),
+        })
+    }
+
+    pub fn run(&self) {
+        let mut said = Instant::now();
+        loop {
+            let r = self.step();
+            let more = matches!(r, Ok(true));
+            let err = r.err();
+            {
+                let mut s = self.seen.lock().unwrap();
+                if err.is_some() && err != s.1 {
+                    eprintln!("arcledger: {}: {}", self.chain.net, err.as_deref().unwrap_or(""));
+                }
+                s.1 = err;
+            }
+            if more && said.elapsed() > Duration::from_secs(30) {
+                said = Instant::now();
+                eprintln!("arcledger: {}: at block {:?} of {:?}", self.chain.net, self.db.height().ok().flatten(), self.seen.lock().unwrap().0);
+            }
+            if !more {
+                std::thread::sleep(EVERY);
+            }
+        }
+    }
+
+    /// Ein Stueck weiter; Ok(true) = es gibt noch mehr
+    pub fn step(&self) -> Result<bool, String> {
+        let tip = self.node.tip()?;
+        self.seen.lock().unwrap().0 = Some(tip);
+        self.follow(tip)?;
+        let from = self.db.height().map_err(e)?.map_or(self.chain.start(), |h| h + 1);
+        if from > tip {
+            return Ok(false);
+        }
+        // Block 0 der ARCADE-Chain allein: der uebernommene Stand kommt genau danach
+        let to = if from == 0 { 0 } else { tip.min(from + STEP - 1) };
+        let blocks = self.node.blocks(&self.chain, from, to)?;
+        // die Bloecke eines Pakets muessen aufeinander folgen, auch auf unseren obersten
+        let mut prev = if from > self.chain.start() { self.db.hash_at(0, from - 1).map_err(e)? } else { None };
+        for b in &blocks {
+            if prev.is_some_and(|p| p != b.header.prev) {
+                return Ok(true); // der Knoten hat inzwischen gewechselt: follow() im naechsten Schritt
+            }
+            prev = Some(b.id);
+        }
+        let prevouts = self.prevouts(&blocks)?;
+        let rows: Vec<(u32, Block, Vec<Vec<Prevout>>)> = blocks.into_iter().zip(prevouts).enumerate().map(|(i, (b, p))| (from + i as u32, b, p)).collect();
+        self.db.connect(self.chain.params, &INDEXERS, &rows, tip.saturating_sub(undo::DEPTH)).map_err(e)?;
+        if to == 0 {
+            self.carry_in()?;
+        }
+        Ok(to < tip)
+    }
+
+    /// Unser oberster Block muss der des Knotens sein; sonst zurueck bis zum gemeinsamen
+    fn follow(&self, tip: u32) -> Result<(), String> {
+        let mut back = 0;
+        while let Some(h) = self.db.height().map_err(e)? {
+            if h == 0 && matches!(self.chain.kind, Kind::Arc { .. }) {
+                return self.carry_in();
+            }
+            // Knoten hinter uns (Neustart, liest noch): vergleichen, was er hat
+            let at = h.min(tip);
+            if at < self.chain.start() {
+                return Err(format!("the node is only at block {tip}"));
+            }
+            if self.node.hashes(at, at)?[0] == self.db.hash_at(0, at).map_err(e)?.unwrap_or(Hash256::ZERO) {
+                break;
+            }
+            if !self.db.disconnect().map_err(e)? {
+                eprintln!("arcledger: {}: a change of blocks deeper than {} blocks, reading again", self.chain.net, undo::DEPTH);
+                return fresh(&self.db);
+            }
+            back += 1;
+        }
+        if back > 0 {
+            eprintln!("arcledger: {}: {back} blocks taken back, now at {:?}", self.chain.net, self.db.height().ok().flatten());
+        }
+        Ok(())
+    }
+
+    /// ARCADE: der Stand, den Block 0 nennt, vor Block 1 (einmal)
+    fn carry_in(&self) -> Result<(), String> {
+        let Kind::Arc { ledger, .. } = &self.chain.kind else { return Ok(()) };
+        if self.db.store(0).read(|r| r.contains(STATE, b"snapshot")).map_err(e)? {
+            return Ok(());
+        }
+        let n = arcade_ledger::snapshot::import(&self.db, self.chain.params, &chains::snapshot(ledger)?).map_err(e)?;
+        self.db.store(0).write(|w| w.put(STATE, b"snapshot", b"1")).map_err(e)?;
+        eprintln!("arcledger: {}: {} tags, {} tokens, {} balances carried in by block 0", self.chain.net, n.tags, n.tokens, n.balances);
+        Ok(())
+    }
+
+    /// Die ausgegebenen Ausgaben je Transaktion, nur fuer Transaktionen der Arcade (die Regeln lesen nur diese)
+    fn prevouts(&self, blocks: &[Block]) -> Result<Vec<Vec<Vec<Prevout>>>, String> {
+        let p = self.chain.params;
+        let marker = class_b_marker(p);
+        let ours = |i: usize, t: &Tx| i > 0 && detect_class(t, &marker, p).is_some();
+        let mut need: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for b in blocks {
+            for (i, t) in b.txs.iter().enumerate() {
+                if ours(i, t) {
+                    need.extend(t.inputs.iter().map(|x| x.prevout.txid.0));
+                }
+            }
+        }
+        if need.is_empty() {
+            return Ok(blocks.iter().map(|b| b.txs.iter().map(|_| Vec::new()).collect()).collect());
+        }
+        // was im Paket selbst steht, muss nicht geholt werden
+        let mut have: HashMap<[u8; 32], Vec<(u64, Vec<u8>)>> = HashMap::new();
+        let outs = |t: &Tx| t.outputs.iter().map(|o| (o.value, o.script_pubkey.clone())).collect::<Vec<_>>();
+        for t in blocks.iter().flat_map(|b| &b.txs) {
+            if need.contains(&t.txid.0) {
+                have.insert(t.txid.0, outs(t));
+            }
+        }
+        let ask: Vec<Hash256> = need.iter().filter(|i| !have.contains_key(*i)).map(|i| Hash256(*i)).collect();
+        for (id, got) in ask.iter().zip(self.node.txs(&ask)?) {
+            let (raw, _) = got.ok_or_else(|| format!("the node does not have transaction {}", id.to_hex()))?;
+            let t = Tx::parse_with(&raw, &p.format).map_err(|x| format!("transaction {}: {x}", id.to_hex()))?;
+            if t.txid != *id {
+                return Err(format!("transaction {}: another one came", id.to_hex()));
+            }
+            have.insert(id.0, outs(&t));
+        }
+        blocks.iter().map(|b| b.txs.iter().enumerate().map(|(i, t)| {
+            if !ours(i, t) {
+                return Ok(Vec::new());
+            }
+            t.inputs.iter().map(|x| {
+                let o = have.get(&x.prevout.txid.0).and_then(|o| o.get(x.prevout.vout as usize)).ok_or_else(|| format!("transaction {} spends an output that is not there", t.txid.to_hex()))?;
+                Ok(Prevout { value: o.0, script: o.1.clone() })
+            }).collect()
+        }).collect()).collect()
+    }
+}
+
+fn fresh(db: &ChainDb) -> Result<(), String> {
+    db.wipe(&INDEXERS).map_err(e)?;
+    db.store(0).write(|w| w.put(STATE, b"rules", chains::RULES.as_bytes())).map_err(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcade_ledger::{engine, index};
+
+    /// Alles, was der Ledger einer Kette haelt, als eine Pruefsumme (ohne Bloecke und Stand)
+    fn all(l: &Led) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for t in INDEXERS.iter().flat_map(|i| i.tables()) {
+            for (k, v) in l.db.store(0).read(|r| r.scan_prefix(t.name, b"")).unwrap() {
+                h.update(format!("{} {} {}\n", t.name, hex::encode(k), hex::encode(v)));
+            }
+        }
+        hex::encode(h.finalize())
+    }
+
+    /// An einer KOPIE eingelesener Daten und den laufenden Knoten (ARCLEDGER_TEST_DIR): 900 Bloecke zuruecknehmen und
+    /// wieder lesen ergibt genau denselben Ledger
+    #[test]
+    #[ignore = "needs a copy of a ledger and our nodes"]
+    fn blocks_taken_back_and_read_again_give_the_same_ledger() {
+        let dir = std::path::PathBuf::from(std::env::var("ARCLEDGER_TEST_DIR").unwrap());
+        for (c, addr) in [(chains::tpep(), "127.0.0.1:44875"), (chains::tarc().unwrap(), "127.0.0.1:47711")] {
+            let l = Led::open(&dir, c, Node { addr: addr.into() }).unwrap();
+            while l.step().unwrap() {}
+            let (top, no) = (l.db.height().unwrap().unwrap(), l.chain.params.chain_no);
+            let before = (all(&l), engine::consensus_hash(&l.db, no).unwrap(), index::names_digest(&l.db, no).unwrap());
+            for _ in 0..900 {
+                assert!(l.db.disconnect().unwrap());
+            }
+            assert_eq!(l.db.height().unwrap(), Some(top - 900));
+            println!("{}: {} back from {top}, changed: {}", l.chain.net, 900, all(&l) != before.0);
+            while l.db.height().unwrap() < Some(top) {
+                let from = l.db.height().unwrap().unwrap() + 1;
+                let blocks = l.node.blocks(&l.chain, from, top.min(from + 99)).unwrap();
+                let pre = l.prevouts(&blocks).unwrap();
+                let rows: Vec<_> = blocks.into_iter().zip(pre).enumerate().map(|(i, (b, p))| (from + i as u32, b, p)).collect();
+                l.db.connect(l.chain.params, &INDEXERS, &rows, 0).unwrap();
+            }
+            assert_eq!((all(&l), engine::consensus_hash(&l.db, no).unwrap(), index::names_digest(&l.db, no).unwrap()), before, "{}", l.chain.net);
+        }
+    }
+}

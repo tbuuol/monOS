@@ -1,0 +1,121 @@
+//! Lesen auf 127.0.0.1 (nur GET, nur dieses Geraet: Admin und Monitor)
+//!
+//!   /status                              Stand beider Ketten
+//!   /digest?net=&at=                     Pruefsummen: d (Bloecke ab der ersten Hoehe bis `at`), s (Gesamtstand), n (@namen);
+//!                                        ohne `at` der Pruefpunkt, den arcade-v1 im Mesh nennt (engine::checkpoint)
+//!   /records?net=&h=                     was ein Block im Ledger geaendert hat (die Zeilen hinter seiner Pruefsumme)
+//!   /rows?net=&table=&prefix=&after=&limit=   Zeilen einer Tabelle: [Schluessel (hex, ohne Kettennummer), Wert]
+
+use std::sync::Arc;
+
+use arcade_ledger::{engine, index};
+use serde_json::{json, Value};
+
+use crate::sync::Led;
+
+const MAX_ROWS: usize = 5_000;
+
+pub fn serve(addr: &str, leds: Vec<Arc<Led>>) -> Result<(), String> {
+    let s = Arc::new(tiny_http::Server::http(addr).map_err(|e| format!("http {addr}: {e}"))?);
+    let leds = Arc::new(leds);
+    let hands: Vec<_> = (0..4).map(|_| {
+        let (s, leds) = (s.clone(), leds.clone());
+        std::thread::spawn(move || {
+            for rq in s.incoming_requests() {
+                let (code, v) = if *rq.method() != tiny_http::Method::Get {
+                    (405, json!({"error": "GET only"}))
+                } else {
+                    match answer(&leds, rq.url()) {
+                        Ok(v) => (200, v),
+                        Err(e) => (400, json!({"error": e})),
+                    }
+                };
+                let h = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+                let _ = rq.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code).with_header(h));
+            }
+        })
+    }).collect();
+    for h in hands {
+        let _ = h.join();
+    }
+    Err("http: the server stopped".into())
+}
+
+/// Ein Wert, wie ihn die Regeln ablegen: Guthaben sind vier Zahlen (frei, im Verkauf, in Annahme, im Tausch), sonst
+/// JSON oder Text; alles andere als {"hex": ...}
+fn value(table: &str, v: &[u8]) -> Value {
+    if table == engine::BALANCE && v.len() == 32 {
+        return v.chunks(8).map(|b| u64::from_be_bytes(b.try_into().unwrap())).collect();
+    }
+    if let Ok(j) = serde_json::from_slice(v) {
+        return j;
+    }
+    match std::str::from_utf8(v) {
+        Ok(t) if !t.chars().any(|c| c.is_control() && c != '\n') => t.into(),
+        _ => json!({"hex": hex::encode(v)}),
+    }
+}
+
+fn answer(leds: &[Arc<Led>], url: &str) -> Result<Value, String> {
+    let (path, q) = url.split_once('?').unwrap_or((url, ""));
+    // Werte sind Zahlen, hex und Tabellennamen: nichts davon ist im Pfad kodiert
+    let arg = |k: &str| q.split('&').filter_map(|p| p.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| v);
+    let num = |k: &str| arg(k).map(|v| v.parse::<u32>().map_err(|_| format!("{k}: a number"))).transpose();
+    let hex = |k: &str| arg(k).map(|v| hex::decode(v).map_err(|_| format!("{k}: hex"))).transpose();
+    if path == "/status" {
+        return Ok(Value::Object(leds.iter().map(|l| (l.chain.net.to_string(), l.status())).collect()));
+    }
+    let net = arg("net").ok_or("net is missing")?;
+    let l = leds.iter().find(|l| l.chain.net == net).ok_or("no ledger of that chain here")?;
+    let c = l.chain.params.chain_no;
+    let e = |x: arcade_store::StoreError| x.to_string();
+    match path {
+        "/digest" => {
+            let height = l.db.height().map_err(e)?.ok_or("nothing read yet")?;
+            let floor = engine::gates(l.chain.params).activation;
+            let at = num("at")?.or_else(|| engine::checkpoint(height, floor)).ok_or("no checkpoint yet")?;
+            if at > height || at < floor {
+                return Err(format!("at: {floor} to {height}"));
+            }
+            let block = l.db.hash_at(c, at).map_err(e)?.map(|b| b.to_hex());
+            Ok(json!({
+                "net": net, "floor": floor, "at": at, "block": block, "height": height,
+                "d": engine::range_digest(&l.db, c, floor, at).map_err(e)?,
+                "s": engine::consensus_hash(&l.db, c).map_err(e)?,
+                "n": index::names_digest(&l.db, c).map_err(e)?,
+            }))
+        }
+        "/records" => {
+            let h = num("h")?.ok_or("h is missing")?;
+            Ok(json!({"h": h, "digest": engine::block_digest(&l.db, c, h).map_err(e)?, "records": engine::block_records(&l.db, c, h).map_err(e)?}))
+        }
+        "/rows" => {
+            let table = arg("table").ok_or("table is missing")?;
+            let key = |k: Vec<u8>| [&c.to_be_bytes()[..], &k].concat();
+            let prefix = key(hex("prefix")?.unwrap_or_default());
+            let after = hex("after")?.map(key);
+            let limit = num("limit")?.map_or(100, |n| n as usize).clamp(1, MAX_ROWS);
+            let rows = l.db.store(c).read(|r| r.scan_after(table, &prefix, after.as_deref(), limit)).map_err(e)?;
+            Ok(json!({"rows": rows.into_iter().map(|(k, v)| {
+                json!([hex::encode(&k[2..]), value(table, &v)])
+            }).collect::<Vec<_>>()}))
+        }
+        _ => Err("no such page".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_are_told_as_what_they_are() {
+        let b: Vec<u8> = [5u64, 0, 7, u64::MAX].iter().flat_map(|n| n.to_be_bytes()).collect();
+        assert_eq!(value(engine::BALANCE, &b), json!([5, 0, 7, u64::MAX]));
+        assert_eq!(value(index::TAG, br#"{"a":"x"}"#), json!({"a": "x"}));
+        assert_eq!(value(index::TAG_BY_ADDRESS, b"alice"), json!("alice"));
+        assert_eq!(value(engine::ROWS, b"a|b\nc|d\n"), json!("a|b\nc|d\n"));
+        assert_eq!(value(engine::META, &[0, 0, 0, 9]), json!({"hex": "00000009"}));
+        assert_eq!(value(engine::TAG_DUE, b""), json!(""));
+    }
+}

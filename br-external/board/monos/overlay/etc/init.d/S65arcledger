@@ -1,0 +1,29 @@
+#!/bin/sh
+#
+# arcledger als Dienst: der Ledger der Arcade fuer tPEP und tARC (Rust, eigenes Programm neben dem Admin; Plan
+# v1-apps-ledger 2026-12-22, Schritt 2), sofern eingerichtet: /state/arcledger/start (Startskript des Geraets: Programm,
+# Nutzer 1032; startet im Vordergrund und gibt 3 zurueck, wenn Programm oder Daten fehlen). Er liest seine Bloecke von
+# chaind und arcnode, darum nach S62arcnode und S64chaind; fehlt ein Knoten, wartet er.
+# Abschalten: Datei /state/arcledger/disabled anlegen. Ueberwachung und Neustart: /usr/lib/monos/node-supervise.
+#
+
+NAME=arcledger PROC=arcledger START=/state/arcledger/start
+
+start() {
+	printf "Starting %s: " $NAME
+	if [ ! -x $START ]; then echo "nicht eingerichtet ($START)"; return 0; fi
+	if [ -f /state/$NAME/disabled ]; then echo "abgeschaltet (/state/$NAME/disabled)"; return 0; fi
+	rm -f /run/$NAME.stop
+	start-stop-daemon -S -b -m -p /run/$NAME-supervise.pid -x /usr/lib/monos/node-supervise -- $NAME $START && echo "OK" || echo "FAIL"
+}
+
+stop() {
+	printf "Stopping %s: " $NAME
+	/usr/lib/monos/node-stop $NAME $PROC
+}
+
+case "$1" in
+	start|stop) "$1";;
+	restart|reload) stop; start;;
+	*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1;;
+esac
