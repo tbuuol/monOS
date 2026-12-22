@@ -1,0 +1,27 @@
+#!/bin/sh
+#
+# kotfaucet: das Kotia-Faucet (Nutzer 2026-12-22), nach kotsign (S63) und chaind (S64), vor dem Admin (S67).
+# Einrichtung und Dateien: /usr/lib/monos/kotfaucet-supervise. Abschalten: Datei /state/kotfaucet/disabled.
+#
+
+start() {
+	printf "Starting kotfaucet: "
+	if [ ! -f /state/kotfaucet/keys/faucet.keys ]; then echo "nicht eingerichtet"; return 0; fi
+	rm -f /run/kotfaucet.stop
+	start-stop-daemon -S -b -m -p /run/kotfaucet-supervise.pid -x /usr/lib/monos/kotfaucet-supervise && echo "OK" || echo "FAIL"
+}
+
+stop() {
+	printf "Stopping kotfaucet: "
+	touch /run/kotfaucet.stop
+	start-stop-daemon -K -q -p /run/kotfaucet-supervise.pid
+	# busybox pkill -x vergleicht den vollen Programmpfad
+	pkill -x /usr/sbin/kotfaucet 2>/dev/null
+	echo "OK"
+}
+
+case "$1" in
+	start|stop) "$1";;
+	restart|reload) stop; sleep 1; start;;
+	*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1;;
+esac

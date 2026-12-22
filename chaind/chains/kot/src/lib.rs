@@ -15,6 +15,7 @@ mod index;
 mod kotia;
 mod owner;
 pub mod stake;
+pub mod faucet;
 pub mod signer;
 pub mod wallet;
 
