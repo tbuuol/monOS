@@ -267,6 +267,26 @@ pub(crate) fn share_rpc(port: &str, method: &str, params: Value) -> Result<Value
     Ok(v["result"].clone())
 }
 
+/// Mehrere Aufrufe in einem Paket am Lese-Port: je Aufruf Ergebnis oder Fehlertext, in der Reihenfolge der Aufrufe
+pub(crate) fn share_batch(port: &str, calls: &[(&str, Value)]) -> Result<Vec<Result<Value, String>>, String> {
+    let body = Value::Array(calls.iter().enumerate().map(|(n, (m, p))| json!({"jsonrpc": "1.0", "id": n, "method": m, "params": p})).collect()).to_string();
+    let mut s = TcpStream::connect_timeout(&port.parse().map_err(|_| "Port")?, Duration::from_secs(3)).map_err(|_| "node off".to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(20))).ok();
+    write!(s, "POST / HTTP/1.1\r\nHost: {port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        .map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).map_err(|e| e.to_string())?;
+    let at = resp.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
+    let v: Value = serde_json::from_slice(&resp[at..]).map_err(|_| "no answer".to_string())?;
+    let list = v.as_array().filter(|l| l.len() == calls.len()).ok_or("no answer")?;
+    list.iter().enumerate().map(|(n, a)| {
+        if a["id"].as_u64() != Some(n as u64) {
+            return Err("answers out of order".to_string());
+        }
+        Ok(if a["error"].is_null() { Ok(a["result"].clone()) } else { Err(a["error"]["message"].as_str().unwrap_or("error").to_string()) })
+    }).collect()
+}
+
 /// Senden auch, wenn der eigene Index hoechstens so viele Bloecke zurueckliegt (User 2026-12-02: "mit 6 Bloecken und
 /// Hinweis"); eine inzwischen ausgegebene Muenze lehnt das Netz ab, verloren geht nichts.
 const SEND_LAG: u64 = 6;
@@ -284,9 +304,9 @@ fn own_stage(port: &str) -> Result<Result<(), (u64, u64)>, String> {
 /// Coins einer Adresse am eigenen Knoten. `pegout` (MWEB, Nutzer 2026-12-22, Plan mweb-pegout-reife-plan-2026-12-22.md):
 /// ein Peg-out aus der HogEx, erst nach `pegout_maturity` Bloecken ausgebbar (Litecoin 6); die Seite zeigt
 /// "Peg-out · n/6 confirmations", danach "Peg-out"
-fn own_coins(port: &str, address: &str, pegout_maturity: u32) -> Result<Vec<Value>, String> {
+fn own_coins(net: &str, port: &str, address: &str, pegout_maturity: u32) -> Result<Vec<Value>, String> {
     let r = share_rpc(port, "getaddresscoins", json!([address]))?;
-    Ok(r.as_array().cloned().or_else(|| r["coins"].as_array().cloned()).unwrap_or_default().into_iter()
+    let mut list: Vec<Value> = r.as_array().cloned().or_else(|| r["coins"].as_array().cloned()).unwrap_or_default().into_iter()
         .map(|c| {
             let mut o = json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"], "confirmations": c["confirmations"], "height": c["height"], "coinbase": c["coinbase"]});
             if c["pegout"] == true {
@@ -295,7 +315,10 @@ fn own_coins(port: &str, address: &str, pegout_maturity: u32) -> Result<Vec<Valu
             }
             o
         })
-        .collect())
+        .collect();
+    // Muenzen mit Inscription oder Runes: "held" (ordguard.rs, Nutzer 2026-12-22)
+    crate::ordguard::mark(net, &mut list, &|calls| share_batch(port, calls));
+    Ok(list)
 }
 
 /// Die Reife eines MWEB-Peg-outs auf der Kette (Litecoin PEGOUT_MATURITY = 6, aus den Kettenregeln); 0 ohne MWEB
@@ -308,19 +331,40 @@ fn maturing(c: &Value, pegout_maturity: u32) -> bool {
     c["pegout"] == true && c["confirmations"].as_u64().unwrap_or(0) < u64::from(pegout_maturity)
 }
 
-/// Fuer andere Sender (Omni, MoonBrix): ein Coin aus coins_on, der als Peg-out noch reift (die Reife steht am Coin)
+/// Fuer jeden Sender: ein Coin aus coins_on, der nicht als Geld ausgegeben werden darf - mit Inscription oder Runes (oder
+/// darauf nicht geprueft, ordguard.rs), oder ein Peg-out, der noch reift
+pub fn blocked(c: &Value) -> bool {
+    c["held"].is_string() || pegout_maturing(c)
+}
+
+/// Ein Coin aus coins_on, der als Peg-out noch reift (die Reife steht am Coin)
 pub fn pegout_maturing(c: &Value) -> bool {
     c["pegout"] == true && c["confirmations"].as_u64().unwrap_or(0) < c["pegout_maturity"].as_u64().unwrap_or(6)
 }
 
-/// Kontostand aus den Coins am eigenen Knoten: verfuegbar (bestaetigt, ohne reifende Peg-outs), unbestaetigt,
+/// Kontostand aus den Coins am eigenen Knoten: verfuegbar (bestaetigt, ohne reifende Peg-outs, ohne Coins mit Inscription
+/// oder Runes), unbestaetigt,
 /// reifende Peg-outs (Summe) und die wenigsten Bestaetigungen unter ihnen (fuer "n/6")
 fn own_sums(cs: &[Value], pegout_maturity: u32) -> (u64, u64, u64, Option<u64>) {
     let sats = |x: &Value| x["sats"].as_u64().unwrap_or(0);
     let conf = |x: &Value| x["confirmations"].as_u64().unwrap_or(0);
-    let ripe = cs.iter().filter(|x| conf(x) > 0 && !maturing(x, pegout_maturity));
+    let kept = |x: &Value| x["held"].as_str().is_some_and(|w| w != "unchecked");
+    let ripe = cs.iter().filter(|x| conf(x) > 0 && !maturing(x, pegout_maturity) && !kept(x));
     let young: Vec<&Value> = cs.iter().filter(|x| conf(x) > 0 && maturing(x, pegout_maturity)).collect();
     (ripe.map(sats).sum(), cs.iter().filter(|x| conf(x) == 0).map(sats).sum(), young.iter().map(|x| sats(x)).sum(), young.iter().map(|x| conf(x)).min())
+}
+
+/// Zurueckgehaltene Coins fuer die Seite: "held"/"held_coins" (Inscription oder Runes, nicht in "confirmed"),
+/// "held_unchecked" (noch nicht geprueft: im Kontostand, aber gerade nicht ausgebbar)
+fn held_fields(item: &mut Value, cs: &[Value]) {
+    let ((n, sats), (u, _)) = crate::ordguard::sums(cs);
+    if n > 0 {
+        item["held"] = json!(sats);
+        item["held_coins"] = json!(n);
+    }
+    if u > 0 {
+        item["held_unchecked"] = json!(u);
+    }
 }
 
 /// Die Reife-Felder fuer die Seite (nur wenn ein Peg-out reift)
@@ -665,12 +709,13 @@ pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
                 // bleibt false (Senden erst, wenn synchron). Liefert der Knoten keine Muenzen: nur der Fortschritt.
                 Ok(Err((h, tip))) => {
                     for (t, a, _) in &ns {
-                        match own_coins(port, a, pegout_maturity_of(p)) {
+                        match own_coins(&net, port, a, pegout_maturity_of(p)) {
                             Ok(cs) => {
                                 let (confirmed, unconfirmed, young, least) = own_sums(&cs, pegout_maturity_of(p));
                                 let mut item = json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip, "confirmed": confirmed, "unconfirmed": unconfirmed, "coins": cs.len(),
                                     "sendable": tip.saturating_sub(h) <= SEND_LAG});
                                 maturing_fields(&mut item, young, least, pegout_maturity_of(p));
+                                held_fields(&mut item, &cs);
                                 items.push(item);
                             }
                             Err(_) => items.push(json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip})),
@@ -679,11 +724,12 @@ pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
                 }
                 Ok(Ok(())) => {
                     for (t, a, _) in &ns {
-                        match own_coins(port, a, pegout_maturity_of(p)) {
+                        match own_coins(&net, port, a, pegout_maturity_of(p)) {
                             Ok(cs) => {
                                 let (confirmed, unconfirmed, young, least) = own_sums(&cs, pegout_maturity_of(p));
                                 let mut item = json!({"type": t, "address": a, "ready": true, "confirmed": confirmed, "unconfirmed": unconfirmed, "coins": cs.len()});
                                 maturing_fields(&mut item, young, least, pegout_maturity_of(p));
+                                held_fields(&mut item, &cs);
                                 items.push(item);
                             }
                             Err(e) => items.push(json!({"type": t, "address": a, "ready": false, "error": e})),
@@ -873,8 +919,8 @@ pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, Stri
     kind_of(&script).ok_or("This address type is not kept here.")?;
     match src {
         Src::Own(port) => match own_stage(port)? {
-            Ok(()) => own_coins(port, address, pegout_maturity_of(p)),
-            Err((h, tip)) if tip.saturating_sub(h) <= SEND_LAG => own_coins(port, address, pegout_maturity_of(p)),
+            Ok(()) => own_coins(net, port, address, pegout_maturity_of(p)),
+            Err((h, tip)) if tip.saturating_sub(h) <= SEND_LAG => own_coins(net, port, address, pegout_maturity_of(p)),
             Err(_) => Err("The index of this chain is still building.".into()),
         },
         Src::Borrowed => {
@@ -970,6 +1016,10 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
     coins.retain(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
         && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
         && !maturing(c, pegout_maturity_of(p)));
+    // nie ausgegeben: Muenzen mit Inscription oder Runes (Nutzer 2026-12-22), auch nicht bei "All" oder einem Peg-in
+    let held_note = crate::ordguard::note(&coins, unit(net));
+    let ((held_n, held_sats), (unchecked_n, _)) = crate::ordguard::sums(&coins);
+    coins.retain(|c| !blocked(c));
     coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
     let left = if src == Src::Borrowed { coins.len().saturating_sub(MAX_INPUTS) } else { 0 };
     coins.truncate(coins.len() - left);
@@ -980,7 +1030,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
             total += c["sats"].as_u64().unwrap_or(0);
         }
         if inputs.is_empty() || total < fee + to_dust {
-            return Err(format!("{from} holds too little to send anything after the fee ({} {}).", fmt_pep(fee), unit(net)));
+            return Err(format!("{from} holds too little to send anything after the fee ({} {}).{held_note}", fmt_pep(fee), unit(net)));
         }
         total - fee
     } else {
@@ -992,7 +1042,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
             }
         }
         if inputs.is_empty() || total < amount + fee {
-            return Err(format!("Not enough {} on {from}: {} needed (with fee {}). \"All\" sends everything that is left.", unit(net), fmt_pep(amount + fee), fmt_pep(fee)));
+            return Err(format!("Not enough {} on {from}: {} needed (with fee {}). \"All\" sends everything that is left.{held_note}", unit(net), fmt_pep(amount + fee), fmt_pep(fee)));
         }
         amount
     };
@@ -1018,7 +1068,8 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         offers.clear();
     }
     offers.insert(id.clone(), (format!("#{net}"), tx.clone(), account.to_string()));
-    Ok(json!({"offer": id, "tx": tx, "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": is_testnet(net), "all": all, "left": left, "min_rate": min_rate(net)}))
+    Ok(json!({"offer": id, "tx": tx, "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": is_testnet(net), "all": all, "left": left, "min_rate": min_rate(net),
+        "held": held_sats, "held_coins": held_n, "held_unchecked": unchecked_n}))
 }
 
 /// Die signierte Transaktion zum Angebot: pruefen (dieselben Eingaenge und Ausgaenge) und weitergeben
@@ -1097,6 +1148,26 @@ mod tests {
         assert_eq!(scanners("xnet"), vec!["neu".to_string(), "alt".to_string()]);
         assert_eq!(scanners("ynet"), vec!["andere".to_string()]);
         assert!(scanners("znet").is_empty());
+    }
+
+    /// Coins mit Inscription oder Runes (ordguard.rs, Nutzer 2026-12-22): kein Sender nimmt sie, sie stehen nicht im
+    /// verfuegbaren Kontostand; ungepruefte stehen darin, sind aber auch nicht ausgebbar
+    #[test]
+    fn coins_with_inscriptions_or_runes_are_no_money() {
+        let c = |sats: u64, held: &str| {
+            let mut v = json!({"txid": format!("{sats:064x}"), "vout": 0, "sats": sats, "confirmations": 9, "coinbase": false});
+            if !held.is_empty() { v["held"] = json!(held); }
+            v
+        };
+        let cs = vec![c(100, ""), c(200, "inscription"), c(400, "runes"), c(800, "unchecked")];
+        assert_eq!(cs.iter().map(blocked).collect::<Vec<_>>(), [false, true, true, true]);
+        assert_eq!(own_sums(&cs, 6), (100 + 800, 0, 0, None));
+        let mut item = json!({});
+        held_fields(&mut item, &cs);
+        assert_eq!(item, json!({"held": 600, "held_coins": 2, "held_unchecked": 1}));
+        let mut none = json!({});
+        held_fields(&mut none, &cs[..1]);
+        assert_eq!(none, json!({}));
     }
 
     #[test]

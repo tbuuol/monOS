@@ -920,7 +920,7 @@ fn bad<T>(c: u16, e: impl Into<String>) -> Result<T, (u16, String)> {
 /// Befehl 23: mb_wallets)
 fn maker_funds(app: &App, maker: &str, net: &str) -> Result<u64, String> {
     if net == crate::mbx::NET {
-        return Ok(crate::wallets::coins_on(app, net, maker)?.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum());
+        return Ok(crate::wallets::coins_on(app, net, maker)?.iter().filter(|c| !crate::wallets::blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum());
     }
     let p = crate::wallets::params(net).ok_or("unknown chain")?;
     let addrs: Vec<String> = proven(maker).into_iter().filter(|(k, _)| k == p.key || k == net).map(|(_, a)| a).collect();
@@ -937,10 +937,10 @@ fn maker_funds(app: &App, maker: &str, net: &str) -> Result<u64, String> {
             crate::wallets::read_borrowed(net, &a);
             sum += crate::wallets::coins_on(app, net, &a)
                 .map_err(|e| format!("the maker's coins on {} are being read from the borrowed node - try again in a minute ({e})", chain_name(net)))?
-                .iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
+                .iter().filter(|c| !crate::wallets::blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
             continue;
         }
-        sum += crate::wallets::coins_on(app, net, &a).unwrap_or_default().iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
+        sum += crate::wallets::coins_on(app, net, &a).unwrap_or_default().iter().filter(|c| !crate::wallets::blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
     }
     Ok(sum)
 }

@@ -655,7 +655,7 @@ fn spendable(node: &dyn Node, address: &str, script: &[u8]) -> Result<Vec<Coin>,
     let mut list: Vec<Coin> = node.coins(address)?.into_iter()
         .filter(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
             && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
-            && !crate::wallets::pegout_maturing(&c))
+            && !crate::wallets::blocked(c))
         .filter_map(|c| Some(Coin { txid: c["txid"].as_str()?.to_ascii_lowercase(), vout: c["vout"].as_u64()? as u32, sats: c["sats"].as_u64()?,
             script: script.to_vec(), address: address.to_string(), kind }))
         .collect();
@@ -1342,7 +1342,14 @@ pub fn build(node: &dyn Node, b: &Value) -> Result<(Spec, Draft, Value), String>
         _ => Vec::new(),
     };
     // CreateFundedTransaction: ALLE Muenzen des Absenders (SelectAllCoins)
-    let draft = assemble(&spec, &mine, &fee_coins, fee)?;
+    let draft = assemble(&spec, &mine, &fee_coins, fee).map_err(|e| {
+        // fehlt Geld, weil Muenzen mit Inscription oder Runes zurueckgehalten werden: das sagen
+        let from = match &spec.layout {
+            Layout::Funded { fee_address, .. } => fee_address,
+            _ => &spec.from,
+        };
+        e + &crate::ordguard::note(&node.coins(from).unwrap_or_default(), site().unit)
+    })?;
     let decoded = dry_run(node, &spec, &unsigned_raw(&draft))?;
     Ok((spec, draft, decoded))
 }
@@ -2123,6 +2130,20 @@ mod tests {
         let mut bn = b.clone();
         bn["fromaddress"] = json!(p2pkh(27).0);
         assert_eq!(build(&m, &bn).unwrap_err(), "No matching accept order on the distributed exchange");
+    }
+
+    /// Eine Muenze mit Inscription oder Runes zahlt nie fuer Omni, auch wenn sie die groesste ist; fehlt dann Geld, steht es
+    /// in der Meldung
+    #[test]
+    fn held_coins_never_pay_for_omni() {
+        let (seller, buyer) = (p2pkh(28), p2pkh(29));
+        let offer = json!({"propertyid": 5, "seller": seller.0, "accepts": [{"buyer": buyer.0, "amount": "3", "amounttopay": "0.03000000", "blocksleft": 9}]});
+        let mut m = mock_with(&[(&buyer, &[1_000_000, 5_000_000])]).on("omni_getproperty", property(false, true, false, "x")).on("omni_getactivedexsells", json!([offer]));
+        m.coins.get_mut(&buyer.0).unwrap()[1]["held"] = json!("inscription");
+        assert_eq!(spendable(&m, &buyer.0, &buyer.1).unwrap().iter().map(|c| c.sats).collect::<Vec<_>>(), [1_000_000]);
+        let b = json!({"fn": "dexpay", "fromaddress": buyer.0, "toaddress": seller.0, "propertyid": 5, "amount": "0.03", "fee": 700});
+        let e = build(&m, &b).unwrap_err();
+        assert!(e.contains("Insufficient funds") && e.contains("Held back: 1 coin"), "{e}");
     }
 
     #[test]

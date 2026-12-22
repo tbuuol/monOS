@@ -151,7 +151,7 @@ pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, p
     let mut coins = crate::wallets::coins_on(app, NET, &from)?;
     let from_parent = |c: &Value| parent.is_some_and(|p| c["txid"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(p)));
     coins.retain(|c| (c["confirmations"].as_u64().unwrap_or(0) > 0 || from_parent(c)) && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
-        && !crate::wallets::pegout_maturing(c));
+        && !crate::wallets::blocked(c));
     if parent.is_some() && !coins.iter().any(from_parent) {
         return Err("The first transaction is not in the mempool (yet): its change cannot be spent.".into());
     }
