@@ -1083,6 +1083,31 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         "held": held_sats, "held_coins": held_n, "held_unchecked": unchecked_n}))
 }
 
+/// Die Coins, die eine Bitte einer App ausgeben darf: bestaetigt, reif, ohne Inscription oder Runes; groesste zuerst
+pub fn spendable(app: &App, net: &str, from: &str) -> Result<Vec<Value>, String> {
+    let (p, _) = chain_of(net)?;
+    read_borrowed(net, from);
+    let mut coins = coins_on(app, net, from)?;
+    coins.retain(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
+        && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
+        && !maturing(c, pegout_maturity_of(p)) && !blocked(c));
+    coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
+    Ok(coins)
+}
+
+/// Eine fertige Transaktion beim eigenen Knoten dieser Kette einreichen (nur eigene Knoten: tPEP, Kotia)
+pub fn broadcast_own(net: &str, hexs: &str) -> Result<(), String> {
+    let (p, src) = chain_of(net)?;
+    let Src::Own(port) = src else { return Err(format!("{} does not run here", p.name)) };
+    share_rpc(port, "sendrawtransaction", json!([hexs]))?;
+    for (k, e) in cache().lock().unwrap().iter_mut() {
+        if k.0 == net && !e.busy {
+            e.at = 0;
+        }
+    }
+    Ok(())
+}
+
 /// Eine unsignierte Transaktion auf `net` mit diesen Ausgaben (in dieser Reihenfolge), Coins nur von der P2PKH-Adresse
 /// `from` (die auch der Eigentuemer des Angebots ist), genau `fee` Gebuehr, Wechselgeld zuletzt zurueck. Fuer Bitten der
 /// Apps auf tPEP (sendreq.rs); dieselben Coins wie pay_offer: bestaetigt, reif, ohne Inscription oder Runes
@@ -1091,12 +1116,7 @@ pub fn fund_on(app: &App, from: &str, net: &str, mut outputs: Vec<Value>, fee: u
     let mine = script_to(p, from)?;
     let dust = dust_hex(net, &mine);
     let need = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>() + fee;
-    read_borrowed(net, from);
-    let mut coins = coins_on(app, net, from)?;
-    coins.retain(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
-        && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
-        && !maturing(c, pegout_maturity_of(p)) && !blocked(c));
-    coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
+    let coins = spendable(app, net, from)?;
     let (mut inputs, mut total) = (Vec::new(), 0u64);
     for c in &coins {
         inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]}));
@@ -1105,7 +1125,11 @@ pub fn fund_on(app: &App, from: &str, net: &str, mut outputs: Vec<Value>, fee: u
             break;
         }
     }
-    if inputs.is_empty() || total < need {
+    if inputs.is_empty() {
+        // ohne Coins ist auch die Gebuehr noch nicht bekannt
+        return Err(format!("There are no {} to spend on {from} yet: even the fee needs some.", unit(net)));
+    }
+    if total < need {
         return Err(format!("Not enough {} on {from}: {} needed (with fee).", unit(net), fmt_pep(need)));
     }
     let change = total - need;

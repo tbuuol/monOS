@@ -37,6 +37,9 @@ mod pagestore;
 mod rt;
 mod viewer;
 mod sendreq;
+mod writes;
+mod repoask;
+mod claim;
 mod trade;
 mod wallets;
 mod omni;
@@ -245,11 +248,9 @@ fn op_return_data(spk: &[u8]) -> Option<Vec<u8>> {
 /// Gegenstueck: OP_RETURN mit einem Datenpush. Bis 75 Bytes direkte Laenge, darueber OP_PUSHDATA1 (0x4c) -
 /// sonst waere z. B. 0x50 kein Push, sondern OP_RESERVED, und keine Arcade koennte die Daten lesen.
 fn op_return_script(d: &[u8]) -> String {
-    if d.len() <= 75 {
-        format!("6a{:02x}{}", d.len(), hex::encode(d))
-    } else {
-        format!("6a4c{:02x}{}", d.len(), hex::encode(d))
-    }
+    let mut s = vec![0x6a];
+    arcade_arc::script::push(&mut s, d);
+    hex::encode(s)
 }
 
 // ------------------------------------------------------------------ Zustand

@@ -22,6 +22,7 @@ mod q;
 mod sites;
 mod sitetext;
 mod sync;
+mod write;
 
 use std::sync::Arc;
 

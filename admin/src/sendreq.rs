@@ -13,6 +13,8 @@
 //! * Inschrift uebertragen: OP_RETURN "arcd" + AnyData-Kopf + "INSC" 01 02 <txid, Leitungs-Reihenfolge>, dazu eine
 //!   kleine Ausgabe an den Empfaenger, die nach determine_reference (appindex.rs reference) die Referenz ist; das
 //!   Wechselgeld geht an den Absender und zaehlt dort nicht. Nur der jetzige Besitzer.
+//! * Token, Markt und Spielstaende (Plan v1-apps-ledger Schritt 5): dieselbe Bitte, dieselbe Karte. Was sie tut und ob
+//!   es geht, sagt das Ledger-Programm (`plan`, arcledger write.rs), beim Bitten, beim Bau und vor dem Senden.
 //! * Gesendet wird auf der Kette der App (Nutzer 2026-12-22, appchain.rs): tPEP-Apps von der tPEP-Adresse des Kontos,
 //!   tARC-Apps von seiner tARC-Adresse, an eine Adresse dieser Kette oder einen @name. MoonBrix-Seiten bleiben bei
 //!   Coins auf Kotia. Adressen anderer Netze werden abgelehnt.
@@ -38,7 +40,7 @@ pub struct Ask {
     pub net: &'static str, // die Kette der App
     pub card: String,
     pub page: String,
-    pub kind: String, // coins | inscription
+    pub kind: String, // coins | inscription | token | market | state
     pub to: String,   // wie gebeten (Adresse oder @name)
     pub to_address: String,
     pub amount: String, // wie gebeten (Coins), "1" bei einer Inschrift
@@ -53,6 +55,9 @@ pub struct Ask {
     pub error: String,
     pub created: u64,
     pub offer: String, // das gebaute Angebot (fund), nur dieses wird gesendet
+    pub what: String,  // token, market, state: was die Bitte tut, in den Worten des Ledgers
+    pub plan: Value,   // und die Frage an ihn: {op, args}, beim Bau und beim Senden noch einmal gestellt
+    pub fee: u64,
 }
 
 impl Ask {
@@ -60,7 +65,7 @@ impl Ask {
         json!({"id": self.id, "account": self.account, "address": self.address, "net": self.net, "card": self.card, "page": self.page,
             "kind": self.kind, "to": self.to, "to_address": self.to_address, "amount": self.amount, "sats": self.sats,
             "inscription": self.inscription, "name": self.name, "label": self.label, "note": self.note, "ref": self.r#ref,
-            "status": self.status, "txid": self.txid, "error": self.error, "created": self.created})
+            "status": self.status, "txid": self.txid, "error": self.error, "created": self.created, "what": self.what, "plan": self.plan, "fee": self.fee})
     }
     fn from_json(v: &Value) -> Option<Ask> {
         let s = |k: &str| v[k].as_str().map(String::from);
@@ -69,6 +74,7 @@ impl Ask {
             to: s("to")?, to_address: s("to_address")?, amount: s("amount")?, sats: v["sats"].as_u64()?,
             inscription: s("inscription")?, name: s("name")?, label: s("label")?, note: s("note")?, r#ref: s("ref")?,
             status: s("status")?, txid: s("txid")?, error: s("error")?, created: v["created"].as_u64()?, offer: String::new(),
+            what: s("what").unwrap_or_default(), plan: v["plan"].clone(), fee: v["fee"].as_u64().unwrap_or(0),
         })
     }
 }
@@ -117,10 +123,16 @@ fn save(s: &Store) {
 
 /// Wie eine Seite eine Bitte sieht (app.py _page_send_told)
 fn told(a: &Ask, confirmations: Option<u64>) -> Value {
-    let mut v = json!({"id": a.id, "kind": a.kind, "to": a.to, "amount": a.amount, "propertyid": null,
+    let mut v = json!({"id": a.id, "kind": a.kind, "to": a.to, "amount": a.amount, "propertyid": a.plan["args"]["propertyid"],
         "status": a.status, "txid": a.txid, "error": a.error, "chain": a.net});
     if a.kind == "inscription" {
         v["inscription"] = json!(a.inscription);
+    }
+    if !a.what.is_empty() {
+        v["what"] = json!(a.what);
+    }
+    if a.fee > 0 {
+        v["fee"] = json!(a.fee);
     }
     if let Some(c) = confirmations {
         v["confirmations"] = json!(c);
@@ -134,7 +146,7 @@ fn for_window(app: &App, a: &Ask) -> Value {
     let at = if appchain::is_app_net(a.net) { "@" } else { "" };
     let tag = appchain::tag(app, a.net, &a.to_address).map(|t| format!("{at}{t}"));
     json!({"id": a.id, "kind": a.kind, "to": a.to, "to_address": a.to_address, "to_tag": tag, "amount": a.amount, "sats": a.sats,
-        "inscription": a.inscription, "name": a.name, "label": a.label, "note": a.note, "status": a.status, "created": a.created,
+        "inscription": a.inscription, "name": a.name, "label": a.label, "note": a.note, "status": a.status, "created": a.created, "what": a.what,
         "net": a.net, "chain_name": crate::appnets::name_of(a.net), "unit": crate::wallets::unit(a.net), "testnet": crate::wallets::is_testnet(a.net)})
 }
 
@@ -233,8 +245,8 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
         }
     }
     let kind = b["kind"].as_str().unwrap_or("").to_string();
-    if kind != "coins" && kind != "inscription" {
-        return (400, json!({"error": "a page may ask for coins or an inscription"}));
+    if !matches!(kind.as_str(), "coins" | "inscription" | "token") {
+        return (400, json!({"error": "a page may ask for coins, a token or an inscription"}));
     }
     let to = b["to"].as_str().unwrap_or("").trim().to_string();
     if to.is_empty() {
@@ -248,6 +260,7 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
         return (400, json!({"error": "that is the player's own address"}));
     }
     let (mut amount, mut sats, mut inscription, mut name) = ("1".to_string(), 0u64, String::new(), String::new());
+    let (mut what, mut plan) = (String::new(), Value::Null);
     if kind == "coins" {
         let Some(s) = parse_amount(&b["amount"]) else { return (400, json!({"error": "say who to pay and how much (amount in coins, e.g. \"1.5\")"})) };
         let least = crate::wallets::dust_for(t.net, &to_address).unwrap_or(0);
@@ -256,6 +269,13 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
         }
         sats = s;
         amount = match &b["amount"] { Value::String(x) => x.trim().to_string(), v => v.to_string() };
+    } else if kind == "token" {
+        amount = match &b["amount"] { Value::String(x) => x.trim().to_string(), v => v.to_string() };
+        plan = json!({"op": "token", "args": {"propertyid": b["propertyid"], "amount": b["amount"], "to": to_address}});
+        match planned(t.net, &t.address, &plan) {
+            Ok(v) => what = v["what"].as_str().unwrap_or("").to_string(),
+            Err(e) => return (400, json!({"error": e})),
+        }
     } else {
         let Some((txid, piece)) = crate::r::find(t.net, b["inscription"].as_str().unwrap_or("")) else { return (400, json!({"error": "there is no such inscription"})) };
         if !crate::home::same_key(&piece.owner, &t.address) {
@@ -266,28 +286,64 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
         inscription = txid;
     }
     let clip = |k: &str, n: usize| b[k].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(n).collect::<String>();
+    put(app, Ask {
+        id: String::new(), account: t.account.clone(), address: t.address.clone(), net: t.net, card: t.card.clone(), page: t.page.clone(),
+        kind, to: to.chars().take(120).collect(), to_address, amount: amount.chars().take(40).collect(), sats, inscription, name,
+        label: clip("label", 60), note: clip("note", 140), r#ref, status: "pending".into(), txid: String::new(), error: String::new(),
+        created: now(), offer: String::new(), what, plan, fee: 0,
+    })
+}
+
+/// Eine Bitte, deren Inhalt das Ledger-Programm kennt: Markt (place, cancel, take) oder Spielstand (state)
+pub fn file_plan(app: &App, t: &crate::viewer::Ticket, kind: &str, op: &str, args: Value) -> (u16, Value) {
+    let plan = json!({"op": op, "args": args});
+    let v = match planned(t.net, &t.address, &plan) {
+        Ok(v) => v,
+        Err(e) => return (400, json!({"ok": false, "error": e})),
+    };
+    let to = v["to"].as_str().unwrap_or("").to_string();
+    let sats = v["outs"].as_array().into_iter().flatten().filter_map(|o| o["value"].as_u64()).sum();
+    let (code, mut r) = put(app, Ask {
+        id: String::new(), account: t.account.clone(), address: t.address.clone(), net: t.net, card: t.card.clone(), page: t.page.clone(),
+        kind: kind.into(), to: to.clone(), to_address: to, amount: String::new(), sats, inscription: String::new(), name: String::new(),
+        label: String::new(), note: String::new(), r#ref: String::new(), status: "pending".into(), txid: String::new(), error: String::new(),
+        created: now(), offer: String::new(), what: v["what"].as_str().unwrap_or("").into(), plan, fee: 0,
+    });
+    if !v["updates"].is_null() {
+        r["updates"] = v["updates"].clone();
+    }
+    (code, r)
+}
+
+/// Was das Ledger-Programm zu dieser Bitte jetzt sagt
+fn planned(net: &str, who: &str, plan: &Value) -> Result<Value, String> {
+    if !appchain::is_app_net(net) {
+        return Err("tokens and records are written by apps on tPEP and tARC only".into());
+    }
+    crate::ledger::plan(net, plan["op"].as_str().unwrap_or(""), who, &plan["args"])
+}
+
+fn put(app: &App, mut a: Ask) -> (u16, Value) {
     with(app, |s| {
-        let waiting = s.rows.values().filter(|a| a.account == t.account && a.status == "pending").count();
+        let waiting = s.rows.values().filter(|x| x.account == a.account && x.status == "pending").count();
         if waiting >= MAX_WAITING {
             return (429, json!({"error": format!("{MAX_WAITING} requests are already waiting")}));
         }
         if s.rows.len() >= MAX_ROWS {
             return (503, json!({"error": "too many requests on this arcade, try again later"}));
         }
-        let mut idb = [0u8; 12];
-        getrandom::getrandom(&mut idb).ok();
-        let id = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, idb);
-        let a = Ask {
-            id: id.clone(), account: t.account.clone(), address: t.address.clone(), net: t.net, card: t.card.clone(), page: t.page.clone(),
-            kind, to: to.chars().take(120).collect(), to_address, amount: amount.chars().take(40).collect(), sats, inscription, name,
-            label: clip("label", 60), note: clip("note", 140), r#ref, status: "pending".into(), txid: String::new(), error: String::new(),
-            created: now(), offer: String::new(),
-        };
+        a.id = new_id();
         let v = told(&a, None);
-        s.rows.insert(id, a);
+        s.rows.insert(a.id.clone(), a);
         save(s);
         (202, v)
     })
+}
+
+pub fn new_id() -> String {
+    let mut b = [0u8; 12];
+    getrandom::getrandom(&mut b).ok();
+    base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b)
 }
 
 /// GET /r/send/<id>: wie die Bitte steht (mit Bestaetigungen, wenn gesendet)
@@ -326,13 +382,21 @@ fn mine(app: &App, account: &str, id: &str) -> Result<Ask, (u16, String)> {
 
 /// Die unsignierte Transaktion zur Bitte (Coins nur von der Adresse des Kontos): {offer, tx, fee}. Coins auf Kotia mit
 /// genau b.fee Gebuehr (der Browser baut zuerst mit 0, signiert, liest die Groesse ab, wie bei jeder Zahlung).
-pub fn build(app: &App, account: &str, id: &str, b: &Value) -> Result<Value, (u16, String)> {
-    let a = mine(app, account, id)?;
+/// `key`: der oeffentliche Schluessel der Adresse, nur fuer lange Eintraege (Class B) noetig.
+pub fn build(app: &App, account: &str, id: &str, key: Option<&[u8]>, b: &Value) -> Result<Value, (u16, String)> {
+    let mut a = mine(app, account, id)?;
     if a.kind == "inscription" && !owns(a.net, &a.inscription, &a.address) {
         fail(app, id, "that inscription is not yours to send any more");
         return Err((409, "that inscription is not yours to send any more".into()));
     }
-    let outs = outputs(a.net, &a.kind, &a.to_address, a.sats, &a.inscription).map_err(|e| (400, e))?;
+    let outs = if a.plan.is_null() {
+        outputs(a.net, &a.kind, &a.to_address, a.sats, &a.inscription)
+    } else {
+        planned(a.net, &a.address, &a.plan).and_then(|v| {
+            a.what = v["what"].as_str().unwrap_or("").into();
+            crate::writes::outputs(a.net, &a.address, key, &v)
+        })
+    }.map_err(|e| (400, e))?;
     // ARCADE: Gebuehr und Coins wie arcade-v1 (arcpay.rs, steht mit dem Bau fest); sonst misst der Browser
     let mut v = if a.net == crate::arc::NET {
         crate::arcpay::fund_outputs(app, &a.address, outs, "#Sent by app")?
@@ -350,6 +414,7 @@ pub fn build(app: &App, account: &str, id: &str, b: &Value) -> Result<Value, (u1
     with(app, |s| {
         if let Some(x) = s.rows.get_mut(id) {
             x.offer = offer;
+            x.what = a.what.clone();
         }
     });
     v["request"] = for_window(app, &a);
@@ -367,12 +432,18 @@ pub fn send(app: &App, account: &str, id: &str, b: &Value) -> Result<Value, (u16
         fail(app, id, "that inscription is not yours to send any more");
         return Err((409, "that inscription is not yours to send any more".into()));
     }
+    if !a.plan.is_null() {
+        // seit dem Bau kann sich der Stand geaendert haben (Angebot weg, Token schon unterwegs)
+        planned(a.net, &a.address, &a.plan).map_err(|e| (409, format!("{e} - nothing sent")))?;
+    }
+    let fee = app.offers.lock().unwrap().get(&offer).and_then(|o| o.1["fee"].as_u64()).unwrap_or(0);
     set(app, id, |x| x.status = "approved".into());
     match crate::send_offer(app, &a.address, b) {
         Ok((txid, _)) => {
             set(app, id, |x| {
                 x.status = "sent".into();
                 x.txid = txid.clone();
+                x.fee = fee;
             });
             crate::log(&format!("App-Bitte {} gesendet: {txid}", a.kind));
             Ok(json!({"ok": true, "txid": txid}))

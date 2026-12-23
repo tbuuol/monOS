@@ -82,6 +82,8 @@ pub fn serve(app: Arc<App>, listen: String) {
                 "/r/access.js" => Some(include_str!("../web/shims/access.js")),
                 "/r/realtime.js" => Some(include_str!("../web/shims/realtime.js")),
                 "/r/swap.js" => Some(include_str!("../web/shims/swap.js")),
+                "/r/market.js" => Some(include_str!("../web/shims/market.js")),
+                "/r/state.js" => Some(include_str!("../web/shims/state.js")),
                 _ => None,
             };
             if let Some(js) = shim {
@@ -106,22 +108,38 @@ pub fn serve(app: Arc<App>, listen: String) {
             let origin = header_of(&req, "Origin");
             if req.method().as_str() == "POST" && path.starts_with("/r/") {
                 let query = url.split_once('?').map(|x| x.1).unwrap_or("").to_string();
-                let mut body = String::new();
-                let most = 16 * 1024;
-                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), most), &mut body);
-                let body: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-                let (code, v) = crate::r::post(&app, path, &query, &pass, origin.as_deref(), &body).unwrap_or((404, serde_json::json!({"error": "not answered by this arcade yet"})));
-                let _ = req.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code)
-                    .with_header(h("Content-Type: application/json; charset=utf-8"))
-                    .with_header(h("Access-Control-Allow-Origin: *"))
-                    .with_header(h("Cache-Control: no-store")));
+                // Bitten an Repos (repoask.rs) bringen Texte und Packs mit: so viel liest die Box nur von einer Seite, deren
+                // Betrachter zugestimmt hat, und nur POSTS_AT_ONCE zugleich. Jede Bitte in einem eigenen Faden: das
+                // Ledger-Programm und der Knoten werden gefragt
+                let big = path.starts_with("/r/repo/") && crate::r::may_push(&app, &query, &pass, origin.as_deref());
+                let most = if big { crate::repoask::MAX_BODY } else { 16 * 1024 };
+                let (app, path, slot) = (app.clone(), path.to_string(), Slot::of(&POSTS_BUSY, POSTS_AT_ONCE));
+                std::thread::spawn(move || {
+                    let h = |s: &str| s.parse::<tiny_http::Header>().unwrap_or_else(|_| "X-Header-Dropped: 1".parse().unwrap());
+                    let (code, v) = if slot.is_none() {
+                        (503, serde_json::json!({"error": "busy, try again in a moment"}))
+                    } else {
+                        let mut body = Vec::new();
+                        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(req.as_reader(), most + 1), &mut body);
+                        if body.len() as u64 > most {
+                            (413, serde_json::json!({"error": format!("a request is at most {} KB", most / 1000)}))
+                        } else {
+                            let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                            crate::r::post(&app, &path, &query, &pass, origin.as_deref(), &body).unwrap_or((404, serde_json::json!({"error": "not answered by this arcade yet"})))
+                        }
+                    };
+                    let _ = req.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code)
+                        .with_header(h("Content-Type: application/json; charset=utf-8"))
+                        .with_header(h("Access-Control-Allow-Origin: *"))
+                        .with_header(h("Cache-Control: no-store")));
+                });
                 continue;
             }
             // Arcade Git, nur lesen (arcgit.rs, arcblob.rs): jede Frage in einem eigenen Faden, weil Blobs erst von den
             // verbundenen Arcades kommen koennen (bis ~60 s); hoechstens GIT_AT_ONCE zugleich
             if (path.starts_with("/r/git/") || path.starts_with("/git/@")) && matches!(req.method().as_str(), "GET" | "HEAD") {
                 let (path, query) = (path.to_string(), url.split_once('?').map(|x| x.1.to_string()).unwrap_or_default());
-                let slot = GitSlot::take();
+                let slot = Slot::of(&GIT_BUSY, GIT_AT_ONCE);
                 let job = move || {
                     let h = |s: &str| s.parse::<tiny_http::Header>().unwrap_or_else(|_| "X-Header-Dropped: 1".parse().unwrap());
                     let a = if slot.is_some() { git_answer(&path, &query) } else { GitAnswer::text(503, "busy, try again in a moment\n") };
@@ -141,7 +159,7 @@ pub fn serve(app: Arc<App>, listen: String) {
             // Webseiten auf Namen (sites.rs): wie eine Inschrift in der Sandbox. Eigener Faden: der Ledger fragt den Knoten,
             // und ein Blob kann erst von einer anderen Arcade kommen
             if (path.starts_with("/site/") || path.starts_with("/lib/")) && matches!(req.method().as_str(), "GET" | "HEAD") {
-                let (app, path, slot) = (app.clone(), path.to_string(), GitSlot::take());
+                let (app, path, slot) = (app.clone(), path.to_string(), Slot::of(&GIT_BUSY, GIT_AT_ONCE));
                 std::thread::spawn(move || {
                     let h = |s: &str| s.parse::<tiny_http::Header>().unwrap_or_else(|_| "X-Header-Dropped: 1".parse().unwrap());
                     let a = if slot.is_some() { crate::sites::serve(&app, &path) } else {
@@ -216,22 +234,26 @@ pub fn serve(app: Arc<App>, listen: String) {
     }
 }
 
-/// Fragen an Arcade Git, die zugleich beantwortet werden
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+/// Fragen an Arcade Git, die zugleich beantwortet werden, und Bitten von Apps (POST)
 const GIT_AT_ONCE: usize = 16;
-static GIT_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const POSTS_AT_ONCE: usize = 8;
+static GIT_BUSY: AtomicUsize = AtomicUsize::new(0);
+static POSTS_BUSY: AtomicUsize = AtomicUsize::new(0);
 
-struct GitSlot;
+/// Ein Platz, solange er gehalten wird
+struct Slot(&'static AtomicUsize);
 
-impl GitSlot {
-    fn take() -> Option<GitSlot> {
-        use std::sync::atomic::Ordering::SeqCst;
-        GIT_BUSY.fetch_update(SeqCst, SeqCst, |n| (n < GIT_AT_ONCE).then_some(n + 1)).ok().map(|_| GitSlot)
+impl Slot {
+    fn of(busy: &'static AtomicUsize, most: usize) -> Option<Slot> {
+        busy.fetch_update(SeqCst, SeqCst, |n| (n < most).then_some(n + 1)).ok().map(|_| Slot(busy))
     }
 }
 
-impl Drop for GitSlot {
+impl Drop for Slot {
     fn drop(&mut self) {
-        GIT_BUSY.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.fetch_sub(1, SeqCst);
     }
 }
 
@@ -274,11 +296,11 @@ mod git_tests {
 
     #[test]
     fn git_slots_are_limited_and_come_back() {
-        let v: Vec<GitSlot> = std::iter::from_fn(GitSlot::take).collect();
+        let v: Vec<Slot> = std::iter::from_fn(|| Slot::of(&GIT_BUSY, GIT_AT_ONCE)).collect();
         assert_eq!(v.len(), GIT_AT_ONCE);
-        assert!(GitSlot::take().is_none());
+        assert!(Slot::of(&GIT_BUSY, GIT_AT_ONCE).is_none());
         drop(v);
-        assert!(GitSlot::take().is_some());
+        assert!(Slot::of(&GIT_BUSY, GIT_AT_ONCE).is_some());
     }
 
     #[test]

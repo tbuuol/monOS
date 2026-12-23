@@ -179,6 +179,12 @@ pub fn explore(net: &str, name: &str, args: &Value) -> R {
     if code == 200 { Ok(v) } else { Err(v["error"].as_str().unwrap_or(DOWN).to_string()) }
 }
 
+/// Was die Bitte `op` von `who` auf die Kette schreiben wuerde, geprueft am jetzigen Stand (arcledger write.rs)
+pub fn plan(net: &str, op: &str, who: &str, args: &Value) -> R {
+    let (code, v) = ask(net, &format!("/write/{op}"), &[("who", who), ("args", &args.to_string())])?;
+    if code == 200 { Ok(v) } else { Err(v["error"].as_str().unwrap_or(DOWN).to_string()) }
+}
+
 /// Der @name auf genau dieser Kette: (Name, Adresse, Hoehe des Claims); gefragt wird mit `tag` oder `address`
 pub fn holder(net: &str, by: &str, v: &str) -> Result<Option<(String, String, u32)>, String> {
     match ask(net, "/holder", &[(by, v)])? {

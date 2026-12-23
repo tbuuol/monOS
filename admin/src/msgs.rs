@@ -177,7 +177,7 @@ pub fn class_b_outputs(from: &str, pubkey: &[u8], arcm: &[u8]) -> Result<Vec<(u6
 pub fn class_b_payload(from: &str, pubkey: &[u8], payload: &[u8]) -> Result<Vec<(u64, String)>, String> {
     let n = payload.len().div_ceil(30);
     if n > MAX_PACKETS {
-        return Err(format!("too long for one ARCADE transaction ({} bytes, at most {})", payload.len(), MAX_PACKETS * 30));
+        return Err(format!("too long for one transaction ({} bytes, at most {})", payload.len(), MAX_PACKETS * 30));
     }
     if pubkey.len() != 33 {
         return Err("the account's public key is missing".into());

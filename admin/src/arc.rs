@@ -620,6 +620,27 @@ pub fn node_blob(id: &Hash) -> Result<BlobOut, String> {
         class: r["class"].as_u64().and_then(|c| u8::try_from(c).ok()).unwrap_or(255) })
 }
 
+/// Die Kette, deren Blob-Regeln gelten (repoask.rs)
+pub fn net() -> Net {
+    def().net
+}
+
+/// Die Spitze des eigenen Knotens
+pub fn node_height() -> Result<u64, String> {
+    node_one("status", json!([]))?["height"].as_u64().ok_or("the ARCADE node gives no height".into())
+}
+
+/// In welchem Block dieser Blob steht; None: in keinem (oder der Knoten kennt ihn nicht)
+pub fn blob_height(id: &str) -> Option<u64> {
+    node_one("getblob", json!([id, false])).ok()?["height"].as_u64()
+}
+
+/// Einen Blob vor seiner Transaktion beim eigenen Knoten hinterlegen; er geht mit ihr an die anderen Arcades
+pub fn put_blob(bytes: &[u8]) -> Result<(), String> {
+    let id = node_one("putblob", json!([hex::encode(bytes)]))?;
+    if id.as_str() == Some(hex::encode(blob_id(bytes)).as_str()) { Ok(()) } else { Err("the node names another blob".into()) }
+}
+
 /// Ein Aufruf: das Ergebnis oder der Fehler als Text
 pub fn one(method: &str, params: Value) -> Result<Value, String> {
     let a = call(&[(method.to_string(), params)])?;

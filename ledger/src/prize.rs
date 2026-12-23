@@ -61,7 +61,7 @@ fn pool_of(l: &Led, r: &Value, said: &Value) -> Option<Value> {
         "height": r["block_height"], "referee": Value::Null,
         "fee": if p["fee"] == "pool" && there(referee) { "pool" } else { "" },
     });
-    p["claim_hash"].as_str()?;
+    out["claim_hash"] = json!(p["claim_hash"].as_str()?.to_lowercase());
     if there(referee) {
         // die Adresse muss die sein, die diese drei Schluessel ergeben, der dritte der des Erstellers
         let key = |v: &Value| v.as_str().and_then(|s| hex::decode(s).ok());
@@ -74,6 +74,8 @@ fn pool_of(l: &Led, r: &Value, said: &Value) -> Option<Value> {
         if address::address_of(&address::p2sh_script(&address::hash160(&redeem)), l.chain.params)? != p["pool"].as_str()? {
             return None;
         }
+        out["redeem"] = json!(hex::encode(&redeem));
+        out["referee_pubkey"] = json!(referee["pubkey"].as_str()?.to_lowercase());
         let hours = referee["seed_hours"].as_f64().filter(|h| *h > 0.0).map(|h| h.min(720.0)).unwrap_or(2.0);
         let object = |v: &Value, d: Value| if v.is_object() { v.clone() } else { d };
         out["referee"] = json!({
@@ -202,6 +204,33 @@ pub fn route(l: &Led, name: &str, key: &str) -> Result<(u16, Value), String> {
     Ok((200, json!({"inscription": id, "kind": "chain", "pool": p["txid"], "open": c["open"], "listing": Value::Null,
         "lots_left": c["lots_left"], "free": c["free"], "what": c["what"], "price": p["price"], "fee": p["fee"],
         "referee": if r.is_null() { Value::Null } else { json!({"node": r["node"], "judge": r["judge"], "require": r["require"]}) }})))
+}
+
+/// Der Topf, aus dem eine Seite auszahlt, mit allem, was das Abholen eines Loses braucht: `pool`, sonst ihr neuester mit
+/// Token; `game` true: einer ihrer Toepfe mit Schiedsrichter. Gebaut und geprueft wird das Los im Admin (claim.rs).
+pub fn plan(ask: &Ask, a: &Value) -> Result<Value, String> {
+    let l = ask.l;
+    let page = l.inscription(a["page"].as_str().unwrap_or("")).and_then(|i| i["txid"].as_str().map(String::from)).ok_or("there is no such page on this chain")?;
+    let mut ps = pools(l);
+    let p = match a["pool"].as_str().filter(|k| !k.is_empty()) {
+        Some(k) => {
+            let id = l.inscription(k).map(|i| i["txid"].clone()).ok_or("there is no such prize pool on this chain")?;
+            ps.into_iter().find(|p| p["txid"] == id).ok_or("there is no such prize pool on this chain")?
+        }
+        None => {
+            let game = a["game"] == true;
+            ps.retain(|p| p["game"] == page.as_str() && p["deleted"] != true && if game { !p["referee"].is_null() } else { p["kind"] == "token" });
+            ps.sort_by_key(|p| std::cmp::Reverse(p["height"].as_u64()));
+            ps.into_iter().next().ok_or(if game { "this game has no refereed pool" } else { "this page has nothing left to pay out" })?
+        }
+    };
+    let (free, waiting) = lots(l, &p, &coins(l, &[&p])?);
+    let mut out = p.clone();
+    for (k, v) in [("net", json!(l.chain.net)), ("page", json!(page)), ("free", json!(free)), ("waiting", json!(waiting)), ("why", json!(refusal(l, &p, &page))), ("what", json!(what(l, &p))),
+        ("creator_tag", json!(p["creator"].as_str().and_then(|c| ask.tag_of(c))))] {
+        out[k] = v;
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ Schiedsrichter

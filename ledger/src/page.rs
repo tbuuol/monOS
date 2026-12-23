@@ -181,7 +181,7 @@ fn insc_transfer(payload: &[u8]) -> Option<String> {
 }
 
 /// Was im Mempool zu einer Adresse kommt und von ihr geht: Tokens und Inschriften
-fn moves(l: &Led, address: &str) -> (Vec<Value>, Vec<Value>) {
+pub fn moves(l: &Led, address: &str) -> (Vec<Value>, Vec<Value>) {
     use arcade_ledger::payload::{decode, Msg};
     let (mut inc, mut out) = (Vec::new(), Vec::new());
     for (txid, atx) in l.waiting() {
@@ -237,7 +237,7 @@ fn ledger_tx(l: &Led, txid: &str) -> Answer {
 
 /// Spiele, die Staende fuehren ({"state": {publisher, judge, show}} neben ihrer Karte): Familie -> (wer sie zuerst
 /// erklaert hat, seine neueste Erklaerung, Name)
-fn state_games(l: &Led) -> BTreeMap<String, (String, Value, String)> {
+pub fn state_games(l: &Led) -> BTreeMap<String, (String, Value, String)> {
     let mut out: BTreeMap<String, (String, Value, String)> = BTreeMap::new();
     for v in l.inscriptions().iter().rev() {
         let raw = v["json"].as_str().unwrap_or("");
@@ -255,7 +255,7 @@ fn state_games(l: &Led) -> BTreeMap<String, (String, Value, String)> {
 }
 
 /// Der neueste Stand jedes Spiels auf einem Stueck; mit `family` nur dieses Spiels (oder null)
-fn state(l: &Led, piece: &str, family: Option<&str>) -> Value {
+pub fn state(l: &Led, piece: &str, family: Option<&str>) -> Value {
     let games = state_games(l);
     let mut best: BTreeMap<String, (u64, Value)> = BTreeMap::new();
     for r in messages::rows(&l.db, messages::MACHINE, l.c()).unwrap_or_default() {

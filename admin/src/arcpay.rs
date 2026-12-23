@@ -78,10 +78,56 @@ fn merge_sent(all: &mut Vec<(String, u32, u64)>, s: &[Sent], script_hex: &str) {
 /// Unsignierte Transaktion von der ARCADE-Adresse des Kontos mit diesen Ausgaben (Wert, Skript hex): eine Zahlung, eine
 /// Uebertragung einer Inschrift (v1 walletsvc: Datenausgabe, dann DUST an den Empfaenger, Wechselgeld zuletzt).
 pub fn fund_outputs(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str) -> Result<Value, (u16, String)> {
-    build(app, account, outs, label, None)
+    build(app, account, outs, label, None, 0, 0)
 }
 
 
+
+/// Ein Angebot fuer den Browser ablegen (nur dieses wird gesendet)
+fn offer(app: &App, account: &str, label: &str, tx: Value) -> Value {
+    let mut id = [0u8; 8];
+    getrandom::getrandom(&mut id).ok();
+    let id = hex::encode(id);
+    let mut offers = app.offers.lock().unwrap();
+    if offers.len() > 200 {
+        offers.clear();
+    }
+    offers.insert(id.clone(), (label.to_string(), tx.clone(), account.to_string()));
+    json!({"offer": id, "tx": tx, "chain": crate::arc::NET})
+}
+
+/// Was ein Eintrag mit diesen Ausgaben kostet, der genau einen Coin ausgibt (samt Wechselgeld)
+pub fn record_fee(outs: &[(u64, String)]) -> u64 {
+    fee_for(1, &outs.iter().map(|o| o.1.len() / 2).chain(std::iter::once(25)).collect::<Vec<_>>())
+}
+
+/// Eine Transaktion, die Blobs auf die Kette bringt (v1 coinsend.rs publish_blobs): je Blob ein Eintrag in einem
+/// OP_RETURN, `blob_fee` zur Gebuehr dazu. Ihr Wechselgeld reicht fuer den Eintrag danach (`keep`).
+pub fn fund_blobs(app: &App, account: &str, scripts: Vec<String>, blob_fee: u64, keep: u64) -> Result<Value, (u16, String)> {
+    build(app, account, scripts.into_iter().map(|s| (0, s)).collect(), "#Blobs by app", None, blob_fee, keep)
+}
+
+/// Der Eintrag danach: gibt genau das Wechselgeld `coin` der Blob-Transaktion aus
+pub fn fund_after(app: &App, account: &str, coin: (&str, u32, u64), outs: &[(u64, String)]) -> Result<Value, (u16, String)> {
+    let h = crate::home::key_hash(account).ok_or((400, "P2PKH addresses only".to_string()))?;
+    let mine = crate::p2pkh_script(&h);
+    let rest = coin.2.checked_sub(outs.iter().map(|o| o.0).sum::<u64>() + record_fee(outs)).ok_or((400, "the change does not cover the record".to_string()))?;
+    let mut outputs: Vec<Value> = outs.iter().map(|(v, s)| json!({"value": v, "script": s})).collect();
+    let change = (rest >= DUST).then(|| {
+        outputs.push(json!({"value": rest, "script": mine}));
+        outputs.len() - 1
+    });
+    let fee = coin.2 - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>();
+    let tx = json!({"version": 1, "locktime": 0, "inputs": [{"txid": coin.0, "vout": coin.1, "script": mine, "amount": coin.2}], "outputs": outputs, "fee": fee,
+        "chain": crate::arc::NET, "from": crate::b58check(crate::home::arcade().pkh, &h), "claim": null, "change": change});
+    Ok(offer(app, account, "#Record by app", tx))
+}
+
+/// Die Coins, die ein Konto auf ARCADE gerade ausgeben kann (fuer claim.rs)
+pub fn spendable(app: &App, account: &str) -> Result<Vec<(String, u32, u64)>, String> {
+    let h = crate::home::key_hash(account).ok_or("P2PKH addresses only")?;
+    coins(app, account, &crate::p2pkh_script(&h))
+}
 
 /// OP_RETURN-Ausgabe (hex) mit "arcd" + `data`, hoechstens `max` Bytes Daten
 fn data_output(data: &[u8], max: usize) -> Result<String, (u16, String)> {
@@ -102,7 +148,7 @@ fn data_output(data: &[u8], max: usize) -> Result<String, (u16, String)> {
 /// Ein @name-Claim des Betreibers auf ARCADE (Nutzer 2026-12-19: der Admin bleibt auf ARCADE, sonst erkennen andere
 /// Arcades uns nicht als @atlantis): `data` = AnyData-Kopf + "INSC" 01 03 + Name, ohne "arcd". Wie v1 build_claim.
 pub fn fund_claim(app: &App, account: &str, data: &[u8], tag: &str) -> Result<Value, (u16, String)> {
-    build(app, account, vec![(0, data_output(data, CLAIM_MAX)?)], tag, Some(tag))
+    build(app, account, vec![(0, data_output(data, CLAIM_MAX)?)], tag, Some(tag), 0, 0)
 }
 
 /// Die eingereichten, noch nicht im Ledger stehenden Claims dieses Namens (txids), von dieser Box
@@ -122,7 +168,9 @@ fn fee_for(n_in: usize, lens: &[usize]) -> u64 {
 /// der Rest geht zurueck, wenn er nicht unter dem Mindestrest liegt (sonst wird er Gebuehr) - v1 plan_spend. Ein
 /// Claim (v1 build_claim) braucht Gebuehr + Mindestrest und gibt den Rest immer zurueck. Welche Ausgabe das
 /// Wechselgeld ist, steht im Angebot ("change"), damit send() es als verfuegbar merkt.
-fn build(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str, claim: Option<&str>) -> Result<Value, (u16, String)> {
+/// `extra`: Gebuehr fuer die Blobs, die mitreisen; `keep`: so viel Wechselgeld muss mindestens bleiben (fuer den Eintrag,
+/// der es gleich weiter ausgibt).
+fn build(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str, claim: Option<&str>, extra: u64, keep: u64) -> Result<Value, (u16, String)> {
     let h = crate::home::key_hash(account).ok_or((400, "P2PKH addresses only".to_string()))?;
     let arc = crate::b58check(crate::home::arcade().pkh, &h);
     let mine = crate::p2pkh_script(&h);
@@ -134,16 +182,16 @@ fn build(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str, claim:
     for c in &list {
         inputs.push(json!({"txid": c.0, "vout": c.1, "script": mine, "amount": c.2}));
         total += c.2;
-        if total >= need + fee_for(inputs.len(), &lens) + DUST {
+        if total >= need + fee_for(inputs.len(), &lens) + extra + keep + DUST {
             break;
         }
     }
-    let fee = fee_for(inputs.len().max(1), &lens);
+    let fee = fee_for(inputs.len().max(1), &lens) + extra;
     // v1: ein Claim braucht Gebuehr + Mindestrest, alles andere Ausgaben + Gebuehr
-    let short = if claim.is_some() { total < fee + DUST } else { total < need + fee };
+    let short = if claim.is_some() { total < fee + DUST } else { total < need + fee + keep };
     if inputs.is_empty() || short {
         let t = |v: u64| format!("{}.{:08}", v / crate::COIN, v % crate::COIN);
-        return Err((400, format!("Not enough tARC on {arc}: about {} tARC needed, {} there.", t(need + fee + DUST), t(total))));
+        return Err((400, format!("Not enough tARC on {arc}: about {} tARC needed, {} there.", t(need + fee + keep + DUST), t(total))));
     }
     let mut outputs: Vec<Value> = outs.iter().map(|(v, s)| json!({"value": v, "script": s})).collect();
     let rest = total - need - fee;
@@ -153,35 +201,55 @@ fn build(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str, claim:
     });
     let fee = total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>();
     let tx = json!({"version": 1, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": crate::arc::NET, "from": arc, "claim": claim, "change": change});
-    let mut id = [0u8; 8];
-    getrandom::getrandom(&mut id).ok();
-    let id = hex::encode(id);
-    let mut offers = app.offers.lock().unwrap();
-    if offers.len() > 200 {
-        offers.clear();
-    }
-    offers.insert(id.clone(), (label.to_string(), tx.clone(), account.to_string()));
-    Ok(json!({"offer": id, "tx": tx, "chain": crate::arc::NET}))
+    Ok(offer(app, account, label, tx))
 }
 
-/// Ein Angebot auf ARCADE senden (aus send_offer): genau das Angebot, dann bei den Teilern einreichen
-pub fn send(tx: &Value, hexs: &str) -> Result<String, (u16, String)> {
+/// Ist das die signierte Fassung genau dieses Angebots?
+pub fn checked(tx: &Value, hexs: &str) -> Result<arcade_chain::Tx, (u16, String)> {
     let raw = hex::decode(hexs.trim()).map_err(|_| (400, "transaction unreadable: not hex".to_string()))?;
     let t = arcade_chain::Tx::parse_with(&raw, &crate::arc::params().format).map_err(|_| (400, "transaction unreadable".to_string()))?;
-    if t.raw.len() != raw.len() || t.version != 1 || t.lock_time != 0 {
-        return Err((400, "That is not the offered transaction - nothing sent.".into()));
-    }
     let got = (t.inputs.iter().map(|i| (i.prevout.txid.to_hex(), i.prevout.vout)).collect::<Vec<_>>(),
         t.outputs.iter().map(|o| (o.value, hex::encode(&o.script_pubkey))).collect::<Vec<_>>(), t.time);
-    if !crate::is_offered(tx, &got) {
+    if t.raw.len() != raw.len() || t.version != 1 || t.lock_time != 0 || !crate::is_offered(tx, &got) {
         return Err((400, "That is not the offered transaction - nothing sent.".into()));
     }
-    let txid = crate::arc::broadcast(hexs.trim()).map_err(|e| (502, format!("the ARCADE chain refused it: {e}")))?;
-    let txid = if txid.is_empty() { t.txid.to_hex() } else { txid };
-    // die Coins des Kontos: sein P2PKH-Skript (die Eingaben); das Wechselgeld steht im Angebot
-    let script = tx["inputs"][0]["script"].as_str().unwrap_or("").to_string();
-    let change = tx["change"].as_u64().and_then(|n| tx["outputs"][n as usize]["value"].as_u64().map(|v| (txid.clone(), n as u32, v))).filter(|c| c.2 > 0);
-    sent().lock().unwrap().push(Sent { at: now(), txid: txid.clone(), claim: tx["claim"].as_str().map(str::to_string), script, spent: got.0, change });
+    Ok(t)
+}
+
+/// Eine Transaktion gilt als eingereicht: ihre Coins sind weg, ihr Wechselgeld ist da. `held`: es gehoert einem
+/// Eintrag, der noch wartet - bis release() nimmt es niemand sonst.
+pub fn note(tx: &Value, txid: &str, held: bool) {
+    let coins: Vec<(String, u32)> = tx["inputs"].as_array().into_iter().flatten()
+        .filter_map(|i| Some((i["txid"].as_str()?.to_string(), i["vout"].as_u64()? as u32))).collect();
+    // die Coins des Kontos: sein P2PKH-Skript; das Wechselgeld steht im Angebot
+    let script = tx["inputs"].as_array().and_then(|i| i.last()).and_then(|i| i["script"].as_str()).unwrap_or("").to_string();
+    let change = change_of(tx, txid);
+    let mut s = sent().lock().unwrap();
+    if let (true, Some(c)) = (held, &change) {
+        s.push(Sent { at: now(), txid: format!("held:{txid}"), claim: None, script: script.clone(), spent: vec![(c.0.clone(), c.1)], change: None });
+    }
+    s.push(Sent { at: now(), txid: txid.to_string(), claim: tx["claim"].as_str().map(str::to_string), script, spent: coins, change });
+}
+
+/// Das zurueckgehaltene Wechselgeld dieser Transaktion wieder freigeben
+pub fn release(txid: &str) {
+    let k = format!("held:{txid}");
+    sent().lock().unwrap().retain(|x| x.txid != k);
+}
+
+/// Das Wechselgeld eines Angebots, sobald seine txid feststeht
+pub fn change_of(tx: &Value, txid: &str) -> Option<(String, u32, u64)> {
+    let n = tx["change"].as_u64()?;
+    tx["outputs"][n as usize]["value"].as_u64().filter(|v| *v > 0).map(|v| (txid.to_string(), n as u32, v))
+}
+
+/// Ein Angebot auf ARCADE senden (aus send_offer): genau das Angebot, dann beim Knoten einreichen
+pub fn send(tx: &Value, hexs: &str) -> Result<String, (u16, String)> {
+    let t = checked(tx, hexs)?;
+    crate::arc::broadcast(hexs.trim()).map_err(|e| (502, format!("the ARCADE chain refused it: {e}")))?;
+    // die txid kommt aus den signierten Bytes
+    let txid = t.txid.to_hex();
+    note(tx, &txid, false);
     Ok(txid)
 }
 
@@ -224,5 +292,25 @@ mod tests {
         let sent = vec![mk("t1", ("aa".repeat(32), 0), ("bb".repeat(32), 1, 5000)), mk("t2", ("bb".repeat(32), 1), ("cc".repeat(32), 1, 4000))];
         merge_sent(&mut all, &sent, &s);
         assert_eq!(all, vec![("cc".repeat(32), 1, 4000)]);
+    }
+
+    #[test]
+    fn change_that_waits_for_its_record_is_not_offered() {
+        let me = "76a914".to_string() + &"0b".repeat(20) + "88ac";
+        let tx = json!({"inputs": [{"txid": "d1".repeat(32), "vout": 0, "script": me, "amount": 900}], "outputs": [{"value": 0, "script": "6a00"}, {"value": 700, "script": me}], "change": 1});
+        let id = "d2".repeat(32);
+        let see = || { let mut all = vec![("d1".repeat(32), 0, 900u64)]; merge_sent(&mut all, &sent().lock().unwrap(), &me); all };
+        note(&tx, &id, true);
+        assert!(see().is_empty(), "der Coin ist weg, sein Wechselgeld gehoert dem wartenden Eintrag");
+        release(&id);
+        assert_eq!(see(), vec![(id.clone(), 1, 700)]);
+        assert_eq!(change_of(&tx, &id), Some((id, 1, 700)));
+    }
+
+    #[test]
+    fn a_record_after_blobs_spends_only_their_change() {
+        // ein Eintrag mit 60 Bytes Daten, ein Coin, Wechselgeld
+        let outs = vec![(0u64, "00".repeat(62))];
+        assert_eq!(record_fee(&outs), (10 + 148 + 71 + 34) * 200);
     }
 }

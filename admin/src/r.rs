@@ -110,14 +110,29 @@ fn allowed_viewer(app: &App, query: &str, pass: &str, origin: Option<&str>) -> R
     Ok(t)
 }
 
-/// POST /r/send (sendreq.rs): eine Bitte, nie eine Aktion
+/// Wer an einem Repo arbeiten darf (vor dem Lesen eines grossen Koerpers gefragt, content.rs)
+pub fn may_push(app: &App, query: &str, pass: &str, origin: Option<&str>) -> bool {
+    allowed_viewer(app, query, pass, origin).is_ok()
+}
+
+/// POST /r/send, /r/market/<op>, /r/repo/<op>: eine Bitte, nie eine Aktion (sendreq.rs, repoask.rs)
 pub fn post(app: &App, path: &str, query: &str, pass: &str, origin: Option<&str>, body: &Value) -> Option<(u16, Value)> {
-    if path != "/r/send" {
+    let p = path.strip_prefix("/r/")?;
+    let (what, op) = p.split_once('/').unwrap_or((p, ""));
+    if (what, op) != ("send", "") && !(matches!(what, "market" | "repo") && !op.is_empty()) {
         return None;
     }
-    Some(match allowed_viewer(app, query, pass, origin) {
-        Ok(t) => crate::sendreq::file(app, &t, body),
-        Err(e) => e,
+    let t = match allowed_viewer(app, query, pass, origin) {
+        Ok(t) => t,
+        Err(e) => return Some(e),
+    };
+    Some(match (what, op) {
+        ("send", _) => crate::sendreq::file(app, &t, body),
+        ("market", "place" | "cancel" | "take") => crate::sendreq::file_plan(app, &t, "market", op, body.clone()),
+        // Tausch zwischen Ketten: bei arcade-v1 haelt der Knoten dafuer die Schluessel, diese Box haelt keine
+        ("market", o) if o.starts_with("swap") => (400, json!({"ok": false, "error": "this arcade does not trade across chains inside apps: its node holds no keys (use “Atomic swap” in the wallet)"})),
+        ("market", _) => (400, json!({"ok": false, "error": format!("{op} is not a market write")})),
+        _ => crate::repoask::file(app, &t, op, body),
     })
 }
 
@@ -150,6 +165,15 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
     }
     let p = path.strip_prefix("/r/")?;
     let parts: Vec<&str> = p.split('/').collect();
+    // eigene Bitten an Repos (repoask.rs): nur fuer die Seite und das Konto, die sie gestellt haben
+    if let ["repo", rest @ ..] = parts.as_slice() {
+        return Some(match (allowed_viewer(app, query, pass, origin), rest) {
+            (Err(e), _) => e,
+            (Ok(t), ["me"]) => crate::repoask::me(&t),
+            (Ok(t), ["req", id]) => crate::repoask::status(&t, id),
+            _ => (404, json!({"error": "no such repository read"})),
+        });
+    }
     let net = appchain::of_request(app, query, pass, origin);
     match crate::ledger::page(net, &parts, query) {
         Some(Ok(r)) => return Some(r),

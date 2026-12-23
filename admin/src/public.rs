@@ -263,6 +263,7 @@ fn login(app: &App, p: &Pub, r: &Req) -> Out {
         };
         if let Some(h) = &test_key {
             a[pk]["test_key"] = json!(h);
+            a[pk]["test_pub"] = b["testpub"].clone();
         }
     }
     crate::viewer::set_all(pk, &b["grants"]);
@@ -472,19 +473,71 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             // Browser Signierte, oder sagt nein
             if path == "/api/sendreqs" && r.method == "GET" {
                 let card = r.query.split('&').find_map(|kv| kv.strip_prefix("card=")).unwrap_or("").to_ascii_lowercase();
-                return ok(crate::sendreq::waiting(app, &pk, &card));
+                let mut v = crate::sendreq::waiting(app, &pk, &card);
+                if let Some(l) = v["requests"].as_array_mut() {
+                    l.extend(crate::repoask::waiting(&pk, &card));
+                }
+                return ok(v);
             }
             if let Some(rest) = path.strip_prefix("/api/sendreqs/") {
                 if r.method != "POST" {
                     return bad(405, "POST");
                 }
+                let key = p.accounts.lock().unwrap()[pk.as_str()]["test_pub"].as_str().and_then(|k| hex::decode(k).ok());
                 let res = match rest.split_once('/') {
-                    Some((id, "build")) => crate::sendreq::build(app, &pk, id, r.body),
+                    // Arbeit an einem Repo (repoask.rs): dieselbe Karte, bis zu zwei Transaktionen
+                    Some((id, "build")) if crate::repoask::has(id) => crate::repoask::build(app, &pk, id),
+                    Some((id, "send")) if crate::repoask::has(id) => crate::repoask::send(app, &pk, id, r.body),
+                    Some((id, "deny")) if crate::repoask::has(id) => crate::repoask::deny(app, &pk, id),
+                    Some((id, "build")) => crate::sendreq::build(app, &pk, id, key.as_deref(), r.body),
                     Some((id, "send")) => crate::sendreq::send(app, &pk, id, r.body),
                     Some((id, "deny")) => crate::sendreq::deny(app, &pk, id),
                     _ => Err((404, "unknown".to_string())),
                 };
                 return match res {
+                    Ok(v) => ok(v),
+                    Err((c, e)) => bad(c, e),
+                };
+            }
+            // Spielstand je Gegenstand (arcade.state): die Seite fragt ihr Fenster, das Fenster stellt die Bitte (sendreq.rs)
+            if path == "/api/state" && r.method == "POST" {
+                if !p.limit(&format!("state:{pk}"), 60, 3600) {
+                    return bad(429, "too many requests");
+                }
+                let card = r.body["card"].as_str().unwrap_or("").to_ascii_lowercase();
+                let Some((_, page)) = crate::viewer::enabled_app(app, &card) else { return bad(404, "this app is not enabled here") };
+                if !crate::viewer::wallet_allowed(app, &pk, &card) {
+                    return bad(403, "give this app wallet access first (arcade.access.wallet())");
+                }
+                let net = crate::appchain::of_page(&page);
+                let Some(address) = address_on(&p.accounts.lock().unwrap()[pk.as_str()], net) else {
+                    return bad(409, "sign in again: this app needs your wallet of its own chain");
+                };
+                let args = json!({"page": page, "items": r.body["items"]});
+                let t = crate::viewer::Ticket { account: pk.clone(), address, net, card, page, exp: 0 };
+                let (code, v) = crate::sendreq::file_plan(app, &t, "state", "state", args);
+                return (code, v, None);
+            }
+            // Gewinne abholen (claim.rs): planen (Karte), nach dem Ja mit den im Browser signierten eigenen Coins senden,
+            // und die Startwerte des Schiedsrichters
+            if let Some(op) = path.strip_prefix("/api/claims/") {
+                if r.method != "POST" {
+                    return bad(405, "POST");
+                }
+                if !p.limit(&format!("claim:{pk}"), 120, 3600) {
+                    return bad(429, "too many requests");
+                }
+                let card = r.body["card"].as_str().unwrap_or("").to_ascii_lowercase();
+                let Some((_, page)) = crate::viewer::enabled_app(app, &card) else { return bad(404, "this app is not enabled here") };
+                if !crate::viewer::wallet_allowed(app, &pk, &card) {
+                    return bad(403, "give this app wallet access first (arcade.access.wallet())");
+                }
+                let net = crate::appchain::of_page(&page);
+                let Some(me) = address_on(&p.accounts.lock().unwrap()[pk.as_str()], net) else {
+                    return bad(409, "sign in again: this app needs your wallet of its own chain");
+                };
+                let w = crate::claim::Who { account: &pk, address: &me, net, page: &page };
+                return match crate::claim::api(app, &w, op, r.body) {
                     Ok(v) => ok(v),
                     Err((c, e)) => bad(c, e),
                 };

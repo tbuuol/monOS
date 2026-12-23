@@ -8,6 +8,7 @@
 //!   /site/<kette>/<adresse>, /lib/...    eine Webseite auf einem Namen (sites.rs): Text, Verweis oder welche Datei
 //!   /ordinal/<txid>i0                    eine Ordinals-Inschrift von tPEP: {type, hex}
 //!   /explorer/<name>?net=&args=<json>    die Ledger-Seiten des Explorers (explore.rs)
+//!   /write/<art>?net=&who=&args=<json>    was eine Bitte auf die Kette schreiben wuerde (write.rs); gesendet wird hier nichts
 //!   /holder?net=&tag= | &address=        wer einen @namen auf genau dieser Kette haelt: {tag, address, height} oder null
 //!   /rows?net=&table=&prefix=&after=&limit=   Zeilen einer Tabelle: [Schluessel (hex, ohne Kettennummer), Wert]
 
@@ -62,7 +63,7 @@ fn value(table: &str, v: &[u8]) -> Value {
 
 fn answer(leds: &[Arc<Led>], ords: &[Arc<Led>], url: &str) -> Result<(u16, Value), String> {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
-    let (page, explorer) = (path.strip_prefix("/r/"), path.strip_prefix("/explorer/"));
+    let (page, explorer, write) = (path.strip_prefix("/r/"), path.strip_prefix("/explorer/"), path.strip_prefix("/write/"));
     // Webseiten auf Namen: ueber alle Ketten, nicht nur die der Frage
     let web = crate::sites::Web { leds, ords };
     if let Some(v) = web.serve(path) {
@@ -71,7 +72,7 @@ fn answer(leds: &[Arc<Led>], ords: &[Arc<Led>], url: &str) -> Result<(u16, Value
     if let Some(id) = path.strip_prefix("/ordinal/") {
         return Ok(web.ordinal(id).map_or((404, json!({"error": "no such inscription"})), |v| (200, v)));
     }
-    if page.is_none() && explorer.is_none() {
+    if page.is_none() && explorer.is_none() && write.is_none() {
         return table(leds, ords, url).map(|v| (200, v));
     }
     let q = Q::of(query);
@@ -87,6 +88,9 @@ fn answer(leds: &[Arc<Led>], ords: &[Arc<Led>], url: &str) -> Result<(u16, Value
         Some(a) => serde_json::from_str(a).map_err(|_| "args must be JSON")?,
         None => json!({}),
     };
+    if let Some(op) = write {
+        return crate::write::plan(&ask, op, q.get("who").unwrap_or(""), &args).map(|v| (200, v));
+    }
     crate::explore::read(&ask, explorer.unwrap_or(""), &args).map(|v| (200, v))
 }
 

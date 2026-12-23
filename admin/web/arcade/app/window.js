@@ -443,7 +443,7 @@ async function walletAsk() {
   asking = (async () => {
     const name = appInfo.name || 'This app';
     const yes = await card(`${name} wants to see your wallet`, [
-      `${name}${appInfo.by ? ` by ${appInfo.by}` : ''} wants to know who is playing: your address${account.tag ? ` and ${account.tag}` : ''}, your balance (Kotia) and how many inscriptions you own.`,
+      `${name}${appInfo.by ? ` by ${appInfo.by}` : ''} wants to know who is playing: your ${chainWord()} address${ownNet() ? ' and @name' : account.tag ? ` and ${account.tag}` : ''}, your ${chainWord()} balance and how many inscriptions you own there.`,
       'The app cannot spend anything with this. You can revoke your consent in the bar at the top at any time.',
     ], 'Yes, show', 'No');
     if (!yes) return { wallet: false, status: 'declined' };
@@ -460,6 +460,10 @@ async function walletAsk() {
 // UNSIGNIERTE Transaktion bauen und zeigt sie. Nur nach dem Ja entsperrt der Browser den Tresor mit dem Passwort,
 // signiert hier (crypto.js signTx) und die Box sendet genau das. Die Schluessel verlassen den Browser nie.
 let acct = null, sendBusy = false, C = null;
+// Laeuft die App auf einer Kette mit eigenem Wallet und @names (tPEP, tARC)? Sonst (MoonBrix) gilt Kotia
+const ownNet = () => !!appInfo && (appInfo.chain === 'test' || appInfo.chain === 'arctest');
+const chainWord = () => ({ test: 'tPEP', arctest: 'tARC' }[appInfo && appInfo.chain] || 'Kotia');
+const myAddress = () => (account ? (ownNet() ? (account.apps || {})[appInfo.chain] : account.address) || '' : '');
 
 // ------------------------------------------------------------------ als @name in Raeumen (rt.rs "wer ist wer")
 // Angemeldet spielt man als die eigene Adresse: der Browser signiert einmal je Sitzung die Worte, die die Box nennt
@@ -506,8 +510,8 @@ async function playerCert() {
   if (certAsking) return certAsking;
   certAsking = (async () => {
     let h;
-    try { h = await get('/rt/hello'); } catch { return null; }
-    if (!h.online || !h.sign || !h.who) return null;
+    try { h = await get(`/rt/hello?page=${page}`); } catch { return null; }
+    if (!h.online || !h.sign || !h.who || !h.who.address) return null;
     const a = acct || await certCard(h.who);
     if (!a) { asGuest = true; return null; }
     if (a.address !== h.who.address) return null;
@@ -528,17 +532,28 @@ async function unlockWith(pw, note) {
   let words;
   try { words = await C.arcadeOpen(blob, pw); } catch { throw new Error('The password is wrong.'); }
   // das Kotia-Konto (wallet.js homeAccount, Nutzer 2026-12-19: Electrum-Pfad 44'/10')
-  const a = (await import('../wallet.js?v=13')).homeAccount(words, HOMEP.pkh);
+  const W = await import('../wallet.js?v=13');
+  let a = W.homeAccount(words, HOMEP.pkh);
   if (a.address !== me.address) throw new Error('These words do not belong to the signed-in account.');
+  // eine App auf tPEP oder tARC: gespielt und gesendet wird mit dem Wallet ihrer Kette (44'/1', Nutzer 2026-12-22)
+  if (ownNet()) {
+    const k = W.keyFor(words, { chain: appInfo.chain, testnet: true }, 'legacy');
+    a = { ...a, priv: k.priv, pub: k.pub, address: (me.apps || {})[appInfo.chain] || '' };
+    if (!a.address) throw new Error('Reload the Arcade tab and sign in again: this app needs your wallet of its own chain.');
+  }
   try { sessionStorage.setItem(SEAL, JSON.stringify(blob)); } catch { /* egal */ }
   acct = a;
   return acct;
 }
 
-// Coins gehen auf Kotia (S4), Inschriften noch auf ARCADE (bis S5). Gebuehr wie bei jeder Zahlung (Nutzer 2026-12-01,
-// ohne Schaetzung): nach dem Ja wird mit Gebuehr 0 gebaut und signiert, die Groesse abgelesen, mit vByte x Satz + 1 neu
-// gebaut und signiert; erst dann zeigt die Karte die Gebuehr und "Send now".
-const unitOf = (r) => (r.kind === 'inscription' ? 'tARC' : 'KOT');
+// Gesendet wird auf der Kette der App (Nutzer 2026-12-22). Gebuehr wie bei jeder Zahlung (Nutzer 2026-12-01, ohne
+// Schaetzung): nach dem Ja wird mit Gebuehr 0 gebaut und signiert, die Groesse abgelesen, mit vByte x Satz + 1 neu gebaut
+// und signiert; erst dann zeigt die Karte die Gebuehr und "Send now". ARCADE (measure: false) legt die Gebuehr beim Bau fest.
+const unitOf = (r) => r.unit;
+// Was eine Bitte tut; die Einzelheiten stehen in ihren Worten (r.what, vom Ledger-Programm der Box)
+const ASKS = { inscription: 'send an inscription', token: 'send tokens', market: 'trade on the token market', state: 'write its game state', repo: 'write to a repository' };
+// Kosten einer Bitte: bei zweien nennt die Box die Gebuehr beider
+const costsOf = (o) => (o.steps === 2 ? { fee: o.fee, total: o.fee } : costs(o.tx));
 function costs(tx) {
   const inSum = tx.inputs.reduce((s, i) => s + i.amount, 0);
   const own = tx.outputs.filter((o) => o.script === tx.inputs[0].script).reduce((s, o) => s + o.value, 0);
@@ -551,11 +566,13 @@ function sendCard(r, offer) {
     const box = document.createElement('div'); box.className = 'ask';
     const c = document.createElement('div'); c.className = 'card';
     const add = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; c.append(e); return e; };
-    add('h2', `${name} wants to send ${r.kind === 'inscription' ? 'an inscription' : 'coins'}`);
-    add('p', `To: ${r.to_tag ? `${r.to_tag} (${r.to_address})` : r.to_address}`);
-    add('p', r.kind === 'inscription' ? `Inscription: ${r.name || r.inscription}` : `Amount: ${pep(r.sats)} KOT (real money)`);
+    add('h2', `${name} wants to ${ASKS[r.kind] || 'send coins'}`);
+    if (['coins', 'inscription', 'token'].includes(r.kind)) add('p', `To: ${r.to_tag ? `${r.to_tag} (${r.to_address})` : r.to_address}`);
+    if (r.what) add('p', `${r.kind === 'token' ? 'Tokens: ' : ''}${r.what}${r.testnet ? ` (${r.chain_name})` : ''}`);
+    else add('p', r.kind === 'inscription' ? `Inscription: ${r.name || r.inscription}` : `Amount: ${pep(r.sats)} ${r.unit}${r.testnet ? ` (${r.chain_name}, test coins)` : ' (real money)'}`);
+    if (r.steps === 2) add('p', 'Two transactions, one yes: the files or text first, then the entry that names them.');
     if (r.label || r.note) add('p', `The app says: ${[r.label, r.note].filter(Boolean).join(' – ')}`);
-    const feeLine = tx ? add('p', r.kind === 'inscription' ? `Fee: ${pep(costs(tx).fee)} tARC · total ${pep(costs(tx).total)} tARC` : 'Fee: computed exactly after “Yes” (size × fee rate), shown before anything is sent') : null;
+    const feeLine = tx ? add('p', offer.measure === false ? `Fee: ${pep(costsOf(offer).fee)} ${r.unit} · total ${pep(costsOf(offer).total)} ${r.unit}` : 'Fee: computed exactly after “Yes” (size × fee rate), shown before anything is sent') : null;
     const why = add('p', offer ? '' : 'The box could not build the transaction.');
     let pw = null;
     if (offer && !acct) {
@@ -579,9 +596,9 @@ function sendCard(r, offer) {
           why.textContent = 'Signing …';
           const a = await unlockWith(pw ? pw.value : '', why);
           let o = offer, hex = C.signTx(o.tx, a);
-          if (r.kind !== 'inscription') {
-            const h = await get('/api/feehint?chain=kot').catch(() => ({}));
-            const rate = h.min || 10;
+          if (offer.measure !== false) {
+            const h = await get(`/api/feehint?chain=${r.net}`).catch(() => ({}));
+            const rate = h.min || offer.min_rate || 10;
             for (let n = 0; n < 5; n++) {
               const want = Math.ceil((hex.length / 2) * rate) + 1;
               if (o.tx.fee >= want) break;
@@ -590,7 +607,7 @@ function sendCard(r, offer) {
             }
           }
           ready = { offer: o, hex };
-          const k = costs(o.tx);
+          const k = costsOf(o);
           if (feeLine) feeLine.textContent = `Fee: ${pep(k.fee)} ${unitOf(r)} (${hex.length / 2} bytes) · total ${pep(k.total)} ${unitOf(r)} from your balance`;
           if (pw) { pw.remove(); pw = null; }
           by.textContent = 'Send now';
@@ -599,10 +616,18 @@ function sendCard(r, offer) {
           return;
         }
         why.textContent = 'Sending …';
-        await post(`/api/sendreqs/${r.id}/send`, { offer: ready.offer.offer, hex: ready.hex });
+        const got = await post(`/api/sendreqs/${r.id}/send`, { offer: ready.offer.offer, hex: ready.hex });
+        if (got.next) {
+          // die erste liegt signiert bei der Box; gesendet wird erst, wenn auch die zweite signiert ist
+          const o = await post(`/api/sendreqs/${r.id}/build`, {});
+          ready = { offer: o, hex: C.signTx(o.tx, acct) };
+          await post(`/api/sendreqs/${r.id}/send`, { offer: o.offer, hex: ready.hex });
+        }
         end(true);
       } catch (e) {
         why.textContent = String(e.message || e);
+        // nach einem Fehler beim Senden wird neu gebaut und signiert
+        if (ready) { ready = null; by.textContent = 'Try again'; offer = await post(`/api/sendreqs/${r.id}/build`, {}).catch(() => offer); }
         by.disabled = bn.disabled = false;
       }
     };
@@ -628,6 +653,78 @@ async function sendRequests() {
       if (!sent) await post(`/api/sendreqs/${r.id}/deny`, {}).catch(() => {});
     }
   } finally { sendBusy = false; }
+}
+
+// ------------------------------------------------------------------ Gewinne und Spielstaende (claim.rs, sendreq.rs)
+// Die Seite schickt wie bei arcade-v1 {arcade: 'claim', seq, pool, secret, replay} und bekommt {txid, piece}; mit
+// {arcade: 'seed', ...} den Startwert vom Schiedsrichter eines Topfs. Immer mit Karte; signiert wird nur, was die
+// eigenen Coins angeht - zahlt der Topf die Gebuehr, ist nichts zu signieren.
+async function withWallet() {
+  if (!account) throw new Error('sign in first: prizes and game state belong to a player who is signed in');
+  if (!walletOn && !(await walletAsk()).wallet) throw new Error('this app has no wallet access');
+}
+function claimCard(p) {
+  return new Promise((done, no) => {
+    const box = document.createElement('div'); box.className = 'ask';
+    const c = document.createElement('div'); c.className = 'card';
+    const add = (tag, text) => { const e = document.createElement(tag); e.textContent = text; c.append(e); return e; };
+    add('h2', `Claim ${p.what}?`);
+    add('p', `From prize pool #${p.number}${p.name ? ` “${p.name}”` : ''} of ${p.creator_tag ? `@${p.creator_tag}` : p.creator} (${p.chain_name}${p.testnet ? ', test coins' : ', real money'})`);
+    add('p', p.pool_pays ? 'The pool pays the fee: this costs you nothing.' : `Price: ${pep(p.price)} ${p.unit} · fee ${pep(p.fee)} ${p.unit} · total ${pep(p.total)} ${p.unit}`);
+    if (p.refereed) add('p', 'Its referee, another arcade, replays your run and learns your address of this chain. It pays only if the run holds.');
+    const why = add('p', '');
+    let pw = null;
+    if (p.sign && !acct) {
+      pw = document.createElement('input');
+      pw.type = 'password'; pw.placeholder = 'Password of your Arcade tab'; pw.autocomplete = 'current-password'; pw.className = 'pw';
+      c.append(pw);
+    }
+    const row = document.createElement('div'); row.className = 'row';
+    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = 'No';
+    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = 'Claim it';
+    row.append(bn, by); c.append(row); box.append(c);
+    const go = async () => {
+      by.disabled = bn.disabled = true;
+      try {
+        const q = { card: id, id: p.id };
+        if (p.sign) { const a = await unlockWith(pw ? pw.value : '', why); q.hex = C.signTxPart(p.tx, a); }
+        why.textContent = p.refereed ? 'The referee is checking the run …' : 'Claiming …';
+        const got = await post('/api/claims/send', q);
+        box.remove(); done({ txid: got.txid, piece: got.piece });
+      } catch (e) {
+        why.textContent = String(e.message || e);
+        by.disabled = bn.disabled = false;
+      }
+    };
+    bn.onclick = () => { box.remove(); no(new Error(why.textContent && !/ …$/.test(why.textContent) ? why.textContent : 'not claimed')); };
+    by.onclick = go;
+    if (pw) pw.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+    $('#stage').append(box);
+    (pw || by).focus();
+  });
+}
+async function claimDoor(m) {
+  await withWallet();
+  if (sendBusy) throw new Error('another question is open in this window');
+  sendBusy = true;
+  try { return await claimCard(await post('/api/claims/plan', { card: id, pool: m.pool, secret: String(m.secret || ''), lot: m.lot, replay: m.replay })); }
+  finally { sendBusy = false; }
+}
+async function seedDoor(m) {
+  await withWallet();
+  return post('/api/claims/seed', { card: id, pool: m.pool, game: m.game, session: m.session, judge: m.judge, referee: m.referee });
+}
+async function stateDoor(m) {
+  if (m.op !== 'update') throw new Error('state: op is update');
+  await withWallet();
+  const asked = await post('/api/state', { card: id, items: m.items });
+  sendRequests();
+  for (;;) {
+    await pause(1500);
+    const v = await get(`/r/send/${encodeURIComponent(asked.id)}`).catch(() => ({ status: 'pending' }));
+    if (v.status === 'sent') return { txids: [v.txid], updates: asked.updates };
+    if (!['pending', 'approved'].includes(v.status)) throw new Error(v.error || v.status);
+  }
 }
 
 // ------------------------------------------------------------------ Tausch (arcade.swap.trade, trade.rs)
@@ -686,7 +783,7 @@ async function sideWords(l) {
   if (!l) return 'nothing';
   if (l.inscription) {
     try {
-      const j = await get(`/r/inscription/${encodeURIComponent(l.inscription)}`);
+      const j = await get(`/r/inscription/${encodeURIComponent(l.inscription)}?v=${page}`);
       const nm = j.json && typeof j.json === 'object' && typeof j.json.name === 'string' ? ` (${j.json.name.slice(0, 40)})` : '';
       return `Inscription #${j.number}${nm}`;
     } catch { return `Inscription ${l.inscription.slice(0, 10)}…`; }
@@ -819,18 +916,18 @@ async function tradeFinish(t) {
 // settled erst im Block, und nur wenn die Inschrift wirklich gewechselt hat
 function tradeWatch(t, txid) {
   const until = Date.now() + TRADE_WATCH;
-  const me = seats[t.room] ? seats[t.room].me.address : (account && account.address);
+  const me = seats[t.room] ? seats[t.room].me.address : myAddress();
   const mine = [].concat(t.give).filter(nftSide)[0], theirs = [].concat(t.get).filter(nftSide)[0];
   const piece = mine ? mine.inscription : theirs ? theirs.inscription : '';
   const owner = mine ? t.peer.address : me;
   const tick = async () => {
     try {
-      const j = await get(`/r/tx/${txid}`);
+      const j = await get(`/r/tx/${txid}?v=${page}`);
       if (!j.confirmed) { if (Date.now() < until) setTimeout(tick, 10000); return; }
       if (!piece) { tradeSay(t, 'settled', { txid }); return; }
       // der Index liest den Block etwas spaeter: noch einmal fragen, bevor es "nichts bewegt" heisst
       for (let i = 0; i < 6; i++) {
-        const row = await get(`/r/inscription/${piece}`).catch(() => ({}));
+        const row = await get(`/r/inscription/${piece}?v=${page}`).catch(() => ({}));
         if (row.owner === owner) { tradeSay(t, 'settled', { txid }); return; }
         await pause(10000);
       }
@@ -890,9 +987,10 @@ function tradeHeard(room, s, from, text) {
 
 async function swapDoor(m) {
   if (m.op === 'items') {
-    if (!account || !account.address) throw new Error('sign in first: items belong to an account');
-    const pieces = await get(`/r/inscriptions/${encodeURIComponent(account.address)}`).catch(() => []);
-    return { address: account.address, inscriptions: pieces, balances: [] };
+    const mine = myAddress();
+    if (!mine) throw new Error('sign in first: items belong to an account');
+    const pieces = await get(`/r/inscriptions/${encodeURIComponent(mine)}?limit=500&v=${page}`).catch(() => []);
+    return { address: mine, inscriptions: pieces, balances: [] };
   }
   if (['shop', 'offer', 'accept', 'status', 'replies'].includes(m.op)) throw new Error('shops are not available on this arcade yet: trades between players are');
   if (!account || !account.tag) throw new Error('trades are signed with your own key: sign in with your @name first');
@@ -959,6 +1057,9 @@ async function swapDoor(m) {
 async function answer(m) {
   if (m.arcade === 'swap') return swapDoor(m);
   if (m.arcade === 'storage') return storage(m);
+  if (m.arcade === 'claim') return claimDoor(m);
+  if (m.arcade === 'seed') return seedDoor(m);
+  if (m.arcade === 'state') return stateDoor(m);
   if (m.arcade === 'app') return { state: 'open', timeout: null, closesAt: null, inShell: false };
   if (m.arcade === 'realtime') return realtime(m);
   if (m.arcade === 'access') {
@@ -976,6 +1077,8 @@ window.addEventListener('message', async (e) => {
   if (!m || typeof m !== 'object' || typeof m.arcade !== 'string' || typeof m.seq !== 'number') return;
   // schnelle Spur: viele je Sekunde, nie beantwortet
   if (m.arcade === 'realtime' && m.op === 'fast') { const s = seats[String(m.room || '')]; if (s) fastSend(s, m); return; }
+  // wie arcade-v1: die Seite erfaehrt sofort, dass jemand zuhoert - die Antwort kommt erst nach der Karte
+  if (m.arcade === 'claim') frame.contentWindow.postMessage({ arcade: m.arcade, seq: m.seq, heard: true }, '*');
   let reply;
   try { reply = { ...(await answer(m)), ok: true }; } catch (err) { reply = { ok: false, error: String(err.message || err) }; }
   // die Seite hat keinen Ursprung (Sandbox): '*' ist der einzige Weg, und nur dieser Rahmen bekommt es
@@ -999,7 +1102,8 @@ async function start() {
   let ticket = '';
   if (account) {
     try { walletOn = !!(await get(`/api/access/${id}`)).wallet; } catch { walletOn = false; }
-    try { ticket = (await post('/api/viewer', { card: id })).ticket || ''; } catch { ticket = ''; }
+    try { ticket = (await post('/api/viewer', { card: id })).ticket || ''; }
+    catch (e) { ticket = ''; $('#who').textContent = String(e.message || e); }
     showWallet();
     setInterval(sendRequests, 2500);               // Bitten der App zu senden (nur mit Wallet-Zugriff)
     $('#revoke').onclick = async () => {
@@ -1010,7 +1114,8 @@ async function start() {
   frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-scripts allow-pointer-lock');
   frame.setAttribute('allow', 'fullscreen');
-  frame.src = `/content/${page}` + (ticket ? `?v=${encodeURIComponent(ticket)}` : '');
+  // ohne Ticket (Gast) nennt sich die Seite selbst: so weiss die Box, auf welcher Kette sie fragt
+  frame.src = `/content/${page}?v=${encodeURIComponent(ticket || page)}`;
   $('#stage').replaceChildren(frame);
 }
 start();

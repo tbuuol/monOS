@@ -20,6 +20,7 @@ arcade-arc = { path = "../chaind/vendor/arcade-arc", features = ["vdf"] }
 arcade-store = { path = "store" }
 arcade-chaindb = { path = "chaindb" }
 arcade-ledger = { path = "vendor/arcade-ledger" }
+arcade-msg = { path = "vendor/arcade-msg" }
 
 [workspace]
 members = ["store", "chaindb", "vendor/arcade-ledger", "vendor/arcade-msg"]

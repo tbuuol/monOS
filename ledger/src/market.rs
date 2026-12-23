@@ -20,7 +20,7 @@ const MAX_DEPTH: usize = 500;
 const FRESH: Duration = Duration::from_secs(60);
 /// claims.rs: Gebuehr je kB und kleinste Ausgabe auf Pepecoin
 const FEE_PER_KB: u64 = 1_000_000;
-const DUST: u64 = 1_000_000;
+pub const DUST: u64 = 1_000_000;
 
 pub fn unit(p: &ChainParams) -> &'static str {
     if p.key == "arctest" { "ARCADEtest" } else { "PEPtest" }
@@ -31,7 +31,7 @@ pub fn prop(l: &Led, pid: u32) -> Option<Value> {
 }
 
 /// Der Mempool, wie das Buch ihn liest: Auftraege, Ruecknahmen und Annahmen, die noch in keinem Block stehen
-fn pool(l: &Led) -> Pool {
+pub fn pool(l: &Led) -> Pool {
     use arcade_ledger::payload::{decode, Msg};
     let token_pairs = led::gates(l.chain.params).token_pairs_from.is_some();
     let mut out = Pool::default();
@@ -67,7 +67,7 @@ fn standing(l: &Led, with_pool: bool) -> (Vec<Order>, Pool) {
 }
 
 /// Eine Seite des Markts: Nummer eines Tokens, oder die Muenze (0, "coin", ihr Kuerzel)
-fn side(l: &Led, v: Option<&str>) -> Result<u32, String> {
+pub fn side(l: &Led, v: Option<&str>) -> Result<u32, String> {
     let s = v.ok_or("give base and quote: a property id, or coin")?.trim();
     if s.eq_ignore_ascii_case("coin") || s == "0" || s.eq_ignore_ascii_case(unit(l.chain.params)) {
         return Ok(0);

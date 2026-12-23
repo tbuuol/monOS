@@ -102,10 +102,13 @@ const grants = { get: (a = acct) => store.get(`arcade-grants:${localId(a)}`, {})
 // Anzeige-Name: die IP, die das Konto am laengsten haelt (name.tld, MoonBrix), sonst guest<Nummer> (von der Box)
 const myName = () => (me ? me.held || me.guest : '');
 // Bei der Box anmelden: Unterschrift mit dem Konto-Schluessel und mit der Kotia-Adresse ueber dieselbe Zufallszahl
+// dazu der Schluessel der Test-Ketten (44'/1', derselbe fuer tPEP und tARC): Apps sehen das Wallet ihrer Kette (2026-12-22)
 async function signIn(a) {
+  const t = W.keyFor(a.words, { chain: 'test', testnet: true }, 'legacy');
   const ch = await api('/api/challenge');
   await api('/api/login', { pubkey: a.login.pubkey, address: a.address, coinpub: a.pub, nonce: ch.nonce,
-    sig: C.signLogin(a.login.secret, ch.message), coinsig: C.signMessage(a.priv, ch.message), grants: grants.get(a) });
+    sig: C.signLogin(a.login.secret, ch.message), coinsig: C.signMessage(a.priv, ch.message),
+    testpub: t.pub, testsig: C.signMessage(t.priv, ch.message), grants: grants.get(a) });
 }
 
 // Kettenabhaengige Aufrufe stellen das Laempchen (A4): gelingen sie -> synchron; 5xx / "baut noch auf" -> wird geholt
@@ -525,7 +528,7 @@ function lockPane(blob) {
       const a = W.homeAccount(words, HOME.pkh);
       let m = null;
       try { m = await api('/api/me'); } catch { /* keine Sitzung (mehr) */ }
-      if (!m || m.pubkey !== a.login.pubkey || m.address !== a.address) await signIn(a);   // alte Sitzung (Konto 44'/1' vor S4) -> neu anmelden
+      if (!m || m.pubkey !== a.login.pubkey || m.address !== a.address || !(m.apps && m.apps.test)) await signIn(a);   // alte Sitzung (Konto 44'/1' vor S4) -> neu anmelden
       sealed.setTab(blob);
       acct = a;
       home();
