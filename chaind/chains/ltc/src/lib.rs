@@ -7,7 +7,7 @@
 //! disk, and it indexes only from stage Live on.
 
 mod index;
-pub use index::{run, Index, BUFFER_MAX};
+pub use index::{run, Index, BUFFER_MAX, UNDO_KEEP};
 mod owner;
 mod swapwatch;
 /// the transaction index lives in the core since 2026-12-11 (Kotia has one too); here under its old name

@@ -506,6 +506,9 @@ fn tx_from(x: &Ctx, hexs: Option<&str>) -> Option<Tx> {
 /// Geliehen: in welchem Block eine Transaktion steht, aus einer ihrer noch unverbrauchten Ausgaben (gettxout nennt die
 /// Bestaetigungen). Ob sie dort wirklich steht, sieht find_tx im geprueften Block nach.
 fn borrowed_tx_height(x: &Ctx, txid: &Hash256) -> Option<u32> {
+    if let Some(h) = crate::lent::tx_height(x.net, &txid.to_hex()) {
+        return Some(h);
+    }
     let mut calls = vec![("getblockcount".to_string(), json!([]))];
     calls.extend((0..20).map(|n| ("gettxout".to_string(), json!([txid.to_hex(), n, false]))));
     let a = x.many(calls).ok()?;
@@ -691,6 +694,10 @@ fn tx(x: &Ctx, id: &str) -> R {
 /// Unverbrauchte Coins einer Adresse: getaddresscoins am Lese-Port
 fn coins(x: &Ctx, a: &str) -> Result<Vec<Value>, String> {
     if x.src == Src::Borrowed {
+        // aus unserem eigenen Index, sobald er da ist (lent.rs)
+        if let Some(v) = crate::lent::coins(x.net, &[a.to_string()]).and_then(|mut v| v.pop()) {
+            return Ok(v.iter().map(|c| json!({"txid": c.txid, "vout": c.vout, "sats": c.sats, "height": c.height, "own_index": true})).collect());
+        }
         if !address_turn(crate::now()) {
             return Err("many addresses were asked for just now – try again in a minute".into());
         }
@@ -715,7 +722,7 @@ fn address(x: &Ctx, a: &str) -> R {
         Ok(list) => {
             v["balance"] = json!(sum(&list));
             v["note"] = json!(format!("Balance from the address's {} unspent coin{}{}. This arcade keeps no history per address.",
-                list.len(), if list.len() == 1 { "" } else { "s" }, if x.src == Src::Borrowed { ", as the sharer lists them" } else { "" }));
+                list.len(), if list.len() == 1 { "" } else { "s" }, if x.src == Src::Borrowed && !list.iter().any(|c| c["own_index"] == true) { ", as the sharer lists them" } else { "" }));
         }
         Err(e) => v["note"] = json!(format!("The balance can't be read on {} right now: {e}", x.p.name)),
     }

@@ -269,10 +269,15 @@ pub(crate) fn share_rpc(port: &str, method: &str, params: Value) -> Result<Value
 
 /// Mehrere Aufrufe in einem Paket am Lese-Port: je Aufruf Ergebnis oder Fehlertext, in der Reihenfolge der Aufrufe
 pub(crate) fn share_batch(port: &str, calls: &[(&str, Value)]) -> Result<Vec<Result<Value, String>>, String> {
+    post_batch(port, "/", calls)
+}
+
+/// Dasselbe unter einem Pfad (lentd: je Kette einer)
+pub(crate) fn post_batch(port: &str, path: &str, calls: &[(&str, Value)]) -> Result<Vec<Result<Value, String>>, String> {
     let body = Value::Array(calls.iter().enumerate().map(|(n, (m, p))| json!({"jsonrpc": "1.0", "id": n, "method": m, "params": p})).collect()).to_string();
     let mut s = TcpStream::connect_timeout(&port.parse().map_err(|_| "Port")?, Duration::from_secs(3)).map_err(|_| "node off".to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(20))).ok();
-    write!(s, "POST / HTTP/1.1\r\nHost: {port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    write!(s, "POST {path} HTTP/1.1\r\nHost: {port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
         .map_err(|e| e.to_string())?;
     let mut resp = Vec::new();
     s.read_to_end(&mut resp).map_err(|e| e.to_string())?;
@@ -388,6 +393,8 @@ fn maturing_fields(item: &mut Value, maturing: u64, least: Option<u64>, pegout_m
 struct Entry {
     at: u64,
     busy: bool,
+    /// aus unserem eigenen Index (lentd), nicht von den Teilern
+    own_index: bool,
     status: String,
     ok: bool,
     confirmed: u64,
@@ -639,8 +646,28 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)], progress: &dyn Fn(&str, Entry)) 
     out
 }
 
-/// Der letzte Stand der Adressen einer geliehenen Kette; startet einen Lauf, wenn einer faellig ist
+/// Der Stand aus unserem eigenen Index dieser geliehenen Kette (lent.rs), sofort und ohne einen Teiler nach einer Adresse zu
+/// fragen; None: er ist nicht ganz da. Was schon in einer wartenden Transaktion ausgegeben ist, zaehlt nicht mehr.
+fn lent_state(net: &str, addrs: &[(String, Vec<u8>)]) -> Option<Vec<Entry>> {
+    let p = params(net)?;
+    let names: Vec<String> = addrs.iter().map(|a| a.0.clone()).collect();
+    Some(crate::lent::coins(net, &names)?.into_iter().map(|cs| {
+        let mut e = Entry { at: now(), ok: true, own_index: true, status: "own index".into(), ..Default::default() };
+        for c in cs.into_iter().filter(|c| !crate::lent::leaving(net, &c.txid, c.vout)) {
+            e.coins += 1;
+            add_coin(&mut e, &(c.txid, c.vout, c.sats, c.height), c.coinbase, c.confirmations, p.coinbase_maturity);
+        }
+        e.list.sort_by(|a, b| b.2.cmp(&a.2).then(a.3.cmp(&b.3)));
+        e
+    }).collect())
+}
+
+/// Der letzte Stand der Adressen einer geliehenen Kette: aus dem eigenen Index, sonst von den Teilern; startet einen Lauf,
+/// wenn einer faellig ist
 fn borrowed_state(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
+    if let Some(v) = lent_state(net, addrs) {
+        return v;
+    }
     let mut start = false;
     let states: Vec<Entry> = {
         let mut g = cache().lock().unwrap();
@@ -747,7 +774,7 @@ pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
                 let list: Vec<(String, Vec<u8>)> = ns.iter().map(|(_, a, s)| (a.clone(), s.clone())).collect();
                 for ((t, a, _), e) in ns.iter().zip(borrowed_state(&net, &list)) {
                     items.push(json!({"type": t, "address": a, "ready": e.ok, "confirmed": if e.ok { json!(e.confirmed) } else { Value::Null },
-                        "unconfirmed": if e.ok { json!(0) } else { Value::Null }, "immature": e.immature, "coins": e.coins, "unchecked": e.unchecked, "status": e.status, "busy": e.busy}));
+                        "unconfirmed": if e.ok { json!(0) } else { Value::Null }, "immature": e.immature, "coins": e.coins, "unchecked": e.unchecked, "status": e.status, "busy": e.busy, "own_index": e.own_index}));
                 }
             }
         }
@@ -935,7 +962,8 @@ pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, Stri
             Err(_) => Err("The index of this chain is still building.".into()),
         },
         Src::Borrowed => {
-            let e = cache().lock().unwrap().get(&(net.to_string(), address.to_string())).cloned().unwrap_or_default();
+            let e = lent_state(net, &[(address.to_string(), script)]).and_then(|mut v| v.pop())
+                .unwrap_or_else(|| cache().lock().unwrap().get(&(net.to_string(), address.to_string())).cloned().unwrap_or_default());
             if !e.ok {
                 return Err(if e.status.is_empty() { "being read …".into() } else { e.status });
             }
@@ -1181,6 +1209,7 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
             // die Antwort des Teilers prueft borrow::check (txid = die der gesendeten Bytes)
             let (_, a) = crate::borrow::call(&net, &[("sendrawtransaction".into(), json!([hexs]))])?;
             answer(a.first().ok_or("no answer")?)?;
+            crate::lent::sent(&net, &t);
         }
     }
     // die txid kommt immer aus den signierten Bytes, nie aus einer Antwort (Sicherheits-Review B-05)
@@ -1198,6 +1227,26 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Aus dem eigenen Index: Gemintes erst ab der Reife, wartend Ausgegebenes gar nicht
+    #[test]
+    fn the_own_index_of_a_borrowed_chain_gives_balance_and_coins() {
+        let id = |n: u64| format!("{n:064x}");
+        crate::lent::tests::fake(move |path, _, _| {
+            assert_eq!(path, "/main");
+            let c = |n: u64, sats: u64, conf: u64, cb: bool| json!({"address": "A", "txid": id(n), "vout": 1, "sats": sats, "height": 100, "confirmations": conf, "coinbase": cb});
+            Ok(json!({"height": 500, "coins": [c(1, 10, 5, false), c(2, 20, 5, true), c(3, 40, 100_000, true), c(4, 80, 5, false)]}))
+        });
+        // Coin 4 ging gerade von hier hinaus
+        let mut raw = vec![1, 0, 0, 0, 1];
+        raw.extend(Hash256::from_hex(&id(4)).unwrap().0);
+        raw.extend([1, 0, 0, 0, 0, 255, 255, 255, 255, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x51, 0, 0, 0, 0]);
+        crate::lent::sent("main", &arcade_chain::Tx::parse(&raw).unwrap());
+        let v = lent_state("main", &[("A".into(), vec![]), ("B".into(), vec![])]).unwrap();
+        assert_eq!((v[0].confirmed, v[0].immature, v[0].coins, v[0].ok, v[0].unchecked), (50, 20, 3, true, 0));
+        assert_eq!(v[0].list.iter().map(|c| c.2).collect::<Vec<_>>(), [40, 10], "the biggest first");
+        assert_eq!((v[1].confirmed, v[1].coins, v[1].ok), (0, 0, true));
+    }
 
     #[test]
     fn coins_of_several_sharers_are_joined_once() {

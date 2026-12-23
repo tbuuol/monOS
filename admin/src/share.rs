@@ -333,7 +333,23 @@ pub fn load(app: &App) {
     s.payto = v["payto"].as_object().into_iter().flatten()
         .filter_map(|(n, a)| a.as_str().filter(|a| crate::fees::valid_address(n, a)).map(|a| (n.clone(), a.to_string()))).collect();
     drop(s);
-    crate::borrow::set_settings(crate::borrow::settings_from(&v));
+    let borrow = crate::borrow::settings_from(&v);
+    tell_lentd(app, &borrow);
+    crate::borrow::set_settings(borrow);
+}
+
+/// borrow.json {net: an} fuer lentd (eigener Index der geliehenen Chains): dieselben Schalter, lesbar fuer die Gruppe
+/// dieses Dienstes; chains.json selbst bleibt 0600
+fn tell_lentd(app: &App, borrow: &BTreeMap<String, bool>) {
+    use std::os::unix::fs::PermissionsExt;
+    let p = app.cfg.state.join("borrow.json");
+    let tmp = p.with_extension("new");
+    let ok = std::fs::write(&tmp, json!(borrow).to_string())
+        .and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o640)))
+        .and_then(|_| std::fs::rename(&tmp, &p));
+    if let Err(e) = ok {
+        log(&format!("borrow.json: {e}"));
+    }
 }
 
 pub fn shared_settings() -> BTreeMap<String, bool> {

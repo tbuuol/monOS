@@ -324,7 +324,8 @@ impl Source for Own {
     }
 }
 
-/// Geliehen: die Teiler im Mesh
+/// Geliehen: welcher Block wo steht, sagt unser eigener Index (lent.rs: mindestens drei Arcades nannten ihn gleich), solange
+/// er an der Spitze ist, sonst die Teiler im Mesh; der Block selbst kommt immer von einem Teiler. Geprueft wird jeder wie bisher.
 struct Lent(&'static str, &'static ChainParams);
 
 impl Lent {
@@ -341,10 +342,16 @@ impl Lent {
 impl Source for Lent {
     /// die Hoehe, die mindestens zwei Teiler haben: nur ein Ziel, gezaehlt wird jeder Block einzeln
     fn best(&self) -> Result<u32, String> {
+        if let Some(h) = crate::lent::height(self.0) {
+            return Ok(h);
+        }
         crate::borrow::agreed_height(self.0).map(|h| h as u32)
     }
     /// der Block, den die Mehrheit der Teiler dort nennt
     fn hash_at(&self, h: u32) -> Result<Hash256, String> {
+        if let Some(id) = crate::lent::block_id(self.0, h) {
+            return Ok(id);
+        }
         let a = crate::borrow::call_agreed(self.0, &[("getblockhash".to_string(), json!([h]))])?;
         let a = a.first().ok_or("no answer")?;
         if let Some(e) = a.get("e").filter(|e| !e.is_null()) {
@@ -358,6 +365,9 @@ impl Source for Lent {
         Block::parse_with(&raw, &self.1.format).map_err(|e| e.to_string())
     }
     fn anchor(&self, h: u32) -> Result<Hash256, String> {
+        if let Some(id) = crate::lent::block_id(self.0, h) {
+            return Ok(id);
+        }
         let votes = crate::borrow::hashes_at(self.0, h);
         agreed(&votes).ok_or_else(|| format!("{} sharers name block {h}: two that agree, and more than half, are needed", votes.len()))
     }

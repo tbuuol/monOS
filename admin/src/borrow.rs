@@ -115,6 +115,31 @@ struct St {
 struct Pool {
     order: std::collections::VecDeque<Hash256>,
     txs: HashMap<Hash256, (Vec<u8>, std::collections::HashSet<String>)>,
+    /// ausgegebener Coin -> die wartende Transaktion, die ihn ausgibt (die letzte gemeldete)
+    spends: HashMap<(Hash256, u32), Hash256>,
+}
+
+impl Pool {
+    fn put(&mut self, t: &Tx, raw: &[u8], peer: &str) {
+        if let Some(e) = self.txs.get_mut(&t.txid) {
+            e.1.insert(peer.to_string());
+            return;
+        }
+        self.txs.insert(t.txid, (raw.to_vec(), [peer.to_string()].into()));
+        self.order.push_back(t.txid);
+        for i in t.inputs.iter().filter(|_| !t.is_coinbase()) {
+            self.spends.insert((i.prevout.txid, i.prevout.vout), t.txid);
+        }
+        while self.order.len() > POOL_KEEP {
+            if let Some(old) = self.order.pop_front() {
+                self.txs.remove(&old);
+            }
+        }
+        if self.spends.len() > 4 * POOL_KEEP {
+            let txs = &self.txs;
+            self.spends.retain(|_, by| txs.contains_key(by));
+        }
+    }
 }
 
 const POOL_KEEP: usize = 20_000;
@@ -171,20 +196,7 @@ pub fn on_pushed(peer: &str, f: &Value, blob: &[u8]) {
         return;
     };
     let pool = g.pool.entry(net.to_string()).or_default();
-    match pool.txs.get_mut(&t.txid) {
-        Some(e) => {
-            e.1.insert(peer.to_string());
-        }
-        None => {
-            pool.txs.insert(t.txid, (blob.to_vec(), [peer.to_string()].into()));
-            pool.order.push_back(t.txid);
-            while pool.order.len() > POOL_KEEP {
-                if let Some(old) = pool.order.pop_front() {
-                    pool.txs.remove(&old);
-                }
-            }
-        }
-    }
+    pool.put(&t, blob, peer);
 }
 
 /// Ein Teiler sagt, dass Transaktionen seinen Mempool verlassen haben (in einem Block oder verworfen)
@@ -222,6 +234,13 @@ pub fn offered_height(net: &str) -> Option<u64> {
 /// Eine gepushte Transaktion, roh (schon geprueft)
 pub fn pool_tx(net: &str, txid: &Hash256) -> Option<Vec<u8>> {
     st().lock().unwrap().pool.get(net)?.txs.get(txid).map(|e| e.0.clone())
+}
+
+/// Wie viele der gerade verbundenen Teiler eine wartende Transaktion melden, die diesen Coin ausgibt
+pub fn pool_spends(net: &str, txid: &Hash256, vout: u32) -> usize {
+    let g = st().lock().unwrap();
+    let Some((_, who)) = g.pool.get(net).and_then(|p| p.txs.get(p.spends.get(&(*txid, vout))?)) else { return 0 };
+    who.iter().filter(|p| g.offers.get(*p).is_some_and(|o| o.contains_key(net))).count()
 }
 
 pub fn settings_from(v: &Value) -> BTreeMap<String, bool> {
@@ -824,9 +843,12 @@ pub fn hashes_at(net: &str, height: u32) -> Vec<String> {
 pub fn send_all(net: &str, hexs: &str) -> Result<String, String> {
     let l = lendable().iter().find(|l| l.net == net).ok_or("unknown chain")?;
     let raw = hex::decode(hexs).map_err(|_| "not a transaction")?;
-    let want = Tx::parse_with(&raw, &l.params.format).map_err(|_| "transaction unreadable")?.txid.to_hex();
+    let t = Tx::parse_with(&raw, &l.params.format).map_err(|_| "transaction unreadable")?;
+    let want = t.txid.to_hex();
     let answers = ask_all(net, "sendrawtransaction", json!([hexs]));
-    sent(&answers, &want).map_err(|e| if e.is_empty() { format!("no arcade sharing {} answered", l.name) } else { e })
+    sent(&answers, &want).map_err(|e| if e.is_empty() { format!("no arcade sharing {} answered", l.name) } else { e })?;
+    crate::lent::sent(net, &t);
+    Ok(want)
 }
 
 fn sent(answers: &[Value], want: &str) -> Result<String, String> {
@@ -976,6 +998,38 @@ mod tests {
         let mut b = hex::decode(hex_s).unwrap();
         b[at] ^= 1;
         hex::encode(b)
+    }
+
+    /// Wer einen Coin wartend ausgibt, zaehlt nur ueber Teiler, die gerade verbunden sind und die Kette teilen
+    #[test]
+    fn a_waiting_spend_counts_the_linked_sharers_that_report_it() {
+        let mut raw = vec![1u8, 0, 0, 0, 1];
+        raw.extend([7u8; 32]);
+        raw.extend([3, 0, 0, 0, 0, 255, 255, 255, 255, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x51, 0, 0, 0, 0]);
+        let t = Tx::parse(&raw).unwrap();
+        let from = Hash256([7; 32]);
+        {
+            let mut g = st().lock().unwrap();
+            let pool = g.pool.entry("xpool".into()).or_default();
+            for p in ["pa", "pb", "pc"] {
+                pool.put(&t, &raw, p);
+            }
+            for (p, n) in [("pa", "xpool"), ("pb", "xpool"), ("pd", "xpool"), ("pc", "other")] {
+                g.offers.insert(p.into(), json!({n: {"h": 1}}).as_object().unwrap().clone());
+            }
+        }
+        assert_eq!((pool_spends("xpool", &from, 3), pool_spends("xpool", &from, 2), pool_spends("ypool", &from, 3)), (2, 0, 0));
+        on_gone("pa", &json!({"net": "xpool", "ids": [t.txid.to_hex()]}));
+        assert_eq!(pool_spends("xpool", &from, 3), 1);
+        for p in ["pb", "pc"] {
+            on_gone(p, &json!({"net": "xpool", "ids": [t.txid.to_hex()]}));
+        }
+        assert_eq!(pool_spends("xpool", &from, 3), 0);
+        let mut g = st().lock().unwrap();
+        for p in ["pa", "pb", "pc", "pd"] {
+            g.offers.remove(p);
+        }
+        g.pool.remove("xpool");
     }
 
     #[test]

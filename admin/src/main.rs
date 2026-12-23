@@ -41,6 +41,7 @@ mod writes;
 mod repoask;
 mod claim;
 mod trade;
+mod lent;
 mod wallets;
 mod omni;
 mod ord;

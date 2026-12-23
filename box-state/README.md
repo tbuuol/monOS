@@ -7,6 +7,7 @@ keine Daten, keine Schluessel, keine Konten):
 |---|---|---|
 | chaind-ng/start, chains.list | /state/chaind-ng/ | Start von chaind (S64chaind), welche Ketten laufen |
 | arcnode/start | /state/arcnode/ | Start von arcnode (abgeschaltet seit 2026-12-19) |
+| lentd/start | /state/lentd/ | Start von lentd (geliehene Ketten mit eigenem Index aus Coins + TX, zuerst Pepecoin, seit 2026-12-23; Dienst S66lentd) |
 | arcledger/start | /state/arcledger/ | Start von arcledger (Ledger der Arcade fuer tPEP und tARC, seit 2026-12-22; Dienst S65arcledger) |
 | lwq/lwq-house | /state/lwq/ | Start des LWQ-Hauses (S68lwq); das Spiel selbst: Repo LiteWorldsQuest_RPG |
 | web/Caddyfile | /state/web/ | Webserver (Arcade, Admin, Monitor) |

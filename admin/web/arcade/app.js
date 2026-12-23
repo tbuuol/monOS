@@ -906,7 +906,9 @@ function drawKonto() {
   }
   const multi = (w.addresses || []).length > 1;
   const total = multi && w.total != null ? totalLine(w) : '';
-  el.innerHTML = `<p class="cname">${esc(w.name)} ${src} ${real}</p>${body}${total}${w.source === 'borrowed' && a?.ready ? '<p class="muted small">Borrowed: the sharer lists the coins and each one is checked here in its block; the sharer says whether it is still unspent.</p>' : ''}`;
+  el.innerHTML = `<p class="cname">${esc(w.name)} ${src} ${real}</p>${body}${total}${w.source === 'borrowed' && a?.ready ? `<p class="muted small">${a.own_index ? 'Borrowed: the coins come from this arcade\'s own index, made from blocks that at least three arcades agree on. Sending goes through the sharers.' : 'Borrowed: the sharer lists the coins and each one is checked here in its block; the sharer says whether it is still unspent.'}</p>` : ''}${
+    // Nutzer 2026-12-22 (Plan Eigene Knoten): geliehene Ketten haben keinen Ord-Index, dort haelt der Schutz nichts zurueck
+    w.source === 'borrowed' ? '<p class="msg warn">Inscriptions are not recognized on borrowed chains: a coin that carries one looks like any other coin here and can be spent when you send.</p>' : ''}`;
   if ($('#unl')) $('#unl').onclick = async () => { busyNow = true; const ok = await unlock($('#acctbox'), 'Password to derive your addresses on all chains:'); busyNow = false; if (ok) { await loadWallets(); walletArea(); } };
   stats([['Available', a?.confirmed != null ? pep(a.confirmed) : '–', w.unit], ['Total', w.total != null ? pep(w.total + mwBal()) : '–', w.unit], ['Source', w.source === 'borrowed' ? 'borrowed' : 'own node', ''], ['Network', w.testnet ? 'Testnet' : 'Mainnet', '']]);
 }

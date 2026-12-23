@@ -1099,6 +1099,14 @@ function buildChains(d) {
     else if (!n.up) { cls = 'a'; stt = 'stopped'; sub = `${n.proc || 'chaind'} not running`; down++; }
     else if (s.alarm) { cls = 'a'; stt = esc(s.alarm); sub = 'update needed'; down++; if (s.alarm_sub) head.push(['', s.alarm_sub, 'bad']); }
     else if (s.starting) { cls = 'w'; stt = 'starting'; }
+    else if (s.lent) {
+      const l = s.lent, near = l.behind <= 6;   // an der Spitze: jeder neue Block kommt einzeln, kein Aufholen
+      cls = l.off ? 'o' : near && !l.wait ? 'sync ix' : l.wait ? 'w sync ix ixb' : 'sync ix ixb';
+      attrs = ` style="--fill:${l.pct}%;--ix:100%"`;
+      stt = near && !l.wait && !l.off ? 'synced' : esc(l.stt);
+      sub = near ? `Block ${l.height}${l.wait || l.off ? '' : ' · ✓'}` : `Index ${l.pct.toFixed(1)} %`;
+      head.push(...l.head);
+    }
     else if (s.norpc) { cls = 'w'; stt = 'no RPC'; sub = 'rpc= missing'; }
     else if (s.stage === 'init') {
       // hpct fehlt, solange chaind die Netzhoehe nicht kennt (er braucht dafuer mehrere Peers): dann keine Prozente
@@ -1172,7 +1180,25 @@ function buildChains(d) {
     }
     return n;
   };
-  const all = d.arcnode ? rows.map(r => r.tab === 'DATA' ? { ...r, nets: [...arr(r.nets), arcNet(d.arcnode)] } : r) : rows;
+  // Geliehene Ketten mit eigenem Index (lentd): eine Zeile LENT, dieselbe Kachel. Bloecke kommen in Paketen ueber das
+  // Mesh, werden mit mindestens drei Arcades verglichen und nicht gespeichert; hier bleiben nur Coins + TX.
+  const LENT_ST = { fetching: 'fetching', comparing: 'comparing', writing: 'writing', waiting: 'waiting', done: 'synced', off: 'off' };
+  const lentNet = (l) => {
+    const s = l.state || {}, n = { label: `${s.name} borrowed`, name: `lent-${l.net}`, proc: 'lentd', configured: true, up: !!l.up };
+    if (!l.up) return n;
+    const behind = Math.max(0, (+s.top || 0) - (+s.height || 0));
+    const head = [['Blocks', `${s.height} / ${+s.top ? s.top : 'unknown'}`]];
+    if (+s.blocks_s > 0) head.push(['Speed', `${s.blocks_s} blocks/s`]);
+    if (s.left_s != null) head.push(['Time left', dur(s.left_s)]);
+    head.push(['Arcades', +s.asked ? `${s.agree}/${s.asked} agree · ${s.sharers} sharing` : `${s.sharers} sharing · ${s.need} needed`]);
+    head.push(['Coins', `${s.coins} · ${bytes(s.coins_bytes)}`], ['TX', bytes(s.tx_bytes)]);
+    if (s.why) head.push(['', s.why, s.state === 'waiting' ? 'bad' : '']);
+    n.state = { lent: { stt: LENT_ST[s.state] || s.state, pct: clamp(+s.pct || 0, 0, 100), behind, off: s.state === 'off', wait: s.state === 'waiting', height: s.height, head } };
+    return n;
+  };
+  const lentRows = arr(d.lent).length ? [{ tab: 'LENT', nets: arr(d.lent).map(lentNet) }] : [];
+  const all = d.arcnode ? rows.map(r => r.tab === 'DATA' ? { ...r, nets: [...arr(r.nets), arcNet(d.arcnode)] } : r) : [...rows];
+  all.push(...lentRows);
   $('#chainTiles').innerHTML = all.map(r => `<div class="cname">${esc(r.tab)}</div>` + arr(r.nets).map((n, _, of) => tile(n, of.length, r.tab)).join('')).join('');
   const conf = all.flatMap(x => arr(x.nets)).filter(n => n.configured);
   $('#chainCode').textContent = `${conf.filter(n => n.up).length}/${conf.length}`;

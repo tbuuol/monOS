@@ -332,6 +332,33 @@ local function with_ledger(state, net, now)
 	return v
 end
 
+-- Geliehene Ketten mit eigenem Index (lentd, Plan Eigene Knoten Schritt 4): sein Stand alle SYNC_EVERY s von
+-- 127.0.0.1:47730/status (nur lokal; nur Zahlen). Nicht eingerichtet (kein Startskript): keine Zeile.
+local LENT = { start = "/state/lentd/start", disabled = "/state/lentd/disabled", ask = "timeout 5 curl -s --max-time 4 http://127.0.0.1:47730/status",
+	order = { "main", "doge", "dgb" } }
+local lent_cache
+local function lent(now)
+	local f = io.open(LENT.start, "r")
+	if not f then return nil end
+	f:close()
+	f = io.open(LENT.disabled, "r")
+	if f then f:close(); return nil end
+	if not lent_cache or now - lent_cache.t >= SYNC_EVERY then
+		local ok, d = pcall(json.decode, sh(LENT.ask) or "")
+		ok = ok and type(d) == "table"
+		-- antwortet er einmal nicht, bleibt der letzte Stand; ab dem zweiten Mal gilt er als stehend
+		local miss = ok and 0 or (lent_cache and lent_cache.miss or 0) + 1
+		lent_cache = { t = now, miss = miss, v = ok and d or lent_cache and lent_cache.v or {} }
+	end
+	local out = {}
+	for _, n in ipairs(LENT.order) do
+		local s = lent_cache.v[n]
+		if type(s) == "table" then out[#out + 1] = { net = n, up = lent_cache.miss < 2, state = s } end
+	end
+	if #out == 0 and lent_cache.miss > 1 then out[1] = { net = "main", up = false, state = { name = "PEP" } } end
+	return #out > 0 and out or nil
+end
+
 local function chains(now, running)
 	local list = chaind_list()
 	local core_up = running["chaind"] == true
@@ -583,7 +610,7 @@ local function collect()
 		mem = mem, disks = disks, drives = drives, state_mode = state_mode or "?",
 		temp_c = temp and round(temp, 1) or nil, power = power(),
 		net = net, gateway = gw, rx_bps = round(rx_rate), tx_bps = round(tx_rate),
-		services = services, chains = chains(now, running), arcnode = with_ledger(arcnode(now, running), "arctest", now), stake = staking(now), mesh = mesh(), audit = audit(14), hist = hist,
+		services = services, chains = chains(now, running), arcnode = with_ledger(arcnode(now, running), "arctest", now), lent = lent(now), stake = staking(now), mesh = mesh(), audit = audit(14), hist = hist,
 	}
 end
 

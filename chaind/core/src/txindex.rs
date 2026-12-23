@@ -18,7 +18,7 @@
 
 use arcade_chain::{Block, Format, Hash256, Reader, Tx};
 use crate::coreenc::{get_varint, put_varint};
-use crate::kv::{Env, Table};
+use crate::kv::{Env, RwTxn, Table};
 use crate::ChainView;
 use serde_json::{json, Value};
 use std::hash::Hasher;
@@ -72,22 +72,30 @@ impl TxIndex {
         let env = Env::open(&path).map_err(|e| e.to_string())?;
         let e = |x: crate::kv::Error| x.to_string();
         let mut w = env.write_txn().map_err(e)?;
-        let tx = env.create_table(&mut w, "tx").map_err(e)?;
-        let meta = env.create_table(&mut w, "meta").map_err(e)?;
+        let t = TxIndex::open_in(&env, &mut w, "meta")?;
+        w.commit().map_err(e)?;
+        Ok(t)
+    }
+
+    /// Its tables in a database that holds others too (lentd: coins, transactions and the note of a borrowed chain are
+    /// written in one go), made by the caller's transaction; `meta`: the name of its own small table there
+    pub fn open_in(env: &Env, w: &mut RwTxn, meta: &str) -> Result<TxIndex, String> {
+        let e = |x: crate::kv::Error| x.to_string();
+        let tx = env.create_table(w, "tx").map_err(e)?;
+        let meta = env.create_table(w, meta).map_err(e)?;
         // a txindex of the old keys (8 bytes of the txid): made again (it is only where transactions lie; user
         // 2026-12-13: all indexes are built again)
-        if meta.get(&w, b"format").map_err(e)?.as_deref() != Some(FORMAT) {
-            tx.clear(&mut w).map_err(e)?;
-            meta.clear(&mut w).map_err(e)?;
+        if meta.get(w, b"format").map_err(e)?.as_deref() != Some(FORMAT) {
+            tx.clear(w).map_err(e)?;
+            meta.clear(w).map_err(e)?;
             let mut salt = [0u8; 16];
             std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut salt)).map_err(|x| format!("salt: {x}"))?;
-            meta.put(&mut w, b"salt", &salt).map_err(e)?;
-            meta.put(&mut w, b"format", FORMAT).map_err(e)?;
+            meta.put(w, b"salt", &salt).map_err(e)?;
+            meta.put(w, b"format", FORMAT).map_err(e)?;
         }
-        let salt = meta.get(&w, b"salt").map_err(e)?.filter(|v| v.len() == 16).ok_or("txindex: no salt")?;
+        let salt = meta.get(w, b"salt").map_err(e)?.filter(|v| v.len() == 16).ok_or("txindex: no salt")?;
         let salt = (u64::from_le_bytes(salt[..8].try_into().unwrap()), u64::from_le_bytes(salt[8..].try_into().unwrap()));
-        w.commit().map_err(e)?;
-        Ok(TxIndex { env, tx, meta, salt })
+        Ok(TxIndex { env: env.clone(), tx, meta, salt })
     }
 
     /// The first bytes of a key: the salted SipHash-2-4 of the txid, cut to HASH_PREFIX
@@ -117,6 +125,14 @@ impl TxIndex {
     /// order, each with the length of its raw block, and follow on the height it holds.
     pub fn add(&self, from: u32, blocks: &[(Block, usize)]) -> Result<(), String> {
         let e = |x: crate::kv::Error| x.to_string();
+        let mut w = self.env.write_txn().map_err(e)?;
+        self.add_in(&mut w, from, blocks)?;
+        w.commit().map_err(e)
+    }
+
+    /// As `add`, in the caller's transaction
+    pub fn add_in(&self, w: &mut RwTxn, from: u32, blocks: &[(Block, usize)]) -> Result<(), String> {
+        let e = |x: crate::kv::Error| x.to_string();
         let mut keys: Vec<(Vec<u8>, Option<Box<[u8]>>)> = Vec::new();
         for (i, (b, len)) in blocks.iter().enumerate() {
             let h = from + i as u32;
@@ -125,11 +141,9 @@ impl TxIndex {
         }
         keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let Some((last, _)) = blocks.last() else { return Ok(()) };
-        let mut w = self.env.write_txn().map_err(e)?;
         w.append(self.tx, keys.into_iter()).map_err(e)?;
-        self.meta.put(&mut w, b"done", &(from + blocks.len() as u32 - 1).to_be_bytes()).map_err(e)?;
-        self.meta.put(&mut w, b"done_id", &last.id.0).map_err(e)?;
-        w.commit().map_err(e)
+        self.meta.put(w, b"done", &(from + blocks.len() as u32 - 1).to_be_bytes()).map_err(e)?;
+        self.meta.put(w, b"done_id", &last.id.0).map_err(e)
     }
 
     /// Back to a height (a reorg): the blocks above it come again. Their keys stay; a lookup checks the transaction.

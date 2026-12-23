@@ -1,0 +1,29 @@
+#!/bin/sh
+#
+# lentd als Dienst: geliehene Ketten mit eigenem Index aus Coins + TX (Rust, eigenes Programm neben chaind; Plan
+# Eigene Knoten 2026-12-22, Schritt 4), sofern eingerichtet: /state/lentd/start (Startskript des Geraets: Programm,
+# Nutzer 1033; startet im Vordergrund und gibt 3 zurueck, wenn Programm oder Daten fehlen). Die Bloecke kommen ueber
+# das Mesh, darum nach S60meshd; ohne meshd oder ohne drei Teiler wartet er.
+# Abschalten: Datei /state/lentd/disabled anlegen. Ueberwachung und Neustart: /usr/lib/monos/node-supervise.
+#
+
+NAME=lentd PROC=lentd START=/state/lentd/start
+
+start() {
+	printf "Starting %s: " $NAME
+	if [ ! -x $START ]; then echo "nicht eingerichtet ($START)"; return 0; fi
+	if [ -f /state/$NAME/disabled ]; then echo "abgeschaltet (/state/$NAME/disabled)"; return 0; fi
+	rm -f /run/$NAME.stop
+	start-stop-daemon -S -b -m -p /run/$NAME-supervise.pid -x /usr/lib/monos/node-supervise -- $NAME $START && echo "OK" || echo "FAIL"
+}
+
+stop() {
+	printf "Stopping %s: " $NAME
+	/usr/lib/monos/node-stop $NAME $PROC
+}
+
+case "$1" in
+	start|stop) "$1";;
+	restart|reload) stop; start;;
+	*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1;;
+esac

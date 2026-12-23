@@ -78,7 +78,10 @@ pub fn confirmations(net: &str, txid: &str) -> Option<u64> {
         return crate::arc::confirmations(txid);
     }
     let Some(port) = crate::wallets::own_port(net) else {
-        // geliehen: das Wort eines Teilers
+        // geliehen: unser eigener Index, sonst das Wort eines Teilers
+        if let Some(n) = crate::lent::confirmations(net, txid) {
+            return Some(n);
+        }
         return (0..4).find_map(|n| {
             let (_, a) = crate::borrow::call(net, &[("gettxout".into(), json!([txid, n, true]))]).ok()?;
             a.first()?.get("r").filter(|r| !r.is_null())?["confirmations"].as_u64()

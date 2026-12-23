@@ -72,7 +72,8 @@ pub struct Index {
     addr: Table,
     ids: Table,
     undo: Table,
-    amounts: Table,
+    /// None: kept without the amount log (`open_lent`)
+    amounts: Option<Table>,
     /// while a bulk batch runs: its changes in memory, written before its commit
     buffer: Mutex<Option<Buffer>>,
     /// `addr` is made at the end of a rebuild (meta "addr_later"); until then queries by address are not answered
@@ -220,8 +221,17 @@ impl Index {
         Index::open_with(dir, Vec::new())
     }
 
+    /// The index of a borrowed chain (lentd, user 2026-12-22): the same tables without `amounts`, which only Ord reads
+    pub fn open_lent(dir: &Path) -> Result<Index, String> {
+        Index::open_as(dir, Vec::new(), false)
+    }
+
     /// Mit Zusatz-Indizes (die ihre Tabellen in derselben Umgebung anlegen)
     pub fn open_with(dir: &Path, sinks: Vec<std::sync::Arc<dyn chaind_core::sink::BlockSink>>) -> Result<Index, String> {
+        Index::open_as(dir, sinks, true)
+    }
+
+    fn open_as(dir: &Path, sinks: Vec<std::sync::Arc<dyn chaind_core::sink::BlockSink>>, with_amounts: bool) -> Result<Index, String> {
         let path = dir.join("index.rocks");
         std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let env = Env::open(&path).map_err(|e| e.to_string())?;
@@ -232,10 +242,10 @@ impl Index {
         let addr = env.create_table(&mut w, "addr").map_err(e)?;
         let ids = env.create_table(&mut w, "ids").map_err(e)?;
         let undo = env.create_table(&mut w, "undo").map_err(e)?;
-        let amounts = env.create_table(&mut w, "amounts").map_err(e)?;
+        let amounts = if with_amounts { Some(env.create_table(&mut w, "amounts").map_err(e)?) } else { None };
         // the amount log from block 0 (user 2026-12-13): an index made before it has none and needs a rebuild
         let indexed0 = meta.get(&w, &b"indexed"[..]).map_err(e)?.and_then(|v| <[u8; 4]>::try_from(v).ok()).map(u32::from_be_bytes).unwrap_or(0);
-        if meta.get(&w, &b"amounts"[..]).map_err(e)?.is_none() {
+        if with_amounts && meta.get(&w, &b"amounts"[..]).map_err(e)?.is_none() {
             if indexed0 > 0 {
                 return Err(format!("the index holds blocks up to {indexed0} without the amount log; it needs a rebuild (move {} aside)", path.display()));
             }
@@ -413,7 +423,9 @@ impl Index {
         let e = |x: kv::Error| x.to_string();
         w.append(self.out, b.out.drain_sorted()).map_err(e)?;
         w.append(self.addr, b.addr.drain_sorted()).map_err(e)?;
-        w.append(self.amounts, b.amounts.drain(..).map(|(h, v)| (h.to_be_bytes(), Some(v.into_boxed_slice())))).map_err(e)?;
+        if let Some(t) = self.amounts {
+            w.append(t, b.amounts.drain(..).map(|(h, v)| (h.to_be_bytes(), Some(v.into_boxed_slice())))).map_err(e)?;
+        }
         // the records of earlier batches, below the ones kept
         if let Some(last) = b.undo.keys().next_back() {
             let below = last.saturating_sub(self.settled_keep()).to_be_bytes();
@@ -564,7 +576,9 @@ impl Index {
         let log = chaind_core::coreenc::put_amounts(spent.iter().flatten().map(|c| c.value));
         let buffered = match self.buffer.lock().unwrap().as_mut() {
             Some(buf) => {
-                buf.amounts.push((height, log.clone()));
+                if self.amounts.is_some() {
+                    buf.amounts.push((height, log.clone()));
+                }
                 buf.undo.insert(height, (b.id.0, undo.encode()));
                 while buf.undo.len() > self.settled_keep() as usize {
                     buf.undo.pop_first();
@@ -574,7 +588,9 @@ impl Index {
             None => false,
         };
         if !buffered {
-            self.amounts.put(w, &height.to_be_bytes(), &log).map_err(|e| e.to_string())?;
+            if let Some(t) = self.amounts {
+                t.put(w, &height.to_be_bytes(), &log).map_err(|e| e.to_string())?;
+            }
             self.ids.put(w, &height.to_be_bytes(), &b.id.0).map_err(|e| e.to_string())?;
             self.undo.put(w, &height.to_be_bytes(), &undo.encode()).map_err(|e| e.to_string())?;
             if height > UNDO_KEEP {
@@ -609,7 +625,8 @@ impl Index {
         if height > self.meta.get(&r, &b"indexed"[..]).map_err(|e| e.to_string())?.and_then(|v| <[u8; 4]>::try_from(v).ok()).map(u32::from_be_bytes).unwrap_or(0) {
             return Ok(None);
         }
-        let Some(v) = self.amounts.get(&r, &height.to_be_bytes()).map_err(|e| e.to_string())? else { return Ok(None) };
+        let Some(t) = self.amounts else { return Ok(None) };
+        let Some(v) = t.get(&r, &height.to_be_bytes()).map_err(|e| e.to_string())? else { return Ok(None) };
         chaind_core::coreenc::get_amounts(&v).map(Some).ok_or_else(|| format!("amount log of block {height} unreadable"))
     }
 
@@ -669,7 +686,9 @@ impl Index {
         }
         self.ids.delete(w, &key[..]).map_err(|e| e.to_string())?;
         self.undo.delete(w, &key[..]).map_err(|e| e.to_string())?;
-        self.amounts.delete(w, &key[..]).map_err(|e| e.to_string())?;
+        if let Some(t) = self.amounts {
+            t.delete(w, &key[..]).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -687,7 +706,7 @@ impl Index {
         Ok(more)
     }
 
-    pub(crate) fn set_indexed(&self, w: &mut RwTxn, h: u32) -> Result<(), String> {
+    pub fn set_indexed(&self, w: &mut RwTxn, h: u32) -> Result<(), String> {
         self.meta.put(w, b"indexed", &h.to_be_bytes()).map_err(|e| e.to_string())
     }
 

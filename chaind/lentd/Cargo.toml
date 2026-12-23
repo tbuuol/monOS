@@ -1,0 +1,18 @@
+[package]
+name = "lentd"
+version = "0.1.0"
+edition = "2021"
+description = "lentd: our own coin and transaction index of borrowed chains, made from blocks other arcades share; the blocks are checked and thrown away."
+license = "MIT"
+publish = false
+
+[dependencies]
+chaind-core = { path = "../core" }
+chaind-ltc = { path = "../chains/ltc" }
+arcade-chain = { path = "../vendor/arcade-chain" }
+mimalloc = { version = "=0.1.52", default-features = false, features = ["override"] }
+signal-hook = "0.3"
+serde_json = "1"
+hex = "0.4"
+flate2 = "1"
+rayon = "1"
