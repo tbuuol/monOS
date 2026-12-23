@@ -61,6 +61,12 @@ pub fn coins(net: &str, addresses: &[String]) -> Option<Vec<Vec<Coin>>> {
     Some(addresses.iter().map(|a| by.get(a.as_str()).cloned().unwrap_or_default()).collect())
 }
 
+/// Wert und Zahl der Coins einer Adresse, ohne die Liste (bei sehr vielen Coins viel schneller)
+pub fn balance(net: &str, address: &str) -> Option<(u64, u64)> {
+    let r = one(net, "getaddressbalance", json!([address]))?;
+    Some((r["sats"].as_u64()?, r["coins"].as_u64()?))
+}
+
 /// Die Hoehe, bis zu der gelesen ist (nur an der Spitze)
 pub fn height(net: &str) -> Option<u32> {
     // gettxout prueft dort, ob der Index an der Spitze ist; getblockcount allein nennt auch einen halben Stand
@@ -160,6 +166,7 @@ pub(crate) mod tests {
         assert_eq!((coins("main", &["P".into()]), height("main")), (None, None), "no lentd at all");
         fake(|_, m, _| if m == "getblockcount" { Ok(json!(500)) } else { Err((-28, "still reading the chain")) });
         assert_eq!((coins("main", &["P".into()]), height("main"), block_id("main", 499)), (None, None, None));
+        assert_eq!(balance("main", "P"), None);
         assert_eq!((confirmations("main", &"ab".repeat(32)), tx_height("main", &"ab".repeat(32))), (None, None));
     }
 
@@ -173,6 +180,7 @@ pub(crate) mod tests {
                     assert_eq!(p[0], json!(["A", "B", "C"]));
                     Ok(json!({"height": 10, "coins": [c("B", 1), c("A", 2), c("B", 3)]}))
                 }
+                "getaddressbalance" => Ok(json!({"height": 10, "sats": 400, "coins": 2})),
                 "getblockcount" => Ok(json!(10)),
                 "gettxout" => Ok(if p[1] == 2 { json!({"sats": 5, "confirmations": 9}) } else { Value::Null }),
                 "getblockhash" => Ok(json!(format!("{:064x}", p[0].as_u64().unwrap()))),
@@ -181,6 +189,7 @@ pub(crate) mod tests {
         });
         let v = coins("main", &["A".into(), "B".into(), "C".into()]).unwrap();
         assert_eq!(v.iter().map(|x| x.iter().map(|c| c.sats).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![200], vec![100, 300], vec![]]);
+        assert_eq!(balance("main", "B"), Some((400, 2)));
         assert!(v[0][0].coinbase && !v[1][0].coinbase);
         assert_eq!((height("main"), confirmations("main", &"ab".repeat(32))), (Some(10), Some(9)));
         assert_eq!(block_id("main", 9).unwrap().to_hex(), format!("{:064x}", 9));

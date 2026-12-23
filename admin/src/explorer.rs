@@ -262,7 +262,7 @@ fn ledger(x: &Ctx, name: &str, a: &Value) -> R {
     }
     if name == "tag" {
         for r in v["addresses"].as_array_mut().into_iter().flatten().take(10) {
-            r["balance"] = r["address"].as_str().and_then(|a| coins(x, a).ok()).map(|c| sum(&c)).into();
+            r["balance"] = r["address"].as_str().and_then(|a| balance(x, a).ok()).map(|b| b.0).into();
         }
     }
     Ok(v)
@@ -694,10 +694,6 @@ fn tx(x: &Ctx, id: &str) -> R {
 /// Unverbrauchte Coins einer Adresse: getaddresscoins am Lese-Port
 fn coins(x: &Ctx, a: &str) -> Result<Vec<Value>, String> {
     if x.src == Src::Borrowed {
-        // aus unserem eigenen Index, sobald er da ist (lent.rs)
-        if let Some(v) = crate::lent::coins(x.net, &[a.to_string()]).and_then(|mut v| v.pop()) {
-            return Ok(v.iter().map(|c| json!({"txid": c.txid, "vout": c.vout, "sats": c.sats, "height": c.height, "own_index": true})).collect());
-        }
         if !address_turn(crate::now()) {
             return Err("many addresses were asked for just now – try again in a minute".into());
         }
@@ -714,15 +710,27 @@ fn coins(x: &Ctx, a: &str) -> Result<Vec<Value>, String> {
     Ok(r.as_array().cloned().or_else(|| r["coins"].as_array().cloned()).unwrap_or_default())
 }
 
+/// Wert und Zahl der Coins einer Adresse, und ob die Liste von einem Teiler kam
+fn balance(x: &Ctx, a: &str) -> Result<(u64, u64, bool), String> {
+    if x.src == Src::Borrowed {
+        // unser eigener Index zaehlt selbst: eine Adresse kann hunderttausende Coins haben
+        if let Some((sats, n)) = crate::lent::balance(x.net, a) {
+            return Ok((sats, n, false));
+        }
+    }
+    let list = coins(x, a)?;
+    Ok((sum(&list), list.len() as u64, x.src == Src::Borrowed))
+}
+
 fn address(x: &Ctx, a: &str) -> R {
     let a = a.trim();
     crate::wallets::script_to(x.p, a).map_err(|_| format!("{a} is not a {} address", x.p.name))?;
     let mut v = json!({"address": a, "tag": null, "unit": x.unit});
-    match coins(x, a) {
-        Ok(list) => {
-            v["balance"] = json!(sum(&list));
+    match balance(x, a) {
+        Ok((sats, n, sharer)) => {
+            v["balance"] = json!(sats);
             v["note"] = json!(format!("Balance from the address's {} unspent coin{}{}. This arcade keeps no history per address.",
-                list.len(), if list.len() == 1 { "" } else { "s" }, if x.src == Src::Borrowed && !list.iter().any(|c| c["own_index"] == true) { ", as the sharer lists them" } else { "" }));
+                n, if n == 1 { "" } else { "s" }, if sharer { ", as the sharer lists them" } else { "" }));
         }
         Err(e) => v["note"] = json!(format!("The balance can't be read on {} right now: {e}", x.p.name)),
     }

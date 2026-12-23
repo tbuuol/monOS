@@ -389,6 +389,17 @@ impl Index {
         }
     }
 
+    /// What an output script's UTXOs are worth and how many they are. Reads only the owner's own entries (no look at each
+    /// coin), so it is quick for owners of very many coins too.
+    pub fn balance_of_script(&self, script: &[u8]) -> (u64, u64) {
+        let Some(owner) = crate::owner::owner_of(script) else { return (0, 0) };
+        let Ok(r) = self.env.read_txn() else { return (0, 0) };
+        let Ok(it) = self.addr.prefix_iter(&r, &owner[..]) else { return (0, 0) };
+        it.flatten()
+            .filter_map(|(k, _)| Some(u64::from_be_bytes(k.get(OWNER_LEN + 36..OWNER_LEN + 44)?.try_into().ok()?)))
+            .fold((0, 0), |(sum, n), v| (sum + v, n + 1))
+    }
+
     /// A confirmed coin, with its script.
     pub fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin> {
         let r = self.env.read_txn().ok()?;

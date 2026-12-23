@@ -3,6 +3,7 @@
 //!
 //!   getblockcount
 //!   getaddresscoins <address | [addresses]>    confirmed coins, as chaind (unconfirmed ones stay the sharers' word)
+//!   getaddressbalance <address>                 {height, sats, coins (how many)}, without the list
 //!   getblockhash <height>                      one of the last 300 blocks
 //!   gettxout <txid> <vout>                     a confirmed coin that is not spent, or null
 //!   getrawtransaction <txid>                   its block is fetched once more and checked: {"hex", "height"}
@@ -94,6 +95,13 @@ pub fn call(c: &Chain, method: &str, p: &[Value]) -> Result<Value, (i64, String)
             let h = p.first().and_then(Value::as_u64).and_then(|h| u32::try_from(h).ok()).ok_or((-8, "height".to_string()))?;
             c.ready()?;
             c.store.at(h).map(|n| json!(n.id.to_hex())).ok_or((-8, format!("only the last {} blocks are known by height here", crate::store::KEEP)))
+        }
+        "getaddressbalance" => {
+            let a = p.first().and_then(Value::as_str).ok_or((-8, "address".to_string()))?;
+            let at = c.ready()?;
+            let script = chaind_core::addr::script_of(c.lender.params, a).ok_or_else(|| (-5, format!("Invalid address {a}")))?;
+            let (sats, n) = c.store.idx.balance_of_script(&script);
+            Ok(json!({"height": at, "sats": sats, "coins": n}))
         }
         "getaddresscoins" => {
             let addrs: Vec<&str> = match p.first() {

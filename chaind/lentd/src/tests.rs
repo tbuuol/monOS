@@ -246,6 +246,10 @@ fn a_chain_comes_in_packs_from_good_and_bad_arcades_and_is_the_same_as_written_b
     assert_eq!(call(&c, "getaddresscoins", &[json!(addr)]).unwrap_err().0, -28, "before it knows the tip it answers nothing");
     go(&c).unwrap();
     let v = call(&c, "getaddresscoins", &[json!(addr)]).unwrap();
+    let list = v["coins"].as_array().unwrap();
+    assert!(!list.is_empty());
+    assert_eq!(call(&c, "getaddressbalance", &[json!(addr)]).unwrap(), json!({"height": v["height"], "sats": list.iter().map(|x| x["sats"].as_u64().unwrap()).sum::<u64>(), "coins": list.len()}));
+    assert_eq!(call(&c, "getaddressbalance", &[json!("x")]).unwrap_err().0, -5);
     assert_eq!(v["coins"].as_array().unwrap().len(), 2650 / 4);
     assert!(v["coins"].as_array().unwrap().iter().all(|x| x["sats"] == 500));
     let one = &v["coins"][3];
