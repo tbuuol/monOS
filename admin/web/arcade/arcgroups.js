@@ -5,7 +5,7 @@
 //   Austritt   = Zeile LEFT, gilt nur von der eigenen Adresse; Aenderung = Zeile UPDATE von einem Admin
 //   Entfernen  = neuer Schluessel mit rotated_from, nur an die uebrigen Mitglieder
 // Nichts davon wird gespeichert: der Stand entsteht bei jedem Laden neu aus den Nachrichten auf der Chain.
-import * as M from './arcmsg.js?v=2';
+import * as M from './arcmsg.js?v=3';
 
 export const INVITE = '\u0000arcade-group/1\n', LEFT = '\u0000arcade-group-left/1\n', UPDATE = '\u0000arcade-group-v1/1\n';
 export const MOST = 50;
@@ -36,7 +36,7 @@ export const isAdmin = (g, key) => g.creator === key || g.v1.admins.includes(key
 export function book(me, address) {
   const raw = [], seen = new Set(), opened = new Map(), local = new Map(), readers = new Map(), direct = M.reader(me);
   let groups = new Map(), mails = [], lines = [];
-  const entry = (it, x, gid) => ({ ...M.parseBody(x.message), id: x.first, sender: x.sender, from: it.from, h: it.h, t: it.t || 0, gid, n: it.n });
+  const entry = (it, x, gid) => ({ ...M.parseBody(x.message), id: x.first, sender: x.sender, from: it.from, h: it.h, t: it.t || 0, gid, n: it.n, stamp: x.stamp });
 
   function newest(g) { let x = g; for (let i = 0; x.next && groups.has(x.next) && i < 1000; i++) x = groups.get(x.next); return x; }
   function invite(e) {
@@ -83,7 +83,7 @@ export function book(me, address) {
     const all = [...opened.values(), ...[...local.values()].filter((e) => !opened.has(e.id))].sort((a, b) => a.h - b.h || a.n - b.n);
     for (const e of all) {
       if (e.gid) { if (groups.has(e.gid)) line(e); else early.set(e.gid, [...(early.get(e.gid) || []), e]); continue; }
-      if (!e.text.startsWith(INVITE)) { mails.push(e); continue; }
+      if (e.stamp != null || !e.text.startsWith(INVITE)) { mails.push(e); continue; }
       if (!invite(e)) continue;
       for (const [gid, list] of early) if (groups.has(gid)) { early.delete(gid); list.forEach(line); }
     }

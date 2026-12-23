@@ -197,6 +197,10 @@ pub fn outputs(net: &str, kind: &str, to_address: &str, sats: u64, inscription: 
             Ok(vec![(0, crate::op_return_script(&transfer_data(inscription).ok_or("not an inscription id")?)), (dust, to)])
         }
         "inscription" => Err("inscriptions are sent by apps on tARC and tPEP only".into()),
+        // Guthaben bei einem Dienst: die Zahlung traegt den Vermerk in den Daten (v1 pay_with_memo)
+        "credit" if net == crate::arc::NET && !inscription.is_empty() && inscription.len() <= MEMO => {
+            Ok(vec![(0, crate::op_return_script(&[crate::MARKER, &[0, 0, 0, 0xc8], inscription.as_bytes()].concat())), (sats, to)])
+        }
         _ => Err("a page may ask for coins or an inscription".into()),
     }
 }
@@ -291,6 +295,32 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
         kind, to: to.chars().take(120).collect(), to_address, amount: amount.chars().take(40).collect(), sats, inscription, name,
         label: clip("label", 60), note: clip("note", 140), r#ref, status: "pending".into(), txid: String::new(), error: String::new(),
         created: now(), offer: String::new(), what, plan, fee: 0,
+    })
+}
+
+/// So lang ist ein Vermerk hoechstens (v1 svc.pay), so wenig kostet ein Kauf mindestens (0,01 tARC)
+const MEMO: usize = 80;
+const CREDIT_LEAST: u64 = 1_000_000;
+
+/// Guthaben bei einem Dienst einer anderen Arcade kaufen: {to, amount, memo, label}, immer auf ARCADE
+pub fn file_credit(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
+    let no = |e: &str| (400, json!({"error": e}));
+    let (to, memo) = (b["to"].as_str().unwrap_or("").trim(), b["memo"].as_str().unwrap_or(""));
+    if memo.is_empty() || memo.len() > MEMO || !memo.bytes().all(|c| (0x20..0x7f).contains(&c)) {
+        return no(&format!("memo: 1 to {MEMO} plain characters"));
+    }
+    if let Err(e) = script_on(t.net, to) {
+        return no(&e);
+    }
+    if crate::home::same_key(to, &t.address) {
+        return no("that is the player's own address");
+    }
+    let Some(sats) = parse_amount(&b["amount"]).filter(|s| *s >= CREDIT_LEAST) else { return no("buy at least 0.01 tARC") };
+    put(app, Ask {
+        id: String::new(), account: t.account.clone(), address: t.address.clone(), net: t.net, card: t.card.clone(), page: t.page.clone(),
+        kind: "credit".into(), to: to.into(), to_address: to.into(), amount: crate::fmt_pep(sats), sats, inscription: String::new(), name: memo.into(),
+        label: b["label"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(60).collect(), note: String::new(), r#ref: String::new(),
+        status: "pending".into(), txid: String::new(), error: String::new(), created: now(), offer: String::new(), what: String::new(), plan: Value::Null, fee: 0,
     })
 }
 
@@ -390,7 +420,7 @@ pub fn build(app: &App, account: &str, id: &str, key: Option<&[u8]>, b: &Value) 
         return Err((409, "that inscription is not yours to send any more".into()));
     }
     let outs = if a.plan.is_null() {
-        outputs(a.net, &a.kind, &a.to_address, a.sats, &a.inscription)
+        outputs(a.net, &a.kind, &a.to_address, a.sats, if a.kind == "credit" { &a.name } else { &a.inscription })
     } else {
         planned(a.net, &a.address, &a.plan).and_then(|v| {
             a.what = v["what"].as_str().unwrap_or("").into();
@@ -508,6 +538,18 @@ mod tests {
         assert_eq!(d.len(), 14 + 32);
         assert_eq!(d[14], 0xff); // wie angezeigt (bytes.fromhex), nicht umgedreht
         assert!(transfer_data("xyz").is_none());
+    }
+
+    #[test]
+    fn credit_carries_its_memo_and_only_on_arcade() {
+        let a = crate::appchain::address(crate::arc::NET, &[7; 20]);
+        let o = outputs(crate::arc::NET, "credit", &a, 5_000_000, "arcade-models nX").unwrap();
+        assert_eq!((o.len(), o[0].0, o[1].0), (2, 0, 5_000_000));
+        assert!(o[0].1.starts_with("6a") && o[0].1.ends_with(&format!("61726364000000c8{}", hex::encode("arcade-models nX"))));
+        assert!(outputs(crate::arc::NET, "credit", &a, 5_000_000, "").is_err());
+        assert!(outputs(crate::arc::NET, "credit", &a, 5_000_000, &"x".repeat(81)).is_err());
+        let p = crate::appchain::address("test", &[7; 20]);
+        assert!(outputs("test", "credit", &p, 5_000_000, "arcade-models nX").is_err());
     }
 
     #[test]

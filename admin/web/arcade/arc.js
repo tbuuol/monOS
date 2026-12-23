@@ -7,8 +7,8 @@
 // Schluessel (wie arcade-v1). Gespeichert wird nichts, weder hier noch auf der Box.
 import * as C from './crypto.js?v=15';
 import * as W from './wallet.js?v=13';
-import * as M from './arcmsg.js?v=2';
-import * as G from './arcgroups.js?v=1';
+import * as M from './arcmsg.js?v=3';
+import * as G from './arcgroups.js?v=2';
 
 export const NET = 'arctest';
 export const NAME = 'ARCADE';
@@ -424,6 +424,19 @@ function restBox() {
   $('#restgo').onclick = () => run(el, async (box) => { await push(box, r.task, r.ids); el.innerHTML = ''; X.toast('Everything is out now.'); showList(); });
   $('#restno').onclick = () => { S.rest = null; restBox(); };
 }
+
+// ------------------------------------------------------------------ Nachrichten von Seite zu Seite (arcade.node, app/doors.js)
+export const nodeMost = M.API_MOST;
+export const myKey = () => mk().pubkey;
+export async function nodeSend(box, to, t) {
+  const p = person(to), payloads = M.sealApi(mk(), to, M.plain(t));
+  return transmit(box, { payloads, need: 1, note() {}, g: { name: 'another arcade' } }, 'Send a sealed message to another arcade?',
+    [['To', p ? (p.tag ? `@${p.tag}` : p.address) : `the key ${to.slice(0, 16)}…`], ['Text', t.length > 300 ? `${t.slice(0, 300)}…` : t]], 'Send');
+}
+/** Was andere Arcades so an uns versiegelten, soweit es in einem Block steht */
+export const nodeMails = () => (S.book?.mails() || []).filter((e) => e.stamp != null && e.sender !== mk().pubkey && Number.isFinite(e.h));
+export const sealNote = (o) => M.sealContact(mk(), o);
+export const openNote = (hex) => M.openContact(mk(), hex);
 
 // ------------------------------------------------------------------ Gruppen (arcgroups.js; Format von arcade-v1)
 export function group(id) { const g = S.book?.find(id); if (!g || g.mineLeft) throw new Error('not a group of yours'); return g; }

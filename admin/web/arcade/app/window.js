@@ -7,11 +7,13 @@
 //   senden   POST /r/send der App: Karte mit Empfaenger, Betrag/Inschrift, Gebuehr; signiert nur nach dem Ja (hier)
 //   realtime arcade.realtime: Raeume mit Spielern aller Arcades (Gast oder @name), schnelle Spur (WebRTC, sonst ueber die Arcades), Anklingeln; Kamera, Mikrofon und Bildschirm (media.js)
 //   contacts, groups  Adressbuch und private Gruppen (ARCADE): je Fenster einmal fragen, geoeffnet nur hier
+//   svc, llm, node, apps, theme, owner, files, folder  Dienste anderer Arcades und der Rest (doors.js)
 //   swap     arcade.swap.trade: Tausch zwischen zwei @name-Spielern im selben Raum, eine Transaktion (trade.rs)
 import { makeMedia } from './media.js?v=1';
+import { makeDoors } from './doors.js?v=1';
 const $ = (s) => document.querySelector(s);
 const id = new URLSearchParams(location.search).get('id') || '';
-let frame = null, page = '', account = null;
+let frame = null, page = '', account = null, ticket = '';
 
 // Kamera, Mikrofon, Bildschirm (media.js): Zustimmung, Bilder ueber dem Rahmen, Anzeige mit "Stop" in der Kopfzeile
 let mediaLayer = null;
@@ -526,7 +528,8 @@ let walletOn = false, asking = null, appInfo = null;
 
 function showWallet() { $('#wallet').classList.toggle('on', walletOn); }
 
-function card(title, text, yes, no) {
+/** `pick`: laeuft direkt im Klick auf Ja (Dialoge des Browsers brauchen das); sein Ergebnis ist die Antwort */
+function card(title, text, yes, no, pick) {
   return new Promise((done) => {
     const box = document.createElement('div');
     box.className = 'ask';
@@ -541,7 +544,7 @@ function card(title, text, yes, no) {
     row.append(bn, by); c.append(row); box.append(c);
     const end = (v) => { box.remove(); done(v); };
     bn.onclick = () => end(false);
-    by.onclick = () => end(true);
+    by.onclick = async () => { if (!pick) return end(true); by.disabled = bn.disabled = true; end(await pick()); };
     $('#stage').append(box);
     by.focus();
   });
@@ -686,7 +689,7 @@ async function unlockWith(pw, note) {
 // und signiert; erst dann zeigt die Karte die Gebuehr und "Send now". ARCADE (measure: false) legt die Gebuehr beim Bau fest.
 const unitOf = (r) => r.unit;
 // Was eine Bitte tut; die Einzelheiten stehen in ihren Worten (r.what, vom Ledger-Programm der Box)
-const ASKS = { inscription: 'send an inscription', token: 'send tokens', market: 'trade on the token market', state: 'write its game state', repo: 'write to a repository', social: 'write to the public feed' };
+const ASKS = { credit: 'buy credit at a service', inscription: 'send an inscription', token: 'send tokens', market: 'trade on the token market', state: 'write its game state', repo: 'write to a repository', social: 'write to the public feed' };
 // Kosten einer Bitte: bei zweien nennt die Box die Gebuehr beider
 const costsOf = (o) => (o.steps === 2 ? { fee: o.fee, total: o.fee } : costs(o.tx));
 function costs(tx) {
@@ -702,9 +705,10 @@ function sendCard(r, offer) {
     const c = document.createElement('div'); c.className = 'card';
     const add = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; c.append(e); return e; };
     add('h2', `${name} wants to ${ASKS[r.kind] || 'send coins'}`);
-    if (['coins', 'inscription', 'token'].includes(r.kind)) add('p', `To: ${r.to_tag ? `${r.to_tag} (${r.to_address})` : r.to_address}`);
+    if (['coins', 'credit', 'inscription', 'token'].includes(r.kind)) add('p', `To: ${r.to_tag ? `${r.to_tag} (${r.to_address})` : r.to_address}`);
     if (r.what) add('p', `${r.kind === 'token' ? 'Tokens: ' : ''}${r.what}${r.testnet ? ` (${r.chain_name})` : ''}`);
     else add('p', r.kind === 'inscription' ? `Inscription: ${r.name || r.inscription}` : `Amount: ${pep(r.sats)} ${r.unit}${r.testnet ? ` (${r.chain_name}, test coins)` : ' (real money)'}`);
+    if (r.kind === 'credit') add('p', `With this note, readable for everyone on the chain: ${r.name}`);
     if (r.steps === 2) add('p', 'Two transactions, one yes: the files or text first, then the entry that names them.');
     if (r.label || r.note) add('p', `The app says: ${[r.label, r.note].filter(Boolean).join(' – ')}`);
     const feeLine = tx ? add('p', offer.measure === false ? `Fee: ${pep(costsOf(offer).fee)} ${r.unit} · total ${pep(costsOf(offer).total)} ${r.unit}` : 'Fee: computed exactly after “Yes” (size × fee rate), shown before anything is sent') : null;
@@ -982,6 +986,7 @@ let AR = null, arcMe = null;
 const asked = {};          // contacts, groups -> true / false / die offene Frage
 const WHY = {
   contacts: ['your address book', 'the names and addresses in your address book on ARCADE'],
+  node: ['answers sealed to you', 'your public messenger key and the answers other arcades sealed to you after this app wrote to them on ARCADE'],
   groups: ['your group chats', 'the names, members and messages of your private groups on ARCADE'],
 };
 async function allowed(kind) {
@@ -999,7 +1004,7 @@ async function allowed(kind) {
 async function arcMod() {
   if (!AR) {
     AR = (async () => {
-      const m = await import('../arc.js?v=5');
+      const m = await import('../arc.js?v=6');
       arcMe = await get('/api/arc/me');
       const call = async (url, body) => {
         const res = await fetch(url, body === undefined ? { cache: 'no-store', credentials: 'same-origin' }
@@ -1101,18 +1106,18 @@ async function groupsDoor(m) {
     }
   }
 }
-/** Eine Datei der App als Download: der Rahmen selbst darf das nicht */
-async function saveFile(m) {
+/** Eine Datei der App als Download: der Rahmen selbst darf das nicht. `often`: arcade.files fragt nur beim ersten Mal */
+async function saveFile(m, often) {
   const d = m.data, size = d instanceof ArrayBuffer ? d.byteLength : d instanceof Blob ? d.size : 0;
   if (!size) throw new Error('nothing to save');
   if (size > 128e6) throw new Error('too big: a saved file is at most 128 MB');
   // keine Pfade, keine Steuer- und Richtungszeichen: der Name in der Karte ist der Name der Datei
   const name = String(m.name || '').replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069/\\:*?"<>|]/g, '_').replace(/^\.+/, '').trim().slice(0, 120) || 'file';
-  if (sendBusy) throw new Error('busy: another question is open in this window');
-  sendBusy = true;
+  if (often !== true && sendBusy) throw new Error('busy: another question is open in this window');
+  if (often !== true) sendBusy = true;
   try {
-    if (!await card('Save a file?', [`${appInfo.name || 'This app'} wants to save “${name}” (${size < 1e6 ? `${Math.ceil(size / 1000)} kB` : `${(size / 1e6).toFixed(1)} MB`}) on this device.`], 'Save', 'No')) throw new Error('declined');
-  } finally { sendBusy = false; }
+    if (often !== true && !await card('Save a file?', [`${appInfo.name || 'This app'} wants to save “${name}” (${size < 1e6 ? `${Math.ceil(size / 1000)} kB` : `${(size / 1e6).toFixed(1)} MB`}) on this device.`, ...(often === false ? ['After a yes it may save more files until you close this window.'] : [])], 'Save', 'No')) throw new Error('declined');
+  } finally { if (often !== true) sendBusy = false; }
   const url = URL.createObjectURL(new Blob([d], { type: 'application/octet-stream' })), l = document.createElement('a');
   l.href = url; l.download = name; l.click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
@@ -1477,7 +1482,38 @@ async function swapDoor(m) {
   throw new Error('trade ops are trade, answer, cancel and items');
 }
 
+// ------------------------------------------------------------------ Dienste und der Rest (doors.js)
+let me = null;             // /api/me mit den Adressen je App-Kette
+const doors = makeDoors({
+  get, post, card, keyCard, pep, b64, unb64, allowed, save: saveFile,
+  app: () => appInfo || {}, page: () => page, account: () => account, sees: () => !!account && walletOn,
+  crypto: async () => (C = C || await loadC()), arcade: () => arcMod(),
+  send: (v) => { if (frame) frame.contentWindow.postMessage(v, '*'); },
+  myAddress: () => { const a = (account && account.apps) || {}; return { peptest: a.test, arctest: a.arctest, kot: account && account.address }; },
+  async one(f) {
+    if (sendBusy) throw new Error('busy: another question is open in this window');
+    sendBusy = true;
+    try { return await f(); } finally { sendBusy = false; }
+  },
+  /** Der ARCADE-Schluessel des Spielers (m/44'/1'/0'/0/0), nach dem Ja der Karte schon offen */
+  async arcadeKey() {
+    if (!acct && !await this.one(() => keyCard('Unlock your words', [`${appInfo.name || 'This app'} asks a service in your name.`], 'Unlock', 'No'))) throw new Error('Cancelled.');
+    const W = await import('../wallet.js?v=13');
+    me ??= await get('/api/arc/me');
+    return { C, key: W.keyFor(acct.words, { chain: 'arctest', testnet: true }, 'legacy'), address: me.address };
+  },
+  async payCredit(q) { await withWallet(); return sentOf((await post('/api/svcpay', { card: id, ...q })).id); },
+  /** wie /r/send der Seite, mit derselben Karte; die Antwort kommt erst nach ihr */
+  async ownerSend(q) {
+    await withWallet();
+    const r = await post(`/r/send?v=${encodeURIComponent(ticket)}`, q);
+    try { const v = await sentOf(r.id); return { txid: v.txid, request: r.id, what: v.what || r.what || null, fee: v.fee ?? null }; }
+    catch (e) { throw new Error(/said no/.test(e.message) ? 'declined' : e.message); }
+  },
+});
+
 async function answer(m) {
+  if (Object.hasOwn(doors, m.arcade)) return doors[m.arcade](m);
   if (m.arcade === 'swap') return swapDoor(m);
   if (m.arcade === 'storage') return storage(m);
   if (m.arcade === 'claim') return claimDoor(m);
@@ -1526,7 +1562,6 @@ async function start() {
   appInfo = app;
   // Angemeldet: Zustimmung lesen und das Betrachter-Ticket fuer diese Seite holen (die Seite sieht damit nur etwas,
   // wenn der Nutzer zustimmt: /r/wallet prueft das jedes Mal)
-  let ticket = '';
   if (account) {
     try { walletOn = !!(await get(`/api/access/${id}`)).wallet; } catch { walletOn = false; }
     try { ticket = (await post('/api/viewer', { card: id })).ticket || ''; }

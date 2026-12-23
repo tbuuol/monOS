@@ -326,6 +326,8 @@ pub fn call(method: &str, p: &Value) -> R {
             let st = node::st();
             Ok(json!({"size": st.pool.len(), "bytes": st.pool.bytes()}))
         }
+        // der Speicher der Kette in Zahlen: [name, {..}] (stats.rs)
+        "arcade_storage" => crate::stats::read(param(0).as_str().unwrap_or(""), &param(1)).map_err(|e| err(-8, e)),
         "estimatefee" => Ok(json!(coins(2 * params::MIN_FEE_PER_KB))),
         "estimatesmartfee" => Ok(json!({"feerate": coins(2 * params::MIN_FEE_PER_KB), "blocks": 2})),
         "getblockchaininfo" => {

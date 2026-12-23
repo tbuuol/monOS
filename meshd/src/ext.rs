@@ -5,7 +5,7 @@
 //!
 //! Zugang: Unix-Socket (Standard /run/meshd/ext.sock, Rechte 0660, Gruppe von meshd), dazu prueft meshd die
 //! Nutzer-ID der Gegenseite (SO_PEERCRED) gegen MESHD_EXT_UIDS (Standard "0,1001"). Welche Arten es ueberhaupt
-//! gibt, legt MESHD_EXT_KINDS fest (Standard "cr,rooms,ac,sh"; ac = Blob-Stuecke der ARCADE-Chain, sh = Fragen an die Indizes anderer Arcades). Ohne verbundenen Dienst sendet meshd nie einen dieser
+//! gibt, legt MESHD_EXT_KINDS fest (Standard "cr,rooms,ac,sh,sv"; sv = Dienste anderer Arcades (side.rs), ac = Blob-Stuecke der ARCADE-Chain, sh = Fragen an die Indizes anderer Arcades). Ohne verbundenen Dienst sendet meshd nie einen dieser
 //! Rahmen: ob und was geteilt wird, entscheidet allein der Dienst (Admin-Oberflaeche, Standard: nichts).
 //!
 //! Auf dem Socket: Rahmen = u32 BE Laenge | u16 BE Kopflaenge | Kopf (JSON-Objekt) | Anhang (Bytes).
@@ -13,6 +13,9 @@
 //! Dienst -> meshd:
 //!   {"op":"hello","kinds":["cr"]}                 bestellt Arten (nur erlaubte werden gewaehrt)
 //!   {"op":"send","peer":<id>,"h":{"t":"cr",...}}  + Anhang: an einen verbundenen Knoten (nur bestellte Arten)
+//!   {"op":"reach","id":n,"peer":<id>,"at":[Adressen],"via":[{"id","at"}]}   (via: Arcades, die vermitteln; nur wer "sv" bestellt hat) fuer eine Frage an einen Dienst eine
+//!                                                 Verbindung bereithalten; Antwort {"op":"reached","id":n,"ok":b,"error"}
+//!   {"op":"done","peer":<id>}                     keine Frage an ihn mehr offen
 //! meshd -> Dienst:
 //!   {"op":"hello","node":<eigene id>,"kinds":[...]}   was gewaehrt ist
 //!   {"op":"up","peer":<id>,"inbound":b}               Verbindung steht (nach hello fuer alle bestehenden)
@@ -51,7 +54,7 @@ impl ExtConfig {
         };
         ExtConfig {
             socket: std::env::var("MESHD_EXT").map(PathBuf::from).unwrap_or_else(|_| "/run/meshd/ext.sock".into()),
-            kinds: list("MESHD_EXT_KINDS", "cr,rooms,ac,sh").into_iter().collect(),
+            kinds: list("MESHD_EXT_KINDS", "cr,rooms,ac,sh,sv").into_iter().collect(),
             uids: list("MESHD_EXT_UIDS", "0,1001").iter().filter_map(|s| s.parse().ok()).collect(),
         }
     }
@@ -63,6 +66,9 @@ struct Client {
     tx: mpsc::Sender<Vec<u8>>,
 }
 
+/// Ob eine Arcade fuer eine Frage erreichbar wurde (side.rs)
+pub type Reached = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
 /// Was die Schnittstelle vom Knoten braucht: an einen Knoten senden, die Verbindungen kennen.
 pub trait Links: Send + Sync + 'static {
     fn send_to(&self, peer: &str, h: Value, blob: Vec<u8>) -> bool;
@@ -73,6 +79,8 @@ pub trait Links: Send + Sync + 'static {
     fn node_id(&self) -> String;
     /// Raum-Befehl (rooms.rs): join, leave, send, touch, members; die Antwort
     fn room(&self, h: &Value, blob: Vec<u8>) -> Value;
+    fn reach(self: Arc<Self>, peer: String, at: Vec<String>, via: Vec<(String, String)>) -> Reached;
+    fn done(&self, peer: &str);
 }
 
 pub struct Ext {
@@ -152,6 +160,11 @@ impl Ext {
 
     pub fn link_down(&self, peer: &str) {
         self.to_clients(None, encode(&json!({"op": "down", "peer": peer}), b""));
+    }
+
+    /// Eine Nebenverbindung ist weg: nur fuer Dienste, die "sv" bestellt haben
+    pub fn side_down(&self, peer: &str) {
+        self.to_clients(Some("sv"), encode(&json!({"op": "down", "peer": peer}), b""));
     }
 
     pub async fn run(self: Arc<Self>, node: Arc<dyn Links>) {
@@ -238,6 +251,22 @@ impl Ext {
                 let _ = reply_tx.try_send(encode(&reply, b""));
                 continue;
             }
+            if kinds.contains("sv") && (h["op"] == "reach" || h["op"] == "done") {
+                let peer = h["peer"].as_str().unwrap_or("").to_string();
+                if h["op"] == "done" {
+                    node.done(&peer);
+                    continue;
+                }
+                let at = h["at"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+                let is_id = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+                let via = h["via"].as_array().into_iter().flatten().filter_map(|v| Some((v["id"].as_str().filter(|s| is_id(s))?.to_string(), v["at"].as_str()?.to_string()))).take(4).collect();
+                let (n, tx, id) = (node.clone(), reply_tx.clone(), h["id"].clone());
+                tokio::spawn(async move {
+                    let r = n.reach(peer, at, via).await;
+                    let _ = tx.try_send(encode(&json!({"op": "reached", "id": id, "ok": r.is_ok(), "error": r.err()}), b""));
+                });
+                continue;
+            }
             if h["op"] != "send" {
                 continue;
             }
@@ -276,6 +305,10 @@ mod tests {
         fn room(&self, _: &Value, _: Vec<u8>) -> Value {
             json!({"ok": true})
         }
+        fn reach(self: Arc<Self>, _: String, _: Vec<String>, _: Vec<(String, String)>) -> Reached {
+            Box::pin(async { Ok(()) })
+        }
+        fn done(&self, _: &str) {}
         fn offers(&self) -> Vec<(String, Value)> {
             vec![("aa".repeat(32), json!({"t": "cr", "op": "offer", "nets": {"dgb": {"h": 1}}}))]
         }

@@ -3,6 +3,7 @@
 //   ct    = crypto_box_seal(Empfaenger, Absender-pk || Nonce || inner)
 //   SINGLE: "arcm" 01 01 || Laenge (2, BE) || ct                                 Kopf = "arcm" 01 01
 //   CHUNK:  "arcm" 01 02 || Kennung (8) || Laenge (2) || Countdown (2) || Teil   Kopf = "arcm" 01 02 || Kennung
+//   API:    wie SINGLE mit Art 6, davor 8 Bytes Stempel "DA" 01 ... (Seiten untereinander, arcade.node)
 // Der Countdown zaehlt auf 0 herunter: der letzte Teil traegt 0.
 //
 // Gebuendelt mit esbuild aus @noble/hashes, @noble/curves, @noble/ciphers (MIT, Paul Miller).
@@ -15,7 +16,8 @@ import { x25519 } from '@noble/curves/ed25519.js';
 /** So lang darf ein Teil sein, damit er in einen Eintrag der ARCADE-Chain passt (1028 ohne "arcd" und AnyData-Kopf) */
 export const ROOM = 1020;
 const HEAD = 18;
-const SINGLE = 1, CHUNK = 2;
+const SINGLE = 1, CHUNK = 2, API = 6;
+const STAMP = Uint8Array.of(0x44, 0x41, 1, 0, 0, 0, 0, 0);
 const SIGMA = new Uint32Array([0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
 
 const bound = (kind, id) => concatBytes(utf8ToBytes('arcm'), Uint8Array.of(1, kind), id || new Uint8Array(0));
@@ -60,18 +62,28 @@ export function sealTo(me, toPub, message) {
   });
 }
 
+/** Eine Nachricht von Seite zu Seite (v1 node_send): genau ein Eintrag, sonst zu lang. -> [Nutzlast (hex)] */
+export const API_MOST = ROOM - 134 - STAMP.length;
+export function sealApi(me, toPub, message) {
+  if (message.length > API_MOST) throw new Error('too long for one message');
+  const head = bound(API), ct = seal(me, hexToBytes(toPub), head, concatBytes(STAMP, message));
+  return [bytesToHex(concatBytes(head, u16(ct.length), ct))];
+}
+
 /** Liest Nachrichten in beliebiger Reihenfolge; merkt sich Teile, bis alle da sind. add(txid, von, hex) -> null oder
- *  {sender, message, first}: `first` ist die txid, unter der v1 eine Nachricht fuehrt (ihr erster Teil) */
+ *  {sender, message, first[, stamp]}: `first` ist die txid, unter der v1 eine Nachricht fuehrt (ihr erster Teil) */
 export function reader(me) {
   const waiting = new Map();   // Absender-Adresse + Kennung -> {parts: Map(countdown -> {data, txid}), done}
   return {
     add(txid, from, hex) {
       const p = hexToBytes(hex);
       if (!starts(p, bound(p[5]))) return null;
-      if (p[5] === SINGLE) {
+      if (p[5] === SINGLE || p[5] === API) {
         const n = at16(p, 6);
-        const r = p.length >= 8 + n && open(me, bound(SINGLE), p.subarray(8, 8 + n));
-        return r ? { ...r, first: txid } : null;
+        const r = p.length >= 8 + n && open(me, bound(p[5]), p.subarray(8, 8 + n));
+        if (!r) return null;
+        const stamp = p[5] === API ? bytesToHex(r.message.subarray(0, r.message.length >= 8 ? 8 : 0)) : null;
+        return { ...r, ...(stamp == null ? {} : { stamp, message: r.message.subarray(stamp.length / 2) }), first: txid };
       }
       if (p[5] !== CHUNK || p.length < HEAD) return null;
       const id = p.subarray(6, 14), n = at16(p, 14), left = at16(p, 16), key = `${from}:${bytesToHex(id)}`;

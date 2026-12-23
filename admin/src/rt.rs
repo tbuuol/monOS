@@ -14,7 +14,8 @@
 //!   GET  /rt/lanes?token=            -> {lanes: {Spieler: direct|relay}}: wen dieser Weg gerade erreicht
 //!   POST /rt/leave {token}
 //!   GET  /rt/poll?token=&wait=25     -> {ok, events: [{type, member, data}]}; haelt den Platz am Leben
-//! Ein Platz ohne Abfrage seit 40 s wird geraeumt. Anklingeln (/rt/ring, /rt/rings): rings.rs.
+//! Ein Platz ohne Abfrage seit 40 s wird geraeumt. Anklingeln (/rt/ring, /rt/rings): rings.rs. Dienste
+//! anderer Arcades (/rt/svc/*): svc.rs.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -81,7 +82,7 @@ fn writer() -> &'static Mutex<Option<UnixStream>> {
     W.get_or_init(Default::default)
 }
 
-fn encode(h: &Value, blob: &[u8]) -> Vec<u8> {
+pub(crate) fn encode(h: &Value, blob: &[u8]) -> Vec<u8> {
     let head = serde_json::to_vec(h).unwrap();
     let mut v = ((2 + head.len() + blob.len()) as u32).to_be_bytes().to_vec();
     v.extend_from_slice(&(head.len() as u16).to_be_bytes());
@@ -90,7 +91,7 @@ fn encode(h: &Value, blob: &[u8]) -> Vec<u8> {
     v
 }
 
-fn read_local(r: &mut UnixStream) -> std::io::Result<(Value, Vec<u8>)> {
+pub(crate) fn read_local(r: &mut UnixStream) -> std::io::Result<(Value, Vec<u8>)> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let n = u32::from_be_bytes(len) as usize;
@@ -517,19 +518,32 @@ pub fn serve(app: Arc<App>, listen: String) {
     };
     let _ = the_app().set(app.clone());
     std::thread::spawn(mesh_loop);
+    crate::svc::start();
     std::thread::spawn(keeper);
     log(&format!("Raeume fuer App-Fenster auf {listen}"));
     for mut req in server.incoming_requests() {
         let app = app.clone();
         std::thread::spawn(move || {
             let mut body = String::new();
-            let most = if req.url() == "/rt/fast" { FAST_BODY } else { 8 * 1024 };
+            // eine Frage an einen Dienst (svc.rs) darf gross sein, aber nur wenige zugleich
+            let reading = if req.url() == "/rt/svc/ask" { crate::svc::Reading::start() } else { None };
+            let most = if req.url() == "/rt/fast" { FAST_BODY } else if reading.is_some() { crate::svc::MAX_ASK } else { 8 * 1024 };
             let _ = req.as_reader().take(most).read_to_string(&mut body);
-            let b: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let mut b: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            drop(body);
             let url = req.url().to_string();
             let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
             let cookie = req.headers().iter().find(|x| x.field.equiv("Cookie")).map(|x| x.value.as_str().to_string()).unwrap_or_default();
-            let (code, v) = handle(&app, req.method().as_str(), path, query, &b, &cookie);
+            let (code, v) = match path.strip_prefix("/rt/svc/") {
+                Some("ask") if b.is_null() => (413, json!({"error": format!("unreadable, or too large: a question is at most {} MB", crate::svc::MAX_ASK >> 20)})),
+                Some(op) => {
+                    // Caddy setzt X-Forwarded-For (fremde Angaben des Clients verwirft es)
+                    let ip = req.headers().iter().find(|x| x.field.equiv("X-Forwarded-For")).map(|x| x.value.as_str().split(',').next().unwrap_or("").trim().to_string()).unwrap_or_default();
+                    crate::svc::handle(&app, req.method().as_str(), op, query, &mut b, &cookie, &crate::public::net_key(&ip))
+                }
+                None => handle(&app, req.method().as_str(), path, query, &b, &cookie),
+            };
+            drop(reading);
             let h = |s: &str| s.parse::<tiny_http::Header>().unwrap();
             let _ = req.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code)
                 .with_header(h("Content-Type: application/json; charset=utf-8")).with_header(h("Cache-Control: no-store")));

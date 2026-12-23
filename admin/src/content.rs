@@ -88,6 +88,14 @@ pub fn serve(app: Arc<App>, listen: String) {
                 "/r/groups.js" => Some(include_str!("../web/shims/groups.js")),
                 "/r/social.js" => Some(include_str!("../web/shims/social.js")),
                 "/r/state.js" => Some(include_str!("../web/shims/state.js")),
+                "/r/svc.js" => Some(include_str!("../web/shims/svc.js")),
+                "/r/llm.js" => Some(include_str!("../web/shims/llm.js")),
+                "/r/node.js" => Some(include_str!("../web/shims/node.js")),
+                "/r/owner.js" => Some(include_str!("../web/shims/owner.js")),
+                "/r/files.js" => Some(include_str!("../web/shims/files.js")),
+                "/r/folder.js" => Some(include_str!("../web/shims/folder.js")),
+                "/r/apps.js" => Some(include_str!("../web/shims/apps.js")),
+                "/r/theme.js" => Some(include_str!("../web/shims/theme.js")),
                 _ => None,
             };
             if let Some(js) = shim {
@@ -143,8 +151,8 @@ pub fn serve(app: Arc<App>, listen: String) {
             // verbundenen Arcades kommen koennen (bis ~60 s); hoechstens GIT_AT_ONCE zugleich
             if (path.starts_with("/r/git/") || path.starts_with("/git/@")) && matches!(req.method().as_str(), "GET" | "HEAD") {
                 let (path, query) = (path.to_string(), url.split_once('?').map(|x| x.1.to_string()).unwrap_or_default());
-                let slot = Slot::of(&GIT_BUSY, GIT_AT_ONCE);
                 let job = move || {
+                    let slot = Slot::wait(&GIT_BUSY, GIT_AT_ONCE);
                     let h = |s: &str| s.parse::<tiny_http::Header>().unwrap_or_else(|_| "X-Header-Dropped: 1".parse().unwrap());
                     let a = if slot.is_some() { git_answer(&path, &query) } else { GitAnswer::text(503, "busy, try again in a moment\n") };
                     let mut r = tiny_http::Response::from_data(a.bytes).with_status_code(a.code)
@@ -239,6 +247,7 @@ pub fn serve(app: Arc<App>, listen: String) {
 }
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 /// Fragen an Arcade Git, die zugleich beantwortet werden, und Bitten von Apps (POST)
 const GIT_AT_ONCE: usize = 16;
@@ -249,7 +258,28 @@ static POSTS_BUSY: AtomicUsize = AtomicUsize::new(0);
 /// Ein Platz, solange er gehalten wird
 struct Slot(&'static AtomicUsize);
 
+/// So viele duerfen auf einen Platz warten, und wie lange: Kikos Seite fragt ueber 400 kleine Blobs auf einmal
+const WAITING_MOST: usize = 800;
+const WAIT_FOR: Duration = Duration::from_secs(40);
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
 impl Slot {
+    /// Wie `of`, aber wartet auf einen Platz; None nur, wenn schon sehr viele warten oder es zu lange dauert
+    fn wait(busy: &'static AtomicUsize, most: usize) -> Option<Slot> {
+        if let Some(s) = Slot::of(busy, most) {
+            return Some(s);
+        }
+        let _place = Slot::of(&WAITING, WAITING_MOST)?;
+        let end = Instant::now() + WAIT_FOR;
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            if let Some(s) = Slot::of(busy, most) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
     fn of(busy: &'static AtomicUsize, most: usize) -> Option<Slot> {
         busy.fetch_update(SeqCst, SeqCst, |n| (n < most).then_some(n + 1)).ok().map(|_| Slot(busy))
     }
@@ -305,6 +335,14 @@ mod git_tests {
         assert!(Slot::of(&GIT_BUSY, GIT_AT_ONCE).is_none());
         drop(v);
         assert!(Slot::of(&GIT_BUSY, GIT_AT_ONCE).is_some());
+        // wer wartet, bekommt den naechsten freien Platz
+        static B: AtomicUsize = AtomicUsize::new(0);
+        let held = Slot::of(&B, 1).unwrap();
+        let t = std::thread::spawn(|| Slot::wait(&B, 1).is_some());
+        std::thread::sleep(Duration::from_millis(30));
+        drop(held);
+        assert!(t.join().unwrap());
+        assert_eq!((B.load(SeqCst), WAITING.load(SeqCst)), (0, 0));
     }
 
     #[test]

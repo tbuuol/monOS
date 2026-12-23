@@ -140,7 +140,7 @@ function layerWire() {
 async function loadArc(m) {
   if (!isArc()) return m;
   if (!A) {
-    const a = await import('./arc.js?v=5');
+    const a = await import('./arc.js?v=6');
     a.setup({ api, esc, pep, msg, toast, confirmCard, copy, loadParams, layout, showPanel, stats, P, me: () => me, acct: () => acct,
       setBusy: (on) => { busyNow = on; }, reload: () => home(), opened: () => store.get('arcade-recent-apps', []).length > 0,
       arrived: (n) => { if (area() !== 'msgs') { unread += n; navMenu(area()); } toast(n === 1 ? 'New message' : `${n} new messages`); },

@@ -18,6 +18,7 @@ mod mesh;
 mod node;
 mod rpc;
 mod settings;
+mod stats;
 mod store;
 
 fn env(k: &str, d: &str) -> String {

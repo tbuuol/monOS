@@ -591,7 +591,9 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             }
             // Beitraege, Likes, Antworten, Trinkgeld, Folgen einer App (arcade.feed, arcade.social; social.rs): immer auf
             // ARCADE, gleich auf welcher Kette die App steht
-            if let Some(op) = path.strip_prefix("/api/social/").filter(|_| r.method == "POST") {
+            // /api/svcpay: Guthaben bei einem Dienst kaufen (arcade.llm, arcade.svc): eine Zahlung auf ARCADE mit dem Vermerk,
+            // den der Dienst nennt; gesendet wird erst nach der Karte (sendreq.rs)
+            if let Some(op) = path.strip_prefix("/api/social/").or((path == "/api/svcpay").then_some("")).filter(|_| r.method == "POST") {
                 if !p.limit(&format!("social:{pk}"), 120, 3600) {
                     return bad(429, "too many requests");
                 }
@@ -601,10 +603,10 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     return bad(403, "give this app wallet access first (arcade.access.wallet())");
                 }
                 let Some(address) = address_on(&p.accounts.lock().unwrap()[pk.as_str()], crate::arc::NET) else {
-                    return bad(409, "reload the Arcade tab and sign in again: the feed needs your tARC address");
+                    return bad(409, "reload the Arcade tab and sign in again: this needs your tARC address");
                 };
                 let t = crate::viewer::Ticket { account: pk.clone(), address, net: crate::arc::NET, card, page, exp: 0 };
-                let (code, v) = crate::social::write(app, &t, op, r.body["args"].clone());
+                let (code, v) = if op.is_empty() { crate::sendreq::file_credit(app, &t, &r.body) } else { crate::social::write(app, &t, op, r.body["args"].clone()) };
                 return (code, v, None);
             }
             // Die Arcade-Ebene (arclayer.rs, Nutzer 2026-12-23): @name und Messenger von arcade-v1 auf tARC
@@ -848,6 +850,11 @@ static PUB: std::sync::OnceLock<Arc<Pub>> = std::sync::OnceLock::new();
 
 /// Das angemeldete Konto zu diesem Cookie-Kopf: (Anmeldeschluessel, Pepecoin-Testnet-Adresse)
 /// Das angemeldete Konto: (Schluessel, Adresse auf der Kette `net`)
+/// Bremse fuer Wege ausserhalb dieses Servers (rt.rs): hoechstens `n` in `secs` Sekunden
+pub fn allow(key: &str, n: usize, secs: u64) -> bool {
+    PUB.get().is_some_and(|p| p.limit(key, n, secs))
+}
+
 pub fn account_of(cookie: &str, net: &str) -> Option<(String, String)> {
     let p = PUB.get()?;
     let pk = p.session(cookie)?;

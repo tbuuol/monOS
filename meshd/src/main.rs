@@ -14,6 +14,7 @@
 mod dlog;
 mod ext;
 mod rooms;
+mod side;
 mod link;
 mod node;
 mod ws;

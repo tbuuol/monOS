@@ -53,6 +53,7 @@ mod appnets;
 mod arcpay;
 mod arclayer;
 mod social;
+mod svc;
 mod arcblob;
 mod arcgit;
 mod home;

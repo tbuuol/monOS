@@ -36,6 +36,9 @@ const READS: &[&str] = &["chains", "summary", "blocks", "block", "tx", "address"
 /// Dazu, was der eigene Ledger weiss (tPEP, tARC)
 const LEDGER_READS: &[&str] = &["ledger", "ledger_tokens", "ledger_token", "ledger_inscriptions", "ledger_inscription", "tag", "a_reactions", "a_replies", "a_records"];
 
+/// Und der Speicher der ARCADE-Chain, aus dem eigenen Knoten (arcnode stats.rs), fuer ARCADE Storage: nur lesen
+const STORAGE_READS: &[&str] = &["arc_storage_summary", "arc_segments", "arc_holders", "arc_payouts"];
+
 /// So viele der letzten Bloecke werden nach einer unbekannten Transaktion durchsucht
 const SCAN_BACK: u32 = 12;
 /// Transaktionen einer Blockseite (wie die Referenz)
@@ -171,7 +174,7 @@ fn address_turn(now: u64) -> bool {
 /// GET /r/explorer/<name>?args=<json>; None fuer jeden anderen Pfad
 pub fn page_read(app: &App, path: &str, query: &str) -> Option<(u16, Value)> {
     let name = path.strip_prefix("/r/explorer/")?;
-    if !READS.contains(&name) && !LEDGER_READS.contains(&name) {
+    if !READS.contains(&name) && !LEDGER_READS.contains(&name) && !STORAGE_READS.contains(&name) {
         return Some((404, json!({"ok": false, "error": format!("the explorer has no read called {name} on this arcade")})));
     }
     let args = match query.split('&').find_map(|kv| kv.strip_prefix("args=")) {
@@ -226,6 +229,14 @@ pub fn first_key(chain: &str, txid: &str) -> Option<[u8; 20]> {
 fn answer(app: &App, name: &str, a: &Value) -> R {
     if name == "chains" {
         return Ok(chains());
+    }
+    // von der ARCADE-Chain, gleich welche Kette die Frage nennt (wie v1)
+    if STORAGE_READS.contains(&name) {
+        return kept(format!("{name} {a}"), KEEP, || {
+            let mut v = crate::arc::one("arcade_storage", json!([name, a]))?;
+            crate::svc::name_nodes(&mut v);
+            Ok(v)
+        });
     }
     let key = a["chain"].as_str().unwrap_or(crate::home::home().net);
     let x = ctx(key)?;

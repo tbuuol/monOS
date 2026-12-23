@@ -91,12 +91,15 @@ impl Hello {
 pub enum Rd {
     Tcp(OwnedReadHalf),
     Ws(ws::WsReader),
+    /// durch eine Arcade vermittelt (side.rs)
+    Pipe(tokio::io::ReadHalf<tokio::io::DuplexStream>),
 }
 
 /// Schreibseite; bei WebSocket wird jeder Aufruf eine Nachricht (wie bei den Arcades)
 pub enum Wr {
     Tcp(OwnedWriteHalf),
     Ws(ws::WsWriter),
+    Pipe(tokio::io::WriteHalf<tokio::io::DuplexStream>),
 }
 
 impl Rd {
@@ -104,6 +107,7 @@ impl Rd {
         match self {
             Rd::Tcp(r) => r.read_exact(buf).await.map(|_| ()),
             Rd::Ws(r) => r.read_exact(buf).await,
+            Rd::Pipe(r) => r.read_exact(buf).await.map(|_| ()),
         }
     }
 }
@@ -113,6 +117,7 @@ impl Wr {
         match self {
             Wr::Tcp(w) => w.write_all(data).await,
             Wr::Ws(w) => w.write_all(data).await,
+            Wr::Pipe(w) => w.write_all(data).await,
         }
     }
 }

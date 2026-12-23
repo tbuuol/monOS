@@ -14,8 +14,8 @@ use crate::{arc::NET, arcpay, ledger, App};
 
 type Out = Result<Value, (u16, String)>;
 
-/// Nutzlast einer privaten Nachricht: SINGLE und CHUNK (arcade-msg envelope.rs)
-const PRIVATE: [u8; 2] = [1, 2];
+/// Nutzlast einer privaten Nachricht: SINGLE, CHUNK und API (Seiten untereinander, arcade.node; arcade-msg envelope.rs)
+const PRIVATE: [u8; 3] = [1, 2, 6];
 /// Was in einen OP_RETURN passt: 1028 Bytes ohne "arcd" und den AnyData-Kopf (v1 private_room)
 const ROOM: usize = 1020;
 /// Mehr Stuecke schickt der Messenger nicht auf einmal: eine lange Nachricht samt eigener Kopie, oder die Einladungen einer Gruppe

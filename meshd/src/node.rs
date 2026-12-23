@@ -108,7 +108,7 @@ const MAX_QUEUED: usize = 2000;
 /// Ab so vielen wartenden Rahmen faellt Unzuverlaessiges des schnellen Wegs weg (v1 MEDIA_BACKLOG)
 const FX_BACKLOG: usize = 600;
 /// ... und so lange darf ein einzelnes Schreiben dauern
-const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// (A-M01) Nachrichtenarten je Link, die einzeln gezaehlt werden (frames, status.json); weitere zaehlen als "other".
 /// Eine Art ist hoechstens so lang (das Feld t ist frei waehlbar, bis ~64 KiB)
 const MAX_KINDS: usize = 48;
@@ -159,7 +159,7 @@ fn now_unix() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-fn is_ws(host: &str) -> bool {
+pub fn is_ws(host: &str) -> bool {
     host.starts_with("ws://") || host.starts_with("wss://")
 }
 
@@ -174,7 +174,7 @@ fn relay_addrs(v: &Value) -> Vec<(String, u16)> {
         .collect()
 }
 
-fn acceptable(host: &str, port: i64) -> bool {
+pub fn acceptable(host: &str, port: i64) -> bool {
     if !(1..=65535).contains(&port) || host.len() > 255 {
         return false;
     }
@@ -324,7 +324,7 @@ pub async fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
 }
 
 /// Wie link::connect sie erwartet
-fn dial_string(host: &str, port: u16) -> String {
+pub fn dial_string(host: &str, port: u16) -> String {
     if is_ws(host) {
         host.to_string()
     } else if host.contains(':') {
@@ -335,11 +335,11 @@ fn dial_string(host: &str, port: u16) -> String {
 }
 
 #[derive(Clone)]
-struct Entry {
+pub struct Entry {
     host: String,
     port: u16,
-    id: Option<String>,
-    ok: f64,     // Unix-Zeit des letzten Erfolgs (0 = nie)
+    pub id: Option<String>,
+    pub ok: f64,     // Unix-Zeit des letzten Erfolgs (0 = nie)
     fail: u32,
     next: Instant,
     seed: bool,
@@ -351,19 +351,19 @@ struct Entry {
 /// gezaehlt. Ueber MAX_QUEUED oder nach einem Schreiben, das laenger als WRITE_TIMEOUT hing, gilt sie als voll: jedes
 /// weitere send scheitert, und der Leser trennt den Link.
 #[derive(Clone)]
-struct OutTx {
+pub struct OutTx {
     tx: mpsc::UnboundedSender<(Value, Vec<u8>)>,
     queued: Arc<AtomicUsize>,
     full: Arc<AtomicBool>,
 }
 
 impl OutTx {
-    fn new() -> (OutTx, mpsc::UnboundedReceiver<(Value, Vec<u8>)>) {
+    pub fn new() -> (OutTx, mpsc::UnboundedReceiver<(Value, Vec<u8>)>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (OutTx { tx, queued: Arc::new(AtomicUsize::new(0)), full: Arc::new(AtomicBool::new(false)) }, rx)
     }
 
-    fn send(&self, v: (Value, Vec<u8>)) -> Result<(), ()> {
+    pub fn send(&self, v: (Value, Vec<u8>)) -> Result<(), ()> {
         if self.full.load(Ordering::Relaxed) {
             return Err(());
         }
@@ -381,7 +381,16 @@ impl OutTx {
         self.queued.load(Ordering::Relaxed)
     }
 
-    fn is_full(&self) -> bool {
+    /// geschrieben / das Schreiben haengt (fuer den Schreiber einer Nebenverbindung, side.rs)
+    pub fn sent(&self) {
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn fill(&self) {
+        self.full.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_full(&self) -> bool {
         self.full.load(Ordering::Relaxed)
     }
 }
@@ -440,7 +449,7 @@ impl Flaps {
     }
 }
 
-struct LinkInfo {
+pub struct LinkInfo {
     addr: (String, u16),
     inbound: bool, // die Gegenseite hat gewaehlt (zaehlt nicht zu den ausgehenden)
     since: Instant,
@@ -457,8 +466,8 @@ struct LinkInfo {
     /// seit wann ihr Angebot nicht reicht (Verbindungsaufbau oder das Ende des letzten, das reichte)
     bare: Instant,
     /// muss weichen (Grund): der Leser trennt beim naechsten Rahmen
-    leaving: Option<&'static str>,
-    tx: OutTx,
+    pub leaving: Option<&'static str>,
+    pub tx: OutTx,
     frames: BTreeMap<String, u64>,
     frames_logged: BTreeMap<String, u64>, // Stand bei der letzten Statistik (fuer Differenzen)
 }
@@ -469,6 +478,20 @@ impl LinkInfo {
     }
 }
 
+/// So lange kein neuer Handschlag nach einem doppelten Anruf / einer Absage mangels Platz
+const DUPLICATE_WAIT: Duration = Duration::from_secs(600);
+const REFUSED_WAIT: Duration = Duration::from_secs(60);
+const MAX_AGAIN: usize = 1000;
+
+/// Eine fertige Verbindung wieder aufgeben, ohne dass sich arcade-v1 verzaehlt: legt man ihm auf, waehrend es sich noch
+/// vorstellt (meshsvc.rs serve), haelt es uns bis zu seinem Neustart fuer verbunden. Also kurz zuhoeren, dann auflegen
+pub fn let_go(mut lk: link::Link) {
+    const HEAR_OUT: Duration = Duration::from_secs(3);
+    tokio::spawn(async move {
+        let _ = timeout(HEAR_OUT, async { while lk.rx.recv().await.is_ok() {} }).await;
+    });
+}
+
 /// Wie eine eingehende Verbindung zum Handshake kommt (accept_loop)
 #[derive(Clone, Copy, PartialEq)]
 enum Admission {
@@ -477,14 +500,18 @@ enum Admission {
     Probe,
 }
 
-struct State {
-    addrs: HashMap<(String, u16), Entry>,
-    links: HashMap<String, LinkInfo>,
+pub struct State {
+    pub addrs: HashMap<(String, u16), Entry>,
+    pub links: HashMap<String, LinkInfo>,
     dialing: HashSet<(String, u16)>,
     accepting: usize, // eingehende Handshakes, die gerade laufen
     accepting_from: HashMap<String, usize>, // ... je IP (A-M03)
     probe_from: HashMap<String, Instant>, // IPs, die wir um einen Rueckruf gebeten haben: duerfen einmal anklopfen, bis dann
     flaps: Flaps,
+    /// IPs, deren Anruf gerade nichts brachte (doppelt, kein Platz): bis dann kein neuer Handschlag. Sobald eine Verbindung
+    /// endet, darf jeder wieder. arcade-v1 waehlt sonst alle 5 s neu, und legt man ihm oft gleich nach dem Handschlag auf,
+    /// verliert es die Verbindung aus dem Blick, auf der es uns vermittelt (relaysvc.rs carrier)
+    again: HashMap<String, Instant>,
     no_nodes: HashMap<String, Instant>, // Knoten ohne (gebrauchte) Chain-Knoten: bis dann nicht wieder herein
     known: HashMap<String, u8>, // was ein Knoten zuletzt anbot (nets_of), auch wenn er gerade nicht verbunden ist
     gating: usize,              // eingehende Handshakes ohne Platz (admit)
@@ -498,6 +525,15 @@ struct State {
 }
 
 impl State {
+    /// Von dieser IP so lange keinen weiteren Handschlag
+    fn not_again(&mut self, group: String, wait: Duration) {
+        let now = Instant::now();
+        self.again.retain(|_, t| *t > now);
+        if self.again.len() < MAX_AGAIN {
+            self.again.insert(group, now + wait);
+        }
+    }
+
     /// Gibt es zu dieser IP schon eine Verbindung oder waehlen wir sie gerade?
     fn ip_taken(&self, group: &str) -> bool {
         self.links.values().any(|l| l.leaving.is_none() && addr_group(&l.addr.0) == group) || self.dialing_ip(group)
@@ -665,13 +701,19 @@ impl State {
 }
 
 pub struct Node {
-    cfg: Config,
-    key: SigningKey,
-    id: String,
+    pub cfg: Config,
+    pub key: SigningKey,
+    pub id: String,
     started: Instant,
-    st: Mutex<State>,
+    pub st: Mutex<State>,
     /// lokale Schnittstelle fuer Erweiterungen (ext.rs); None = keine
-    ext: Option<Arc<crate::ext::Ext>>,
+    pub ext: Option<Arc<crate::ext::Ext>>,
+    /// kurze Nebenverbindungen fuer Dienste (side.rs), und wen wir dafuer gerade anwaehlen
+    pub side: Mutex<HashMap<String, crate::side::Side>>,
+    pub reaching: Mutex<HashSet<String>>,
+    pub pipes: Mutex<HashMap<(String, String), crate::side::PipeTx>>,
+    /// Vermittler, die zuletzt nicht geantwortet haben, und wann (side.rs)
+    pub mute: Mutex<HashMap<String, Instant>>,
     /// Raeume fuer die Spieler dieser Box (rooms.rs)
     rooms: Mutex<crate::rooms::Rooms>,
 }
@@ -713,6 +755,10 @@ impl Node {
             started: Instant::now(),
             ext,
             rooms: Mutex::new(Default::default()),
+            side: Default::default(),
+            reaching: Default::default(),
+            pipes: Default::default(),
+            mute: Default::default(),
             st: Mutex::new(State {
                 addrs: HashMap::new(),
                 links: HashMap::new(),
@@ -721,6 +767,7 @@ impl Node {
                 accepting_from: HashMap::new(),
                 probe_from: HashMap::new(),
                 flaps: Flaps::default(),
+                again: HashMap::new(),
                 no_nodes: HashMap::new(),
                 known: HashMap::new(),
                 gating: 0,
@@ -1104,6 +1151,7 @@ impl Node {
                 // eine Verbindung pro Knoten (z.B. TCP und Tunnel zum selben Knoten)
                 drop(st);
                 ev("debug", "duplicate_link", json!({"addr": target, "peer": peer}));
+                let_go(lk);
                 return;
             }
         }
@@ -1159,7 +1207,10 @@ impl Node {
                 } else {
                     busy < self.cfg.max_inbound && busy + st.count(false) + st.dialing.len() < MAX_LINKS && shaking == 0 && !st.ip_taken(&group)
                 };
-                let how = if room {
+                let again = st.again.get(&group).is_some_and(|t| *t > now);
+                let how = if again && !st.probe_from.get(&group).is_some_and(|t| *t > now) {
+                    None
+                } else if room && !again {
                     st.accepting += 1;
                     Some(Admission::Room)
                 } else if shaking > 0 {
@@ -1226,26 +1277,33 @@ impl Node {
         }
         if how == Admission::Probe {
             ev("debug", "inbound_probe", json!({"addr": target, "peer": peer}));
+            let_go(lk);
             return;
         }
         let locked = {
             let mut st = self.st.lock().unwrap();
             if st.links.contains_key(&peer) {
+                st.not_again(ip_group(from.ip()), DUPLICATE_WAIT);
                 drop(st);
                 ev("debug", "duplicate_link", json!({"addr": target, "peer": peer, "inbound": true}));
+                let_go(lk);
                 return;
             }
             if st.no_nodes.get(&peer).is_some_and(|t| *t > Instant::now()) {
+                // keine Sperre fuer die IP: dahinter kann eine zweite Arcade stehen, die Knoten hat
                 drop(st);
                 ev("debug", "inbound_no_nodes", json!({"addr": target, "peer": peer}));
+                let_go(lk);
                 return;
             }
             let gives_way = match how {
                 Admission::Gate => match st.admit(&peer, &ip_group(from.ip()), self.cfg.max_inbound, Instant::now()) {
                     Ok(who) => who,
                     Err(why) => {
+                        st.not_again(ip_group(from.ip()), REFUSED_WAIT);
                         drop(st);
                         ev("debug", "inbound_refused", json!({"from": target, "peer": peer, "reason": why}));
+                        let_go(lk);
                         return;
                     }
                 },
@@ -1259,6 +1317,7 @@ impl Node {
         };
         if let Some(left) = locked {
             ev("debug", "inbound_locked", json!({"addr": target, "peer": peer, "left_s": left.as_secs()}));
+            let_go(lk);
             return;
         }
         ev("info", "link_up", json!({"peer": peer, "addr": target, "transport": "tcp", "inbound": true,
@@ -1277,14 +1336,15 @@ impl Node {
     }
 
     async fn run_link(self: Arc<Self>, lk: link::Link, addr: (String, u16), peer: String, inbound: bool) {
-        let link::Link { mut tx, mut rx, .. } = lk;
         let (out_tx, mut out_rx) = OutTx::new();
-        {
+        let link::Link { mut tx, mut rx, .. } = {
             let mut st = self.st.lock().unwrap();
             // beides kann waehrend des Handshakes entstanden sein (zwei eingehende einer IP: trim entscheidet)
             let group = addr_group(&addr.0);
             let survey = st.survey_until.is_some();
             if st.links.contains_key(&peer) || !survey && !inbound && st.ip_taken_for_ours(&group) {
+                drop(st);
+                let_go(lk);
                 return;
             }
             for l in st.links.values_mut().filter(|l| !survey && !inbound && l.leaving.is_none() && addr_group(&l.addr.0) == group) {
@@ -1322,7 +1382,8 @@ impl Node {
                 st.probe_from.insert(addr_group(&addr.0), now + PROBE_WAIT);
                 let _ = out_tx.send((json!({"t": "dialback", "port": port, "n": n}), Vec::new()));
             }
-        }
+            lk
+        };
 
         if let Some(x) = &self.ext {
             x.link_up(&peer, inbound);
@@ -1495,6 +1556,8 @@ impl Node {
                     self.room_events(ev);
                     self.send_out(out);
                 }
+                // von einer Arcade, die uns gerade mit einer anderen verbindet (side.rs)
+                "rl" => self.rl_in(&peer, &h, blob),
                 // Relays: nur merken, wo sie stehen; den Zugang erfragt der Dienst (sh "tu"). Wir selbst bieten keins an.
                 "st" if h["op"] == "have" => {
                     if let Some(l) = self.st.lock().unwrap().links.get_mut(&peer) {
@@ -1526,7 +1589,11 @@ impl Node {
         pinger.abort();
         teller.abort();
         writer.abort();
-        let gone = self.st.lock().unwrap().links.remove(&peer);
+        let gone = {
+            let mut st = self.st.lock().unwrap();
+            st.again.clear();
+            st.links.remove(&peer)
+        };
         if let (Some(x), true) = (&self.ext, gone.is_some()) {
             x.link_down(&peer);
         }
@@ -1810,7 +1877,16 @@ impl crate::ext::Links for Node {
     }
 
     fn send_to(&self, peer: &str, h: Value, blob: Vec<u8>) -> bool {
-        self.st.lock().unwrap().links.get(peer).is_some_and(|l| l.tx.send((h, blob)).is_ok())
+        if let Some(l) = self.st.lock().unwrap().links.get(peer) {
+            return l.tx.send((h, blob)).is_ok();
+        }
+        self.side_send(peer, h, blob)
+    }
+    fn reach(self: Arc<Self>, peer: String, at: Vec<String>, via: Vec<(String, String)>) -> crate::ext::Reached {
+        Box::pin(self.reach_out(peer, at, via))
+    }
+    fn done(&self, peer: &str) {
+        self.side_done(peer);
     }
     fn links(&self) -> Vec<(String, bool, Option<f64>)> {
         self.st.lock().unwrap().links.iter().map(|(id, l)| (id.clone(), l.inbound, l.rtt)).collect()
@@ -1854,7 +1930,7 @@ fn body_preview(h: &Option<Value>) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // ---- Sicherheits-Fix 2026-12-20 (A-M01, A-M03) ----
@@ -2035,7 +2111,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn test_node(tag: &str, max_inbound: usize) -> (Arc<Node>, PathBuf) {
+    pub fn test_node(tag: &str, max_inbound: usize) -> (Arc<Node>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("meshd-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("seeds"), "").unwrap(); // keine Live-Arcades im Test
@@ -2164,6 +2240,41 @@ mod tests {
             // der zweite bleibt nicht: Platz ist belegt (andere IP: es liegt an der Grenze)
             assert!(turned_away("127.0.0.2", addr).await, "Grenze fuer eingehende Verbindungen nicht eingehalten");
             assert_eq!(node.status()["inbound"], 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    /// Wer umsonst anrief, kommt nicht gleich wieder zum Handschlag, ausser um den erbetenen Rueckruf zu geben; endet
+    /// eine Verbindung, darf er sofort
+    #[test]
+    fn a_useless_call_is_not_repeated_at_once() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (node, dir) = test_node("again", 1);
+            let lst = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = lst.local_addr().unwrap();
+            tokio::spawn(node.clone().accept_loop(lst));
+            let first = dial_from("127.0.0.2", addr).await.unwrap();
+            let until = |n: u64, node: Arc<Node>| async move {
+                for _ in 0..100 {
+                    if node.status()["inbound"] == n {
+                        return true;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+                false
+            };
+            assert!(until(1, node.clone()).await);
+            assert!(dial_from("127.0.0.3", addr).await.is_ok(), "das erste Mal darf er sagen, wer er ist");
+            sleep(Duration::from_millis(100)).await;
+            assert!(node.st.lock().unwrap().again.contains_key("127.0.0.3"));
+            assert!(dial_from("127.0.0.3", addr).await.is_err(), "danach kein Handschlag mehr");
+            node.st.lock().unwrap().probe_from.insert("127.0.0.3".into(), Instant::now() + Duration::from_secs(9));
+            assert!(dial_from("127.0.0.3", addr).await.is_ok(), "der erbetene Rueckruf geht");
+            drop(first);
+            assert!(until(0, node.clone()).await);
+            let _again = dial_from("127.0.0.3", addr).await.unwrap();
+            assert!(until(1, node.clone()).await, "nach einem Ende darf jeder wieder");
             std::fs::remove_dir_all(dir).unwrap();
         });
     }
