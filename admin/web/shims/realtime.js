@@ -9,20 +9,21 @@
 //   });
 //
 // A room that cannot be joined still resolves, with online: false and why (playing alone is always possible).
-// With {fast: true}: room.fast (see Fast). Not on this arcade yet: media (room.media is null).
+// With {fast: true}: room.fast (see Fast) and room.media (see Media): start, stop, showScreen, hideScreen, share, hear,
+// volume, spatial, place, mute, frames, levels, cutout, draw, play. Pictures and sound go browser to browser only.
 //   arcade.realtime.area('world', {cell, view, x, y}) -> Area: on, move(x, y), send, members, leave
 //   arcade.realtime.ring(address, {line, link})  arcade.realtime.ringed()
 (function () {
   if (window.arcade && window.arcade.realtime) return;
   var seq = 0, waiting = {}, rooms = {};
-  function ask(msg, wait) {
+  function ask(msg, wait, transfer) {
     return new Promise(function (resolve, reject) {
       if (window.parent === window) { reject(new Error('no app window: open this page in the arcade')); return; }
       var n = ++seq;
       waiting[n] = { resolve: resolve, reject: reject };
       setTimeout(function () { if (waiting[n]) { delete waiting[n]; reject(new Error('no app window answered')); } }, wait || 20000);
       msg.arcade = 'realtime'; msg.seq = n;
-      window.parent.postMessage(msg, '*');
+      window.parent.postMessage(msg, '*', transfer || []);
     });
   }
   window.addEventListener('message', function (e) {
@@ -67,12 +68,146 @@
     this.me = said.me || null;
     this.why = said.why || '';
     this.fast = said.fast ? new Fast(this) : null;
-    this.media = null;
+    this.media = said.fast && said.media ? new Media(this, !!said.screen) : null;
     this._members = {};
     this._on = { message: [], join: [], leave: [], closed: [], rejoined: [], reconnecting: [] };
     var self = this;
     (said.members || []).forEach(function (p) { self._members[p.id] = p; });
   }
+  // Camera, microphone and screen, on a fast room. The window opens them (a sandboxed page cannot)
+  // and draws the pictures over the page where it says.
+  function Media(room, screen) {
+    this.room = room;
+    this.screen = screen;                           // this window can share its screen
+    this._on = { media: [], 'media-off': [], state: [], speaking: [], frame: [], levels: [], cutout: [] };
+    this._drawing = false;                          // a draw is on its way to the window
+    this._drawNext = null;                          // the newest one waiting behind it: {bitmap, done}
+  }
+  Media.prototype.on = function (type, fn) {
+    if (!this._on[type]) throw new Error('media events are: media, media-off, state, speaking, frame, levels, cutout');
+    this._on[type].push(fn);
+    return this;
+  };
+  Media.prototype._ask = function (what, extra, wait, transfer) {
+    var m = { op: 'media', room: this.room.name, do: what };
+    for (var k in extra || {}) m[k] = extra[k];
+    return ask(m, wait, transfer);
+  };
+  function okOrError(promise) {
+    return promise.then(function () { return { ok: true }; }, function (err) { return { ok: false, error: err.message }; });
+  }
+  // cutout ('blur', 'composite', 'transparent', or null for none): the camera's picture with the person cut out. Left
+  // out, a second start keeps what the first said.
+  function withCutout(said, r) {
+    if (said.cutout) r.cutout = String(said.cutout);
+    if (said.cutoutWhy) r.cutoutWhy = String(said.cutoutWhy);
+    return r;
+  }
+  Media.prototype.start = function (options) {
+    options = options || { video: true, audio: true };
+    // 2026-11-21: drawn media. {drawn: {width, height, fps}} puts the app's own pictures (draw) where the camera's
+    // go, and sound: 'drawn' its own sound (play) where the microphone's goes. Viewers see the host's camera.
+    var drawnSound = options.sound === 'drawn';
+    var m = { video: !!options.video, audio: !!options.audio, screen: !!options.screen, sound: !drawnSound && !!options.sound,
+              facing: options.facing === 'environment' ? 'environment' : options.facing === 'user' ? 'user' : '' };
+    if (options.drawn) {
+      var d = typeof options.drawn === 'object' ? options.drawn : {};
+      m.drawn = { width: Number(d.width) || 640, height: Number(d.height) || 360, fps: Number(d.fps) || 24 };
+    }
+    if (drawnSound) m.drawnSound = true;
+    if (options.cutout !== undefined) m.cutout = options.cutout ? String(options.cutout) : '';
+    return this._ask('start', m, 600000)
+      .then(function (said) {
+              var r = { ok: true, video: !!said.video, audio: !!said.audio, screen: !!said.screen };
+              if (said.sound) r.sound = true;
+              if (said.drawn) r.drawn = said.drawn;
+              if (said.drawnSound) r.drawnSound = true;
+              return withCutout(said, r);
+            },
+            function (err) { return { ok: false, error: err.message }; });
+  };
+  // The cutout on the camera now on, changed, or (null) off: {ok, cutout, cutoutWhy?}.
+  Media.prototype.cutout = function (mode) {
+    return this._ask('cutout', { mode: mode ? String(mode) : '' }, 600000)
+      .then(function (said) { return withCutout(said, { ok: true, cutout: said.cutout ? String(said.cutout) : 'off' }); },
+            function (err) { return { ok: false, error: err.message }; });
+  };
+  Media.prototype.stop = function () { return this._ask('stop'); };
+  // draw(bitmap): one picture for drawn video (an ImageBitmap; a canvas, image or ImageData is made one first).
+  // It is transferred, so it is gone from the page afterwards. The newest wins: while one is on its way, the
+  // next waits, and one that comes before it went is dropped (closed, {ok: true, dropped: true}).
+  Media.prototype.draw = function (bitmap) {
+    var self = this;
+    return new Promise(function (done) {
+      if (!bitmap) { done({ ok: false, error: 'draw takes an ImageBitmap' }); return; }
+      if (self._drawNext) { closeBitmap(self._drawNext.bitmap); self._drawNext.done({ ok: true, dropped: true }); }
+      self._drawNext = { bitmap: bitmap, done: done };
+      self._drawPump();
+    });
+  };
+  Media.prototype._drawPump = function () {
+    var self = this, next = this._drawNext;
+    if (this._drawing || !next) return;
+    this._drawNext = null;
+    this._drawing = true;
+    var bm = next.bitmap;
+    var made = typeof ImageBitmap !== 'undefined' && bm instanceof ImageBitmap ? Promise.resolve(bm)
+      : typeof createImageBitmap === 'function' ? createImageBitmap(bm) : Promise.reject(new Error('draw takes an ImageBitmap'));
+    made.then(function (b) { return self._ask('draw', { bitmap: b }, 20000, [b]); })
+      .then(function () { next.done({ ok: true }); }, function (err) { next.done({ ok: false, error: err.message }); })
+      .then(function () { self._drawing = false; self._drawPump(); });
+  };
+  function closeBitmap(b) { try { if (b && b.close) b.close(); } catch (err) {} }
+  // play(samples, rate): mono PCM (a Float32Array, -1 to 1) for drawn sound, at any rate from 8000 to 48000. It is
+  // transferred (the page's array is empty afterwards) and plays after what is queued. -> {ok, queued_ms}: how much
+  // is waiting, to pace by. play(null) drops what is queued (a viewer cut in).
+  Media.prototype.play = function (samples, rate) {
+    if (samples == null) {
+      return this._ask('play', { flush: true }).then(function (said) { return { ok: true, queued_ms: said.queued_ms | 0 }; },
+                                                     function (err) { return { ok: false, error: err.message }; });
+    }
+    if (!(samples instanceof Float32Array)) return Promise.resolve({ ok: false, error: 'play takes a Float32Array of mono samples' });
+    var whole = samples.byteOffset === 0 && samples.byteLength === samples.buffer.byteLength ? samples : samples.slice();
+    return this._ask('play', { samples: whole, rate: Number(rate) || 48000 }, 20000, [whole.buffer])
+      .then(function (said) { return { ok: true, queued_ms: said.queued_ms | 0 }; },
+            function (err) { return { ok: false, error: err.message }; });
+  };
+  Media.prototype.showScreen = function (options) {
+    return this._ask('screen', { on: true, sound: !!(options && options.sound) }, 600000)
+      .then(function (said) { return said.sound ? { ok: true, sound: true } : { ok: true }; }, function (err) { return { ok: false, error: err.message }; });
+  };
+  Media.prototype.hideScreen = function () { return this._ask('screen', { on: false }); };
+  // on: true / false, or {video, audio} for one kind only.
+  Media.prototype.share = function (id, on) {
+    var said = on && typeof on === 'object' ? { video: !!on.video, audio: !!on.audio } : on !== false;
+    return okOrError(this._ask('share', { peer: String(id), on: said }));
+  };
+  Media.prototype.frames = function (key, size) {
+    var k = key === 'me' || key === 'me#screen' ? key : String(key);
+    return okOrError(this._ask('frames', { key: k, size: size ? { w: Number(size.w), h: Number(size.h), fps: Number(size.fps || 15) } : null }, 600000));
+  };
+  Media.prototype.levels = function (keys) { return okOrError(this._ask('levels', { keys: (keys || []).map(String) }, 600000)); };
+  Media.prototype.spatial = function (scene) { return this._ask('spatial', { scene: scene || null }); };
+  Media.prototype.hear = function (id, on) { return this._ask('hear', { peer: String(id), on: on !== false }); };
+  Media.prototype.loudest = 4;
+  Media.prototype.volume = function (id, level) { return this._ask('volume', { peer: String(id), level: Number(level) }); };
+  // place(id | 'me', {x, y, w, h} in this page's CSS pixels, or null to hide, {fit, mirror})
+  Media.prototype.place = function (who, rect, options) {
+    options = options || {};
+    return this._ask('place', { who: who === 'me' ? 'me' : String(who),
+                                rect: rect ? { x: rect.x, y: rect.y, w: rect.w != null ? rect.w : rect.width,
+                                               h: rect.h != null ? rect.h : rect.height } : null,
+                                fit: options.fit, mirror: !!options.mirror });
+  };
+  Media.prototype.mute = function (which) {
+    which = which || {};
+    var m = {};
+    if (typeof which.video === 'boolean') m.video = which.video;
+    if (typeof which.audio === 'boolean') m.audio = which.audio;
+    if (typeof which.sound === 'boolean') m.sound = which.sound;
+    return this._ask('mute', m);
+  };
+  Media.prototype._emit = function (type, a, b) { Room.prototype._emit.call(this, type, a, b); };
   Room.prototype.on = function (type, fn) {
     if (!this._on[type]) throw new Error('events are: message, join, leave, closed, rejoined, reconnecting');
     this._on[type].push(fn);
@@ -97,6 +232,18 @@
       if (ev.state === 'gone') delete this.fast._peers[p.id]; else this.fast._peers[p.id] = ev.state;
       this.fast._emit('peer', p, ev.state);
     }
+    else if (ev.type === 'media' && this.media) this.media._emit('media', p, ev.transparent ? { video: !!ev.video, audio: !!ev.audio, transparent: true } : { video: !!ev.video, audio: !!ev.audio });
+    else if (ev.type === 'media-off' && this.media) this.media._emit('media-off', p);
+    else if (ev.type === 'media-speaking' && this.media) this.media._emit('speaking', p, !!ev.on);
+    else if (ev.type === 'media-frame' && this.media) {
+      var fr = this.media._on.frame;
+      if (!fr.length) { try { ev.bitmap.close(); } catch (err) {} }
+      else fr.forEach(function (fn) { try { fn(ev.key, ev.bitmap, ev.t, p); } catch (err) { setTimeout(function () { throw err; }); } });
+      this.media._ask('shown', { key: ev.key, t: ev.t }).catch(function () {});
+    }
+    else if (ev.type === 'media-levels' && this.media) this.media._emit('levels', ev.levels || {});
+    else if (ev.type === 'media-state' && this.media) this.media._emit('state', ev.state);
+    else if (ev.type === 'media-cutout' && this.media) this.media._emit('cutout', { mode: String(ev.mode || 'off'), want: String(ev.want || ''), why: String(ev.why || '') });
     else if (ev.type === 'message') {
       var data = ev.data;
       if (typeof data === 'string') { try { data = JSON.parse(data); } catch (err) {} }

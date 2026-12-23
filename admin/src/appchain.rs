@@ -41,6 +41,11 @@ fn versions(net: &str) -> (u8, u8) {
     crate::wallets::params(net).map(|p| (p.p2pkh_version, p.p2sh_version)).unwrap_or((crate::home::home().pkh, crate::home::home().p2sh))
 }
 
+/// Die Versions-Zahl der P2PKH-Adressen auf `net`
+pub fn pkh(net: &str) -> u8 {
+    versions(net).0
+}
+
 /// Die P2PKH-Adresse eines Schluessels auf `net`
 pub fn address(net: &str, h: &[u8; 20]) -> String {
     crate::b58check(versions(net).0, h)

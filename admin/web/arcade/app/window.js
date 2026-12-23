@@ -5,12 +5,25 @@
 //   app      arcade.app: Zustand (offen)
 //   access   arcade.access: Status; wallet() fragt den angemeldeten Nutzer (Karte), Zustimmung je Konto und App
 //   senden   POST /r/send der App: Karte mit Empfaenger, Betrag/Inschrift, Gebuehr; signiert nur nach dem Ja (hier)
-//   realtime arcade.realtime: Raeume mit Spielern aller Arcades (Gast oder @name), schnelle Spur (WebRTC, sonst ueber die Arcades), Anklingeln; ohne Medien
+//   realtime arcade.realtime: Raeume mit Spielern aller Arcades (Gast oder @name), schnelle Spur (WebRTC, sonst ueber die Arcades), Anklingeln; Kamera, Mikrofon und Bildschirm (media.js)
 //   contacts, groups  Adressbuch und private Gruppen (ARCADE): je Fenster einmal fragen, geoeffnet nur hier
 //   swap     arcade.swap.trade: Tausch zwischen zwei @name-Spielern im selben Raum, eine Transaktion (trade.rs)
+import { makeMedia } from './media.js?v=1';
 const $ = (s) => document.querySelector(s);
 const id = new URLSearchParams(location.search).get('id') || '';
 let frame = null, page = '', account = null;
+
+// Kamera, Mikrofon, Bildschirm (media.js): Zustimmung, Bilder ueber dem Rahmen, Anzeige mit "Stop" in der Kopfzeile
+let mediaLayer = null;
+const media = makeMedia({
+  tell: (name, ev, transfer) => tell(name, ev, transfer),
+  card: (...a) => card(...a),
+  name: () => (appInfo && appInfo.name) || 'this app',
+  layer: () => { if (!mediaLayer) { mediaLayer = document.createElement('div'); mediaLayer.className = 'tiles'; $('#stage').append(mediaLayer); } return mediaLayer; },
+  air: (what) => { $('#onairwhat').textContent = what; $('#onair').classList.toggle('on', !!what); },
+  coming: (peer) => !peer.pieces && !(peer.tries >= 3 && peer.pc && ['failed', 'closed'].includes(peer.pc.connectionState)),
+});
+$('#onairstop').onclick = () => media.stopEverything();
 
 async function get(url) {
   const r = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
@@ -124,7 +137,7 @@ const ICE = [{ urls: 'stun:stun.cloudflare.com:3478' }];
 const LANES_EVERY = 2000, LANE_MAX = 10000, LANE_BATCH = 32, LANE_BYTES = 60000;
 const seats = {};   // Raumname der Seite -> Platz
 
-function tell(name, ev) { if (frame) frame.contentWindow.postMessage({ arcade: 'realtime', event: { ...ev, room: name } }, '*'); }
+function tell(name, ev, transfer) { if (frame) frame.contentWindow.postMessage({ arcade: 'realtime', event: { ...ev, room: name } }, '*', transfer || []); }
 
 function b64(buf) { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return btoa(s); }
 function unb64(t) { const x = atob(t), u = new Uint8Array(x.length); for (let i = 0; i < x.length; i++) u[i] = x.charCodeAt(i); return u.buffer; }
@@ -231,10 +244,11 @@ async function laneNext(s, fast) {
   }
   lane.busy = false;
 }
-function fastDrop(s, id) {
+function fastDrop(s, id, keep) {
   const peer = s.fast && s.fast.peers[id];
   if (!peer) return;
   clearTimeout(peer.timer);
+  media.gone(s, peer, keep);
   try { if (peer.pc) peer.pc.close(); } catch {}
   delete s.fast.peers[id];
 }
@@ -249,9 +263,18 @@ function fastMeet(name, s, p) {
     if (s.fast && s.fast.peers[p.id] === peer && peer.state !== 'direct') { peerSay(name, s, p, 'room'); fastPump(name, s); }
   }, FAST_WAIT);
 }
-function fastPc(name, s, peer) {
+// STUN und Relay fremder Arcades (relay.rs); ohne Antwort das oeffentliche STUN
+function iceOf(s) {
+  const f = s.fast;
+  if (!f.ice || Date.now() > f.iceUntil) {
+    f.iceUntil = Date.now() + 1800000;
+    f.ice = get(`/rt/ice?token=${s.token}`).then((r) => { if (!r.relay) f.iceUntil = Date.now() + 60000; return r.iceServers || ICE; }, () => { f.iceUntil = 0; return ICE; });
+  }
+  return f.ice;
+}
+function fastPc(name, s, peer, ice) {
   try { if (peer.pc) peer.pc.close(); } catch {}
-  const pc = peer.pc = new RTCPeerConnection({ iceServers: ICE });
+  const pc = peer.pc = new RTCPeerConnection({ iceServers: ice });
   peer.u = pc.createDataChannel('u', { negotiated: true, id: 0, ordered: false, maxRetransmits: 0 });
   peer.r = pc.createDataChannel('r', { negotiated: true, id: 1, ordered: true });
   for (const dc of [peer.u, peer.r]) {
@@ -259,6 +282,7 @@ function fastPc(name, s, peer) {
     dc.onopen = () => { if (peer.pc === pc && s.fast) wayOf(name, s, peer); };
     dc.onmessage = (ev) => tell(name, { type: 'fast', member: peer.p, data: ev.data });
   }
+  media.link(name, s, peer, pc);
   pc.onconnectionstatechange = () => {
     if (peer.pc !== pc || !s.fast || s.fast.peers[peer.p.id] !== peer) return;
     if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
@@ -280,7 +304,9 @@ function gathered(pc) {
 async function fastOffer(name, s, peer) {
   peer.tries++;
   try {
-    const pc = fastPc(name, s, peer);
+    const fast = s.fast, ice = await iceOf(s);
+    if (s.fast !== fast || fast.peers[peer.p.id] !== peer) return;
+    const pc = fastPc(name, s, peer, ice);
     await pc.setLocalDescription(await pc.createOffer());
     await gathered(pc);
     if (peer.pc === pc) fastSignal(name, s, peer.p.id, sdpPack(pc.localDescription.sdp, 'o'));
@@ -291,7 +317,9 @@ async function fastAnswer(name, s, p, o) {
   if (!peer) { fastMeet(name, s, p); peer = s.fast.peers[p.id]; }
   if (!peer) { if (!wantsLink(s, p.id)) fastSignal(name, s, p.id, { t: 'n' }); return; }
   try {
-    const pc = fastPc(name, s, peer);
+    const fast = s.fast, ice = await iceOf(s);
+    if (s.fast !== fast || fast.peers[p.id] !== peer) return;
+    const pc = fastPc(name, s, peer, ice);
     await pc.setRemoteDescription(sdpUnpack(o));
     await pc.setLocalDescription(await pc.createAnswer());
     await gathered(pc);
@@ -334,7 +362,7 @@ function rtcHeard(name, s, p, text) {
   if (o.t === 'o') fastAnswer(name, s, p, o);
   else if (o.t === 'a') {
     const pr = s.fast.peers[p.id];
-    if (pr && pr.pc && pr.pc.signalingState === 'have-local-offer') pr.pc.setRemoteDescription(sdpUnpack(o)).catch(() => {});
+    if (pr && pr.pc && pr.pc.signalingState === 'have-local-offer' && !pr.pc.currentRemoteDescription) pr.pc.setRemoteDescription(sdpUnpack(o)).catch(() => {});
   }
 }
 // fast.send der App: direkt an jedes verbundene Gegenueber, sonst ueber die Arcades, zuletzt ueber den Raum
@@ -374,7 +402,7 @@ function fastStart(name, s) {
 }
 function fastStop(s) {
   if (!s || !s.fast) return;
-  for (const id of Object.keys(s.fast.peers)) fastDrop(s, id);
+  for (const id of Object.keys(s.fast.peers)) fastDrop(s, id, true);
   clearInterval(s.fast.pump);
   clearInterval(s.fast.look);
   s.fast = null;
@@ -404,7 +432,7 @@ async function pollSeat(name, s) {
       const r = await get(`/rt/poll?token=${s.token}&wait=25`);
       for (const ev of r.events || []) heard(name, s, ev);
     } catch (e) {
-      if (e.status === 404) { s.live = false; fastStop(s); tell(name, { type: 'closed', why: 'the arcade closed this seat' }); return; }
+      if (e.status === 404) { s.live = false; media.close(s); fastStop(s); tell(name, { type: 'closed', why: 'the arcade closed this seat' }); return; }
       await new Promise((ok) => setTimeout(ok, 3000));
     }
   }
@@ -426,10 +454,11 @@ async function fastRoutes(s) {
   }));
   return out;
 }
+const canMedia = (s) => ({ media: !!s.fast && media.can(), screen: media.canScreen() });
 async function realtime(m) {
   const name = String(m.room || '');
   if (m.op === 'join') {
-    if (seats[name]) { const s = seats[name]; return { online: true, me: s.me, members: Object.values(s.members), fast: !!s.fast, media: false }; }
+    if (seats[name]) { const s = seats[name]; return { online: true, me: s.me, members: Object.values(s.members), fast: !!s.fast, ...canMedia(s) }; }
     const cert = await playerCert();
     const r = await post('/rt/join', { page, room: name, fast: !!m.fast, ...(cert || {}) });
     if (!r.online) return { online: false, why: r.why || 'offline', fast: false, media: false };
@@ -438,7 +467,7 @@ async function realtime(m) {
     for (const p of r.members || []) s.members[p.id] = p;
     if (m.fast) fastStart(name, s);
     pollSeat(name, s);
-    return { online: true, me: r.me, members: r.members || [], fast: !!s.fast, media: false };
+    return { online: true, me: r.me, members: r.members || [], fast: !!s.fast, ...canMedia(s) };
   }
   if (m.op === 'ring') return ringOut(m);
   if (m.op === 'ringed') return { ring: ringId && page ? (await get(`/rt/ring?id=${ringId}&page=${page}`).catch(() => ({}))).ring || null : null };
@@ -446,7 +475,8 @@ async function realtime(m) {
   if (m.op === 'fast') { if (s) fastSend(s, m); return null; }       // viele je Sekunde: nie beantwortet
   if (!s) throw new Error('join the room first');
   if (m.op === 'send') { await post('/rt/send', { token: s.token, data: String(m.data || '') }); return {}; }
-  if (m.op === 'leave') { s.live = false; fastStop(s); delete seats[name]; post('/rt/leave', { token: s.token }).catch(() => {}); return {}; }
+  if (m.op === 'media') return media.door(name, s, m);
+  if (m.op === 'leave') { s.live = false; media.close(s); fastStop(s); delete seats[name]; post('/rt/leave', { token: s.token }).catch(() => {}); return {}; }
   if (m.op === 'fastroutes') return { routes: await fastRoutes(s) };
   if (m.op === 'fastlink') {
     s.link = Array.isArray(m.link) ? m.link.slice(0, FAST_PEERS_MAX).map(String) : null;
@@ -481,6 +511,7 @@ async function ringOut(m) {
 window.addEventListener('pagehide', () => {
   for (const s of Object.values(seats)) {
     s.live = false;
+    media.close(s);
     fastStop(s);
     try { navigator.sendBeacon('/rt/leave', new Blob([JSON.stringify({ token: s.token })], { type: 'application/json' })); } catch {}
   }
@@ -587,22 +618,43 @@ function keyCard(title, lines, yes, no) {
   });
 }
 
-async function playerCert() {
-  if (!account || asGuest) return null;
-  if (cert && cert.expires > Date.now() / 1000 + 600) return cert;
+// Gast in einer App, die nur bewiesene Adressen zulaesst (Box: GUEST_PASS, z. B. Video Call): ein Wegwerf-Schluessel,
+// nur im Speicher dieses Fensters. In allen anderen Apps bleibt er ein Gast ohne Adresse.
+let pass = null;
+async function guestPass() {
+  if (pass && (!pass.sig || pass.expires > Date.now() / 1000 + 600)) return pass.sig ? pass : null;
   if (certAsking) return certAsking;
+  certAsking = (async () => {
+    let h;
+    try { h = await get(`/rt/hello?page=${page}`); } catch { return null; }
+    if (!h.online) return null;
+    if (!h.pass) { pass = {}; return null; }
+    C = C || await loadC();
+    const a = pass && pass.key ? pass.key : C.account(C.newWords()), address = C.address(C.hexToBytes(a.pub), h.pass.pkh);
+    const { network, node, expires } = h.cert;
+    pass = { pass: true, address, expires, sig: C.signMessage(a.priv, `arcade-realtime\n${network}\n${node}\n${address}\n${expires}`) };
+    Object.defineProperty(pass, 'key', { value: a });          // nie Teil dessen, was an die Box geht
+    return pass;
+  })();
+  try { return await certAsking; } finally { certAsking = null; }
+}
+async function playerCert() {
+  if (!account || asGuest) return guestPass();
+  if (cert && cert.expires > Date.now() / 1000 + 600) return cert;
+  if (certAsking) { const r = await certAsking; return r === 'guest' ? guestPass() : r; }
   certAsking = (async () => {
     let h;
     try { h = await get(`/rt/hello?page=${page}`); } catch { return null; }
     if (!h.online || !h.sign || !h.who || !h.who.address) return null;
     const a = acct || await certCard(h.who);
-    if (!a) { asGuest = true; return null; }
+    if (!a) { asGuest = true; return 'guest'; }
     if (a.address !== h.who.address) return null;
     C = C || await loadC();
     cert = { address: a.address, expires: h.sign.expires, sig: C.signMessage(a.priv, h.sign.message) };
     return cert;
   })();
-  try { return await certAsking; } finally { certAsking = null; }
+  let got; try { got = await certAsking; } finally { certAsking = null; }
+  return got === 'guest' ? guestPass() : got;
 }
 const pep = (s) => (s / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
 

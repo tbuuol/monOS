@@ -165,6 +165,15 @@ fn is_ws(host: &str) -> bool {
 
 /// Adressen, die andere Knoten nennen: oeffentliche IP-Literale oder ws(s)-Adressen, nie Namen,
 /// nie private/lokale Bereiche (wie die Arcades bei Ankuendigungen)
+/// Relay-Adressen aus st "have": [[Adresse, Port], ...], hoechstens vier und nur oeffentliche - sie gehen an Browser
+fn relay_addrs(v: &Value) -> Vec<(String, u16)> {
+    v.as_array().into_iter().flatten().take(4)
+        .filter_map(|a| Some((a[0].as_str()?.parse::<IpAddr>().ok()?, a[1].as_u64().filter(|p| (1..=65535).contains(p))? as u16)))
+        .filter(|(ip, _)| public_ip(*ip))
+        .map(|(ip, p)| (ip.to_string(), p))
+        .collect()
+}
+
 fn acceptable(host: &str, port: i64) -> bool {
     if !(1..=65535).contains(&port) || host.len() > 255 {
         return false;
@@ -440,6 +449,8 @@ struct LinkInfo {
     nets: u8,
     /// ... und wortwoertlich, fuer einen Dienst, der sich erst spaeter anmeldet (es kommt meist nur einmal)
     said: Value,
+    /// ihr Relay fuer Kamera und Ton (st "have"): Adressen, an denen andere Arcades ihren STUN-Port erreicht haben
+    relay: Vec<(String, u16)>,
     /// hat schon etwas angeboten / das Angebot reichte schon einmal
     heard: bool,
     served: bool,
@@ -1281,7 +1292,7 @@ impl Node {
             }
             st.links.insert(
                 peer.clone(),
-                LinkInfo { addr: addr.clone(), inbound, since: Instant::now(), rtt: None, nets: 0, said: Value::Null, heard: false, served: false, bare: Instant::now(), leaving: None, tx: out_tx.clone(),
+                LinkInfo { addr: addr.clone(), inbound, since: Instant::now(), rtt: None, nets: 0, said: Value::Null, relay: Vec::new(), heard: false, served: false, bare: Instant::now(), leaving: None, tx: out_tx.clone(),
                     frames: BTreeMap::new(), frames_logged: BTreeMap::new() },
             );
             // unsere erreichten Adressen weitergeben (wie die Arcades beim Verbindungsaufbau)
@@ -1484,6 +1495,12 @@ impl Node {
                     self.room_events(ev);
                     self.send_out(out);
                 }
+                // Relays: nur merken, wo sie stehen; den Zugang erfragt der Dienst (sh "tu"). Wir selbst bieten keins an.
+                "st" if h["op"] == "have" => {
+                    if let Some(l) = self.st.lock().unwrap().links.get_mut(&peer) {
+                        l.relay = relay_addrs(&h["s"]);
+                    }
+                }
                 "dialback-said" => {
                     let n = h.get("n").and_then(Value::as_str).unwrap_or("");
                     let mut st = self.st.lock().unwrap();
@@ -1517,6 +1534,14 @@ impl Node {
             ev("info", "link_down", json!({"peer": peer, "addr": dial_string(&l.addr.0, l.addr.1), "inbound": l.inbound, "reason": reason,
                 "up_s": l.since.elapsed().as_secs(), "rtt_ms": l.rtt.map(|r| (r * 10000.0).round() / 10.0), "frames": l.frames}));
         }
+    }
+
+    /// Verbundene Arcades mit einem Relay, die schnellste zuerst: [{"peer", "a": [[Adresse, Port], ...]}]
+    fn relays(&self) -> Vec<Value> {
+        let st = self.st.lock().unwrap();
+        let mut v: Vec<_> = st.links.iter().filter(|(_, l)| !l.relay.is_empty() && l.leaving.is_none()).collect();
+        v.sort_by(|a, b| a.1.rtt.unwrap_or(9.0).total_cmp(&b.1.rtt.unwrap_or(9.0)));
+        v.into_iter().map(|(id, l)| json!({"peer": id, "a": l.relay})).collect()
     }
 
     /// Eine Arcade sagt, welche Chain-Knoten sie anbietet: an der Verbindung und im Adressbuch merken
@@ -1761,6 +1786,7 @@ impl crate::ext::Links for Node {
             }
             Some("lanes") => (vec![], vec![], json!({"ok": true, "lanes": r.lanes(room, member, &links)})),
             Some("live") => (vec![], vec![], json!({"ok": true, "live": r.live(room)})),
+            Some("relays") => (vec![], vec![], json!({"ok": true, "relays": self.relays()})),
             Some("leave") => {
                 let (ev, out) = r.leave(&self.key, &self.id, room, member);
                 (ev, out, json!({"ok": true}))
@@ -1774,7 +1800,7 @@ impl crate::ext::Links for Node {
                 (vec![], vec![], json!({"ok": ok, "error": if ok { Value::Null } else { json!("not in that room") }}))
             }
             Some("members") => (vec![], vec![], json!({"ok": true, "members": r.members(room, &self.id)})),
-            _ => (vec![], vec![], json!({"ok": false, "error": "room ops are join, leave, send, fast, lanes, live, touch, members"})),
+            _ => (vec![], vec![], json!({"ok": false, "error": "room ops are join, leave, send, fast, lanes, live, relays, touch, members"})),
         };
         r.spend_events(&ev);
         drop(r);
@@ -1900,6 +1926,14 @@ mod tests {
     }
 
     #[test]
+    fn relays_only_at_public_addresses() {
+        let v = json!([["203.0.113.9", 3478], ["80.190.74.49", 3478], ["192.168.1.2", 3478], ["kein-name.example", 3478], ["2605:a140:2234:8274::1", 3478]]);
+        assert_eq!(relay_addrs(&v), vec![("80.190.74.49".to_string(), 3478)], "privat, Doku und Namen nie; die fuenfte wird nicht mehr gelesen");
+        assert_eq!(relay_addrs(&json!([["80.190.74.49", 0], ["80.190.74.49", 70000], "x"])), vec![]);
+        assert_eq!(relay_addrs(&json!(null)), vec![]);
+    }
+
+    #[test]
     fn dial_strings() {
         assert_eq!(dial_string("1.2.3.4", 8421), "1.2.3.4:8421");
         assert_eq!(dial_string("2605::1", 8421), "[2605::1]:8421");
@@ -1962,7 +1996,7 @@ mod tests {
         }
         let (tx, mut rx) = OutTx::new();
         node.st.lock().unwrap().links.insert(id('d'), LinkInfo { addr: ("203.0.113.13".into(), 8421), inbound: true,
-            since: Instant::now(), rtt: None, nets: 0, said: Value::Null, heard: false, served: false, bare: Instant::now(), leaving: None, tx, frames: BTreeMap::new(), frames_logged: BTreeMap::new() });
+            since: Instant::now(), rtt: None, nets: 0, said: Value::Null, relay: Vec::new(), heard: false, served: false, bare: Instant::now(), leaving: None, tx, frames: BTreeMap::new(), frames_logged: BTreeMap::new() });
 
         assert!(!node.note_public_ip("87.147.63.179".parse().unwrap()), "erstes Lesen ist kein Wechsel");
         assert!(!node.note_public_ip("87.147.63.179".parse().unwrap()));
@@ -1993,7 +2027,7 @@ mod tests {
         let (node, dir) = test_node("ipchange-nolisten", MAX_INBOUND);
         let (tx, mut rx) = OutTx::new();
         node.st.lock().unwrap().links.insert("e".repeat(64), LinkInfo { addr: ("203.0.113.14".into(), 8421), inbound: false,
-            since: Instant::now(), rtt: None, nets: 0, said: Value::Null, heard: false, served: false, bare: Instant::now(), leaving: None, tx, frames: BTreeMap::new(), frames_logged: BTreeMap::new() });
+            since: Instant::now(), rtt: None, nets: 0, said: Value::Null, relay: Vec::new(), heard: false, served: false, bare: Instant::now(), leaving: None, tx, frames: BTreeMap::new(), frames_logged: BTreeMap::new() });
         node.note_public_ip("87.147.63.179".parse().unwrap());
         assert!(node.note_public_ip("84.174.251.125".parse().unwrap()));
         assert!(rx.try_recv().is_err(), "ohne Lauschen keine Adresse ansagen");
@@ -2366,7 +2400,7 @@ mod tests {
         node.add_address("203.0.113.4", 8431, Some(&id('f')), false);
         node.add_address("203.0.113.9", 8431, Some(&id('9')), false);
         let link = |ip: &str, inbound: bool, ago: u64| LinkInfo { addr: (ip.to_string(), 8421), inbound,
-            since: Instant::now(), rtt: None, nets: 0, said: Value::Null, heard: false, served: false, bare: Instant::now() - Duration::from_secs(ago), leaving: None, tx: OutTx::new().0,
+            since: Instant::now(), rtt: None, nets: 0, said: Value::Null, relay: Vec::new(), heard: false, served: false, bare: Instant::now() - Duration::from_secs(ago), leaving: None, tx: OutTx::new().0,
             frames: BTreeMap::new(), frames_logged: BTreeMap::new() };
         node.st.lock().unwrap().links.insert(id('8'), link("203.0.113.9", true, 0));
         node.note_offer(&id('8'), 1);
@@ -2422,7 +2456,7 @@ mod tests {
     fn linked(node: &Node, who: &str, host: &str, inbound: bool, nets: &[&str]) {
         let at = Instant::now() - Duration::from_secs(180);
         node.st.lock().unwrap().links.insert(who.repeat(64), LinkInfo { addr: (host.to_string(), 8421), inbound, since: at, rtt: None,
-            nets: 0, said: Value::Null, heard: false, served: false, bare: at, leaving: None, tx: OutTx::new().0, frames: BTreeMap::new(), frames_logged: BTreeMap::new() });
+            nets: 0, said: Value::Null, relay: Vec::new(), heard: false, served: false, bare: at, leaving: None, tx: OutTx::new().0, frames: BTreeMap::new(), frames_logged: BTreeMap::new() });
         node.note_offer(&who.repeat(64), nets_of(&nets.iter().map(|n| (n.to_string(), json!({"h": 1}))).collect::<serde_json::Map<_, _>>().into()));
     }
 

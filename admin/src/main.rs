@@ -36,6 +36,7 @@ mod r;
 mod pagestore;
 mod rings;
 mod rt;
+mod relay;
 mod viewer;
 mod sendreq;
 mod writes;

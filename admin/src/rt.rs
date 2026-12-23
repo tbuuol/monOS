@@ -38,6 +38,8 @@ const FAST_BATCH: usize = 32;
 const FAST_BODY: u64 = 256 * 1024;
 
 struct Seat {
+    /// Gast mit Wegwerf-Adresse (GUEST_PASS)
+    pass: bool,
     mesh_room: String,
     room: String,
     member: String,
@@ -103,6 +105,11 @@ fn read_local(r: &mut UnixStream) -> std::io::Result<(Value, Vec<u8>)> {
 }
 
 /// Ein Raum-Befehl an meshd, mit Antwort (oder Fehler nach 10 s)
+/// Ein Rahmen einer bestellten Art an eine verbundene Arcade; ob er ankam, sagt nur ihre Antwort
+pub fn send_frame(peer: &str, h: Value) -> bool {
+    writer().lock().unwrap().as_mut().is_some_and(|w| w.write_all(&encode(&json!({"op": "send", "peer": peer, "h": h}), b"")).is_ok())
+}
+
 pub fn ask(mut h: Value, blob: &[u8]) -> Value {
     let (tx, rx) = mpsc::channel();
     let id = {
@@ -234,7 +241,7 @@ fn mesh_loop() {
     loop {
         let path = std::env::var("ADMIN_MESHD_EXT").unwrap_or_else(|_| "/run/meshd/ext.sock".into());
         if let Ok(mut s) = UnixStream::connect(&path) {
-            let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["rooms"]}), b""));
+            let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["rooms", "sh"]}), b""));
             *writer().lock().unwrap() = s.try_clone().ok();
             // Plaetze von vorher wieder hinein (meshd wurde neu gestartet)
             let again: Vec<(String, String, String, Option<Value>, bool)> =
@@ -264,6 +271,7 @@ fn mesh_loop() {
                         }
                     }
                     Some("room-event") => deliver(&h, &blob),
+                    Some("frame") => crate::relay::heard(h["peer"].as_str().unwrap_or(""), &h["h"]),
                     _ => {}
                 }
             }
@@ -305,6 +313,19 @@ fn token() -> String {
 /// GET /rt/hello: ist das Mesh da, wer waere ich, was waere zu signieren (web/realtime.py realtime_hello)
 /// ?page=<txid>: man spielt als die Adresse auf der Kette dieser App (Nutzer 2026-12-22); ?net=arctest: die
 /// ARCADE-Adresse, mit der man anklingelt
+/// Apps, deren Raeume nur Spieler mit bewiesener Adresse zulassen und in die auch Gaeste duerfen (Nutzer 2026-12-23,
+/// "lass die doch rein"). Der Browser des Gastes macht sich dafuer einen Wegwerf-Schluessel, nur fuer dieses Fenster,
+/// und beweist dessen Adresse wie ein Konto. Nur solche Apps, in denen niemand einem Mitspieler Geld schickt: was an
+/// eine Wegwerf-Adresse geht, ist verloren.
+const GUEST_PASS: &[&str] = &["a7ba0bc5073826262860225694c993293c2066f6e166be01c879fc1153cbb662"]; // Video Call
+
+/// Die Adresse eines Gast-Ausweises: genau in der Schreibweise der Kette der App, sonst keine
+fn pass_address(page: &str, address: &str) -> Option<String> {
+    let net = crate::appchain::of_page(page);
+    let a = crate::appchain::address(net, &crate::home::key_hash(address)?);
+    (GUEST_PASS.contains(&page) && a == address).then_some(a)
+}
+
 fn hello(query: &str, cookie: &str) -> (u16, Value) {
     let net = match query {
         "net=arctest" => crate::arc::NET,
@@ -323,6 +344,9 @@ fn hello(query: &str, cookie: &str) -> (u16, Value) {
             out["sign"] = json!({"message": cert_message(&node, &address, x), "expires": x});
         }
         None => out["who"] = json!({"kind": "guest", "address": null, "tag": null}),
+    }
+    if query.split('&').find_map(|kv| kv.strip_prefix("page=")).is_some_and(|p| GUEST_PASS.contains(&p)) {
+        out["pass"] = json!({"pkh": crate::appchain::pkh(net)});
     }
     (200, out)
 }
@@ -352,9 +376,16 @@ fn join(app: &App, b: &Value, cookie: &str) -> (u16, Value) {
         return (503, json!({"ok": false, "error": "this arcade has no room for more players right now"}));
     }
     // mit Nachweis: nur das angemeldete Konto, nur seine Adresse, und die Signatur muss stimmen
+    let pass = b["pass"] == true;
     let mut cred: Option<Value> = None;
     if b["sig"].as_str().is_some_and(|s| !s.is_empty()) {
-        let Some((_, mine)) = crate::public::account_of(cookie, crate::appchain::of_page(&page)) else { return (401, json!({"ok": false, "error": "sign in to play as yourself"})) };
+        let mine = if pass {
+            let Some(a) = pass_address(&page, b["address"].as_str().unwrap_or("")) else { return (403, json!({"ok": false, "error": "guests have no address in this app"})) };
+            a
+        } else {
+            let Some((_, a)) = crate::public::account_of(cookie, crate::appchain::of_page(&page)) else { return (401, json!({"ok": false, "error": "sign in to play as yourself"})) };
+            a
+        };
         let address = mine.clone();
         if b["address"].as_str().is_some_and(|a| !crate::home::same_key(a, &mine)) {
             return (403, json!({"ok": false, "error": "that is not the address of the account signed in here"}));
@@ -393,7 +424,7 @@ fn join(app: &App, b: &Value, cookie: &str) -> (u16, Value) {
         .collect();
     let me = member_of(&member, &node, cred.as_ref(), &mesh_room);
     let t = token();
-    st().lock().unwrap().seats.insert(t.clone(), Seat { mesh_room, room: room.to_string(), member: member.clone(), cred: cred.clone(), fast, events: VecDeque::new(), polled: Instant::now(), bell: Default::default() });
+    st().lock().unwrap().seats.insert(t.clone(), Seat { mesh_room, room: room.to_string(), member: member.clone(), cred: cred.clone(), pass, fast, events: VecDeque::new(), polled: Instant::now(), bell: Default::default() });
     (200, json!({"ok": true, "online": true, "token": t, "me": me, "members": members}))
 }
 
@@ -434,6 +465,14 @@ fn handle(app: &App, method: &str, path: &str, query: &str, b: &Value, cookie: &
             let t = query.strip_prefix("token=").unwrap_or("");
             let Some((room, member)) = seat_of(&json!({"token": t})) else { return (404, json!({"ok": false, "error": "no such seat"})) };
             (200, ask(json!({"do": "lanes", "room": room, "member": member}), b""))
+        }
+        // STUN und Relay fuer die Verbindungen der Browser untereinander (relay.rs)
+        ("GET", "/rt/ice") => {
+            let t = query.strip_prefix("token=").unwrap_or("");
+            let Some((_, member)) = seat_of(&json!({"token": t})) else { return (404, json!({"ok": false, "error": "no such seat"})) };
+            // ein Gast bleibt hier Gast, auch mit Ausweis: Relay-Zugaenge nur fuer Angemeldete
+            let pass = st().lock().unwrap().seats.get(t).is_some_and(|s| s.pass);
+            (200, crate::relay::ice(&member, pass || is_guest(&member)))
         }
         ("GET", "/rt/rings") => crate::rings::waiting(app, query, cookie),
         ("GET", "/rt/ring") => crate::rings::get(app, query, cookie),
@@ -504,6 +543,17 @@ pub fn serve(app: Arc<App>, listen: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guest_pass_only_where_allowed_and_in_the_chains_own_form() {
+        let page = GUEST_PASS[0];
+        let a = crate::appchain::address(crate::appchain::of_page(page), &[7; 20]);
+        assert_eq!(pass_address(page, &a), Some(a.clone()));
+        assert_eq!(pass_address(&"ab".repeat(32), &a), None, "andere App");
+        assert_eq!(pass_address(page, "guest-0a1b2c3d"), None);
+        assert_eq!(pass_address(page, &format!("{a} ")), None);
+        assert_eq!(crate::b58check(crate::appchain::pkh(crate::appchain::of_page(page)), &[7; 20]), a);
+    }
 
     /// signmessage wie crypto.js signMessage: Pepecoin-Magie, doppeltes sha256, wiederherstellbar, komprimiert
     fn sign(secret: &[u8; 32], msg: &str) -> (String, String) {
