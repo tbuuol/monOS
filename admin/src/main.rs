@@ -49,6 +49,8 @@ mod ordguard;
 mod arc;
 mod appnets;
 mod arcpay;
+mod arclayer;
+mod social;
 mod arcblob;
 mod arcgit;
 mod home;

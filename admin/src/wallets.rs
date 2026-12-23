@@ -232,7 +232,7 @@ pub fn chain_params() -> Value {
         let segwit = p.format.segwit && p.bech32_hrp.is_some();
         let account = *net == crate::home::home().net;
         let name = own.iter().find(|o| o.net == *net).map(|o| o.name.as_str()).unwrap_or(p.name);
-        Some(json!({"chain": net, "name": if account { format!("{name} (Arcade account)") } else { name.to_string() },
+        Some(json!({"chain": net, "name": name,
             "unit": unit(net), "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
             "testnet": is_testnet(net), "account": account, "source": match src { Src::Own(_) => "own", Src::Borrowed => "borrowed" },
             "send": true}))
@@ -892,9 +892,9 @@ fn own_hint(port: &str, min: f64, round: impl Fn(f64) -> f64) -> Value {
             let n = entries.len();
             match next_block(entries, BLOCK_VBYTES) {
                 (None, used) => json!({"min": min, "suggest": min, "note": format!(
-                    "Mempool: {n} transactions, next block {:.0} % full – the minimum fee is enough (own node).", 100.0 * used / BLOCK_VBYTES)}),
+                    "Mempool: {n} transactions, next block {:.0} % full – the minimum fee is enough (this arcade).", 100.0 * used / BLOCK_VBYTES)}),
                 (Some(edge), _) => json!({"min": min, "suggest": round((edge + 0.1).max(min)), "note": format!(
-                    "Mempool: {n} transactions, more than one block – the next block ends at {edge:.1} sat/vByte (own node).")}),
+                    "Mempool: {n} transactions, more than one block – the next block ends at {edge:.1} sat/vByte (this arcade).")}),
             }
         }
         Err(e) => json!({"min": min, "note": e}),
@@ -910,7 +910,7 @@ pub fn fee_hint(net: &str) -> Value {
     match src {
         // ARCADE: feste Saetze der Kette (arcnode estimatesmartfee), der Mempool sagt nichts dazu
         Src::Own(port) if net == crate::arc::NET => match share_rpc(port, "estimatesmartfee", json!([2])) {
-            Ok(r) => json!({"min": min, "suggest": round((r["feerate"].as_f64().unwrap_or(0.0) * 1e8 / 1000.0).max(min)), "note": "ARCADE's usual fee (own node)."}),
+            Ok(r) => json!({"min": min, "suggest": round((r["feerate"].as_f64().unwrap_or(0.0) * 1e8 / 1000.0).max(min)), "note": "ARCADE's usual fee (this arcade)."}),
             Err(e) => json!({"min": min, "note": e}),
         },
         Src::Own(port) => {

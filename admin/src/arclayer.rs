@@ -1,0 +1,311 @@
+//! Die Arcade-Ebene der Nutzer-Seite (Plan v1-apps-ledger Schritt 6, Nutzer 2026-12-23: beim Login "Kotia | Arcade"):
+//! der @name und der Messenger von arcade-v1 auf der ARCADE-Chain (tARC).
+//!
+//! Die Box haelt nichts fest: Nachrichten und Schluessel liest sie aus dem eigenen Ledger (arcledger) und gibt sie jedem
+//! gleich, der Browser probiert selbst, welche fuer ihn sind. So erfaehrt sie nie, wer mit wem schreibt. Ver- und
+//! entschluesselt wird nur im Browser (web/arcade/arcmsg.js), unterschrieben auch.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use serde_json::{json, Value};
+
+use crate::{arc::NET, arcpay, ledger, App};
+
+type Out = Result<Value, (u16, String)>;
+
+/// Nutzlast einer privaten Nachricht: SINGLE und CHUNK (arcade-msg envelope.rs)
+const PRIVATE: [u8; 2] = [1, 2];
+/// Was in einen OP_RETURN passt: 1028 Bytes ohne "arcd" und den AnyData-Kopf (v1 private_room)
+const ROOM: usize = 1020;
+/// Mehr Stuecke schickt der Messenger nicht auf einmal: eine lange Nachricht samt eigener Kopie, oder die Einladungen einer Gruppe
+const PIECES: usize = 24;
+/// So viele unbestaetigte Transaktionen hintereinander nimmt der Pool der ARCADE-Chain (arcade-arc pool.rs MAX_ROW)
+const ROW: usize = 25;
+/// So viele Nachrichten je Antwort
+const PAGE: usize = 500;
+/// So viele Bloecke zurueck fragt der Browser beim naechsten Mal noch einmal (Umordnungen der Kette)
+const AGAIN: u32 = 12;
+
+/// Ein Profilbild hoechstens (der Browser verkleinert es vorher; 0,01 tARC je kB)
+const PICTURE: usize = 60_000;
+
+const CAND: &str = "msg.v1.cand";
+const PROFILE: &str = "msg.v1.profile";
+const TAGS: &str = "ledger.v1.tag_by_address";
+
+fn down(e: String) -> (u16, String) {
+    (503, e)
+}
+
+/// (Hoehe, Kennung der Liste, Liste)
+type Keys = (u32, String, Value);
+
+/// Alle veroeffentlichten Messenger-Schluessel: {pubkey, address, tag, name, height}. Der @name ist der, den die Adresse
+/// jetzt haelt, nicht der, den ihr Eintrag behauptet; nur Eintraege, die ihre eigene Adresse nennen (v1 "stated").
+fn keys() -> Result<Keys, String> {
+    static K: Mutex<Option<Keys>> = Mutex::new(None);
+    let h = ledger::height(NET).ok_or("this arcade's ledger is not answering right now, try again in a moment")?;
+    if let Some(k) = K.lock().unwrap().as_ref().filter(|k| k.0 == h) {
+        return Ok(k.clone());
+    }
+    let tags: HashMap<String, String> = ledger::rows(NET, TAGS)?.into_iter()
+        .filter_map(|(k, v)| Some((String::from_utf8(hex::decode(k).ok()?).ok()?, v.as_str()?.to_string()))).collect();
+    let list = key_list(ledger::rows(NET, PROFILE)?.into_iter().map(|x| x.1), &tags);
+    let rev = hex::encode(&crate::sha256(list.to_string().as_bytes())[..8]);
+    let k = (h, rev, list);
+    *K.lock().unwrap() = Some(k.clone());
+    Ok(k)
+}
+
+fn key_list(rows: impl Iterator<Item = Value>, tags: &HashMap<String, String>) -> Value {
+    rows.filter(|p| p["stated"] == true)
+        .filter_map(|p| Some(json!({"pubkey": p["pubkey"], "address": p["address"], "tag": tags.get(p["address"].as_str()?), "name": p["name"], "height": p["height"]})))
+        .collect()
+}
+
+fn own_key(addr: &str) -> Result<Value, String> {
+    let k = keys()?;
+    Ok(k.2.as_array().into_iter().flatten().find(|x| x["address"] == addr).map_or(Value::Null, |x| json!({"pubkey": x["pubkey"], "height": x["height"]})))
+}
+
+pub(crate) fn me(app: &App, addr: &str) -> Out {
+    let (mut conf, mut wait, mut error) = (0, 0, Value::Null);
+    match crate::wallets::coins_on(app, NET, addr) {
+        Ok(coins) => coins.iter().for_each(|c| {
+            let part = if c["confirmations"].as_u64() == Some(0) { &mut wait } else { &mut conf };
+            *part += c["sats"].as_u64().unwrap_or(0);
+        }),
+        Err(e) => error = json!(e),
+    }
+    let tag = ledger::holder(NET, "address", addr).map_err(down)?.map(|h| h.0);
+    let claiming = if tag.is_none() { arcpay::claim_of(addr) } else { None };
+    Ok(json!({"address": addr, "tag": tag, "claiming": claiming, "confirmed": conf, "unconfirmed": wait, "error": error,
+        "unit": crate::home::arcade().unit, "msgkey": own_key(addr).map_err(down)?, "height": ledger::height(NET)}))
+}
+
+/// Ein Zeiger in die Nachrichten: Hoehe und Stelle im Block, 16 Hex-Zeichen
+fn at(cursor: &str) -> Option<u32> {
+    (cursor.len() == 16).then(|| hex::decode(cursor).ok())?.map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Wo der Browser weiterfragt: hinter dem letzten Stueck, wenn noch mehr da ist; sonst ein paar Bloecke zurueck
+fn next(last: Option<&str>, full: bool, height: u32) -> String {
+    match last {
+        Some(l) if full => l.to_string(),
+        _ => format!("{:08x}{:08x}", height.saturating_sub(AGAIN), 0),
+    }
+}
+
+fn msgs(after: &str, rev: &str) -> Out {
+    if !after.is_empty() && at(after).is_none() {
+        return Err((400, "after: unreadable".into()));
+    }
+    let k = keys().map_err(down)?;
+    let rows = ledger::rows_after(NET, CAND, after, PAGE).map_err(down)?;
+    let mut items: Vec<Value> = rows.iter().filter(|(_, v)| v["kind"].as_u64().is_some_and(|n| PRIVATE.contains(&(n as u8))))
+        .map(|(c, v)| json!({"h": at(c), "txid": v["txid"], "from": v["from"], "p": v["payload"]})).collect();
+    if !items.is_empty() {
+        // die Blockzeit dazu: Apps lesen Gruppen nach Zeit (arcade.groups read)
+        let hs: Vec<Value> = items.iter().map(|i| i["h"].clone()).collect();
+        let t = ledger::explore(NET, "block_times", &json!({"heights": hs})).map_err(down)?;
+        items.iter_mut().zip(t["times"].as_array().into_iter().flatten()).for_each(|(i, t)| i["t"] = t.clone());
+    }
+    let full = rows.len() == PAGE;
+    let mut out = json!({"items": items, "next": next(rows.last().map(|r| r.0.as_str()), full, k.0), "more": full, "rev": k.1});
+    if rev != k.1 {
+        out["keys"] = k.2;
+    }
+    Ok(out)
+}
+
+/// Eine private Nachricht als Ausgabe: nur das, was der Messenger baut, und nur, was in einen Eintrag passt
+fn message_out(payload: &str) -> Result<(u64, String), (u16, String)> {
+    let p = hex::decode(payload).map_err(|_| (400, "message unreadable: not hex".to_string()))?;
+    if p.len() < 8 || !p.starts_with(b"arcm\x01") || !PRIVATE.contains(&p[5]) {
+        return Err((400, "not a private message".into()));
+    }
+    if p.len() > ROOM {
+        return Err((400, format!("too long for one record ({} bytes, at most {ROOM})", p.len())));
+    }
+    Ok((0, crate::op_return_script(&[crate::MARKER, &[0, 0, 0, 0xc8], &p].concat())))
+}
+
+/// Was alle Stuecke zusammen kosten, bevor das erste hinausgeht (v1: eine halb gesendete Nachricht ist schlimmer als keine)
+fn quote(app: &App, addr: &str, payloads: &Value) -> Out {
+    let list: Vec<&str> = payloads.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if list.is_empty() || list.len() > PIECES {
+        return Err((400, format!("1 to {PIECES} records at once")));
+    }
+    let wait = arcpay::waiting_of(addr, ledger::height(NET));
+    if wait + list.len() > ROW {
+        return Err((409, format!("{wait} of your transactions still wait for the next block: please send this after it. Nothing was sent.")));
+    }
+    let mut fee = 0;
+    for p in &list {
+        fee += arcpay::record_fee(&[message_out(p)?]);
+    }
+    let have: u64 = arcpay::spendable(app, addr).map_err(|e| (503, format!("tARC coins of {addr}: {e}")))?.iter().map(|c| c.2).sum();
+    if have < fee {
+        let t = |v: u64| crate::fmt_pep(v);
+        return Err((400, format!("Not enough tARC on {addr}: about {} tARC needed for {} transactions, {} there. Nothing was sent.", t(fee), list.len(), t(have))));
+    }
+    Ok(json!({"fee": fee, "transactions": list.len(), "have": have}))
+}
+
+/// @name -> Adresse auf `chain`: tARC und tPEP (ein Schluessel, eine Person). Andere Ketten: hier nicht.
+fn pay_to(app: &App, chain: &str, to: &str) -> Out {
+    if !crate::appchain::is_app_net(chain) {
+        return Err((400, "An @name can be paid on tARC and tPEP only. For this chain, paste an address.".into()));
+    }
+    let name = to.trim().trim_start_matches('@').to_lowercase();
+    let a = crate::appchain::holder(app, chain, &name).ok_or((404, format!("nobody holds @{name}")))?;
+    Ok(json!({"address": a, "tag": name}))
+}
+
+/// Ein Profilbild auf die Kette bringen (v1 arc.blob_publish): ohne `hex` bauen, mit `hex` senden. Die Bytes kommen beide
+/// Male vom Browser, die Box merkt sich nichts; gesendet wird nur, wenn das Angebot genau dieses Bild traegt.
+fn picture(app: &App, addr: &str, b: &Value) -> Out {
+    use arcade_arc::blob::{fee_at, Class, Encoding, Record};
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b["b64"].as_str().unwrap_or("")).map_err(|_| (400, "the picture is unreadable".to_string()))?;
+    let kind = picture_type(&bytes).ok_or((400, "a picture is PNG, JPEG or WebP".to_string()))?;
+    if bytes.len() > PICTURE {
+        return Err((400, format!("the picture is {} bytes, at most {PICTURE}", bytes.len())));
+    }
+    let r = Record::of(&bytes, Class::Permanent, Encoding::Plain, kind);
+    let (id, script) = (hex::encode(r.id(&crate::arc::net())), hex::encode(r.script()));
+    if b["hex"].is_null() {
+        if crate::arc::blob_height(&id).is_some() {
+            return Ok(json!({"blob": id, "there": true}));
+        }
+        let tip = crate::arc::node_height().map_err(down)?;
+        let fee = fee_at(&crate::arc::net(), tip + 1, &[(Class::Permanent, bytes.len() as u64)]);
+        let mut v = arcpay::fund_blobs(app, addr, vec![script], fee, 0)?;
+        v["blob"] = json!(id);
+        return Ok(v);
+    }
+    let offer = app.offers.lock().unwrap().get(b["offer"].as_str().unwrap_or("")).map(|o| o.1.clone()).ok_or((404, "offer unknown (build it again)".to_string()))?;
+    if !offer["outputs"].as_array().into_iter().flatten().any(|o| o["script"] == script.as_str()) {
+        return Err((400, "this is not the picture the transaction was built for - nothing sent".into()));
+    }
+    crate::arc::put_blob(&bytes).map_err(down)?;
+    crate::send_offer(app, addr, b).map(|(txid, _)| json!({"txid": txid, "blob": id}))
+}
+
+fn picture_type(b: &[u8]) -> Option<&'static str> {
+    match b {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// `addr`: die ARCADE-Adresse dieser Anmeldung (bewiesen, public.rs test_key_of)
+pub fn api(app: &App, addr: &str, method: &str, op: &str, query: &str, b: &Value) -> Out {
+    let q = |k: &str| query.split('&').find_map(|x| x.split_once('=').filter(|x| x.0 == k)).map(|x| crate::explorer::pct_decode(x.1)).unwrap_or_default();
+    match (method, op) {
+        ("GET", "me") => me(app, addr),
+        ("GET", "msgs") => msgs(&q("after"), &q("rev")),
+        ("GET", "name") => {
+            let mut v = crate::name_check_for(&q("q"), Some(addr));
+            if v["ok"] == true && v["free"] == true {
+                // gerade freigegebene Namen sagt erst der Ledger ab
+                if let Err(e) = ledger::plan(NET, "name", addr, &json!({"tag": v["tag"]})) {
+                    v["ok"] = json!(false);
+                    v["reason"] = json!(e);
+                }
+            }
+            Ok(v)
+        }
+        ("GET", "payto") => pay_to(app, &q("chain"), &q("to")),
+        // Profil und Folgen (arcledger feed.rs): Karten, wie sie jeder sieht
+        ("GET", "profile" | "follows" | "search") => {
+            let who = Some(q("who")).filter(|w| !w.is_empty()).unwrap_or_else(|| addr.to_string());
+            ledger::explore(NET, &format!("a_{op}"), &json!({"who": who, "q": q("q"), "me": addr})).map_err(|e| (400, e))
+        }
+        ("POST", "profile" | "follow") => {
+            let plan = ledger::plan(NET, &format!("a_{op}"), addr, b).map_err(|e| (400, e))?;
+            let what = if op == "profile" { "Profile" } else { "Follow" };
+            arcpay::fund_outputs(app, addr, crate::writes::outputs(NET, addr, None, &plan).map_err(|e| (400, e))?, what)
+        }
+        // das eigene Adressbuch, versiegelt (arcledger feed.rs contact_rows); geoeffnet wird es nur im Browser
+        ("GET", "contacts") => ledger::explore(NET, "a_contact_rows", &json!({"address": addr})).map_err(down),
+        ("POST", "contact") => {
+            let op = if b["remove"] == true { "a_contact_del" } else { "a_contact" };
+            let plan = ledger::plan(NET, op, addr, b).map_err(|e| (400, e))?;
+            arcpay::fund_outputs(app, addr, crate::writes::outputs(NET, addr, None, &plan).map_err(|e| (400, e))?, "Contact")
+        }
+        ("POST", "picture") => picture(app, addr, b),
+        ("POST", "claim") => {
+            let tag = crate::validate_tag(b["tag"].as_str().unwrap_or("")).map_err(|e| (400, e))?;
+            ledger::plan(NET, "name", addr, &json!({"tag": tag})).map_err(|e| (409, e))?;
+            crate::build_claim(app, addr, &tag)
+        }
+        ("POST", "announce") => {
+            let plan = ledger::plan(NET, "announce", addr, &json!({"key": b["pubkey"]})).map_err(|e| (400, e))?;
+            arcpay::fund_outputs(app, addr, crate::writes::outputs(NET, addr, None, &plan).map_err(|e| (400, e))?, "Messenger key")
+        }
+        ("POST", "quote") => quote(app, addr, &b["payloads"]),
+        ("POST", "message") => arcpay::fund_outputs(app, addr, vec![message_out(b["payload"].as_str().unwrap_or(""))?], "Message"),
+        ("POST", "send") => crate::send_offer(app, addr, b).map(|(txid, _)| json!({"txid": txid})),
+        _ => Err((404, "unknown".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_private_messages_that_fit_one_record() {
+        let mk = |kind: u8, n: usize| hex::encode([b"arcm\x01".as_slice(), &[kind], &vec![7; n - 6]].concat());
+        let (v, s) = message_out(&mk(1, ROOM)).unwrap();
+        // OP_RETURN, 1028 Bytes: "arcd", AnyData-Kopf, Nachricht
+        assert_eq!((v, s.len() / 2, &s[..2]), (0, 1028 + 4, "6a"));
+        assert!(s.contains(&hex::encode([crate::MARKER, &[0, 0, 0, 200], b"arcm\x01\x01"].concat())));
+        assert!(message_out(&mk(2, 40)).is_ok());
+        assert!(message_out(&mk(1, ROOM + 1)).is_err());
+        for bad in [mk(3, 40), mk(4, 40), "zz".into(), String::new(), hex::encode(b"arcm\x02\x01aaaaaa")] {
+            assert!(message_out(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_name_is_the_one_held_now_and_foreign_claims_are_left_out() {
+        let tags = HashMap::from([("aX".to_string(), "alice".to_string())]);
+        let rows = vec![
+            json!({"stated": true, "pubkey": "01", "address": "aX", "tag": "bob", "name": "Al", "height": 5}),
+            json!({"stated": true, "pubkey": "02", "address": "aY", "tag": "alice", "name": "alice", "height": 6}),
+            json!({"stated": false, "pubkey": "03", "address": "aZ", "tag": "zed", "name": "", "height": 7}),
+        ];
+        let l = key_list(rows.into_iter(), &tags);
+        assert_eq!(l.as_array().unwrap().len(), 2);
+        assert_eq!((&l[0]["tag"], &l[1]["tag"]), (&json!("alice"), &Value::Null));
+    }
+
+    /// Der Browser rechnet denselben Eintrag selbst (arc.js pictureRecord): ebene2.py vergleicht mit diesem Wert
+    #[test]
+    fn the_entry_of_a_picture_as_the_browser_makes_it() {
+        use arcade_arc::blob::{Class, Encoding, Record};
+        let bytes: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let s = hex::encode(Record::of(&bytes, Class::Permanent, Encoding::Plain, "image/webp").script());
+        assert_eq!(s, "6a3861626c62853a94c356dca613c37ceaf7e8787a61cd61cca39e48a79940dd9906ab2cd157e8030000000000000000696d6167652f77656270");
+    }
+
+    #[test]
+    fn a_picture_is_a_picture() {
+        assert_eq!(picture_type(b"\x89PNG\r\n"), Some("image/png"));
+        assert_eq!(picture_type(b"RIFF1234WEBPVP8 "), Some("image/webp"));
+        assert!(picture_type(b"<svg onload=1>").is_none() && picture_type(b"").is_none() && picture_type(b"RIFF1234WAVE").is_none());
+    }
+
+    #[test]
+    fn the_cursor_goes_on_or_a_few_blocks_back() {
+        assert_eq!(at("0000006400000002"), Some(100));
+        assert_eq!((at("64"), at("zz00006400000002")), (None, None));
+        assert_eq!(next(Some("0000006400000002"), true, 500), "0000006400000002");
+        assert_eq!(next(Some("0000006400000002"), false, 500), format!("{:08x}00000000", 488));
+        assert_eq!(next(None, false, 3), "0000000000000000");
+    }
+}

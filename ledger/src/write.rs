@@ -3,14 +3,16 @@
 //! nichts unterschrieben und nichts gesendet: das tun Admin und Browser. Die Regeln und Nutzlasten sind die von arcade-v1
 //! (arcaded walletsvc.rs, marketsvc.rs, reposvc.rs, arcledger.rs).
 //!
-//!   GET /write/<token|place|cancel|take|state|claim|repo>?net=&who=<Adresse>&args=<json>
+//!   GET /write/<token|place|cancel|take|state|claim|repo|announce|name|post|act|follow|a_...>?net=&who=<Adresse>&args=<json>
 //!     -> {what, net, payload (hex, ohne "arcd"), outs: [{address, value | null = kleinste Ausgabe}], to}
 //!     claim -> der ganze Topf, seine freien Lose und warum er nicht auszahlt
 
 use arcade_ledger::engine as led;
 use arcade_ledger::market::{self as mk, Order};
 use arcade_ledger::repos::{self, RepoOp, RepoStore};
-use arcade_ledger::{amount, cards, index};
+use arcade_ledger::address::decode_base58check;
+use arcade_ledger::{amount, cards, index, tags};
+use arcade_msg::public::Announce;
 use arcade_store::KeyBuf;
 use serde_json::{json, Value};
 
@@ -25,6 +27,10 @@ const MOST_UNITS: u64 = i64::MAX as u64;
 const MOST_ITEMS: usize = 100;
 
 pub fn plan(ask: &Ask, op: &str, who: &str, a: &Value) -> R {
+    // Feed, Profil, Folgen, Regungen auf ARCADE (feed.rs)
+    if let Some(r) = crate::feed::plan(ask, op, who, a) {
+        return r;
+    }
     match op {
         "token" => token(ask, who, a),
         // der Markt steht nach den Regeln nur auf der Heimat-Kette; eine App gibt nur die Wallet ihrer eigenen Kette aus
@@ -36,6 +42,8 @@ pub fn plan(ask: &Ask, op: &str, who: &str, a: &Value) -> R {
         }
         "state" => state(ask.l, who, a),
         "claim" => crate::prize::plan(ask, a),
+        "announce" => announce(ask.l, who, a),
+        "name" => name(ask.l, a),
         "repo" => {
             let l = ask.all.iter().find(|l| l.chain.params.key == "arctest").ok_or("the ARCADE chain isn't running here")?;
             let who = moved(who, ask.l.chain.params, l.chain.params).ok_or("not an address of this chain")?;
@@ -242,6 +250,76 @@ fn state(l: &Led, who: &str, a: &Value) -> R {
     Ok(v)
 }
 
+// ------------------------------------------------------------------ Messenger-Schluessel und @namen (Arcade-Ebene der Webseite)
+
+/// Den Messenger-Schluessel veroeffentlichen (arcade-v1 msgsvc.rs announce_with): das schon veroeffentlichte Profil
+/// bleibt stehen (Name, Bild, Text, Link, Adressen anderer Ketten), nur der Schluessel wird ersetzt.
+fn announce(l: &Led, who: &str, a: &Value) -> R {
+    let key: [u8; 32] = a["key"].as_str().and_then(|k| hex::decode(k).ok()).and_then(|k| k.try_into().ok()).ok_or("key: 32 bytes in hex")?;
+    let me: [u8; 20] = decode_base58check(who).filter(|(v, _)| *v == l.chain.params.p2pkh_version).and_then(|(_, h)| h.try_into().ok()).ok_or("not an address of this chain")?;
+    let e = |x: arcade_store::StoreError| x.to_string();
+    let tag = index::tag_of(&l.db, l.c(), who).map_err(e)?;
+    let old = index::profile(&l.db, l.c(), who).map_err(e)?;
+    if old.as_ref().is_some_and(|p| p["pubkey"] == hex::encode(key) && p["stated"] == true) {
+        return Err("this key is already published for your address".into());
+    }
+    Ok(answer(l, "your messenger key".into(), &payload(200, &[&announcement(key, me, tag, old.as_ref()).encode()]), json!([]), Value::Null))
+}
+
+fn announcement(key: [u8; 32], me: [u8; 20], tag: Option<String>, old: Option<&Value>) -> Announce {
+    let text = |k: &str| old.and_then(|v| v[k].as_str()).filter(|s| !s.is_empty()).map(String::from);
+    let mut n = Announce {
+        key,
+        hash160: Some(me),
+        name: text("name").or(tag.clone()).unwrap_or_default(),
+        tag,
+        // der Ledger nennt das Bild, wie eine txid gezeigt wird (umgedreht)
+        pfp: text("pfp").and_then(|x| hex::decode(x).ok()).and_then(|mut b| { b.reverse(); b.try_into().ok() }),
+        bio: text("bio"),
+        url: text("url"),
+        ..Default::default()
+    };
+    for x in old.and_then(|v| v["linked"].as_array()).into_iter().flatten() {
+        let (Some(net), Some(ad)) = (x["chain"].as_str(), x["address"].as_str()) else { continue };
+        let h = match ad.strip_prefix("h160:") {
+            Some(h) => hex::decode(h).ok(),
+            None => decode_base58check(ad).map(|(_, h)| h),
+        };
+        let Some(h) = h.and_then(|h| <[u8; 20]>::try_from(h).ok()) else { continue };
+        match net {
+            "main" | "test" => n.other = Some(h),
+            "doge" => n.doge = Some(h),
+            _ => n.chains.push((net.to_string(), h)),
+        }
+    }
+    n
+}
+
+/// Einen freien @namen nehmen (tags.rs claim_payload). Ein gerade freigegebener geht eine Zeit lang nur mit vorher
+/// hinterlegter Zusage (engine.rs tag_reveal): dann lieber nichts senden als eine Gebuehr verlieren.
+fn name(l: &Led, a: &Value) -> R {
+    let tag = crate::names::norm(a["tag"].as_str().unwrap_or(""));
+    let p = tags::claim_payload(&tag);
+    match tags::parse(&p) {
+        Some(Ok(_)) => {}
+        Some(Err(e)) => return Err(format!("@{tag}: {e}")),
+        None => return Err("not a name".into()),
+    }
+    let e = |x: arcade_store::StoreError| x.to_string();
+    if index::tag_row(&l.db, l.c(), &tag).map_err(e)?.is_some() {
+        return Err("taken".into());
+    }
+    let key = KeyBuf::new().u16(l.c()).bytes(tag.as_bytes()).done();
+    let rel: Option<Value> = l.db.store(l.c()).read(|r| r.get(led::TAG_REL, &key)).map_err(e)?.and_then(|v| serde_json::from_slice(&v).ok());
+    if let (Some(rel), Some(x)) = (rel, tags::expiry(l.c())) {
+        let end = rel["h"].as_u64().unwrap_or(0) + x.reveal_blocks as u64;
+        if u64::from(l.db.height().map_err(e)?.unwrap_or(0)) + 1 < end {
+            return Err(format!("@{tag} was just released: it is free for everyone from block {end}"));
+        }
+    }
+    Ok(answer(l, format!("the name @{tag}"), &p, json!([]), Value::Null))
+}
+
 // ------------------------------------------------------------------ Repos
 
 /// Der Bestand, an dem die Regel der Kette (repos::apply_at) probeweise laeuft: gelesen wird der Ledger, geschrieben nichts
@@ -400,6 +478,20 @@ mod tests {
             let p = if kind == 29 { payload(29, &[&(n(0) as u32).to_be_bytes(), &n(1).to_be_bytes(), &id32(&f[2]).unwrap()]) } else { order_payload(kind, n(0) as u32, n(1), n(2) as u32, n(3)) };
             assert_eq!(hex::encode(p), c["hex"].as_str().unwrap());
         }
+    }
+
+    #[test]
+    fn a_new_key_keeps_the_published_profile() {
+        let pic = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let old = json!({"name": "Al", "pfp": pic, "bio": "hi", "url": "https://x.y", "linked": [{"chain": "doge", "address": arcade_ledger::address::base58check(30, &[3; 20])}, {"chain": "zzz", "address": format!("h160:{}", "04".repeat(20))}]});
+        let p = payload(200, &[&announcement([9; 32], [7; 20], Some("alice".into()), Some(&old)).encode()]);
+        let a = index::parse_announcement(&p).unwrap();
+        assert_eq!((a.pubkey, a.stated_h160, a.name.as_deref(), a.tag.as_deref()), ([9; 32], Some([7; 20]), Some("Al"), Some("alice")));
+        assert_eq!((a.pfp.as_deref(), a.bio.as_deref(), a.url.as_deref(), a.doge_h160), (Some(pic), Some("hi"), Some("https://x.y"), Some([3; 20])));
+        assert_eq!(a.chains, vec![("zzz".to_string(), [4; 20])]);
+        // ohne Profil und ohne @namen
+        let a = index::parse_announcement(&payload(200, &[&announcement([9; 32], [7; 20], None, None).encode()])).unwrap();
+        assert_eq!((a.stated_h160, a.tag), (Some([7; 20]), None));
     }
 
     #[test]

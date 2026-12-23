@@ -209,6 +209,20 @@ pub(crate) fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Der Schluessel, der den ersten Eingang einer Transaktion unterschrieben hat (social.rs: wer sie geschrieben hat). Nur auf
+/// Ketten mit eigenem Knoten und ohne Suche in Bloecken: eine Seite darf nach beliebigen Kennungen fragen
+pub fn first_key(chain: &str, txid: &str) -> Option<[u8; 20]> {
+    let x = ctx(chain).ok()?;
+    if !(matches!(x.src, Src::Own(_)) || own_node(&x)) {
+        return None;
+    }
+    let (t, _) = find_tx(&x, &Hash256::from_hex(txid).ok()?, false).ok()??;
+    let a = input_address(x.p, t.inputs.first()?)?;
+    let h = crate::home::key_hash(&a)?;
+    // ein Skript-Hash sieht aehnlich aus, ist aber kein Schluessel: Trinkgeld dorthin waere verloren
+    (crate::b58check(x.p.p2pkh_version, &h) == a).then_some(h)
+}
+
 fn answer(app: &App, name: &str, a: &Value) -> R {
     if name == "chains" {
         return Ok(chains());

@@ -185,6 +185,35 @@ pub fn plan(net: &str, op: &str, who: &str, args: &Value) -> R {
     if code == 200 { Ok(v) } else { Err(v["error"].as_str().unwrap_or(DOWN).to_string()) }
 }
 
+/// Zeilen einer Tabelle des Ledgers (Schluessel hex, Wert), hoechstens `limit`, nach dem Schluessel `after`
+pub fn rows_after(net: &str, table: &str, after: &str, limit: usize) -> Result<Vec<(String, Value)>, String> {
+    let n = limit.to_string();
+    let mut q = vec![("table", table), ("limit", n.as_str())];
+    if !after.is_empty() {
+        q.push(("after", after));
+    }
+    let (code, mut v) = ask(net, "/rows", &q)?;
+    if code != 200 {
+        return Err(v["error"].as_str().unwrap_or(DOWN).to_string());
+    }
+    let list = match v["rows"].take() { Value::Array(a) => a, _ => return Err(DOWN.into()) };
+    Ok(list.into_iter().filter_map(|mut r| Some((r[0].as_str()?.to_string(), r[1].take()))).collect())
+}
+
+/// Eine ganze Tabelle (kleine Tabellen: Namen, Profile)
+pub fn rows(net: &str, table: &str) -> Result<Vec<(String, Value)>, String> {
+    const STEP: usize = 5_000;
+    let mut out: Vec<(String, Value)> = Vec::new();
+    loop {
+        let part = rows_after(net, table, out.last().map_or("", |r| r.0.as_str()), STEP)?;
+        let full = part.len() == STEP;
+        out.extend(part);
+        if !full {
+            return Ok(out);
+        }
+    }
+}
+
 /// Der @name auf genau dieser Kette: (Name, Adresse, Hoehe des Claims); gefragt wird mit `tag` oder `address`
 pub fn holder(net: &str, by: &str, v: &str) -> Result<Option<(String, String, u32)>, String> {
     match ask(net, "/holder", &[(by, v)])? {

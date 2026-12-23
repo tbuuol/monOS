@@ -83,6 +83,10 @@ pub fn serve(app: Arc<App>, listen: String) {
                 "/r/realtime.js" => Some(include_str!("../web/shims/realtime.js")),
                 "/r/swap.js" => Some(include_str!("../web/shims/swap.js")),
                 "/r/market.js" => Some(include_str!("../web/shims/market.js")),
+                "/r/feed.js" => Some(include_str!("../web/shims/feed.js")),
+                "/r/contacts.js" => Some(include_str!("../web/shims/contacts.js")),
+                "/r/groups.js" => Some(include_str!("../web/shims/groups.js")),
+                "/r/social.js" => Some(include_str!("../web/shims/social.js")),
                 "/r/state.js" => Some(include_str!("../web/shims/state.js")),
                 _ => None,
             };

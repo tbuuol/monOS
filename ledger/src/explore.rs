@@ -288,6 +288,7 @@ pub fn read(ask: &Ask, name: &str, a: &Value) -> R {
         "git_repos" => crate::git::list(l, s("owner").as_deref()),
         "git_repo" => crate::git::one(l, &s("name").ok_or("name required (@owner/name)")?),
         "git_items" => crate::git::items(l, &s("repo").ok_or("repo required (@owner/name)")?, s("number").and_then(|n| n.parse().ok())),
-        _ => Err(format!("the ledger has no read called {name}")),
+        // Feed, Profile, Folgen (feed.rs)
+        _ => crate::feed::read(ask, name, a).unwrap_or_else(|| Err(format!("the ledger has no read called {name}"))),
     }
 }

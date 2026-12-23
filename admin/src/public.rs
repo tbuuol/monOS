@@ -376,6 +376,19 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
         }
         // die Apps, die der Betreiber eingeschaltet hat (oeffentlich, ohne Anmeldung)
         ("GET", "/api/apps") => ok(crate::apps::public_list(app)),
+        // der oeffentliche Feed (social.rs): jeder darf lesen; angemeldet steht dabei, was von einem selbst ist
+        ("GET", x) if x.starts_with("/api/social/") => {
+            if !p.limit(&format!("feed:{}", r.ip), 1200, 3600) {
+                return bad(429, "too many requests");
+            }
+            let me = me_pk.as_deref().and_then(|pk| address_on(&p.accounts.lock().unwrap()[pk], crate::arc::NET));
+            let args = r.query.split('&').find_map(|kv| kv.strip_prefix("args=")).map_or(Ok(json!({})), |a| serde_json::from_str(&crate::explorer::pct_decode(a)));
+            let Ok(args) = args else { return bad(400, "args must be a JSON object") };
+            match crate::social::read(app, me.as_deref(), &x[12..], args) {
+                Ok(v) => ok(json!({"result": v})),
+                Err((c, e)) => bad(c, e),
+            }
+        }
         // die Heimat-Chain (crypto.js setHome: Adressform, Signatur-Praefix), oeffentlich
         ("GET", "/api/home") => ok(crate::home::describe()),
         ("POST", "/api/login") => login(app, p, r),
@@ -575,6 +588,37 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 };
                 let (ticket, exp) = crate::viewer::mint(app, &pk, &addr, net, &card, &page);
                 return ok(json!({"ok": true, "ticket": ticket, "page": page, "expires": exp, "net": net, "address": addr}));
+            }
+            // Beitraege, Likes, Antworten, Trinkgeld, Folgen einer App (arcade.feed, arcade.social; social.rs): immer auf
+            // ARCADE, gleich auf welcher Kette die App steht
+            if let Some(op) = path.strip_prefix("/api/social/").filter(|_| r.method == "POST") {
+                if !p.limit(&format!("social:{pk}"), 120, 3600) {
+                    return bad(429, "too many requests");
+                }
+                let card = r.body["card"].as_str().unwrap_or("").to_ascii_lowercase();
+                let Some((_, page)) = crate::viewer::enabled_app(app, &card) else { return bad(404, "this app is not enabled here") };
+                if !crate::viewer::wallet_allowed(app, &pk, &card) {
+                    return bad(403, "give this app wallet access first (arcade.access.wallet())");
+                }
+                let Some(address) = address_on(&p.accounts.lock().unwrap()[pk.as_str()], crate::arc::NET) else {
+                    return bad(409, "reload the Arcade tab and sign in again: the feed needs your tARC address");
+                };
+                let t = crate::viewer::Ticket { account: pk.clone(), address, net: crate::arc::NET, card, page, exp: 0 };
+                let (code, v) = crate::social::write(app, &t, op, r.body["args"].clone());
+                return (code, v, None);
+            }
+            // Die Arcade-Ebene (arclayer.rs, Nutzer 2026-12-23): @name und Messenger von arcade-v1 auf tARC
+            if let Some(op) = path.strip_prefix("/api/arc/") {
+                if !p.limit(&format!("arc:{pk}"), 2400, 3600) {
+                    return bad(429, "too many requests");
+                }
+                let Some(addr) = address_on(&p.accounts.lock().unwrap()[pk.as_str()], crate::arc::NET) else {
+                    return bad(409, "reload the page and sign in again: the Arcade layer needs your tARC address");
+                };
+                return match crate::arclayer::api(app, &addr, r.method, op, r.query, r.body) {
+                    Ok(v) => ok(v),
+                    Err((c, e)) => bad(c, e),
+                };
             }
             // Ordinals on tLTC and tBTC (ord.rs, user 2026-12-11): what the tab shows, previews; offers follow
             if let Some(op) = path.strip_prefix("/api/ord/") {

@@ -923,3 +923,18 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 /* Blockbild einer .litemap / .bitmap (blockmap.js) und Runenbild in den Listen (2026-12-20): Canvas fuellt die feste Box, Bild links vom Namen */
 .drpic canvas { width:100%; height:100%; display:block; }
 .picrow { display:flex; align-items:center; gap:.6em; min-width:0; }
+
+/* Erste Schritte der Arcade-Ebene (arc.js): Zeile mit Zeichen, Text und Knopf; die spaetere .steps-Regel oben zieht die Liste sonst als Raster auseinander */
+.steps.arcsteps li { display:flex; align-items:center; gap:10px; }
+.steps.arcsteps li::before { content:none; }
+.steps.arcsteps .st { color:var(--text); }
+.steps.arcsteps li.done .st { color:var(--muted); }
+
+/* Leute (arc.js people, 2026-12-23): Bild oder Anfangsbuchstabe vor dem Namen */
+.face { flex:none; display:grid; place-items:center; width:2.4rem; height:2.4rem; border-radius:50%; overflow:hidden; background:rgba(var(--pri-rgb), .16); box-shadow:inset 0 0 0 1px var(--edge-soft); color:var(--pri); font:var(--head-weight) 1.05rem/1 var(--head); }
+.face.big { width:4.6rem; height:4.6rem; font-size:1.9rem; }
+.face img { width:100%; height:100%; object-fit:cover; display:block; }
+.facerow { display:flex; align-items:center; gap:14px; margin:.4em 0 .6em; } .facerow > span:last-child { min-width:0; overflow-wrap:anywhere; }
+.li.prow { justify-content:flex-start; } .li.prow > .pwho { flex:1; min-width:0; display:flex; flex-direction:column; align-items:flex-start; text-align:left; padding:0; overflow-wrap:anywhere; }
+.pbio { white-space:pre-line; overflow-wrap:anywhere; }
+.note.wait { color:var(--acc); }

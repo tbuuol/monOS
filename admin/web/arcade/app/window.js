@@ -6,6 +6,7 @@
 //   access   arcade.access: Status; wallet() fragt den angemeldeten Nutzer (Karte), Zustimmung je Konto und App
 //   senden   POST /r/send der App: Karte mit Empfaenger, Betrag/Inschrift, Gebuehr; signiert nur nach dem Ja (hier)
 //   realtime arcade.realtime: Raeume mit Spielern aller Arcades (Gast oder @name), schnelle Spur (WebRTC); ohne Medien
+//   contacts, groups  Adressbuch und private Gruppen (ARCADE): je Fenster einmal fragen, geoeffnet nur hier
 //   swap     arcade.swap.trade: Tausch zwischen zwei @name-Spielern im selben Raum, eine Transaktion (trade.rs)
 const $ = (s) => document.querySelector(s);
 const id = new URLSearchParams(location.search).get('id') || '';
@@ -471,14 +472,17 @@ const myAddress = () => (account ? (ownNet() ? (account.apps || {})[appInfo.chai
 // spielt als Gast. Die Worte und der Schluessel bleiben hier; die Box prueft nur die Signatur.
 let cert = null, asGuest = false, certAsking = null;
 
-function certCard(who) {
+const certCard = (who) => keyCard(`Play in ${(appInfo && appInfo.name) || 'This app'} as ${who.tag ? `@${who.tag}` : 'yourself'}?`,
+  ['The other players then see your @name and your address instead of a guest name; trading only works this way. Your browser signs a proof for this once (valid for one day). Nobody can spend anything with it.'],
+  'Play as me', 'Play as guest');
+/** Eine Frage, die zugleich den Tresor oeffnet (Passwort nur, solange er zu ist). -> das Konto, oder null bei Nein */
+function keyCard(title, lines, yes, no) {
   return new Promise((done) => {
     const box = document.createElement('div'); box.className = 'ask';
     const c = document.createElement('div'); c.className = 'card';
     const add = (tag, text) => { const e = document.createElement(tag); e.textContent = text; c.append(e); return e; };
-    const name = (appInfo && appInfo.name) || 'This app';
-    add('h2', `Play in ${name} as ${who.tag ? `@${who.tag}` : 'yourself'}?`);
-    add('p', 'The other players then see your @name and your address instead of a guest name; trading only works this way. Your browser signs a proof for this once (valid for one day). Nobody can spend anything with it.');
+    add('h2', title);
+    lines.forEach((t) => add('p', t));
     const why = add('p', '');
     let pw = null;
     if (!acct) {
@@ -487,8 +491,8 @@ function certCard(who) {
       c.append(pw);
     }
     const row = document.createElement('div'); row.className = 'row';
-    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = 'Play as guest';
-    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = 'Play as me';
+    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = no;
+    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = yes;
     row.append(bn, by); c.append(row); box.append(c);
     const end = (v) => { box.remove(); done(v); };
     bn.onclick = () => end(null);
@@ -551,7 +555,7 @@ async function unlockWith(pw, note) {
 // und signiert; erst dann zeigt die Karte die Gebuehr und "Send now". ARCADE (measure: false) legt die Gebuehr beim Bau fest.
 const unitOf = (r) => r.unit;
 // Was eine Bitte tut; die Einzelheiten stehen in ihren Worten (r.what, vom Ledger-Programm der Box)
-const ASKS = { inscription: 'send an inscription', token: 'send tokens', market: 'trade on the token market', state: 'write its game state', repo: 'write to a repository' };
+const ASKS = { inscription: 'send an inscription', token: 'send tokens', market: 'trade on the token market', state: 'write its game state', repo: 'write to a repository', social: 'write to the public feed' };
 // Kosten einer Bitte: bei zweien nennt die Box die Gebuehr beider
 const costsOf = (o) => (o.steps === 2 ? { fee: o.fee, total: o.fee } : costs(o.tx));
 function costs(tx) {
@@ -718,12 +722,300 @@ async function stateDoor(m) {
   if (m.op !== 'update') throw new Error('state: op is update');
   await withWallet();
   const asked = await post('/api/state', { card: id, items: m.items });
+  return { txids: [(await sentOf(asked.id)).txid], updates: asked.updates };
+}
+/** Die Karte zeigen und warten, bis die Bitte gesendet oder abgelehnt ist */
+async function sentOf(asked) {
   sendRequests();
   for (;;) {
     await pause(1500);
-    const v = await get(`/r/send/${encodeURIComponent(asked.id)}`).catch(() => ({ status: 'pending' }));
-    if (v.status === 'sent') return { txids: [v.txid], updates: asked.updates };
+    const v = await get(`/r/send/${encodeURIComponent(asked)}`).catch(() => ({ status: 'pending' }));
+    if (v.status === 'sent') return v;
     if (!['pending', 'approved'].includes(v.status)) throw new Error(v.error || v.status);
+  }
+}
+
+// ------------------------------------------------------------------ Der oeffentliche Feed (arcade.feed, arcade.social; social.rs)
+// Formen wie bei arcade-v1 (appwindow.js). Lesen darf jede App; jedes Schreiben braucht Wallet-Zugriff und zeigt die
+// Karte mit Text und Gebuehr. Geschrieben wird immer auf ARCADE. Wen man stummschaltet, steht nur in diesem Browser,
+// als Pruefsumme und nie als Adresse; die Box erfaehrt es nicht.
+const feedGet = async (op, args) => (await get(`/api/social/${op}?args=${encodeURIComponent(JSON.stringify(args || {}))}`)).result;
+async function feedPut(op, args) {
+  await withWallet();
+  const v = await sentOf((await post(`/api/social/${op}`, { card: id, args })).id);
+  return { txid: v.txid, txids: [v.txid], fee: v.fee || 0 };
+}
+async function hushed() {
+  C = C || await loadC();
+  const sum = (t) => C.bytesToHex(C.sha256(new TextEncoder().encode(t))).slice(0, 24);
+  const who = account ? account.pubkey : 'guest', k = `arcade-feed:${sum(`arcade-local:${who}`)}`;
+  let v = {};
+  try { v = JSON.parse(localStorage.getItem(k) || '{}'); } catch { /* leer */ }
+  return { hide: !!v.hide, friends: !!v.friends, muted: new Set(Array.isArray(v.muted) ? v.muted : []), mark: (a) => sum(`${who}:${a}`),
+    keep(o) { try { localStorage.setItem(k, JSON.stringify({ hide: o.hide, friends: o.friends, muted: [...o.muted].slice(-500) })); } catch { throw new Error('this browser keeps nothing for the page'); } } };
+}
+function quiet(posts, h) {
+  return posts.map((p) => {
+    const off = !!(p.author && h.muted.has(h.mark(p.author.address)));
+    return { ...p, ...(off ? { muted: true, text: null, file: null } : {}), replies: quiet(p.replies || [], h) };
+  }).filter((p) => !(p.muted && h.hide));
+}
+const feedFiles = new Map();
+const HEX64 = /^[0-9a-f]{64}$/;
+async function feedDoor(m) {
+  const s = (v, n) => String(v || '').slice(0, n);
+  switch (m.op) {
+    case 'read': {
+      const v = m.view || {}, offset = Math.max(0, Math.floor(Number(v.offset) || 0));
+      if (v.order === 'friends' || ((await hushed()).friends && await allowed('contacts'))) return friendsFeed(v, offset);
+      const f = await feedGet('feed', { order: v.order === 'new' || v.order === 'newest' ? 'new' : 'popular', channel: s(v.channel, 40),
+        tag: v.tag ? s(v.tag, 40).replace(/^@/, '') : undefined, limit: Math.max(1, Math.min(100, Math.floor(Number(v.limit) || 30))), offset });
+      return { ...f, posts: quiet(f.posts || [], await hushed()) };
+    }
+    case 'channels': return feedGet('feed_channels');
+    case 'settings': {
+      const h = await hushed();
+      if (m.set) {
+        h.hide = !!m.set.hide_muted;
+        h.friends = !!m.set.contacts_only && await allowed('contacts');
+        h.keep(h);
+      }
+      return { hide_muted: h.hide, contacts_only: h.friends && asked.contacts !== false };
+    }
+    case 'file': {
+      const t = s(m.txid, 64);
+      if (!HEX64.test(t)) throw new Error("txid: a post's txid");
+      if (!feedFiles.has(t)) {
+        if (feedFiles.size > 60) feedFiles.clear();
+        feedFiles.set(t, feedGet('feed_file', { txid: t }));
+        feedFiles.get(t).catch(() => feedFiles.delete(t));
+      }
+      return feedFiles.get(t);
+    }
+    case 'chains': return [{ key: 'arctest', name: 'ARCADE testnet', unit: 'tARC', default: true, test: true, balance: walletOn ? (await feedGet('me')).balance : null }];
+    // wer man ist, erfaehrt eine App wie ueberall erst mit Wallet-Zugriff
+    case 'me': { if (!walletOn) return { address: '', tag: '' }; const r = await feedGet('me'); return { address: r.address, tag: r.tag }; }
+    case 'follows': { if (!m.who && !walletOn) throw new Error('this app has no wallet access'); return feedGet('feed_follows', { who: s(m.who, 80) }); }
+    case 'post': {
+      const p = m.post || {}, text = String(p.text || '');
+      const file = p.file && typeof p.file === 'object' ? { name: s(p.file.name || 'file', 120), type: s(p.file.type || 'application/octet-stream', 100), data: String(p.file.data || '') } : undefined;
+      if (!text.trim() && !file) throw new Error('nothing to post');
+      if (text.length > 4000) throw new Error('too long: at most 4000 characters');
+      if (file && file.data.length > 12000) throw new Error('the attachment is too large: at most about 7 KB on this arcade');
+      return feedPut('post', { text, channel: s(p.channel, 40), file });
+    }
+    case 'act': {
+      const kinds = ['like', 'unlike', 'dislike', 'undislike', 'reply', 'share', 'tip', 'edit', 'delete'];
+      if (!kinds.includes(m.kind)) throw new Error(`kind: ${kinds.join(', ')}`);
+      if (!HEX64.test(String(m.target || ''))) throw new Error("target: a post's txid");
+      const amount = Math.max(0, Math.floor(Number(m.amount) || 0));
+      if (m.kind === 'tip' && !amount) throw new Error('amount: the tip in satoshis');
+      return feedPut('act', { kind: m.kind, target: m.target, text: s(m.text, 4000), amount });
+    }
+    case 'follow': return feedPut('follow', { who: s(m.who, 80), on: m.on !== false });
+    case 'mute': {
+      const a = s(m.address, 80), h = await hushed();
+      if (!/^[1-9A-HJ-NP-Za-km-z]{25,40}$/.test(a)) throw new Error('address: whom to mute');
+      if (m.on === false) h.muted.delete(h.mark(a)); else h.muted.add(h.mark(a));
+      h.keep(h);
+      return { ok: true };
+    }
+    default: throw new Error('feed ops are read, channels, settings, file, chains, me, follows, post, act, follow and mute');
+  }
+}
+// Beitraege von Leuten aus dem Adressbuch, und die eigenen. Gesiebt wird hier: die Box soll nicht erfahren, wer darin steht
+let feedAll = null;
+async function friendsFeed(v, offset) {
+  const empty = { posts: [], total: 0, offset, order: v.order || 'popular' };
+  if (!await allowed('contacts')) return empty;
+  const a = await arcMod(), friends = new Set(a.contactRows().map((c) => c.address).filter(Boolean)), order = v.order === 'popular' || !v.order ? 'popular' : 'new';
+  friends.add(a.mine().address);
+  if (!feedAll || feedAll.order !== order || Date.now() - feedAll.at > 60000) {
+    const all = [];
+    for (let at = 0; at < 3000;) {
+      const f = await feedGet('feed', { order, limit: 100, offset: at }), got = f.posts || [];
+      all.push(...got); at += 100;
+      if (got.length < 100 || at >= f.total) break;
+    }
+    feedAll = { order, at: Date.now(), all };
+  }
+  const tag = String(v.tag || '').replace(/^@/, '').toLowerCase();
+  const l = feedAll.all.filter((p) => p.author && friends.has(p.author.address) && (!v.channel || p.channel === v.channel) && (!tag || p.author.tag === tag));
+  return { ...empty, posts: quiet(l.slice(offset, offset + Math.max(1, Math.min(100, Math.floor(Number(v.limit) || 30)))), await hushed()), total: l.length };
+}
+
+// ------------------------------------------------------------------ Adressbuch und Gruppen (arcade.contacts, arcade.groups; arc.js, arcgroups.js)
+// Beides liegt verschluesselt auf der ARCADE-Chain und wird nur hier geoeffnet. Einmal je Fenster fragt eine Karte, ob die App es
+// sehen darf; gemerkt wird die Antwort nicht. Jedes Schreiben zeigt eine eigene Karte mit den Kosten.
+let AR = null, arcMe = null;
+const asked = {};          // contacts, groups -> true / false / die offene Frage
+const WHY = {
+  contacts: ['your address book', 'the names and addresses in your address book on ARCADE'],
+  groups: ['your group chats', 'the names, members and messages of your private groups on ARCADE'],
+};
+async function allowed(kind) {
+  if (!account) return false;
+  if (asked[kind] === undefined) {
+    asked[kind] = (async () => {
+      const a = await keyCard(`${appInfo.name || 'This app'} wants to see ${WHY[kind][0]}`, [
+        `${appInfo.name || 'This app'}${appInfo.by ? ` by ${appInfo.by}` : ''} wants to read ${WHY[kind][1]}. It cannot change or send anything without asking you again.`,
+        'The permission ends when you close this window.'], 'Yes, show', 'No');
+      return (asked[kind] = !!a);
+    })().catch(() => (asked[kind] = false));
+  }
+  return asked[kind];
+}
+async function arcMod() {
+  if (!AR) {
+    AR = (async () => {
+      const m = await import('../arc.js?v=5');
+      arcMe = await get('/api/arc/me');
+      const call = async (url, body) => {
+        const res = await fetch(url, body === undefined ? { cache: 'no-store', credentials: 'same-origin' }
+          : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok) throw Object.assign(new Error(j.error || `HTTP ${res.status}`), { status: res.status });
+        return j;
+      };
+      let params = null;
+      m.setup({ api: call, esc: String, pep, me: () => ({ arc: arcMe }), acct: () => acct, loadParams: async () => (params ??= await get('/api/chainparams')), msg() {}, toast() {}, setBusy() {},
+        confirmCard: (_box, title, lines, yes) => card(title, [`Asked by ${appInfo.name || 'this app'}.`, ...lines.map(([k, v]) => `${k}: ${v}`)], yes || 'Send', 'No') });
+      return m;
+    })();
+    AR.catch(() => { AR = null; });
+  }
+  const m = await AR;
+  await m.poll();
+  return m;
+}
+/** Eine Frage zur Zeit; Nein der Karte heisst fuer die App "declined" */
+async function oneAsk(f) {
+  if (sendBusy) throw new Error('busy: another question is open in this window');
+  sendBusy = true;
+  try {
+    arcMe = await get('/api/arc/me');
+    const v = await f();
+    if (!v) throw new Error('declined');
+    return v;
+  } finally { sendBusy = false; }
+}
+async function contactsDoor(m) {
+  if (m.op === 'list') {
+    if (!account) return { contacts: [], people: [], why: 'guest' };
+    if (!await allowed('contacts')) return { contacts: [], people: [], why: 'off' };
+    const people = (await arcMod()).contactRows().filter((c) => c.address).map((c) => ({ address: c.address, tag: c.tag }));
+    return { contacts: people, people };
+  }
+  if (m.op !== 'add' && m.op !== 'remove') throw new Error('contacts ops are list, add and remove');
+  if (!account) throw new Error('sign in first');
+  const who = String(m.address || '').trim(), isAddr = /^[A-Za-z0-9]{25,90}$/.test(who);
+  if (!isAddr && !/^@?[A-Za-z0-9_]{1,24}$/.test(who)) throw new Error('not an address: give an address or an @tag');
+  if (!await allowed('contacts')) throw new Error('off: you did not open your address book for this app');
+  const a = await arcMod(), tag = isAddr ? '' : who.replace(/^@/, '').toLowerCase(), have = a.contactRows().find((c) => (tag ? c.tag === tag : c.address === who));
+  if (m.op === 'remove') {
+    if (!have) return { status: 'absent' };
+    await oneAsk(() => a.contactDrop(null, have));
+    return { status: 'removed' };
+  }
+  if (have) return { status: 'already' };
+  // wer im Messenger steht, ist hier bekannt; sonst nennt die Box den Inhaber des @namens
+  let p = a.find(who);
+  if (!p) { try { p = await get(`/api/arc/profile?who=${encodeURIComponent(tag ? `@${tag}` : who)}`); } catch { p = null; } }
+  if (!p || !p.address) throw new Error(tag ? `no name: nobody holds @${tag} on this chain` : 'not an ARCADE address');
+  const name = typeof m.name === 'string' ? m.name.trim().slice(0, 60) : '';
+  await oneAsk(() => a.contactSave(null, { name: name || (p.tag ? `@${p.tag}` : p.address), tag: p.tag, address: p.address, note: '' }));
+  return { status: 'added' };
+}
+let groupSaid = 0;
+async function groupsDoor(m) {
+  if (m.op === 'save') return saveFile(m);
+  if (!['list', 'read', 'send', 'leave', 'seal', 'open', 'people', 'add', 'remove', 'create'].includes(m.op)) throw new Error('groups ops are list, read, send, leave, seal, open, people, add, remove, create and save');
+  if (!account) throw new Error('sign in first');
+  if (!await allowed('groups')) throw new Error("off: turn on Group chats on this app's card");
+  // der Raum einer Gruppe spricht im Takt des Spiels: dafuer nicht jedes Mal nachsehen
+  const a = (m.op === 'seal' || m.op === 'open') && AR ? await AR : await arcMod();
+  const shape = (g) => ({ id: g.id, root: g.root, admin: a.isAdmin(g), name: g.name, room: a.roomOf(g), members: g.members.filter((x) => !g.left.has(x.address)).map((x) => ({ tag: x.tag, address: x.address })) });
+  const words = (l) => (Array.isArray(l) ? l : []).slice(0, 50).map((x) => (typeof x === 'string' ? x : x && x.tag ? `@${x.tag}` : x && x.address)).filter(Boolean).map(String);
+  if (m.op === 'list') return { me: a.mine().address, groups: a.groups().map(shape) };
+  if (m.op === 'people') return { people: a.contactRows().filter((c) => c.address).map((c) => ({ address: c.address, tag: c.tag })) };
+  if (m.op === 'create') {
+    const name = String(m.name || '').trim().slice(0, 60);
+    if (!name) throw new Error('a group needs a name');
+    return { group: shape(await oneAsk(() => a.groupCreate(null, name, words(m.members)))) };
+  }
+  const g = a.group(String(m.group || ''));
+  switch (m.op) {
+    case 'read': {
+      const after = Number(m.after) || 0, now = Math.floor(Date.now() / 1000), me = a.mine().address;
+      return { lines: a.groupLines(g).map((l) => ({ txid: l.id, when: l.t || now, height: Number.isFinite(l.h) ? l.h : null, mine: l.from === me, from: l.from, text: a.groupLine(l) }))
+        .filter((l) => l.when > after).slice(0, Math.max(1, Math.min(1000, Math.floor(Number(m.limit) || 200)))) };
+    }
+    case 'send': {
+      const text = String(m.text || '');
+      if (!text.trim()) throw new Error('nothing to send');
+      if (text.length > 2000) throw new Error('too long: at most 2000 characters');
+      if (Date.now() - groupSaid < 400) throw new Error('busy: wait a moment');
+      groupSaid = Date.now();
+      const ids = await oneAsk(() => a.groupSay(null, g, text));
+      return { txid: ids[0], fee: ids.fee };
+    }
+    case 'leave': await oneAsk(() => a.groupLeave(null, g)); return { left: g.root };
+    case 'seal': return { sealed: a.sealLive(g, String(m.text || '').slice(0, 65536)) };
+    case 'open': return { text: a.openLive(g, String(m.sealed || '').slice(0, 100000)) };
+    case 'add': return { group: shape(await oneAsk(() => a.groupAdd(null, g, words(m.members)))) };
+    default: {
+      const who = words(m.members).map((w) => g.members.find((x) => x.address === w || (x.tag && `@${x.tag}` === `@${w.replace(/^@/, '').toLowerCase()}`))).filter(Boolean).map((x) => x.key);
+      if (!who.length) throw new Error('nobody to remove');
+      return { group: shape(await oneAsk(() => a.groupRemove(null, g, who))) };
+    }
+  }
+}
+/** Eine Datei der App als Download: der Rahmen selbst darf das nicht */
+async function saveFile(m) {
+  const d = m.data, size = d instanceof ArrayBuffer ? d.byteLength : d instanceof Blob ? d.size : 0;
+  if (!size) throw new Error('nothing to save');
+  if (size > 128e6) throw new Error('too big: a saved file is at most 128 MB');
+  // keine Pfade, keine Steuer- und Richtungszeichen: der Name in der Karte ist der Name der Datei
+  const name = String(m.name || '').replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069/\\:*?"<>|]/g, '_').replace(/^\.+/, '').trim().slice(0, 120) || 'file';
+  if (sendBusy) throw new Error('busy: another question is open in this window');
+  sendBusy = true;
+  try {
+    if (!await card('Save a file?', [`${appInfo.name || 'This app'} wants to save “${name}” (${size < 1e6 ? `${Math.ceil(size / 1000)} kB` : `${(size / 1e6).toFixed(1)} MB`}) on this device.`], 'Save', 'No')) throw new Error('declined');
+  } finally { sendBusy = false; }
+  const url = URL.createObjectURL(new Blob([d], { type: 'application/octet-stream' })), l = document.createElement('a');
+  l.href = url; l.download = name; l.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  return { saved: name };
+}
+async function socialDoor(m) {
+  const target = (t) => {
+    const chain = String((t || {}).chain || '').toLowerCase(), txid = String((t || {}).txid || '').toLowerCase();
+    if (!/^[a-z0-9]{1,12}$/.test(chain)) throw new Error('target.chain: a chain key');
+    if (!HEX64.test(txid)) throw new Error('target.txid: 64 hex');
+    return { chain, txid };
+  };
+  switch (m.op) {
+    case 'reactions': {
+      const ts = Array.isArray(m.targets) ? m.targets.slice(0, 100).map(target) : [];
+      if (!ts.length) throw new Error('targets: 1 to 100 {chain, txid}');
+      return feedGet('a_reactions', { targets: ts });
+    }
+    case 'replies': return feedGet('a_replies', { target: target(m.target), offset: Math.max(0, Math.floor(Number(m.offset) || 0)), limit: Math.max(1, Math.min(200, Math.floor(Number(m.limit) || 50))) });
+    case 'react':
+      if (!['like', 'unlike', 'dislike', 'undislike'].includes(m.kind)) throw new Error('kind: like, unlike, dislike or undislike');
+      return feedPut('a_react', { ...target(m.target), kind: m.kind });
+    case 'reply': {
+      const text = String(m.text || '').trim();
+      if (!text || new TextEncoder().encode(text).length > 500) throw new Error('a reply is 1 to 500 bytes');
+      return feedPut('a_reply', { ...target(m.target), text });
+    }
+    case 'tip': {
+      const amount = Math.floor(Number(m.amount) || 0);
+      if (!(amount > 0)) throw new Error('amount: sats of ARCADE');
+      return feedPut('a_tip', { ...target(m.target), amount, to: String(m.to || '').slice(0, 80), memo: String(m.memo || '').slice(0, 100) });
+    }
+    case 'follow': return feedPut('a_follow', { tag: String(m.tag || '').replace(/^@/, '').slice(0, 80), on: m.on !== false });
+    default: throw new Error('social ops are reactions, replies, react, reply, tip and follow');
   }
 }
 
@@ -1060,6 +1352,10 @@ async function answer(m) {
   if (m.arcade === 'claim') return claimDoor(m);
   if (m.arcade === 'seed') return seedDoor(m);
   if (m.arcade === 'state') return stateDoor(m);
+  if (m.arcade === 'feed') return { result: await feedDoor(m) };
+  if (m.arcade === 'social') return { result: await socialDoor(m) };
+  if (m.arcade === 'contacts') return contactsDoor(m);
+  if (m.arcade === 'groups') return groupsDoor(m);
   if (m.arcade === 'app') return { state: 'open', timeout: null, closesAt: null, inShell: false };
   if (m.arcade === 'realtime') return realtime(m);
   if (m.arcade === 'access') {

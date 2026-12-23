@@ -10,6 +10,7 @@
 
 mod chains;
 mod explore;
+mod feed;
 mod git;
 mod http;
 mod live;

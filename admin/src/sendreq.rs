@@ -40,7 +40,7 @@ pub struct Ask {
     pub net: &'static str, // die Kette der App
     pub card: String,
     pub page: String,
-    pub kind: String, // coins | inscription | token | market | state
+    pub kind: String, // coins | inscription | token | market | state | social
     pub to: String,   // wie gebeten (Adresse oder @name)
     pub to_address: String,
     pub amount: String, // wie gebeten (Coins), "1" bei einer Inschrift

@@ -32,6 +32,8 @@ const PENDING_FOR: u64 = 3 * 3600;
 /// Eingereicht, von den Teilern noch nicht genannt: (wann, txid, @name eines Claims, Skript, verbrauchte Coins, Wechselgeld)
 struct Sent {
     at: u64,
+    /// Hoehe der Kette beim Einreichen: bei derselben Hoehe wartet sie sicher noch auf ihren Block
+    height: Option<u32>,
     txid: String,
     claim: Option<String>,
     script: String,
@@ -157,6 +159,19 @@ pub fn pending_claims(tag: &str) -> Vec<String> {
     sent().lock().unwrap().iter().filter(|x| x.at + PENDING_FOR > t && x.claim.as_deref() == Some(tag)).map(|x| x.txid.clone()).collect()
 }
 
+/// Wie viele Transaktionen dieser Adresse noch auf den naechsten Block warten (der Pool nimmt hoechstens 25 hintereinander)
+pub fn waiting_of(address: &str, height: Option<u32>) -> usize {
+    let Some(script) = crate::home::key_hash(address).map(|h| crate::p2pkh_script(&h)) else { return 0 };
+    sent().lock().unwrap().iter().filter(|x| x.script == script && x.height.is_some() && x.height == height).count()
+}
+
+/// Der @name, den diese Adresse gerade nimmt (eingereicht, noch nicht im Ledger)
+pub fn claim_of(address: &str) -> Option<String> {
+    let script = crate::p2pkh_script(&crate::home::key_hash(address)?);
+    let t = now();
+    sent().lock().unwrap().iter().rev().find(|x| x.at + PENDING_FOR > t && x.script == script && x.claim.is_some()).and_then(|x| x.claim.clone())
+}
+
 /// v1 tx.rs estimate_size + fee_for_size (ARCADE: anteilig); `lens` = Skriptlaengen aller Ausgaben samt Wechselgeld
 fn fee_for(n_in: usize, lens: &[usize]) -> u64 {
     let size = 10 + 148 * n_in + lens.iter().map(|l| 9 + l).sum::<usize>();
@@ -224,11 +239,12 @@ pub fn note(tx: &Value, txid: &str, held: bool) {
     // die Coins des Kontos: sein P2PKH-Skript; das Wechselgeld steht im Angebot
     let script = tx["inputs"].as_array().and_then(|i| i.last()).and_then(|i| i["script"].as_str()).unwrap_or("").to_string();
     let change = change_of(tx, txid);
+    let height = crate::ledger::height(crate::arc::NET);
     let mut s = sent().lock().unwrap();
     if let (true, Some(c)) = (held, &change) {
-        s.push(Sent { at: now(), txid: format!("held:{txid}"), claim: None, script: script.clone(), spent: vec![(c.0.clone(), c.1)], change: None });
+        s.push(Sent { at: now(), height: None, txid: format!("held:{txid}"), claim: None, script: script.clone(), spent: vec![(c.0.clone(), c.1)], change: None });
     }
-    s.push(Sent { at: now(), txid: txid.to_string(), claim: tx["claim"].as_str().map(str::to_string), script, spent: coins, change });
+    s.push(Sent { at: now(), height, txid: txid.to_string(), claim: tx["claim"].as_str().map(str::to_string), script, spent: coins, change });
 }
 
 /// Das zurueckgehaltene Wechselgeld dieser Transaktion wieder freigeben
@@ -282,7 +298,7 @@ mod tests {
     #[test]
     fn sent_coins_are_taken_and_change_offered() {
         let s = "76a914".to_string() + &"07".repeat(20) + "88ac";
-        let mk = |txid: &str, spent: (String, u32), change: (String, u32, u64)| Sent { at: now(), txid: txid.into(), claim: None, script: s.clone(), spent: vec![spent], change: Some(change) };
+        let mk = |txid: &str, spent: (String, u32), change: (String, u32, u64)| Sent { at: now(), height: None, txid: txid.into(), claim: None, script: s.clone(), spent: vec![spent], change: Some(change) };
         let mut all = vec![("aa".repeat(32), 0, 9000)];
         let sent = vec![mk("t1", ("aa".repeat(32), 0), ("bb".repeat(32), 1, 5000))];
         merge_sent(&mut all, &sent, &s);
