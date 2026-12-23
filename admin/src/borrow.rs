@@ -64,8 +64,9 @@ pub fn lendable() -> &'static [Lendable] {
     })
 }
 
-/// Nur diese Netze werden geliehen, die wichtigsten zuerst (Nutzer 2026-12-22; dieselbe Liste wie meshd node.rs WANTED)
-pub const WANTED: [&str; 5] = ["doge", "main", "dgb", "test", "arctest"];
+/// Nur diese Netze koennen geliehen werden, die wichtigsten zuerst (Nutzer 2026-12-22; dieselbe Liste wie meshd node.rs
+/// WANTED). tPEP nicht mehr: das laeuft hier selbst
+pub const WANTED: [&str; 4] = ["doge", "main", "dgb", "arctest"];
 /// So viele Teiler soll jedes Netz haben: ab drei entscheidet die Mehrheit
 pub const MIN_SHARERS: usize = 3;
 

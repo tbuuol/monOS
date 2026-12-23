@@ -9,7 +9,7 @@
 //! wir nur bei Arcades, die Chain-Knoten anbieten (cr offer); wer OFFER_WAIT lang nichts anbietet, fliegt raus. Gesperrt ist
 //! dann nur seine Kennung, nie die IP: dahinter kann eine andere Arcade teilen, die waehlen wir an oder lassen sie herein.
 //! Es zaehlen nur die Netze in WANTED; jedes soll mindestens MIN_SHARERS Teiler haben. Auch jeder weitere zaehlt, Mainnet
-//! immer vor Testnet, doge zuerst (value). Ein Tunnel (ws) muss WS_NETS davon anbieten.
+//! immer vor Testnet, doge zuerst (value). Ein Tunnel (ws) muss alle in WS_NETS anbieten.
 //! Sichtung (Nutzer 2026-12-22): einmal nach dem Start sind kurz viel mehr
 //! Verbindungen erlaubt, auch mehrere je IP. So sehen wir, wer was anbietet; dann bleiben die, die zusammen am besten passen
 //! (choose). Danach gelten wieder die Grenzen; wer mehr hilft als eine bestehende Verbindung, loest sie ab
@@ -53,19 +53,20 @@ pub const LISTEN_PORT: u16 = 8421;
 pub const MAX_INBOUND: usize = 6;
 /// Verbindungen insgesamt
 const MAX_LINKS: usize = 9;
-/// Die Netze, die diese Box leiht (Nutzer 2026-12-22), die wichtigsten zuerst; andere Angebote zaehlen nicht
-const WANTED: [&str; 5] = ["doge", "main", "dgb", "test", "arctest"];
+/// Die Netze, die diese Box im Mesh braucht (Nutzer 2026-12-22, ohne tPEP seit dem eigenen Knoten), die wichtigsten zuerst;
+/// andere Angebote zaehlen nicht. arctest: der eigene ARCADE-Knoten holt seine Bloecke ueber diese Verbindungen
+const WANTED: [&str; 4] = ["doge", "main", "dgb", "arctest"];
 /// Wert der ersten MIN_SHARERS Teiler je Netz (mal 4, 3, 2) und der weiteren (je Teiler 10 weniger): erst das Minimum der
-/// Mainnets, dann das der Testnets, dann weitere Mainnet-Teiler, zuletzt weitere Testnet-Teiler. Jede Stufe wiegt mehr als
+/// Mainnets, dann das des Testnets, dann weitere Mainnet-Teiler, zuletzt weitere Testnet-Teiler. Jede Stufe wiegt mehr als
 /// alle folgenden zusammen (bei MAX_LINKS Verbindungen)
-const BASE: [u32; 5] = [20_000, 10_000, 10_000, 1_000, 1_000];
-const MORE: [u32; 5] = [170, 80, 80, 0, 0];
+const BASE: [u32; WANTED.len()] = [20_000, 10_000, 10_000, 1_000];
+const MORE: [u32; WANTED.len()] = [170, 80, 80, 0];
 /// Ab diesem Gewinn wird getauscht: mindestens ein weiterer Mainnet-Teiler, nicht fuer Testnet-Ueberschuss
 const SWAP_GAIN: u32 = 25;
 /// So viele Teiler soll jedes Netz haben (borrow.rs vergleicht sie: ab drei entscheidet die Mehrheit)
 const MIN_SHARERS: usize = 3;
-/// So viele der Netze muss eine Arcade hinter einem Tunnel anbieten (ihre IP ist nicht zu sehen)
-const WS_NETS: u32 = 3;
+/// Eine Arcade hinter einem Tunnel (ihre IP ist nicht zu sehen) muss alle diese Netze anbieten (Nutzer 2026-12-23)
+const WS_NETS: [&str; 3] = ["doge", "main", "dgb"];
 /// Sichtung: hoechstens so lange (Arcades versuchen es nach Absagen spaetestens alle 10 min wieder), mindestens SURVEY_LEAST,
 /// frueher zu Ende, sobald die beste Auswahl jedes Netz deckt
 const SURVEY: Duration = Duration::from_secs(600);
@@ -296,7 +297,7 @@ fn choose(c: &[(String, bool, u8)], out: usize, inb: usize) -> Vec<usize> {
 
 /// Reicht das Angebot, um die Verbindung zu halten?
 fn enough(host: &str, nets: u8) -> bool {
-    if is_ws(host) { nets.count_ones() >= WS_NETS } else { nets != 0 }
+    if is_ws(host) { WS_NETS.iter().all(|n| net_names(nets).contains(n)) } else { nets != 0 }
 }
 
 /// Lauschenden Socket oeffnen: [::]:port (Linux nimmt dort auch IPv4 an), sonst nur 0.0.0.0:port
@@ -2309,17 +2310,17 @@ mod tests {
 
     #[test]
     fn mainnet_always_counts_more_than_testnet() {
-        let v = |doge, main, dgb, test, arctest| value(&[doge, main, dgb, test, arctest]);
+        let v = |doge, main, dgb, arctest| value(&[doge, main, dgb, arctest]);
         // jeder weitere Teiler zaehlt
-        assert!(v(4, 3, 3, 3, 3) > v(3, 3, 3, 3, 3) && v(9, 9, 9, 9, 9) > v(9, 9, 9, 9, 8));
+        assert!(v(4, 3, 3, 3) > v(3, 3, 3, 3) && v(9, 9, 9, 9) > v(9, 9, 9, 8));
         // ueber dem Minimum: ein Mainnet-Teiler mehr wiegt mehr als aller Testnet-Ueberschuss, doge mehr als main + dgb
-        assert!(v(3, 3, 4, 3, 3) > v(3, 3, 3, 9, 9));
-        assert!(v(3, 9, 9, 3, 3) > v(3, 8, 9, 9, 9));
-        assert!(v(4, 3, 3, 3, 3) > v(3, 4, 4, 3, 3));
-        // das Minimum: Mainnet vor allen Testnets, Testnets vor weiteren Mainnet-Teilern (die Apps brauchen sie)
-        assert!(v(3, 3, 3, 0, 0) > v(3, 3, 2, 9, 9) && v(3, 3, 3, 0, 0) > v(9, 9, 2, 3, 3));
-        assert!(v(3, 3, 3, 3, 3) > v(9, 9, 9, 3, 2));
-        assert!(v(3, 2, 3, 3, 3) > v(2, 3, 3, 3, 3), "doge zuerst");
+        assert!(v(3, 3, 4, 3) > v(3, 3, 3, 9));
+        assert!(v(3, 9, 9, 3) > v(3, 8, 9, 9));
+        assert!(v(4, 3, 3, 3) > v(3, 4, 4, 3));
+        // das Minimum: Mainnet vor dem Testnet, das Testnet vor weiteren Mainnet-Teilern (der eigene Knoten braucht es)
+        assert!(v(3, 3, 3, 0) > v(3, 3, 2, 9) && v(3, 3, 3, 0) > v(9, 9, 2, 3));
+        assert!(v(3, 3, 3, 3) > v(9, 9, 9, 2));
+        assert!(v(3, 2, 3, 3) > v(2, 3, 3, 3), "doge zuerst");
     }
 
     #[test]
@@ -2338,7 +2339,7 @@ mod tests {
         for (who, i) in [("7", 7), ("8", 8), ("9", 9)] {
             linked(&node, who, &format!("203.0.113.{i}"), false, &["test", "arctest"]);
         }
-        assert_eq!(node.status()["sharers"], json!({"doge": 4, "main": 6, "dgb": 4, "test": 5, "arctest": 5}));
+        assert_eq!(node.status()["sharers"], json!({"doge": 4, "main": 6, "dgb": 4, "arctest": 5}));
         let test_only = |g: &str| ["7", "8", "9"].iter().any(|w| g == id(w));
         {
             let mut st = node.st.lock().unwrap();
@@ -2459,17 +2460,21 @@ mod tests {
     }
 
     #[test]
-    fn a_tunnel_needs_three_of_the_nets_and_other_nets_do_not_count() {
+    fn a_tunnel_needs_doge_main_and_dgb_and_other_nets_do_not_count() {
         let (node, dir) = test_node("tunnel", MAX_INBOUND);
         let drops = |who: &str| node.offers_nothing(&who.repeat(64), Instant::now() - Duration::from_secs(179));
         linked(&node, "1", "wss://a.example/mesh", false, &["doge", "main"]);
         linked(&node, "2", "wss://b.example/mesh", false, &["doge", "main", "dgb"]);
-        linked(&node, "3", "wss://c.example/mesh", false, &["doge", "main", "wjk", "flop"]);
-        linked(&node, "4", "203.0.113.1", false, &["wjk", "flop"]);
+        linked(&node, "3", "wss://c.example/mesh", false, &["doge", "main", "arctest", "test", "wjk"]);
+        linked(&node, "4", "203.0.113.1", false, &["test", "wjk", "flop"]);
         linked(&node, "5", "203.0.113.2", false, &["dgb"]);
         assert!(drops("1") && drops("3") && drops("4"), "gleich nach dem ersten Angebot");
         assert!(!drops("2") && !drops("5"));
-        assert_eq!(node.status()["sharers"], json!({"doge": 1, "main": 1, "dgb": 2, "test": 0, "arctest": 0}));
+        assert_eq!(node.status()["sharers"], json!({"doge": 1, "main": 1, "dgb": 2, "arctest": 0}));
+        // auch gewaehlt wird ein Tunnel nur mit allen dreien
+        assert!(enough("wss://b.example/mesh", 0b0111) && enough("wss://b.example/mesh", 0b1111));
+        assert!([0b1011, 0b1101, 0b1110, 0b0011, 0].iter().all(|n| !enough("wss://b.example/mesh", *n)));
+        assert!(enough("203.0.113.2", 0b1000) && !enough("203.0.113.2", 0));
         // faellt ein Netz weg, hat sie OFFER_WAIT Zeit
         node.note_offer(&"2".repeat(64), 1);
         assert!(!node.offers_nothing(&"2".repeat(64), Instant::now()));
