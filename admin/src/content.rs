@@ -7,7 +7,8 @@
 //! dieser Arcade, nichts von fremden Servern. Eingebettet werden darf sie nur von Seiten dieser Arcade.
 //!
 //! Eigener Server auf 127.0.0.1 (ADMIN_CONTENT_LISTEN, Standard :8098) mit mehreren Arbeitern, damit das Holen von
-//! Stuecken den Rest nicht aufhaelt. Caddy reicht /content/* der Arcade-Seite hierher.
+//! Stuecken den Rest nicht aufhaelt. Caddy reicht /content/* der Arcade-Seite hierher, ebenso /site/* und /lib/*
+//! (Webseiten auf Namen, sites.rs).
 
 use std::sync::Arc;
 
@@ -23,8 +24,19 @@ const CSP: &str = "sandbox allow-scripts allow-pointer-lock; default-src 'self' 
     frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
 
+/// Fuer Webseiten auf Namen dasselbe ohne frame-ancestors (wie arcade-v1 site_csp): die App "Browser" zeigt sie in ihrem
+/// Rahmen und laeuft selbst in einer Sandbox, hat also keine Herkunft, die sich hier nennen liesse
+fn site_csp() -> &'static str {
+    CSP.split_once("; frame-ancestors").map_or(CSP, |c| c.0)
+}
+
 /// Der Inhalt einer Inschrift: (Inhaltstyp, Bytes) oder (HTTP-Status, Grund)
 pub fn get(_app: &App, txid: &str) -> Result<(String, Vec<u8>), (u16, String)> {
+    // <txid>i<n>, die Schreibweise der Ordinals: "i0" meint auch eine Arcade-Inschrift, sonst eine Ordinals-Inschrift von tPEP
+    if let Some((t, n)) = txid.split_once('i').filter(|(t, n)| t.len() == 64 && (1..=6).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit())) {
+        let own = if n == "0" { get(_app, t).ok() } else { None };
+        return own.or_else(|| crate::ledger::ordinal(txid)).ok_or((404, "no such inscription".to_string()));
+    }
     if txid.len() != 64 || !txid.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
         return Err((400, "not an inscription id".into()));
     }
@@ -33,7 +45,7 @@ pub fn get(_app: &App, txid: &str) -> Result<(String, Vec<u8>), (u16, String)> {
 }
 
 /// Inhaltstypen, die als Seite oder Bild/Ton gezeigt werden duerfen, gekuerzt; alles andere als Download
-fn safe_type(ct: &str) -> String {
+pub fn safe_type(ct: &str) -> String {
     // Sicherheits-Fix 2026-12-20 (A-01): nur druckbares ASCII - sonst lehnt tiny_http den Header ab (Absturz)
     let ct: String = ct.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).take(120).collect();
     if ct.is_empty() { "application/octet-stream".into() } else { ct }
@@ -124,6 +136,26 @@ pub fn serve(app: Arc<App>, listen: String) {
                     let _ = req.respond(r);
                 };
                 std::thread::spawn(job);
+                continue;
+            }
+            // Webseiten auf Namen (sites.rs): wie eine Inschrift in der Sandbox. Eigener Faden: der Ledger fragt den Knoten,
+            // und ein Blob kann erst von einer anderen Arcade kommen
+            if (path.starts_with("/site/") || path.starts_with("/lib/")) && matches!(req.method().as_str(), "GET" | "HEAD") {
+                let (app, path, slot) = (app.clone(), path.to_string(), GitSlot::take());
+                std::thread::spawn(move || {
+                    let h = |s: &str| s.parse::<tiny_http::Header>().unwrap_or_else(|_| "X-Header-Dropped: 1".parse().unwrap());
+                    let a = if slot.is_some() { crate::sites::serve(&app, &path) } else {
+                        crate::sites::Reply { code: 503, ctype: "text/plain".into(), body: b"busy, try again in a moment\n".to_vec() }
+                    };
+                    let r = tiny_http::Response::from_data(a.body).with_status_code(a.code)
+                        .with_header(h(&format!("Content-Type: {}", a.ctype)))
+                        .with_header(h(&format!("Content-Security-Policy: {}", site_csp())))
+                        .with_header(h("X-Content-Type-Options: nosniff"))
+                        .with_header(h("Referrer-Policy: no-referrer"))
+                        .with_header(h("Access-Control-Allow-Origin: *"))
+                        .with_header(h("Cache-Control: no-store"));
+                    let _ = req.respond(r);
+                });
                 continue;
             }
             // Explorer (explorer.rs): in einem eigenen Faden, geliehene Ketten antworten erst nach einer Frage ans Mesh

@@ -156,6 +156,13 @@ macro_rules! read_methods {
             scan(&$txn, db(self.dbs, table)?, prefix, after, limit)
         }
 
+        /// (Zeilen, Bytes, letzter Schluessel) unter `prefix`
+        #[allow(clippy::type_complexity)]
+        pub fn sum_prefix(&self, table: &str, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<(u64, u64, Option<Vec<u8>>)> {
+            let rows = self.scan_after(table, prefix, after, limit)?;
+            Ok((rows.len() as u64, rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum(), rows.last().map(|r| r.0.clone())))
+        }
+
         pub fn last_with_prefix(&self, table: &str, prefix: &[u8]) -> Result<Option<Row>> {
             let $me = self;
             last(&$txn, db(self.dbs, table)?, prefix)

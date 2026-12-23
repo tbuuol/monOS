@@ -1,10 +1,12 @@
 //! Lesen auf 127.0.0.1 (nur GET, nur dieses Geraet: Admin und Monitor)
 //!
-//!   /status                              Stand beider Ketten
+//!   /status                              Stand beider Ketten und der Ordinals von tPEP ("test-ord", auch bei /rows)
 //!   /digest?net=&at=                     Pruefsummen: d (Bloecke ab der ersten Hoehe bis `at`), s (Gesamtstand), n (@namen);
 //!                                        ohne `at` der Pruefpunkt, den arcade-v1 im Mesh nennt (engine::checkpoint)
 //!   /records?net=&h=                     was ein Block im Ledger geaendert hat (die Zeilen hinter seiner Pruefsumme)
 //!   /r/<...>?net=...                     was eine Seite fragt (page.rs), Status und Antwort wie in arcade-v1
+//!   /site/<kette>/<adresse>, /lib/...    eine Webseite auf einem Namen (sites.rs): Text, Verweis oder welche Datei
+//!   /ordinal/<txid>i0                    eine Ordinals-Inschrift von tPEP: {type, hex}
 //!   /explorer/<name>?net=&args=<json>    die Ledger-Seiten des Explorers (explore.rs)
 //!   /holder?net=&tag= | &address=        wer einen @namen auf genau dieser Kette haelt: {tag, address, height} oder null
 //!   /rows?net=&table=&prefix=&after=&limit=   Zeilen einer Tabelle: [Schluessel (hex, ohne Kettennummer), Wert]
@@ -20,17 +22,17 @@ use crate::sync::Led;
 
 const MAX_ROWS: usize = 5_000;
 
-pub fn serve(addr: &str, leds: Vec<Arc<Led>>) -> Result<(), String> {
+pub fn serve(addr: &str, leds: Vec<Arc<Led>>, ords: Vec<Arc<Led>>) -> Result<(), String> {
     let s = Arc::new(tiny_http::Server::http(addr).map_err(|e| format!("http {addr}: {e}"))?);
-    let leds = Arc::new(leds);
+    let all = Arc::new((leds, ords));
     let hands: Vec<_> = (0..4).map(|_| {
-        let (s, leds) = (s.clone(), leds.clone());
+        let (s, all) = (s.clone(), all.clone());
         std::thread::spawn(move || {
             for rq in s.incoming_requests() {
                 let (code, v) = if *rq.method() != tiny_http::Method::Get {
                     (405, json!({"error": "GET only"}))
                 } else {
-                    answer(&leds, rq.url()).unwrap_or_else(|e| (400, json!({"error": e})))
+                    answer(&all.0, &all.1, rq.url()).unwrap_or_else(|e| (400, json!({"error": e})))
                 };
                 let h = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
                 let _ = rq.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code).with_header(h));
@@ -58,11 +60,19 @@ fn value(table: &str, v: &[u8]) -> Value {
     }
 }
 
-fn answer(leds: &[Arc<Led>], url: &str) -> Result<(u16, Value), String> {
+fn answer(leds: &[Arc<Led>], ords: &[Arc<Led>], url: &str) -> Result<(u16, Value), String> {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let (page, explorer) = (path.strip_prefix("/r/"), path.strip_prefix("/explorer/"));
+    // Webseiten auf Namen: ueber alle Ketten, nicht nur die der Frage
+    let web = crate::sites::Web { leds, ords };
+    if let Some(v) = web.serve(path) {
+        return Ok((200, v));
+    }
+    if let Some(id) = path.strip_prefix("/ordinal/") {
+        return Ok(web.ordinal(id).map_or((404, json!({"error": "no such inscription"})), |v| (200, v)));
+    }
     if page.is_none() && explorer.is_none() {
-        return table(leds, url).map(|v| (200, v));
+        return table(leds, ords, url).map(|v| (200, v));
     }
     let q = Q::of(query);
     let l = leds.iter().find(|l| Some(l.chain.net) == q.get("net")).ok_or("no ledger of that chain here")?;
@@ -71,7 +81,7 @@ fn answer(leds: &[Arc<Led>], url: &str) -> Result<(u16, Value), String> {
         // ein "+" im Pfad ist ein Plus
         let seg: Vec<String> = p.split('/').map(|s| decode(&s.replace('+', "%2B"))).collect();
         let seg: Vec<&str> = seg.iter().map(String::as_str).collect();
-        return Ok(crate::page::route(&ask, &seg, &q).unwrap_or_else(|| (404, json!({"error": "not a read of the ledger"}))));
+        return Ok(web.read(&seg, &q).or_else(|| crate::page::route(&ask, &seg, &q)).unwrap_or_else(|| (404, json!({"error": "not a read of the ledger"}))));
     }
     let args = match q.get("args") {
         Some(a) => serde_json::from_str(a).map_err(|_| "args must be JSON")?,
@@ -80,17 +90,17 @@ fn answer(leds: &[Arc<Led>], url: &str) -> Result<(u16, Value), String> {
     crate::explore::read(&ask, explorer.unwrap_or(""), &args).map(|v| (200, v))
 }
 
-fn table(leds: &[Arc<Led>], url: &str) -> Result<Value, String> {
+fn table(leds: &[Arc<Led>], ords: &[Arc<Led>], url: &str) -> Result<Value, String> {
     let (path, q) = url.split_once('?').unwrap_or((url, ""));
     // Werte sind Zahlen, hex und Tabellennamen: nichts davon ist im Pfad kodiert
     let arg = |k: &str| q.split('&').filter_map(|p| p.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| v);
     let num = |k: &str| arg(k).map(|v| v.parse::<u32>().map_err(|_| format!("{k}: a number"))).transpose();
     let hex = |k: &str| arg(k).map(|v| hex::decode(v).map_err(|_| format!("{k}: hex"))).transpose();
     if path == "/status" {
-        return Ok(Value::Object(leds.iter().map(|l| (l.chain.net.to_string(), l.status())).collect()));
+        return Ok(Value::Object(leds.iter().chain(ords).map(|l| (l.chain.dir.to_string(), l.status())).collect()));
     }
     let net = arg("net").ok_or("net is missing")?;
-    let l = leds.iter().find(|l| l.chain.net == net).ok_or("no ledger of that chain here")?;
+    let l = leds.iter().chain(ords).find(|l| l.chain.dir == net).ok_or("no ledger of that chain here")?;
     let c = l.chain.params.chain_no;
     let e = |x: arcade_store::StoreError| x.to_string();
     match path {

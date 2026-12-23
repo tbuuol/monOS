@@ -56,6 +56,7 @@ mod miner;
 mod mbx;
 mod mweb;
 mod faucet;
+mod sites;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};

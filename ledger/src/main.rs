@@ -1,5 +1,6 @@
 //! arcledger: der Ledger der Arcade fuer Pepecoin testnet (tPEP) und ARCADE testnet (tARC): Tokens, Guthaben, Orderbuch,
-//! Angebote, Inschriften, Sammlungen, @namen, Profile, Folgen, Beitraege, Reaktionen, App-Eintraege, Repos.
+//! Angebote, Inschriften, Sammlungen, @namen, Profile, Folgen, Beitraege, Reaktionen, App-Eintraege, Repos; dazu die Ordinals von tPEP mit ihren Namen, und die Webseiten
+//! auf Namen beider Ketten (sites.rs).
 //!
 //! Die Regeln sind die von arcade-v1, unveraendert (vendor/arcade-ledger); Bloecke und Transaktionen kommen aus den
 //! eigenen Knoten (chaind, arcnode), hier liegt nur der Ledger (LMDB, je Kette ein Verzeichnis). Kein Schluessel, nichts
@@ -18,6 +19,8 @@ mod node;
 mod page;
 mod prize;
 mod q;
+mod sites;
+mod sitetext;
 mod sync;
 
 use std::sync::Arc;
@@ -36,20 +39,18 @@ fn run() -> Result<(), String> {
     // eine Instanz je Verzeichnis (LMDB verlangt das): die Sperre haelt, solange das Programm laeuft
     let lock = std::fs::File::create(dir.join("lock")).map_err(|e| format!("lock: {e}"))?;
     lock.try_lock().map_err(|_| format!("{} is in use by another arcledger", dir.display()))?;
-    let leds = [
-        (chains::tpep(), var("ARCLEDGER_TPEP", "127.0.0.1:44875")),
-        (chains::tarc()?, var("ARCLEDGER_TARC", "127.0.0.1:47711")),
-    ]
-    .into_iter()
-    .map(|(c, addr)| sync::Led::open(&dir, c, node::Node { addr }).map(Arc::new))
-    .collect::<Result<Vec<_>, _>>()?;
-    for l in &leds {
-        eprintln!("arcledger {}: {} at block {:?}, node {}", env!("CARGO_PKG_VERSION"), l.chain.net, l.db.height().ok().flatten(), l.node.addr);
+    let (tpep, tarc) = (var("ARCLEDGER_TPEP", "127.0.0.1:44875"), var("ARCLEDGER_TARC", "127.0.0.1:47711"));
+    let open = |c, addr: &str| sync::Led::open(&dir, c, node::Node { addr: addr.into() }).map(Arc::new);
+    let leds = vec![open(chains::tpep(), &tpep)?, open(chains::tarc()?, &tarc)?];
+    // Ordinals und ihre Namen: ein eigener Lauf neben dem Ledger derselben Kette
+    let ords = vec![open(chains::tpep_ord(), &tpep)?];
+    for l in leds.iter().chain(&ords) {
+        eprintln!("arcledger {}: {} at block {:?}, node {}", env!("CARGO_PKG_VERSION"), l.chain.dir, l.db.height().ok().flatten(), l.node.addr);
         let l = l.clone();
         // ein Fehler im Faden (panic = abort) beendet das Programm: die Aufsicht startet es neu, statt still zu stehen
         std::thread::spawn(move || l.run());
     }
-    let r = http::serve(&var("ARCLEDGER_HTTP", "127.0.0.1:47720"), leds);
+    let r = http::serve(&var("ARCLEDGER_HTTP", "127.0.0.1:47720"), leds, ords);
     drop(lock);
     r
 }

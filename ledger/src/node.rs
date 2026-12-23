@@ -10,8 +10,10 @@ use serde_json::{json, Value};
 
 use crate::chains::{Chain, Kind};
 
-/// Aufrufe je Paket (arcnode nimmt hoechstens 1000)
-const CALLS: usize = 100;
+/// Aufrufe je Paket (arcnode nimmt hoechstens 1000). Ganze Bloecke der ARCADE-Chain nur 100 auf einmal: mit Blobs sind
+/// sie bis zu Megabytes gross
+const CALLS: usize = 1_000;
+const BIG: usize = 100;
 
 pub struct Node {
     pub addr: String,
@@ -20,8 +22,12 @@ pub struct Node {
 impl Node {
     /// Je Aufruf das Ergebnis oder der Fehlertext, in der Reihenfolge der Aufrufe
     fn ask(&self, method: &str, params: &[Value]) -> Result<Vec<Result<Value, String>>, String> {
+        self.ask_by(CALLS, method, params)
+    }
+
+    fn ask_by(&self, calls: usize, method: &str, params: &[Value]) -> Result<Vec<Result<Value, String>>, String> {
         let mut out = Vec::with_capacity(params.len());
-        for part in params.chunks(CALLS) {
+        for part in params.chunks(calls) {
             let body = Value::Array(part.iter().enumerate().map(|(i, p)| json!({"jsonrpc": "1.0", "id": i, "method": method, "params": p})).collect()).to_string();
             let a = self.post(&body)?;
             let list = a.as_array().filter(|l| l.len() == part.len()).ok_or_else(|| format!("{method}: no list of answers"))?;
@@ -72,7 +78,8 @@ impl Node {
         }
         let ids = self.hashes(from, to)?;
         let calls: Vec<Value> = ids.iter().map(|i| json!([i.to_hex(), false])).collect();
-        for (id, r) in ids.iter().zip(self.ask("getblock", &calls)?) {
+        let by = if matches!(chain.kind, Kind::Coin) { CALLS } else { BIG };
+        for (id, r) in ids.iter().zip(self.ask_by(by, "getblock", &calls)?) {
             let raw = r.map_err(|e| format!("getblock {}: {e}", id.to_hex()))?;
             let raw = raw.as_str().and_then(|s| hex::decode(s).ok()).ok_or("getblock: no hex")?;
             let b = match &chain.kind {

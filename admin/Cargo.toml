@@ -28,6 +28,9 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "allo
 # MWEB senden (Nutzer 2026-12-21): die txid einer reinen MWEB-Transaktion = BLAKE3 ihres MWEB-Teils (wie chaind)
 blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
 
+# Gepackte Blobs in Webseiten auf Namen (sites.rs): ausgepackt, weil der Deploy den sha256 des Inhalts nennt
+flate2 = "1"
+
 [dev-dependencies]
 # Test: HTLC-Ausgaben auf tLTC/tBTC durch Bitcoin Cores Skript-Pruefung
 bitcoinconsensus = { path = "../chaind/vendor/bitcoinconsensus" }

@@ -34,6 +34,10 @@ const GIVEN: &[&str] = &[
     "before", "span", "count", "q", "give", "get",
 ];
 
+/// Webseiten auf Namen (arcledger sites.rs): ueber alle Ketten, deren Namen er liest, gleich welche App fragt
+const SITES: &[&str] = &["sites", "site", "mesh"];
+const SITES_GIVEN: &[&str] = &["chain", "have", "page", "per"];
+
 fn addr() -> &'static str {
     static A: OnceLock<String> = OnceLock::new();
     // Tests fragen nie den laufenden Ledger
@@ -125,6 +129,11 @@ fn question(net: &str, parts: &[&str], query: &str) -> (String, Vec<(&'static st
 /// GET /r/<parts>?<query> auf `net`; None: nicht aus dem Ledger zu beantworten (andere Kette, anderer Name).
 /// Err: er antwortet gerade nicht
 pub fn page(net: &str, parts: &[&str], query: &str) -> Option<Result<(u16, Value), String>> {
+    if parts.first().is_some_and(|p| SITES.contains(p)) {
+        let (path, q) = asked(parts, query, SITES_GIVEN);
+        let q: Vec<(&str, &str)> = [("net", "test")].into_iter().chain(q.iter().map(|(k, v)| (*k, v.as_str()))).collect();
+        return Some(get(&format!("/r/{path}"), &q));
+    }
     if !appchain::is_app_net(net) || !parts.first().is_some_and(|p| PAGES.contains(p)) {
         return None;
     }
@@ -138,6 +147,25 @@ pub fn page(net: &str, parts: &[&str], query: &str) -> Option<Result<(u16, Value
         }
         (code, v)
     }))
+}
+
+/// Pfad und erlaubte Angaben, wie sie kamen (ein "+" im Pfad ist ein Plus)
+fn asked(parts: &[&str], query: &str, given: &'static [&'static str]) -> (String, Vec<(&'static str, String)>) {
+    let path = parts.iter().map(|p| encode(&pct_decode(&p.replace('+', "%2B")))).collect::<Vec<_>>().join("/");
+    let q = given.iter().filter_map(|k| Some((*k, pct_decode(query.split('&').find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))?)))).collect();
+    (path, q)
+}
+
+/// Eine Webseite auf einem Namen, /site/... oder /lib/...: Text, Verweis oder welche Datei (arcledger sites.rs serve)
+pub fn site(path: &str) -> R {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    get(&format!("/{}", asked(&parts, "", &[]).0), &[]).map(|r| r.1)
+}
+
+/// Eine Ordinals-Inschrift von Pepecoin testnet (<txid>i<n>): (Inhaltstyp, Bytes)
+pub fn ordinal(id: &str) -> Option<(String, Vec<u8>)> {
+    let (_, v) = get(&format!("/ordinal/{}", encode(id)), &[]).ok()?;
+    Some((v["type"].as_str()?.to_string(), hex::decode(v["hex"].as_str()?).ok()?))
 }
 
 /// Eine Antwort unter /r/, wenn es sie gibt (Status 200)
@@ -173,6 +201,15 @@ mod tests {
         assert_eq!(question("test", &["inscriptions", "count"], "").0, "inscriptions/count");
         assert_eq!(question("test", &["collection", &kot, "A%20%26+B"], "traits=1").0, format!("collection/{tpep}/A%20%26%2BB"));
         assert_eq!(question("test", &["state", "..%2Fx", "y"], "").0, "state/..%2Fx/y");
+    }
+
+    #[test]
+    fn a_site_is_asked_for_as_it_was_written_and_without_the_ticket() {
+        let (p, q) = asked(&["site", "a%2Fb.arcade", "x+y", "", "%2e%2e"], &format!("v={}&chain=arctest&have=ab&x=1", "ab".repeat(32)), SITES_GIVEN);
+        assert_eq!(p, "site/a%2Fb.arcade/x%2By//..");
+        assert_eq!(q, vec![("chain", "arctest".to_string()), ("have", "ab".to_string())]);
+        // jede App darf fragen, auch eine auf Kotia
+        assert!(page("kot", &["sites"], "").unwrap().is_err() && site("/site/arctest/a.arcade/").is_err() && ordinal("x").is_none());
     }
 
     #[test]

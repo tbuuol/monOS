@@ -3,8 +3,8 @@
 //! und das Lesen (ChainDb). Bloecke und Transaktionen liegen bei unseren Knoten, hier nur der Ledger.
 
 use arcade_chain::params::ChainParams;
-use arcade_chain::{Block, Hash256};
-use arcade_store::{Result, Store, StoreError, TableDef, WriteTxn};
+use arcade_chain::{Block, Hash256, OutPoint, Tx};
+use arcade_store::{KeyBuf, ReadTxn, Result, Store, StoreError, TableDef, WriteTxn};
 use undo::Logged;
 
 /// Hoehe u32 -> Kennung (32) | Rueckweg des Blocks (undo::encode). Der Rueckweg nur, solange er noch gebraucht werden kann.
@@ -36,13 +36,108 @@ pub trait Indexer: Send + Sync {
     fn journals(&self) -> Vec<(u8, Vec<&'static str>)> {
         Vec::new()
     }
+    /// Kann er mit den Transaktionen auskommen, die ihn angehen? (Ordinals)
+    fn bulk(&self) -> Option<&dyn Bulk> {
+        None
+    }
+}
+
+/// Ein Block fuer einen Leser, der nur wenige Transaktionen braucht (arcade-v1 indexer.rs SparseCtx): die, die er selbst
+/// nennt, und die, die eine Muenze aus seiner Tabelle ausgeben. Den Wert einer ausgegebenen Muenze erfragt er einzeln.
+pub struct SparseCtx<'a, 'b, 'db> {
+    pub l: &'a Logged<'b, 'db>,
+    pub params: &'a ChainParams,
+    pub height: u32,
+    pub hash: Hash256,
+    /// (Stelle im Block, Transaktion), in der Reihenfolge des Blocks
+    pub txs: &'a [(u32, Tx)],
+    pub value: &'a dyn Fn(&OutPoint) -> Result<u64>,
+    /// Beide nur fuer Ordinals der Bitcoin-Art; hier nie gefragt
+    pub whole: &'a dyn Fn() -> Result<(Block, Vec<Vec<Prevout>>)>,
+    pub values: &'a dyn Fn() -> Result<(Block, Vec<Vec<u64>>)>,
+}
+
+pub trait Bulk: Send + Sync {
+    /// Geht ihn diese Transaktion schon nach ihren eigenen Bytes an?
+    fn candidate(&self, params: &ChainParams, tx: &Tx) -> bool;
+    /// Die Tabelle, deren Schluessel (Kette | txid | vout | ...) die Muenzen nennen, deren Ausgeben ihn angeht
+    fn live_table(&self) -> &'static str;
+    fn connect_sparse(&self, ctx: &SparseCtx) -> Result<()>;
+    fn coinbase(&self, _params: &ChainParams) -> bool {
+        false
+    }
+    fn slim(&self, _params: &ChainParams) -> bool {
+        false
+    }
+    fn whole_values(&self, _params: &ChainParams) -> bool {
+        false
+    }
+    fn warm_keys(&self, _chain: u16, _live_key: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        Vec::new()
+    }
+}
+
+/// Eine nicht ausgegebene Ausgabe
+pub struct Coin {
+    pub value: u64,
+    pub height: u32,
+    pub script: Vec<u8>,
+}
+
+pub mod schema {
+    pub use crate::STATE;
+
+    /// Der Stand eines Lesers: "ix:<name>" -> gelesen bis (u32)
+    pub fn k_state(c: u16, name: &str) -> Vec<u8> {
+        arcade_store::KeyBuf::new().u16(c).bytes(name.as_bytes()).done()
+    }
+}
+
+/// Die Ordinals einer Kette in einer Lesung (arcade-v1 ixord.rs OrdView, ohne dessen Index-Dateien)
+pub struct OrdView<'a> {
+    r: &'a ReadTxn<'a>,
+    c: u16,
+}
+
+impl OrdView<'_> {
+    fn at(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.r.get(table, &KeyBuf::new().u16(self.c).bytes(key).done())
+    }
+
+    pub fn num(&self, n: u64) -> Result<Option<Vec<u8>>> {
+        self.at("ord.v1.num", &n.to_be_bytes())
+    }
+
+    pub fn ids(&self, iid: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.at("ord.v1.ids", iid)
+    }
+
+    pub fn insc(&self, iid: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.at("ord.v1.insc", iid)
+    }
+
+    pub fn block(&self, h: u32) -> Result<Option<Vec<u8>>> {
+        self.at("ord.v1.block", &h.to_be_bytes())
+    }
+
+    /// Bis zu `limit` (Nummer, Kennung) hinter `after`, nach der Nummer
+    pub fn nums_after(&self, after: Option<u64>, limit: usize) -> Result<Vec<(u64, Vec<u8>)>> {
+        let key = |n: u64| KeyBuf::new().u16(self.c).u64(n).done();
+        let rows = self.r.scan_after("ord.v1.num", &KeyBuf::new().u16(self.c).done(), after.map(key).as_deref(), limit)?;
+        Ok(rows.into_iter().map(|(k, v)| (arcade_store::key::be_u64(&k, 2), v)).collect())
+    }
 }
 
 pub mod journal {
+    pub const ORD: u8 = 1;
     pub const LEDGER: u8 = 2;
     pub const PROFILES: u8 = 3;
     pub const MESSAGES: u8 = 4;
     pub const TAGS: u8 = 8;
+
+    pub fn rider_family(_name: &str) -> Option<u8> {
+        None
+    }
 }
 
 /// Eine Transaktion vom Knoten: (Bytes, Hoehe)
@@ -78,6 +173,57 @@ impl ChainDb {
         (self.tx)(txid).map_err(StoreError::Other)
     }
 
+    pub fn wstore(&self, _c: u16) -> Result<&Store> {
+        Ok(&self.store)
+    }
+
+    pub fn ord_read<T>(&self, c: u16, f: impl FnOnce(&OrdView) -> Result<T>) -> Result<T> {
+        self.store.read(|r| f(&OrdView { r, c }))
+    }
+
+    /// Die Ausgabe, wie sie im Block steht. Ob sie noch da ist, sagt der Knoten hier nicht: gefragt wird nur nach Muenzen,
+    /// auf denen nach dem Stand des Index eine Inschrift liegt, und die hat bis dahin niemand ausgegeben.
+    pub fn coin(&self, p: &ChainParams, op: &OutPoint) -> Result<Option<Coin>> {
+        let Some((raw, Some(height))) = self.tx_raw(p, &op.txid)? else { return Ok(None) };
+        let t = Tx::parse_with(&raw, &p.format).map_err(|e| StoreError::Other(format!("transaction {}: {e}", op.txid.to_hex())))?;
+        Ok(t.outputs.get(op.vout as usize).map(|o| Coin { value: o.value, height, script: o.script_pubkey.clone() }))
+    }
+
+    /// Die Muenzen einer Adresse liegen beim Knoten, nicht hier
+    pub fn coins_for_script(&self, _p: &ChainParams, _script: &[u8]) -> Result<Vec<(OutPoint, u64, u32)>> {
+        Err(StoreError::Other("coins by address are not kept here".into()))
+    }
+
+    /// Nur die Transaktionen des Blocks, die den Leser angehen (Bulk). Eine zu viel aendert nichts, eine zu wenig schon:
+    /// wer eine Muenze einer Transaktion ausgibt, die schon dabei ist, ist immer auch dabei.
+    fn sparse(&self, ix: &dyn Bulk, l: &Logged, p: &ChainParams, block: &Block, height: u32) -> Result<()> {
+        let mut near: std::collections::HashSet<[u8; 32]> = Default::default();
+        let mut txs = Vec::new();
+        for (i, t) in block.txs.iter().enumerate().skip(1) {
+            let mut take = ix.candidate(p, t) || t.inputs.iter().any(|x| near.contains(&x.prevout.txid.0));
+            for x in &t.inputs {
+                if take {
+                    break;
+                }
+                let k = KeyBuf::new().u16(p.chain_no).bytes(&x.prevout.txid.0).u32(x.prevout.vout).done();
+                take = !l.w().scan_prefix_limit(ix.live_table(), &k, 1)?.is_empty();
+            }
+            if take {
+                near.insert(t.txid.0);
+                txs.push((i as u32, t.clone()));
+            }
+        }
+        let value = |op: &OutPoint| -> Result<u64> {
+            // aus demselben Block, sonst vom Knoten
+            if let Some(o) = block.txs.iter().find(|t| t.txid == op.txid).and_then(|t| t.outputs.get(op.vout as usize)) {
+                return Ok(o.value);
+            }
+            self.coin(p, op)?.map(|c| c.value).ok_or_else(|| StoreError::Other(format!("the node does not have transaction {}", op.txid.to_hex())))
+        };
+        let never = || StoreError::Other("only for ordinals of the Bitcoin kind".into());
+        ix.connect_sparse(&SparseCtx { l, params: p, height, hash: block.id, txs: &txs, value: &value, whole: &|| Err(never()), values: &|| Err(never()) })
+    }
+
     /// Bloecke anschliessen, alle in einer Schreibung. `keep`: ab dieser Hoehe wird der Rueckweg behalten.
     pub fn connect(&self, p: &ChainParams, ixs: &[&dyn Indexer], blocks: &[(u32, Block, Vec<Vec<Prevout>>)], keep: u32) -> Result<()> {
         self.store.write(|w| {
@@ -88,7 +234,14 @@ impl ChainDb {
                 }
                 let l = Logged::new(w);
                 for ix in ixs.iter().filter(|i| *h >= i.start_height(p)) {
-                    ix.connect(&BlockCtx { l: &l, params: p, block, height: *h, prevouts })?;
+                    match ix.bulk() {
+                        Some(b) => self.sparse(b, &l, p, block, *h)?,
+                        None => ix.connect(&BlockCtx { l: &l, params: p, block, height: *h, prevouts })?,
+                    }
+                    // ein Leser darf auf dem Stand eines anderen aufbauen (.arcade-Namen auf dem Ledger)
+                    if ixs.len() > 1 {
+                        l.put(STATE, &schema::k_state(p.chain_no, &format!("ix:{}", ix.name())), &h.to_be_bytes())?;
+                    }
                 }
                 let mut row = block.id.0.to_vec();
                 if *h >= keep {
@@ -176,6 +329,14 @@ pub mod undo {
 
         pub fn scan(&self, table: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             self.w.scan_prefix(table, prefix)
+        }
+
+        /// Hoechstens `limit` Zeilen hinter `after`, und der Schluessel, hinter dem es weitergeht (None: das war alles)
+        #[allow(clippy::type_complexity)]
+        pub fn scan_page(&self, table: &str, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)> {
+            let rows = self.w.scan_after(table, prefix, after, limit.max(1))?;
+            let next = if rows.len() == limit.max(1) { rows.last().map(|r| r.0.clone()) } else { None };
+            Ok((rows, next))
         }
 
         pub fn put(&self, table: &str, key: &[u8], val: &[u8]) -> Result<()> {
