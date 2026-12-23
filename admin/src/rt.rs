@@ -10,17 +10,20 @@
 //!   GET  /rt/hello                   -> {online, cert, who, sign: {message, expires}} (was zu signieren ist)
 //!   POST /rt/join  {page, room[, address, sig, expires]} -> {ok, token, me, members, online}
 //!   POST /rt/send  {token, data}     (hoechstens 512 Bytes)
+//!   POST /rt/fast  {token, msgs: [{to, data|b64, reliable}]} -> {done}: schnelle Daten an einzelne Spieler (meshd fast.rs)
+//!   GET  /rt/lanes?token=            -> {lanes: {Spieler: direct|relay}}: wen dieser Weg gerade erreicht
 //!   POST /rt/leave {token}
 //!   GET  /rt/poll?token=&wait=25     -> {ok, events: [{type, member, data}]}; haelt den Platz am Leben
-//! Ein Platz ohne Abfrage seit 40 s wird geraeumt.
+//! Ein Platz ohne Abfrage seit 40 s wird geraeumt. Anklingeln (/rt/ring, /rt/rings): rings.rs.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use serde_json::{json, Value};
 
 use crate::{log, App};
@@ -30,14 +33,32 @@ const TOUCH_EVERY: Duration = Duration::from_secs(8);
 const MAX_SEATS: usize = 2000;
 const ROOM_MAX: usize = 60;
 const QUEUE: usize = 500;
+/// So viele schnelle Nachrichten je Anfrage, so gross darf sie sein
+const FAST_BATCH: usize = 32;
+const FAST_BODY: u64 = 256 * 1024;
 
 struct Seat {
     mesh_room: String,
     room: String,
     member: String,
     cred: Option<Value>,
+    fast: bool,
     events: VecDeque<Value>,
     polled: Instant,
+    /// weckt die Abfrage dieses Platzes (mit st())
+    bell: Arc<Condvar>,
+}
+
+impl Seat {
+    /// Ein Ereignis fuer diesen Platz; ist die Schlange voll, weicht zuerst Schnelles
+    fn tell(&mut self, e: Value) {
+        if self.events.len() >= QUEUE {
+            let i = self.events.iter().position(|e| e["type"] == "fast").unwrap_or(0);
+            self.events.remove(i);
+        }
+        self.events.push_back(e);
+        self.bell.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -82,7 +103,7 @@ fn read_local(r: &mut UnixStream) -> std::io::Result<(Value, Vec<u8>)> {
 }
 
 /// Ein Raum-Befehl an meshd, mit Antwort (oder Fehler nach 10 s)
-fn ask(mut h: Value, blob: &[u8]) -> Value {
+pub fn ask(mut h: Value, blob: &[u8]) -> Value {
     let (tx, rx) = mpsc::channel();
     let id = {
         let mut g = st().lock().unwrap();
@@ -140,7 +161,7 @@ fn vetted() -> &'static Mutex<HashMap<String, (bool, Instant)>> {
 }
 
 /// Mit Zwischenspeicher (gute 10 min, schlechte 1 min; wie node.py _vet)
-fn vouch(origin: &str, member: &str, cred: Option<&Value>) -> bool {
+pub fn vouch(origin: &str, member: &str, cred: Option<&Value>) -> bool {
     let key = format!("{origin}|{member}|{}", cred.map(|c| c.to_string()).unwrap_or_default());
     if let Some((ok, until)) = vetted().lock().unwrap().get(&key) {
         if *until > Instant::now() {
@@ -180,21 +201,31 @@ fn deliver(h: &Value, blob: &[u8]) {
     let member = h["member"].as_str().unwrap_or("");
     let node = h["node"].as_str().unwrap_or("");
     let cred = h.get("cred").filter(|c| c.is_object());
+    if room.starts_with(crate::rings::ROOM) {
+        if h["type"] == "message" {
+            crate::rings::heard(room, node, blob);
+        }
+        return;
+    }
     if h["type"] != "leave" && !vouch(node, member, cred) {
         return;
     }
     let who = member_of(member, node, cred, room);
     let mut g = st().lock().unwrap();
     let me = g.node.clone();
-    for s in g.seats.values_mut().filter(|s| s.mesh_room == room && !(s.member == member && node == me)) {
+    let fast = h["type"] == "fast" || h["type"] == "fastb";
+    for s in g.seats.values_mut().filter(|s| s.mesh_room == room && !(s.member == member && node == me)
+        && (!fast || s.fast && h["to"].as_array().is_some_and(|t| t.iter().any(|x| x == s.member.as_str())))) {
         let mut e = json!({"room": s.room, "type": h["type"], "member": who});
         if h["type"] == "message" {
             e["data"] = json!(String::from_utf8_lossy(blob));
+        } else if h["type"] == "fast" {
+            e["data"] = json!(String::from_utf8_lossy(blob));
+        } else if fast {
+            e["type"] = json!("fast");
+            e["b64"] = json!(base64::engine::general_purpose::STANDARD.encode(blob));
         }
-        if s.events.len() >= QUEUE {
-            s.events.pop_front();
-        }
-        s.events.push_back(e);
+        s.tell(e);
     }
 }
 
@@ -206,18 +237,18 @@ fn mesh_loop() {
             let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["rooms"]}), b""));
             *writer().lock().unwrap() = s.try_clone().ok();
             // Plaetze von vorher wieder hinein (meshd wurde neu gestartet)
-            let again: Vec<(String, String, String, Option<Value>)> =
-                st().lock().unwrap().seats.iter().map(|(t, s)| (t.clone(), s.mesh_room.clone(), s.member.clone(), s.cred.clone())).collect();
+            let again: Vec<(String, String, String, Option<Value>, bool)> =
+                st().lock().unwrap().seats.iter().map(|(t, s)| (t.clone(), s.mesh_room.clone(), s.member.clone(), s.cred.clone(), s.fast)).collect();
             if !again.is_empty() {
                 std::thread::spawn(move || {
-                    for (t, room, member, cred) in again {
-                        let mut q = json!({"do": "join", "room": room, "member": member});
+                    for (t, room, member, cred, fast) in again {
+                        let mut q = json!({"do": "join", "room": room, "member": member, "fast": fast});
                         if let Some(c) = cred {
                             q["cred"] = c;
                         }
                         let r = ask(q, b"");
                         if let Some(s) = st().lock().unwrap().seats.get_mut(&t) {
-                            s.events.push_back(json!({"room": s.room, "type": if r["ok"] == true { "rejoined" } else { "closed" }, "member": {"id": s.member}}));
+                            s.tell(json!({"room": s.room, "type": if r["ok"] == true { "rejoined" } else { "closed" }, "member": {"id": s.member}}));
                         }
                     }
                 });
@@ -238,7 +269,7 @@ fn mesh_loop() {
             }
             *writer().lock().unwrap() = None;
             for s in st().lock().unwrap().seats.values_mut() {
-                s.events.push_back(json!({"room": s.room, "type": "reconnecting", "member": {"id": s.member}}));
+                s.tell(json!({"room": s.room, "type": "reconnecting", "member": {"id": s.member}}));
             }
         }
         std::thread::sleep(Duration::from_secs(5));
@@ -249,6 +280,7 @@ fn mesh_loop() {
 fn keeper() {
     loop {
         std::thread::sleep(TOUCH_EVERY);
+        crate::rings::keeper();
         let (live, gone): (Vec<(String, String)>, Vec<(String, String, String)>) = {
             let mut g = st().lock().unwrap();
             let gone: Vec<String> = g.seats.iter().filter(|(_, s)| s.polled.elapsed() > IDLE).map(|(t, _)| t.clone()).collect();
@@ -271,9 +303,13 @@ fn token() -> String {
 }
 
 /// GET /rt/hello: ist das Mesh da, wer waere ich, was waere zu signieren (web/realtime.py realtime_hello)
-/// ?page=<txid>: man spielt als die Adresse auf der Kette dieser App (Nutzer 2026-12-22)
+/// ?page=<txid>: man spielt als die Adresse auf der Kette dieser App (Nutzer 2026-12-22); ?net=arctest: die
+/// ARCADE-Adresse, mit der man anklingelt
 fn hello(query: &str, cookie: &str) -> (u16, Value) {
-    let net = crate::appchain::of_page(query.split('&').find_map(|kv| kv.strip_prefix("page=")).unwrap_or(""));
+    let net = match query {
+        "net=arctest" => crate::arc::NET,
+        q => crate::appchain::of_page(q.split('&').find_map(|kv| kv.strip_prefix("page=")).unwrap_or("")),
+    };
     let node = st().lock().unwrap().node.clone();
     if node.is_empty() {
         return (200, json!({"ok": true, "online": false, "why": "the mesh is not reachable from this arcade right now"}));
@@ -291,6 +327,17 @@ fn hello(query: &str, cookie: &str) -> (u16, Value) {
     (200, out)
 }
 
+/// Der Knoten, ueber den hier gespielt wird (leer: meshd ist nicht da)
+pub fn node() -> String {
+    st().lock().unwrap().node.clone()
+}
+
+/// Ist das die Seite einer freigeschalteten App?
+pub fn page_allowed(app: &App, page: &str) -> bool {
+    std::env::var("ADMIN_RT_ANY_PAGE").as_deref() == Ok("1") && std::env::var("ADMIN_ONLY").as_deref() == Ok("share")
+        || crate::apps::public_list(app)["apps"].as_array().is_some_and(|a| a.iter().any(|x| x["page"] == page))
+}
+
 fn join(app: &App, b: &Value, cookie: &str) -> (u16, Value) {
     let page = b["page"].as_str().unwrap_or("").to_ascii_lowercase();
     let room = b["room"].as_str().unwrap_or("");
@@ -298,9 +345,7 @@ fn join(app: &App, b: &Value, cookie: &str) -> (u16, Value) {
         return (400, json!({"ok": false, "error": format!("a room is a name of 1 to {ROOM_MAX} characters")}));
     }
     // nur fuer Seiten freigeschalteter Apps
-    let allowed = std::env::var("ADMIN_RT_ANY_PAGE").as_deref() == Ok("1") && std::env::var("ADMIN_ONLY").as_deref() == Ok("share")
-        || crate::apps::public_list(app)["apps"].as_array().is_some_and(|a| a.iter().any(|x| x["page"] == page.as_str()));
-    if !allowed {
+    if !page_allowed(app, &page) {
         return (403, json!({"ok": false, "error": "this app is not enabled on this arcade"}));
     }
     if st().lock().unwrap().seats.len() >= MAX_SEATS {
@@ -330,7 +375,8 @@ fn join(app: &App, b: &Value, cookie: &str) -> (u16, Value) {
         }
     };
     let mesh_room = format!("{page}/{room}");
-    let mut q = json!({"do": "join", "room": mesh_room, "member": member});
+    let fast = b["fast"] == true;
+    let mut q = json!({"do": "join", "room": mesh_room, "member": member, "fast": fast});
     if let Some(c) = &cred {
         q["cred"] = c.clone();
     }
@@ -347,7 +393,7 @@ fn join(app: &App, b: &Value, cookie: &str) -> (u16, Value) {
         .collect();
     let me = member_of(&member, &node, cred.as_ref(), &mesh_room);
     let t = token();
-    st().lock().unwrap().seats.insert(t.clone(), Seat { mesh_room, room: room.to_string(), member: member.clone(), cred: cred.clone(), events: VecDeque::new(), polled: Instant::now() });
+    st().lock().unwrap().seats.insert(t.clone(), Seat { mesh_room, room: room.to_string(), member: member.clone(), cred: cred.clone(), fast, events: VecDeque::new(), polled: Instant::now(), bell: Default::default() });
     (200, json!({"ok": true, "online": true, "token": t, "me": me, "members": members}))
 }
 
@@ -369,10 +415,34 @@ fn handle(app: &App, method: &str, path: &str, query: &str, b: &Value, cookie: &
             let r = ask(json!({"do": "send", "room": room, "member": member}), data.as_bytes());
             (200, r)
         }
+        ("POST", "/rt/fast") => {
+            let Some((room, member)) = seat_of(b) else { return (404, json!({"ok": false, "error": "no such seat"})) };
+            let mut done = 0;
+            for m in b["msgs"].as_array().into_iter().flatten().take(FAST_BATCH) {
+                let bin = m["b64"].is_string();
+                let data = if bin { base64::engine::general_purpose::STANDARD.decode(m["b64"].as_str().unwrap_or("")).unwrap_or_default() } else { m["data"].as_str().unwrap_or("").as_bytes().to_vec() };
+                let r = ask(json!({"do": "fast", "room": room, "member": member, "to": m["to"], "rel": m["reliable"] == true, "bin": bin}), &data);
+                // zu schnell: der Browser versucht es ab hier gleich noch einmal
+                if r["error"] == "too fast" {
+                    return (200, json!({"ok": true, "done": done, "wait": true}));
+                }
+                done += 1;
+            }
+            (200, json!({"ok": true, "done": done}))
+        }
+        ("GET", "/rt/lanes") => {
+            let t = query.strip_prefix("token=").unwrap_or("");
+            let Some((room, member)) = seat_of(&json!({"token": t})) else { return (404, json!({"ok": false, "error": "no such seat"})) };
+            (200, ask(json!({"do": "lanes", "room": room, "member": member}), b""))
+        }
+        ("GET", "/rt/rings") => crate::rings::waiting(app, query, cookie),
+        ("GET", "/rt/ring") => crate::rings::get(app, query, cookie),
+        ("POST", "/rt/ring") => crate::rings::send(app, b, cookie),
         ("POST", "/rt/leave") => {
             let t = b["token"].as_str().unwrap_or("").to_string();
             let seat = st().lock().unwrap().seats.remove(&t);
             if let Some(s) = seat {
+                s.bell.notify_all();
                 let _ = ask(json!({"do": "leave", "room": s.mesh_room, "member": s.member}), b"");
             }
             (200, json!({"ok": true}))
@@ -381,17 +451,17 @@ fn handle(app: &App, method: &str, path: &str, query: &str, b: &Value, cookie: &
             let t = query.split('&').find_map(|kv| kv.strip_prefix("token=")).unwrap_or("").to_string();
             let wait = query.split('&').find_map(|kv| kv.strip_prefix("wait=")).and_then(|w| w.parse().ok()).unwrap_or(25u64).min(30);
             let until = Instant::now() + Duration::from_secs(wait);
+            let mut g = st().lock().unwrap();
             loop {
-                {
-                    let mut g = st().lock().unwrap();
-                    let Some(s) = g.seats.get_mut(&t) else { return (404, json!({"ok": false, "error": "no such seat"})) };
-                    s.polled = Instant::now();
-                    if !s.events.is_empty() || Instant::now() >= until {
-                        let ev: Vec<Value> = s.events.drain(..).collect();
-                        return (200, json!({"ok": true, "events": ev}));
-                    }
+                let Some(s) = g.seats.get_mut(&t) else { return (404, json!({"ok": false, "error": "no such seat"})) };
+                s.polled = Instant::now();
+                let left = until.saturating_duration_since(s.polled);
+                if !s.events.is_empty() || left.is_zero() {
+                    let ev: Vec<Value> = s.events.drain(..).collect();
+                    return (200, json!({"ok": true, "events": ev}));
                 }
-                std::thread::sleep(Duration::from_millis(150));
+                let bell = s.bell.clone();
+                g = bell.wait_timeout(g, left).unwrap().0;
             }
         }
         _ => (404, json!({"ok": false, "error": "unknown"})),
@@ -414,7 +484,8 @@ pub fn serve(app: Arc<App>, listen: String) {
         let app = app.clone();
         std::thread::spawn(move || {
             let mut body = String::new();
-            let _ = req.as_reader().take(8 * 1024).read_to_string(&mut body);
+            let most = if req.url() == "/rt/fast" { FAST_BODY } else { 8 * 1024 };
+            let _ = req.as_reader().take(most).read_to_string(&mut body);
             let b: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let url = req.url().to_string();
             let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
@@ -433,7 +504,6 @@ pub fn serve(app: Arc<App>, listen: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine;
 
     /// signmessage wie crypto.js signMessage: Pepecoin-Magie, doppeltes sha256, wiederherstellbar, komprimiert
     fn sign(secret: &[u8; 32], msg: &str) -> (String, String) {

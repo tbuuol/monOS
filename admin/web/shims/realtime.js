@@ -9,7 +9,9 @@
 //   });
 //
 // A room that cannot be joined still resolves, with online: false and why (playing alone is always possible).
-// With {fast: true}: room.fast (see Fast). Not on this arcade yet: media (room.media is null), area(), ring().
+// With {fast: true}: room.fast (see Fast). Not on this arcade yet: media (room.media is null).
+//   arcade.realtime.area('world', {cell, view, x, y}) -> Area: on, move(x, y), send, members, leave
+//   arcade.realtime.ring(address, {line, link})  arcade.realtime.ringed()
 (function () {
   if (window.arcade && window.arcade.realtime) return;
   var seq = 0, waiting = {}, rooms = {};
@@ -138,7 +140,109 @@
     }
     return tryN(1);
   }
-  function notYet() { return Promise.reject(new Error('not available on this arcade yet')); }
+  // area(base, {game, cell, view, x, y}): the world cut into square cells `cell` units wide. You are
+  // in the cells within `view` of where you stand (rooms 'base@cx,cy') and hear those; you say
+  // things only in your own. move(x, y) as you walk: cells come and go by themselves.
+  function Area(base, options) {
+    this.base = base; this.options = options;
+    this.cell = Math.max(1, +options.cell || 64);
+    this.view = Math.max(0, options.view == null ? this.cell / 2 : +options.view);
+    this.rooms = {};            // cell key -> Room
+    this.where = {};            // player id -> {cell key: true}
+    this.players = {};          // player id -> player
+    this.online = false; this.me = null; this.here = null;
+    this._on = { message: [], join: [], leave: [], closed: [], rejoined: [], reconnecting: [] };
+  }
+  Area.prototype.on = Room.prototype.on;
+  Area.prototype._emit = Room.prototype._emit;
+  Area.prototype.key = function (cx, cy) { return this.base + '@' + cx + ',' + cy; };
+  Area.prototype.cellOf = function (x, y) { return [Math.floor(x / this.cell), Math.floor(y / this.cell)]; };
+  Area.prototype.wanted = function (x, y) {
+    var out = {}, v = this.view, c = this.cell;
+    for (var cx = Math.floor((x - v) / c); cx <= Math.floor((x + v) / c); cx++)
+      for (var cy = Math.floor((y - v) / c); cy <= Math.floor((y + v) / c); cy++) out[this.key(cx, cy)] = true;
+    return out;
+  };
+  Area.prototype._seen = function (key, p, present) {
+    if (this.me && p.id === this.me.id) return;
+    var w = this.where[p.id] || (this.where[p.id] = {});
+    var before = Object.keys(w).length;
+    if (present) w[key] = true; else delete w[key];
+    var after = Object.keys(w).length;
+    if (!before && after) { this.players[p.id] = p; this._emit('join', p); }
+    else if (before && !after) { delete this.where[p.id]; delete this.players[p.id]; this._emit('leave', p); }
+  };
+  Area.prototype._attach = function (key, room) {
+    var self = this;
+    this.rooms[key] = room;
+    if (room.me) this.me = room.me;
+    room.members().forEach(function (p) { self._seen(key, p, true); });
+    room.on('join', function (p) { if (self.rooms[key] === room) self._seen(key, p, true); });
+    room.on('leave', function (p) { if (self.rooms[key] === room) self._seen(key, p, false); });
+    room.on('message', function (data, p) { if (self.rooms[key] === room) self._emit('message', data, p, key); });
+    room.on('closed', function (why) { if (self.rooms[key] === room) { delete self.rooms[key]; self._emit('closed', why); } });
+    room.on('reconnecting', function () { if (self.rooms[key] === room) self._emit('reconnecting', key); });
+    room.on('rejoined', function (me) { if (self.rooms[key] === room) self._emit('rejoined', me, key); });
+  };
+  Area.prototype.move = function (x, y) {
+    var self = this, want = this.wanted(x, y), jobs = [];
+    var c = this.cellOf(x, y); this.here = this.key(c[0], c[1]); want[this.here] = true;
+    this._want = want;                              // where we are now: a join that ends late checks this
+    Object.keys(this.rooms).forEach(function (key) {
+      if (want[key]) return;
+      var room = self.rooms[key]; delete self.rooms[key];
+      if (room === 'joining') return;               // its join will see it is no longer wanted
+      Object.keys(self.where).forEach(function (id) { if (self.where[id][key]) self._seen(key, self.players[id], false); });
+      jobs.push(room.leave());
+    });
+    Object.keys(want).forEach(function (key) {
+      if (self.rooms[key]) return;
+      self.rooms[key] = 'joining';
+      jobs.push(joinOne(key, self.options).then(function (room) {
+        if (!room.online) { if (self.rooms[key] === 'joining') delete self.rooms[key]; return; }
+        self.online = true;
+        if (self._want[key] && self.rooms[key] === 'joining') self._attach(key, room);
+        else { if (self.rooms[key] === 'joining') delete self.rooms[key]; return room.leave(); }
+      }));
+    });
+    return Promise.all(jobs).then(function () { return self; });
+  };
+  Area.prototype.send = function (value) {
+    var room = this.rooms[this.here];
+    if (!room || room === 'joining') return Promise.reject(new Error('not in a cell yet'));
+    return room.send(value);
+  };
+  Area.prototype.members = function () {
+    var out = [];
+    for (var k in this.players) out.push(this.players[k]);
+    return out;
+  };
+  Area.prototype.leave = function () {
+    var self = this;
+    return Promise.all(Object.keys(this.rooms).map(function (key) {
+      var room = self.rooms[key]; delete self.rooms[key];
+      return room && room.leave ? room.leave() : null;
+    }));
+  };
+  function area(base, options) {
+    options = options || {};
+    var a = new Area(String(base || ''), options);
+    return a.move(+options.x || 0, +options.y || 0);
+  }
+
+  // ring(address, {line, link}) -> {ok, rung, why}; ringed() -> {from, tag, link, line, at} when a
+  // ring opened this app, else null.
+  function ring(address, options) {
+    options = options || {};
+    return ask({ op: 'ring', room: '', to: String(address || ''), line: String(options.line || '').slice(0, 80),
+                 link: String(options.link || '').slice(0, 200) }, 60000)
+      .then(function (said) { return { ok: true, rung: !!said.rung, why: said.why || '' }; },
+            function (err) { return { ok: false, error: err.message }; });
+  }
+  function ringed() {
+    return ask({ op: 'ringed', room: '' }).then(function (said) { return said.ring || null; }, function () { return null; });
+  }
+
   window.arcade = window.arcade || {};
-  window.arcade.realtime = { join: join, area: notYet, ring: notYet, ringed: function () { return Promise.resolve(null); }, MAX_BYTES: 512 };
+  window.arcade.realtime = { join: join, area: area, ring: ring, ringed: ringed, MAX_BYTES: 512 };
 })();

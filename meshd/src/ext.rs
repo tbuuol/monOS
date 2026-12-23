@@ -145,7 +145,7 @@ impl Ext {
     /// Ereignisse in Raeumen (rooms.rs) an Dienste, die "rooms" bestellt haben
     pub fn room_events(&self, ev: Vec<crate::rooms::Event>) {
         for e in ev {
-            let h = json!({"op": "room-event", "type": e.kind, "room": e.room, "member": e.member, "node": e.node, "cred": e.cred});
+            let h = json!({"op": "room-event", "type": e.kind, "room": e.room, "member": e.member, "node": e.node, "cred": e.cred, "to": e.to});
             self.to_clients(Some("rooms"), encode(&h, &e.data));
         }
     }

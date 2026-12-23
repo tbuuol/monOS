@@ -21,6 +21,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::{json, Value};
 
+#[path = "fast.rs"]
+mod fast;
+
 pub const MAX_PAYLOAD: usize = 512;
 pub const MAX_ROOM: usize = 128;
 pub const MAX_MEMBER: usize = 64;
@@ -39,6 +42,8 @@ pub const LOCAL_GRACE: Duration = Duration::from_secs(30);
 pub const SUB_EVERY: Duration = Duration::from_secs(30);
 pub const HERE_EVERY: Duration = Duration::from_secs(8);
 const HERE_FULL: u64 = 6;
+/// Zwischen zwei eigenen SUBs wegen eines Raumwechsels (andere Arcades nehmen 4 je Sekunde an; Gebietsraeume wechseln oft)
+const SUB_GAP: Duration = Duration::from_millis(250);
 const SKEW: f64 = 60.0;
 const SEEN_MAX: usize = 50_000;
 const SHORT: usize = 8;
@@ -176,8 +181,11 @@ struct Bucket {
 
 impl Bucket {
     fn take(&mut self) -> bool {
+        self.take_at(RATE, BURST)
+    }
+    fn take_at(&mut self, rate: f64, burst: f64) -> bool {
         let now = Instant::now();
-        self.tokens = (self.tokens + now.duration_since(self.at).as_secs_f64() * RATE).min(BURST);
+        self.tokens = (self.tokens + now.duration_since(self.at).as_secs_f64() * rate).min(burst);
         self.at = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -192,6 +200,8 @@ struct Local {
     cred: Option<Value>,
     bucket: Bucket,
     touched: Instant,
+    /// will den schnellen Weg (fast.rs)
+    fast: Option<Bucket>,
 }
 
 /// Was die Raumschicht dem lokalen Dienst sagt: (Art, Raum, Mitglied, Knoten, Nachweis, Nutzlast)
@@ -202,6 +212,8 @@ pub struct Event {
     pub node: String,
     pub cred: Option<Value>,
     pub data: Vec<u8>,
+    /// schnelle Daten: nur fuer diese Spieler (sonst leer: alle im Raum)
+    pub to: Vec<String>,
 }
 
 #[derive(Default)]
@@ -222,6 +234,11 @@ pub struct Rooms {
     seen_order: VecDeque<String>,
     seq: u64,
     sub_sent: Vec<String>,
+    sub_at: Option<Instant>,
+    /// Raeume, in denen eine neue Arcade ist: sie hoert gleich, wer hier ist
+    due: HashSet<String>,
+    fast: fast::Fast,
+    up: fast::Upload,
     here_beat: u64,
     pub stats: BTreeMap<&'static str, u64>,
 }
@@ -301,7 +318,9 @@ impl Rooms {
         self.routes.retain(|_, m| !m.is_empty());
         let until = Instant::now() + SUB_EVERY.mul_f64(3.5).max(IDLE);
         for rid in ids {
-            self.routes.entry(rid).or_default().insert(origin.clone(), (via.to_string(), until));
+            if self.routes.entry(rid.clone()).or_default().insert(origin.clone(), (via.to_string(), until)).is_none() {
+                self.due.extend(self.local.keys().map(|(r, _)| r).filter(|r| room_id(r) == rid).cloned().collect::<HashSet<_>>());
+            }
         }
         *self.stats.entry("subs_heard").or_default() += 1;
         true
@@ -331,14 +350,14 @@ impl Rooms {
         match kind {
             "join" => {
                 if !known.members.contains_key(&member) {
-                    ev.push(Event { kind: "join", room: room.clone(), member: member.clone(), node: origin.clone(), cred: cred.clone(), data: vec![] });
+                    ev.push(Event { kind: "join", room: room.clone(), member: member.clone(), node: origin.clone(), cred: cred.clone(), data: vec![], to: vec![] });
                 }
                 known.members.insert(member, cred);
                 known.until = Some(known.until.unwrap_or(now).max(now + IDLE));
             }
             "leave" => {
                 if known.members.remove(&member).is_some() {
-                    ev.push(Event { kind: "leave", room, member, node: origin, cred: None, data: vec![] });
+                    ev.push(Event { kind: "leave", room, member, node: origin, cred: None, data: vec![], to: vec![] });
                 }
             }
             "here" => {
@@ -350,11 +369,11 @@ impl Rooms {
                     names.insert(m.to_string(), c);
                 }
                 for m in known.members.keys().filter(|m| !names.contains_key(*m)) {
-                    ev.push(Event { kind: "leave", room: room.clone(), member: m.clone(), node: origin.clone(), cred: None, data: vec![] });
+                    ev.push(Event { kind: "leave", room: room.clone(), member: m.clone(), node: origin.clone(), cred: None, data: vec![], to: vec![] });
                 }
                 for (m, c) in &names {
                     if !known.members.contains_key(m) {
-                        ev.push(Event { kind: "join", room: room.clone(), member: m.clone(), node: origin.clone(), cred: c.clone(), data: vec![] });
+                        ev.push(Event { kind: "join", room: room.clone(), member: m.clone(), node: origin.clone(), cred: c.clone(), data: vec![], to: vec![] });
                     }
                 }
                 known.members = names;
@@ -363,7 +382,7 @@ impl Rooms {
             _ => {
                 if known.members.contains_key(&member) {
                     let c = known.members[&member].clone();
-                    ev.push(Event { kind: "message", room, member, node: origin, cred: c, data: data.to_vec() });
+                    ev.push(Event { kind: "message", room, member, node: origin, cred: c, data: data.to_vec(), to: vec![] });
                 }
             }
         }
@@ -388,19 +407,22 @@ impl Rooms {
             }
         }
         *self.stats.entry("pubs_sent").or_default() += 1;
-        groups.into_iter().map(|(via, d)| {
+        let out: Out = groups.into_iter().map(|(via, d)| {
             let mut c = h.clone();
             c["d"] = json!(d);
             (Some(via), c, data.to_vec())
-        }).collect()
+        }).collect();
+        self.up.spend(&out);
+        out
     }
 
     fn own_sub(&mut self, key: &SigningKey, me: &str, force: bool) -> Out {
         let mut ids: Vec<String> = self.own_rooms().iter().map(|r| room_id(r)).collect();
         ids.sort();
-        if !force && ids == self.sub_sent {
-            return vec![];
+        if !force && (ids == self.sub_sent || self.sub_at.is_some_and(|t| t.elapsed() < SUB_GAP)) {
+            return vec![];   // zu frueh: quick() holt es nach
         }
+        self.sub_at = Some(Instant::now());
         self.sub_sent = ids.clone();
         let mut h = json!({"t": "sub", "o": me, "q": self.next_seq(), "rooms": ids, "hops": 0});
         h["sig"] = json!(hex::encode(key.sign(canon(&signed_part(&h)).as_bytes()).to_bytes()));
@@ -427,9 +449,9 @@ impl Rooms {
                 return Err("this room is full on this node".into());
             }
             if !self.locals_in(room).is_empty() {
-                ev.push(Event { kind: "join", room: room.into(), member: member.into(), node: me.into(), cred: cred.clone(), data: vec![] });
+                ev.push(Event { kind: "join", room: room.into(), member: member.into(), node: me.into(), cred: cred.clone(), data: vec![], to: vec![] });
             }
-            self.local.insert(k, Local { cred: cred.clone(), bucket: Bucket { tokens: BURST, at: Instant::now() }, touched: Instant::now() });
+            self.local.insert(k, Local { cred: cred.clone(), bucket: Bucket { tokens: BURST, at: Instant::now() }, touched: Instant::now(), fast: None });
             out.extend(self.own_sub(key, me, false));
             out.extend(self.publish(key, me, room, member, "join", b"", cred.as_ref()));
             out.extend(self.here(key, me, Some(room), true));
@@ -442,7 +464,7 @@ impl Rooms {
         let mut ev = vec![];
         if self.local.remove(&(room.to_string(), member.to_string())).is_some() {
             if !self.locals_in(room).is_empty() {
-                ev.push(Event { kind: "leave", room: room.into(), member: member.into(), node: me.into(), cred: None, data: vec![] });
+                ev.push(Event { kind: "leave", room: room.into(), member: member.into(), node: me.into(), cred: None, data: vec![], to: vec![] });
             }
             out.extend(self.publish(key, me, room, member, "leave", b"", None));
             out.extend(self.own_sub(key, me, false));
@@ -454,6 +476,9 @@ impl Rooms {
         if data.len() > MAX_PAYLOAD {
             return Err(format!("a message is at most {MAX_PAYLOAD} bytes"));
         }
+        if !self.up.free() {
+            return Err("too fast: this arcade's rooms are busy, try again in a moment".into());
+        }
         let cred = {
             let Some(l) = self.local.get_mut(&(room.to_string(), member.to_string())) else { return Err("join the room first".into()) };
             if !l.bucket.take() {
@@ -463,7 +488,7 @@ impl Rooms {
             l.cred.clone()
         };
         let ev: Vec<Event> = if self.locals_in(room).iter().any(|m| m != member) {
-            vec![Event { kind: "message", room: room.into(), member: member.into(), node: me.into(), cred: cred.clone(), data: data.to_vec() }]
+            vec![Event { kind: "message", room: room.into(), member: member.into(), node: me.into(), cred: cred.clone(), data: data.to_vec(), to: vec![] }]
         } else {
             vec![]
         };
@@ -516,7 +541,7 @@ impl Rooms {
             for (origin, r) in nodes.iter_mut() {
                 if r.until.is_some_and(|u| u < now) {
                     for m in std::mem::take(&mut r.members).into_keys() {
-                        ev.push(Event { kind: "leave", room: room.clone(), member: m, node: origin.clone(), cred: None, data: vec![] });
+                        ev.push(Event { kind: "leave", room: room.clone(), member: m, node: origin.clone(), cred: None, data: vec![], to: vec![] });
                     }
                 }
             }
@@ -545,7 +570,7 @@ impl Rooms {
     }
 
     pub fn status(&self) -> Value {
-        json!({"rooms": self.own_rooms().len(), "members": self.local.len(), "routes": self.routes.len(), "stats": self.stats})
+        json!({"rooms": self.own_rooms().len(), "members": self.local.len(), "routes": self.routes.len(), "uploaded": self.up.sent, "stats": self.stats})
     }
 }
 

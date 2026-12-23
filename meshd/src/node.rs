@@ -105,6 +105,8 @@ const MAX_ADDRS: usize = 1000;
 /// Sicherheits-Fix 2026-12-20 (A-M01): so viele Rahmen darf die Sendeschlange eines Links halten; liest die Gegenseite
 /// nicht mehr (z.B. Empfangsfenster 0, dabei Pings ohne Ende), wird der Link getrennt statt dass meshd waechst
 const MAX_QUEUED: usize = 2000;
+/// Ab so vielen wartenden Rahmen faellt Unzuverlaessiges des schnellen Wegs weg (v1 MEDIA_BACKLOG)
+const FX_BACKLOG: usize = 600;
 /// ... und so lange darf ein einzelnes Schreiben dauern
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// (A-M01) Nachrichtenarten je Link, die einzeln gezaehlt werden (frames, status.json); weitere zaehlen als "other".
@@ -364,6 +366,10 @@ impl OutTx {
         self.tx.send(v).map_err(|_| {
             self.queued.fetch_sub(1, Ordering::Relaxed);
         })
+    }
+
+    fn queued(&self) -> usize {
+        self.queued.load(Ordering::Relaxed)
     }
 
     fn is_full(&self) -> bool {
@@ -1459,8 +1465,24 @@ impl Node {
                     self.rooms.lock().unwrap().on_sub(&peer, &h, &self.id);
                 }
                 "pub" => {
-                    let ev = self.rooms.lock().unwrap().on_pub(&h, &blob, &self.id);
+                    let ev = {
+                        let mut r = self.rooms.lock().unwrap();
+                        let ev = r.on_pub(&h, &blob, &self.id);
+                        r.spend_events(&ev);
+                        ev
+                    };
                     self.room_events(ev);
+                }
+                // der schnelle Weg zwischen Arcades (fast.rs)
+                "fx" => {
+                    let (ev, out) = {
+                        let mut r = self.rooms.lock().unwrap();
+                        let (ev, out) = r.on_fx(&self.key, &peer, &h, &blob, &self.id);
+                        r.spend_events(&ev);
+                        (ev, out)
+                    };
+                    self.room_events(ev);
+                    self.send_out(out);
                 }
                 "dialback-said" => {
                     let n = h.get("n").and_then(Value::as_str).unwrap_or("");
@@ -1648,6 +1670,10 @@ impl Node {
             match to {
                 Some(p) => {
                     if let Some(l) = st.links.get(&p) {
+                        // eine Verbindung, die nicht nachkommt: alte Positionen helfen niemandem
+                        if h["t"] == "fx" && h["rel"] != true && l.tx.queued() > FX_BACKLOG {
+                            continue;
+                        }
                         let _ = l.tx.send((h, blob));
                     }
                 }
@@ -1660,6 +1686,10 @@ impl Node {
         }
     }
 
+    fn link_ids(&self) -> std::collections::HashSet<String> {
+        self.st.lock().unwrap().links.keys().cloned().collect()
+    }
+
     fn room_events(&self, ev: Vec<crate::rooms::Event>) {
         if let (Some(x), false) = (&self.ext, ev.is_empty()) {
             x.room_events(ev);
@@ -1668,6 +1698,27 @@ impl Node {
 
     /// Der Takt der Raeume: alle HERE_EVERY Anwesenheit, alle SUB_EVERY (und bei Aenderung) die eigene SUB
     pub async fn rooms_loop(self: Arc<Self>) {
+        // der schnelle Takt (fast.rs): alle 50 ms Wartendes, alle 250 ms Raumwechsel und Gruesse
+        let n = self.clone();
+        tokio::spawn(async move {
+            for beat in 0u64.. {
+                sleep(Duration::from_millis(50)).await;
+                let quick = beat % 5 == 0;
+                if !quick && !n.rooms.lock().unwrap().waiting() {
+                    continue;
+                }
+                let links = n.link_ids();
+                let out = {
+                    let mut r = n.rooms.lock().unwrap();
+                    let mut out = r.flush(&n.key, &n.id, &links);
+                    if quick {
+                        out.extend(r.quick(&n.key, &n.id, &links));
+                    }
+                    out
+                };
+                n.send_out(out);
+            }
+        });
         let mut last_sub = Instant::now();
         loop {
             sleep(crate::rooms::HERE_EVERY).await;
@@ -1691,12 +1742,25 @@ impl crate::ext::Links for Node {
     fn room(&self, h: &Value, blob: Vec<u8>) -> Value {
         let room = h["room"].as_str().unwrap_or("");
         let member = h["member"].as_str().unwrap_or("");
+        let links = self.link_ids();
         let mut r = self.rooms.lock().unwrap();
         let (ev, out, reply) = match h["do"].as_str() {
             Some("join") => match r.join(&self.key, &self.id, room, member, h.get("cred").filter(|c| c.is_object()).cloned()) {
-                Ok((ev, out, members)) => (ev, out, json!({"ok": true, "me": member, "node": self.id, "members": members})),
+                Ok((ev, out, members)) => {
+                    r.set_fast(room, member, h["fast"] == true);
+                    (ev, out, json!({"ok": true, "me": member, "node": self.id, "members": members}))
+                }
                 Err(e) => (vec![], vec![], json!({"ok": false, "error": e})),
             },
+            Some("fast") => {
+                let to: Vec<String> = h["to"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+                match r.fast_send(&self.key, &self.id, room, member, &to, h["rel"] == true, h["bin"] == true, &blob, &links) {
+                    Ok((ev, out, n)) => (ev, out, json!({"ok": true, "sent": n})),
+                    Err(e) => (vec![], vec![], json!({"ok": false, "error": e})),
+                }
+            }
+            Some("lanes") => (vec![], vec![], json!({"ok": true, "lanes": r.lanes(room, member, &links)})),
+            Some("live") => (vec![], vec![], json!({"ok": true, "live": r.live(room)})),
             Some("leave") => {
                 let (ev, out) = r.leave(&self.key, &self.id, room, member);
                 (ev, out, json!({"ok": true}))
@@ -1710,8 +1774,9 @@ impl crate::ext::Links for Node {
                 (vec![], vec![], json!({"ok": ok, "error": if ok { Value::Null } else { json!("not in that room") }}))
             }
             Some("members") => (vec![], vec![], json!({"ok": true, "members": r.members(room, &self.id)})),
-            _ => (vec![], vec![], json!({"ok": false, "error": "room ops are join, leave, send, touch, members"})),
+            _ => (vec![], vec![], json!({"ok": false, "error": "room ops are join, leave, send, fast, lanes, live, touch, members"})),
         };
+        r.spend_events(&ev);
         drop(r);
         self.room_events(ev);
         self.send_out(out);
@@ -2124,6 +2189,59 @@ mod tests {
             sleep(Duration::from_millis(100)).await;
             assert_eq!(node.status()["inbound"], 1, "wer teilt, bleibt");
             std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    /// Zwei ganze Knoten ueber eine echte Verbindung: Raum, schneller Weg (fast.rs), Daten
+    #[test]
+    fn two_arcades_bring_up_the_fast_lane() {
+        use crate::ext::Links as _;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let ((a, da), (b, db)) = (test_node("fast-a", MAX_INBOUND), test_node("fast-b", MAX_INBOUND));
+            let lst = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = lst.local_addr().unwrap().port();
+            tokio::spawn(a.clone().accept_loop(lst));
+            b.add_address("127.0.0.1", port, None, false);
+            tokio::spawn(b.clone().dial(("127.0.0.1".to_string(), port)));
+            assert!(inbound_is(&a, 1).await);
+            for n in [&a, &b] {
+                tokio::spawn(n.clone().rooms_loop());
+            }
+            let ask = |n: &Arc<Node>, act: &str, m: &str, more: Value, blob: &[u8]| {
+                let mut h = json!({"do": act, "room": "g/x", "member": m});
+                more.as_object().into_iter().flatten().for_each(|(k, v)| h[k] = v.clone());
+                n.room(&h, blob.to_vec())
+            };
+            let (m, n) = ("guest-0000000a", "guest-0000000b");
+            assert_eq!(ask(&a, "live", "", json!({}), b"")["live"], false);
+            for (node, who) in [(&a, m), (&b, n)] {
+                assert_eq!(ask(node, "join", who, json!({"fast": true}), b"")["ok"], true);
+            }
+            let t = Instant::now();
+            loop {
+                let (x, y) = (ask(&a, "lanes", m, json!({}), b""), ask(&b, "lanes", n, json!({}), b""));
+                if x["lanes"][n] == "direct" && y["lanes"][m] == "direct" {
+                    break;
+                }
+                assert!(t.elapsed() < Duration::from_secs(5), "kein Weg: {x} {y}");
+                sleep(Duration::from_millis(20)).await;
+            }
+            println!("Weg steht nach {} ms", t.elapsed().as_millis());
+            let before = b.status()["rooms"]["stats"]["fx_taken"].as_u64().unwrap();
+            for i in 0..100 {
+                let r = ask(&a, "fast", m, json!({"to": [n], "rel": true, "bin": true}), &[i; 2000]);
+                assert_eq!(r["sent"], 1, "{r}");
+            }
+            sleep(Duration::from_millis(300)).await;
+            assert!(b.status()["rooms"]["stats"]["fx_taken"].as_u64().unwrap() >= before + 100);
+            // mehr als die Grenze hergibt: Zuverlaessiges wartet beim Absender, nichts geht verloren
+            let refused = (0..200).filter(|_| ask(&a, "fast", m, json!({"to": [n], "rel": true}), &[1; 16_000])["error"] == "too fast").count();
+            assert!(refused > 100, "{refused}");
+            assert_eq!(ask(&a, "leave", m, json!({}), b"")["ok"], true);
+            for d in [da, db] {
+                std::fs::remove_dir_all(d).unwrap();
+            }
         });
     }
 

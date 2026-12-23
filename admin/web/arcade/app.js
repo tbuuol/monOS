@@ -19,6 +19,7 @@ import * as N from './notify.js?v=3';
 import * as MBL from './mbltc.js?v=12';
 import * as MW from './mweb.js?v=10';
 import * as OT from './ordtx.js?v=2';
+import * as RI from './rings.js?v=1';
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 C.setHome(HOME);
@@ -104,6 +105,14 @@ try {
 // Merker dieses Browsers je Konto (App-Zustimmungen, Rueckhol-Notizen): Schluessel = Hash, nie Adresse oder Schluessel
 const localId = (a = acct) => (a ? C.bytesToHex(C.sha256(new TextEncoder().encode(`arcade-local:${a.login.pubkey}`))).slice(0, 24) : '');
 const grants = { get: (a = acct) => store.get(`arcade-grants:${localId(a)}`, {}), set: (g) => store.set(`arcade-grants:${localId()}`, g) };
+// Anklingeln (rings.js, wie arcade-v1): je App ein Schalter, nur auf der Arcade-Ebene (dort steht das Adressbuch) und nur bei
+// Apps auf tARC und tPEP. Gemerkt nur in diesem Browser, je Konto.
+const ringing = { get: () => store.get(`arcade-rings:${localId()}`, {}), set: (g) => store.set(`arcade-rings:${localId()}`, g) };
+const canRing = (a) => !!(me && acct && isArc() && a.card && ['test', ARC].includes(a.chain));
+const ringSync = () => RI.set(!!(me && acct && isArc() && A && me.arc?.address && Object.keys(ringing.get()).length));
+RI.setup({ esc, apps: () => loadApps(), allowed: (card) => !!ringing.get()[card], box: () => $('#toasts'), opened: (a) => recent(appKey(a)),
+  known: async (address, tag) => { await A.poll(); return A.contactOf(address, tag); },
+  get: async (path) => { const r = await fetch(path, { cache: 'no-store', credentials: 'same-origin' }); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); } });
 // Anzeige-Name: die IP, die das Konto am laengsten haelt (name.tld, MoonBrix), sonst guest<Nummer> (von der Box)
 const myName = () => (!me ? '' : isArc() ? (me.arc?.tag ? `@${me.arc.tag}` : me.guest || me.arc?.guest || 'guest') : me.held || me.guest);
 let layer = store.get('arcade-layer', 'kotia') === 'arcade' ? 'arcade' : 'kotia';
@@ -630,6 +639,7 @@ async function home() {
     return;
   }
   if (!lampKnown) lamp('ok', 'connected');
+  ringSync();
   const a = area();
   if (!wallets && a !== 'wallet') loadWallets();   // Kopfzeile: Guthaben erst, wenn die Adressen abgeleitet sind
   if (a === 'msgs') unread = 0;
@@ -1464,8 +1474,16 @@ async function appsArea() {
       <p class="about">${esc(String(a.about || '').slice(0, 600)) || '<span class="muted">No description.</span>'}</p>
       <div class="row"><a class="btn wide" id="openapp" href="${openUrl(a)}" target="_blank" rel="noopener">Open</a></div>
       ${me && a.card ? `<div class="kv access"><b>Wallet</b><span>${k ? `This app sees your wallet <span class="tag ok">yes</span> <button type="button" class="link" id="revoke">revoke</button>` : `This app sees your wallet <span class="tag">no</span>${a.wallet ? '<br><span class="muted small">It asks for it when you open it.</span>' : ''}`}</span></div>`
-        : ''}`;
+        : ''}${canRing(a) ? `<div class="kv access"><b>Ringing</b><span>People in your address book can ring you from this app <span class="tag ${ringing.get()[a.card] ? 'ok' : ''}">${ringing.get()[a.card] ? 'yes' : 'no'}</span> <button type="button" class="link" id="ringsw">${ringing.get()[a.card] ? 'switch off' : 'switch on'}</button><br><span class="muted small">Only while this tab is open and unlocked. Works in apps that can ring.</span></span></div>` : ''}`;
     $('#openapp').onclick = () => recent(appKey(a));
+    if ($('#ringsw')) $('#ringsw').onclick = () => {
+      const g = { ...ringing.get() }, now = !g[a.card];
+      if (now) g[a.card] = Math.floor(Date.now() / 1000); else delete g[a.card];
+      ringing.set(g); ringSync(); info(a);
+      // eine Meldung des Geraets, wenn der Tab im Hintergrund ist: nur mit dessen Erlaubnis
+      if (now && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+      toast(now ? `People in your address book can ring you from ${a.name}.` : `${a.name} no longer rings.`);
+    };
     if ($('#revoke')) $('#revoke').onclick = async () => {
       try { await api(`/api/access/${a.card}`, { wallet: false }); delete given[a.card]; grants.set({ ...given }); toast(`${a.name} no longer sees your wallet.`); stat(2, String(Object.keys(given).length)); info(a); } catch (e) { toast(e.message, 'err'); }
     };
@@ -1573,7 +1591,7 @@ async function access() {
 async function logout() {
   await api('/api/logout', {}).catch(() => {});
   await sealed.forget();
-  acct = null; me = null; N.close(); forgetKeys(); inbox = { next: 0, mine: [], keys: {}, seen: new Set() };
+  acct = null; me = null; ringSync(); N.close(); forgetKeys(); inbox = { next: 0, mine: [], keys: {}, seen: new Set() };
   sentMem.length = 0; unread = 0; conv = null; unseen.clear(); A?.reset();
   try { window.history.replaceState(null, '', location.pathname); } catch { /* egal */ }
   toast('Signed out.');

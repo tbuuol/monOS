@@ -34,6 +34,7 @@ mod explorer;
 mod content;
 mod r;
 mod pagestore;
+mod rings;
 mod rt;
 mod viewer;
 mod sendreq;
