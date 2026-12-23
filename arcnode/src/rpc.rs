@@ -278,6 +278,16 @@ pub fn call(method: &str, p: &Value) -> R {
                                     "confirmations": tip - h + 1, "coinbase": cb, "script": hex::encode(&c.script),
                                     "spent_in_mempool": st.pool.spender(&op).map(|t| t.to_hex())}));
                 }
+                // was noch auf einen Block wartet (confirmations 0, height null wie chaind): Zahlungen hierher und Wechselgeld
+                for w in st.pool.iter() {
+                    for (n, o) in w.tx.outputs.iter().enumerate().filter(|(_, o)| o.script_pubkey == sc) {
+                        let op = OutPoint { txid: w.tx.txid, vout: n as u32 };
+                        if st.pool.spender(&op).is_none() {
+                            out.push(json!({"address": a, "txid": op.txid.to_hex(), "vout": n, "value": o.value, "height": null,
+                                            "confirmations": 0, "coinbase": false, "script": hex::encode(&o.script_pubkey), "spent_in_mempool": null}));
+                        }
+                    }
+                }
             }
             Ok(json!({"height": tip, "coins": out}))
         }

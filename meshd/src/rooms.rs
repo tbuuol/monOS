@@ -365,6 +365,11 @@ impl Rooms {
                 let mut names: BTreeMap<String, Option<Value>> = BTreeMap::new();
                 for item in body.iter().take(MAX_MEMBERS_PER_ROOM) {
                     let Some(m) = item.get(0).and_then(Value::as_str).filter(|m| valid_name(m, MAX_MEMBER)) else { continue };
+                    // nur der Name (kurze Liste): der bekannte Nachweis gilt weiter. Wer noch unbekannt ist und kein Gast,
+                    // wartet auf die volle Liste - ohne Nachweis gemeldet, erfuehre die App nie mehr von ihm (v1 realtime.rs)
+                    if item.get(1).is_none() && !known.members.contains_key(m) && !m.starts_with("guest-") {
+                        continue;
+                    }
                     let c = item.get(1).filter(|c| c.is_object()).cloned().or_else(|| known.members.get(m).cloned().flatten());
                     names.insert(m.to_string(), c);
                 }
@@ -570,7 +575,13 @@ impl Rooms {
     }
 
     pub fn status(&self) -> Value {
-        json!({"rooms": self.own_rooms().len(), "members": self.local.len(), "routes": self.routes.len(), "uploaded": self.up.sent, "stats": self.stats})
+        // welche Raeume (Kennung = blake2b-8 von "spiel/raum") andere Arcades gemeldet haben, und welche: so sieht man,
+        // ob ein Raum drueben ueberhaupt besetzt ist
+        let now = Instant::now();
+        let heard: BTreeMap<&String, Vec<&str>> = self.routes.iter()
+            .map(|(rid, m)| (rid, m.iter().filter(|(_, (_, until))| *until > now).map(|(o, _)| &o[..SHORT.min(o.len())]).collect::<Vec<_>>()))
+            .filter(|(_, o)| !o.is_empty()).take(200).collect();
+        json!({"rooms": self.own_rooms().len(), "members": self.local.len(), "routes": self.routes.len(), "heard": heard, "uploaded": self.up.sent, "stats": self.stats})
     }
 }
 
@@ -664,6 +675,16 @@ mod tests {
         let (h, d) = unpack_pub(&bad).unwrap();
         assert!(r.on_pub(&h, &d, &me).is_empty());
         assert_eq!(r.members("g/x", &me).len(), 2);
+        // the short list names a player we have no proof of: nobody hears of them until the full list comes
+        let mut here = |list: Value, q: u64| {
+            let (h, d) = unpack_pub(&mk(3, "-", list.to_string().as_bytes(), q)).unwrap();
+            r.on_pub(&h, &d, &me).into_iter().map(|e| (e.kind, e.member, e.cred)).collect::<Vec<_>>()
+        };
+        let proof = json!({"a": "nPlayer", "x": 7, "s": "sig"});
+        assert!(here(json!([["guest-11112222"], ["nPlayer"]]), q0 + 3).is_empty());
+        assert_eq!(here(json!([["guest-11112222", null], ["nPlayer", proof]]), q0 + 4), vec![("join", "nPlayer".to_string(), Some(proof.clone()))]);
+        assert!(here(json!([["guest-11112222"], ["nPlayer"]]), q0 + 5).is_empty());
+        assert_eq!(r.members("g/x", &me).iter().find(|m| m["member"] == "nPlayer").unwrap()["cred"], proof);
     }
 }
 

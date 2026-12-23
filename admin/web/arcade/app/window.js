@@ -462,7 +462,7 @@ async function realtime(m) {
   if (m.op === 'join') {
     if (seats[name]) { const s = seats[name]; return { online: true, me: s.me, members: Object.values(s.members), fast: !!s.fast, ...canMedia(s) }; }
     const cert = await playerCert();
-    const r = await post('/rt/join', { page, room: name, fast: !!m.fast, ...(cert || {}) });
+    const r = await post('/rt/join', { page, room: name, game: String(m.game || ''), fast: !!m.fast, ...(cert || {}) });
     if (!r.online) return { online: false, why: r.why || 'offline', fast: false, media: false };
     const s = seats[name] = { token: r.token, me: r.me, members: {}, live: true, fast: null,
       link: Array.isArray(m.link) ? m.link.slice(0, FAST_PEERS_MAX).map(String) : null, fastMax: Math.max(1, Math.min(FAST_PEERS_MAX, (m.max | 0) || FAST_PEERS)) };
@@ -778,11 +778,17 @@ function sendCard(r, offer) {
   });
 }
 
+// Guthaben kauft nur das Fenster, das danach dem Anbieter die Zahlung meldet: eine Kaufkarte aus einem frueheren Fenster
+// (neu geladen, geschlossen) erscheint nicht wieder - bezahlt waere sie, gutgeschrieben nicht. Sie verfaellt bei der Box
+const awaited = new Set();
+let sendListing = false;   // nur eine Abfrage zugleich: zwei zeigten sonst dieselbe Bitte in zwei Karten
 async function sendRequests() {
-  if (!account || !walletOn || sendBusy) return;
+  if (!account || !walletOn || sendBusy || sendListing) return;
+  sendListing = true;
   let list;
-  try { list = (await get(`/api/sendreqs?card=${id}`)).requests || []; } catch { return; }
-  if (!list.length) return;
+  try { list = (await get(`/api/sendreqs?card=${id}`)).requests || []; } catch { return; } finally { sendListing = false; }
+  list = list.filter((r) => r.kind !== 'credit' || awaited.has(r.id));
+  if (!list.length || sendBusy) return;
   sendBusy = true;
   try {
     for (const r of list) {
@@ -861,6 +867,7 @@ async function stateDoor(m) {
 }
 /** Die Karte zeigen und warten, bis die Bitte gesendet oder abgelehnt ist */
 async function sentOf(asked) {
+  awaited.add(asked);
   sendRequests();
   for (;;) {
     await pause(1500);
@@ -1560,6 +1567,8 @@ async function start() {
   $('#by').textContent = app.by ? `by ${app.by}` : '';
   $('#who').textContent = account ? `${account.tag || account.guest || 'signed in'}` : 'Guest: progress saved only in this browser, wallet off';
   appInfo = app;
+  // Apps auf tPEP und tARC kennen einen unter seinem @namen (ARCADE), nicht unter dem Kotia-Namen
+  if (account && ownNet()) get('/api/arc/me').then((m) => { if (m.tag) $('#who').textContent = `@${m.tag}`; }).catch(() => {});
   // Angemeldet: Zustimmung lesen und das Betrachter-Ticket fuer diese Seite holen (die Seite sieht damit nur etwas,
   // wenn der Nutzer zustimmt: /r/wallet prueft das jedes Mal)
   if (account) {

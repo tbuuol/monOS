@@ -8,7 +8,7 @@
 //! HTTP nur auf 127.0.0.1 (ADMIN_RT_LISTEN, Standard :8099; Caddy reicht /rt/* der Arcade-Seite hierher), ein Faden
 //! je Anfrage (Long-Polling haelt Verbindungen offen):
 //!   GET  /rt/hello                   -> {online, cert, who, sign: {message, expires}} (was zu signieren ist)
-//!   POST /rt/join  {page, room[, address, sig, expires]} -> {ok, token, me, members, online}
+//!   POST /rt/join  {page, room[, game, address, sig, expires]} -> {ok, token, me, members, online}
 //!   POST /rt/send  {token, data}     (hoechstens 512 Bytes)
 //!   POST /rt/fast  {token, msgs: [{to, data|b64, reliable}]} -> {done}: schnelle Daten an einzelne Spieler (meshd fast.rs)
 //!   GET  /rt/lanes?token=            -> {lanes: {Spieler: direct|relay}}: wen dieser Weg gerade erreicht
@@ -41,6 +41,8 @@ const FAST_BODY: u64 = 256 * 1024;
 struct Seat {
     /// Gast mit Wegwerf-Adresse (GUEST_PASS)
     pass: bool,
+    /// die Kette der App (appchain.rs)
+    net: &'static str,
     mesh_room: String,
     room: String,
     member: String,
@@ -136,8 +138,9 @@ pub fn ask(mut h: Value, blob: &[u8]) -> Value {
 // spielt. Ein Nachweis gilt hoechstens einen Tag (und eine Stunde Spiel). Fremde Mitglieder ohne gueltigen
 // Nachweis (und ohne Gastnamen) erreichen die App nie.
 
-/// Netz der Raeume, wie arcade-v1 realtime.rs (meshsvc::NET = "arcade-test")
-pub const NETWORK: &str = "arcade-test";
+/// Netz der Raeume, wie arcade-v1 realtime.rs cert_words (meshsvc::NET). Die Worte muessen auf den Buchstaben gleich sein:
+/// mit einem anderen Namen gelten unsere Spieler auf anderen Arcades als unbewiesen, und deren Spieler hier
+pub const NETWORK: &str = "arcade-main";
 const CERT_DAYS: u64 = 1;
 
 pub fn cert_message(node: &str, address: &str, expires: u64) -> String {
@@ -190,15 +193,25 @@ fn the_app() -> &'static OnceLock<Arc<App>> {
     &A
 }
 
-/// Die Kette der App, der ein Raum gehoert ("<Seite>/<Raum>", appchain.rs)
-fn net_of_room(mesh_room: &str) -> &'static str {
-    crate::appchain::of_page(mesh_room.split('/').next().unwrap_or(""))
+/// Ein Spielname wie in v1 (realtime.rs game_ok). Kein "!" und kein "/": so kommt keine App in die Raeume von rings.rs
+fn game_ok(g: &str) -> bool {
+    !g.is_empty() && g.len() <= 64 && g.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+/// Der Raum im Mesh: "<Spiel>/<Raum>", ohne Spielname gilt die Seite. Nur so trifft man die Spieler anderer Arcades und
+/// anderer Fassungen desselben Spiels. Ein Gast mit Wegwerf-Adresse kommt nur in die Raeume der App, die ihn einlaesst.
+fn mesh_name(page: &str, game: &str, room: &str, pass: bool) -> Option<String> {
+    if pass && !game.is_empty() && !GUEST_PASS.contains(&(page, game)) {
+        return None;
+    }
+    let game = if game.is_empty() { page } else { game };
+    game_ok(game).then(|| format!("{game}/{room}"))
 }
 
 /// Ein Mitglied, wie die App es sieht (web/realtime.py who): {id, node, address, tag, guest}
-fn member_of(m: &str, node: &str, cred: Option<&Value>, mesh_room: &str) -> Value {
+fn member_of(m: &str, node: &str, cred: Option<&Value>, net: &str) -> Value {
     let address = cred.and_then(|c| c["a"].as_str()).map(String::from);
-    let tag = address.as_ref().and_then(|a| the_app().get().and_then(|app| crate::appchain::tag(app, net_of_room(mesh_room), a)));
+    let tag = address.as_ref().and_then(|a| the_app().get().and_then(|app| crate::appchain::tag(app, net, a)));
     json!({"id": m, "node": &node[..16.min(node.len())], "address": address, "tag": tag, "guest": address.is_none()})
 }
 
@@ -218,12 +231,16 @@ fn deliver(h: &Value, blob: &[u8]) {
     if h["type"] != "leave" && !vouch(node, member, cred) {
         return;
     }
-    let who = member_of(member, node, cred, room);
+    // der @Name gilt auf der Kette der App, die zuhoert; im selben Raum koennen es verschiedene sein. Nachgeschlagen wird
+    // ohne die Sperre: das fragt das Ledger, und solange stuenden alle Raeume
+    let nets: std::collections::HashSet<&'static str> = st().lock().unwrap().seats.values().filter(|s| s.mesh_room == room).map(|s| s.net).collect();
+    let who: HashMap<&'static str, Value> = nets.into_iter().map(|n| (n, member_of(member, node, cred, n))).collect();
     let mut g = st().lock().unwrap();
     let me = g.node.clone();
     let fast = h["type"] == "fast" || h["type"] == "fastb";
     for s in g.seats.values_mut().filter(|s| s.mesh_room == room && !(s.member == member && node == me)
         && (!fast || s.fast && h["to"].as_array().is_some_and(|t| t.iter().any(|x| x == s.member.as_str())))) {
+        let Some(who) = who.get(s.net) else { continue };   // eben erst gekommen: hat die Liste schon beim Beitritt
         let mut e = json!({"room": s.room, "type": h["type"], "member": who});
         if h["type"] == "message" {
             e["data"] = json!(String::from_utf8_lossy(blob));
@@ -318,13 +335,18 @@ fn token() -> String {
 /// "lass die doch rein"). Der Browser des Gastes macht sich dafuer einen Wegwerf-Schluessel, nur fuer dieses Fenster,
 /// und beweist dessen Adresse wie ein Konto. Nur solche Apps, in denen niemand einem Mitspieler Geld schickt: was an
 /// eine Wegwerf-Adresse geht, ist verloren.
-const GUEST_PASS: &[&str] = &["a7ba0bc5073826262860225694c993293c2066f6e166be01c879fc1153cbb662"]; // Video Call
+/// Je App ihre Seite und der Spielname, den sie ihren Raeumen gibt
+const GUEST_PASS: &[(&str, &str)] = &[("a7ba0bc5073826262860225694c993293c2066f6e166be01c879fc1153cbb662", "videocall")]; // Video Call
+
+fn guests_welcome(page: &str) -> bool {
+    GUEST_PASS.iter().any(|(p, _)| *p == page)
+}
 
 /// Die Adresse eines Gast-Ausweises: genau in der Schreibweise der Kette der App, sonst keine
 fn pass_address(page: &str, address: &str) -> Option<String> {
     let net = crate::appchain::of_page(page);
     let a = crate::appchain::address(net, &crate::home::key_hash(address)?);
-    (GUEST_PASS.contains(&page) && a == address).then_some(a)
+    (guests_welcome(page) && a == address).then_some(a)
 }
 
 fn hello(query: &str, cookie: &str) -> (u16, Value) {
@@ -346,7 +368,7 @@ fn hello(query: &str, cookie: &str) -> (u16, Value) {
         }
         None => out["who"] = json!({"kind": "guest", "address": null, "tag": null}),
     }
-    if query.split('&').find_map(|kv| kv.strip_prefix("page=")).is_some_and(|p| GUEST_PASS.contains(&p)) {
+    if query.split('&').find_map(|kv| kv.strip_prefix("page=")).is_some_and(guests_welcome) {
         out["pass"] = json!({"pkh": crate::appchain::pkh(net)});
     }
     (200, out)
@@ -406,7 +428,10 @@ fn join(app: &App, b: &Value, cookie: &str) -> (u16, Value) {
             format!("guest-{}", hex::encode(r))
         }
     };
-    let mesh_room = format!("{page}/{room}");
+    let Some(mesh_room) = mesh_name(&page, b["game"].as_str().unwrap_or(""), room, pass) else {
+        return (400, json!({"ok": false, "error": "a game is a name of 1 to 64 letters, digits or . _ : -"}));
+    };
+    let net = crate::appchain::of_page(&page);
     let fast = b["fast"] == true;
     let mut q = json!({"do": "join", "room": mesh_room, "member": member, "fast": fast});
     if let Some(c) = &cred {
@@ -420,12 +445,12 @@ fn join(app: &App, b: &Value, cookie: &str) -> (u16, Value) {
     let members: Vec<Value> = said["members"].as_array().into_iter().flatten()
         .filter_map(|m| {
             let (id, n, c) = (m["member"].as_str().unwrap_or(""), m["node"].as_str().unwrap_or(&node), m.get("cred").filter(|c| c.is_object()));
-            vouch(n, id, c).then(|| member_of(id, n, c, &mesh_room))
+            vouch(n, id, c).then(|| member_of(id, n, c, net))
         })
         .collect();
-    let me = member_of(&member, &node, cred.as_ref(), &mesh_room);
+    let me = member_of(&member, &node, cred.as_ref(), net);
     let t = token();
-    st().lock().unwrap().seats.insert(t.clone(), Seat { mesh_room, room: room.to_string(), member: member.clone(), cred: cred.clone(), pass, fast, events: VecDeque::new(), polled: Instant::now(), bell: Default::default() });
+    st().lock().unwrap().seats.insert(t.clone(), Seat { net, mesh_room, room: room.to_string(), member: member.clone(), cred: cred.clone(), pass, fast, events: VecDeque::new(), polled: Instant::now(), bell: Default::default() });
     (200, json!({"ok": true, "online": true, "token": t, "me": me, "members": members}))
 }
 
@@ -560,13 +585,29 @@ mod tests {
 
     #[test]
     fn a_guest_pass_only_where_allowed_and_in_the_chains_own_form() {
-        let page = GUEST_PASS[0];
+        let page = GUEST_PASS[0].0;
         let a = crate::appchain::address(crate::appchain::of_page(page), &[7; 20]);
         assert_eq!(pass_address(page, &a), Some(a.clone()));
         assert_eq!(pass_address(&"ab".repeat(32), &a), None, "andere App");
         assert_eq!(pass_address(page, "guest-0a1b2c3d"), None);
         assert_eq!(pass_address(page, &format!("{a} ")), None);
         assert_eq!(crate::b58check(crate::appchain::pkh(crate::appchain::of_page(page)), &[7; 20]), a);
+    }
+
+    #[test]
+    fn a_room_belongs_to_the_game_it_names() {
+        let page = "ab".repeat(32);
+        assert_eq!(mesh_name(&page, "", "bank", false), Some(format!("{page}/bank")));
+        assert_eq!(mesh_name(&page, "ashvale", "bank", false).as_deref(), Some("ashvale/bank"));
+        assert_eq!(mesh_name(&page, "ashvale", "bank", true), None, "ein Gast-Ausweis gilt nur in seiner App");
+        // Gast und Angemeldete der App treffen sich im selben Raum
+        let (call, game) = GUEST_PASS[0];
+        assert_eq!(mesh_name(call, game, "r1", true), mesh_name(call, game, "r1", false));
+        assert_eq!(mesh_name(call, "ashvale", "bank", true), None);
+        for bad in ["arcade!ring", "a/b", "ein spiel", &"x".repeat(65)] {
+            assert_eq!(mesh_name(&page, bad, "bank", false), None, "{bad}");
+        }
+        assert!(!format!("{}", mesh_name(&page, "arcade", "x", false).unwrap()).starts_with(crate::rings::ROOM));
     }
 
     /// signmessage wie crypto.js signMessage: Pepecoin-Magie, doppeltes sha256, wiederherstellbar, komprimiert
@@ -622,6 +663,6 @@ mod tests {
         assert!(!vouch_at(NODE, &addr, Some(&json!({"a": addr, "x": x, "s": forged})), now, real));
         // unvollstaendig
         assert!(!vouch_at(NODE, &addr, Some(&json!({"a": addr, "x": x})), now, real));
-        assert_eq!(cert_message(NODE, "nA", 7), format!("arcade-realtime\narcade-test\n{NODE}\nnA\n7"));
+        assert_eq!(cert_message(NODE, "nA", 7), format!("arcade-realtime\narcade-main\n{NODE}\nnA\n7"));
     }
 }

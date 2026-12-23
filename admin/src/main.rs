@@ -430,7 +430,8 @@ pub(crate) fn utxos(app: &App, addr: &str) -> Result<Vec<Value>, String> {
     let arc = b58check(home::arcade().pkh, &h);
     let script = p2pkh_script(&h);
     wallets::read_borrowed(arc::NET, &arc);
-    Ok(wallets::coins_on(app, arc::NET, &arc)?.into_iter()
+    // nur Coins im Block: was noch wartet, zeigt das Wallet an, ausgegeben wird es nicht (eigenes Wechselgeld: arcpay.rs)
+    Ok(wallets::coins_on(app, arc::NET, &arc)?.into_iter().filter(|c| c["confirmations"].as_u64() != Some(0))
         .map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"], "confirmations": 1, "scriptPubKey": script}))
         .collect())
 }
