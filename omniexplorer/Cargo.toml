@@ -1,0 +1,19 @@
+[package]
+name = "omniexplorer"
+version = "0.1.0"
+edition = "2021"
+description = "monOS: der Omni-Explorer unter liteworlds.quest/omni-explorer, gelesen aus den eigenen Knoten"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

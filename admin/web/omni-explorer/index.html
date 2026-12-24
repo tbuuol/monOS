@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en" data-theme="atlantis">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Explorer for the Omni layer on Litecoin: tokens, NFTs, transactions, addresses and DEx.">
+<title>Omni Explorer</title>
+<link rel="stylesheet" href="/omni-explorer/explorer.css?v=1">
+<script src="/theme.js?v=9"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/omni-explorer/"><svg class="emblem" viewBox="-50 -50 100 100" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linejoin="round"><circle r="46" stroke-width="1.5" stroke-dasharray="3 5"/><path d="M0-38L33-19V19L0 38L-33 19V-19Z" stroke-width="3"/><circle r="9" stroke-width="3"/><path d="M0-9V-38M0 9V38M-7.8-4.5L-33-19M7.8 4.5L33 19M7.8-4.5L33-19M-7.8 4.5L-33 19" stroke-width="2"/></g></svg><span><b>Omni <em>Explorer</em></b><small id="chainname">Litecoin</small></span></a>
+  <form id="search" role="search"><input id="q" type="search" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="200" placeholder="Token, address, transaction or block" aria-label="Search"><button type="submit">Search</button></form>
+  <div class="nets" id="nets" role="group" aria-label="Chain"></div>
+</header>
+<nav class="nav" id="nav" aria-label="Pages"></nav>
+<main id="main"><p class="muted">Loading …</p></main>
+<footer class="foot"><span id="tip"></span><span>Read only · from this box's own index</span><span><a href="/">LiteWorldsQuest Arcade</a></span>
+  <span class="switch" role="group" aria-label="Theme"><button type="button" data-t="atlantis" aria-pressed="true">Atlantis</button><button type="button" data-t="oasis" aria-pressed="false">Oasis</button></span></footer>
+<script type="module" src="/omni-explorer/explorer.js?v=1"></script>
+</body>
+</html>

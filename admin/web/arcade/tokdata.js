@@ -87,8 +87,9 @@ export function parseJson(text) {
 }
 
 // ------------------------------------------------------------------ Zeichnen
-let X = null, chain = () => '';
-export function setup(helpers, net) { X = helpers; chain = net; }
+let X = null, chain = () => '', ask = false;
+/** `onclick`: auch Bilder aus Inschriften erst nach einem Klick (der oeffentliche Omni-Explorer, Nutzer 2026-12-24) */
+export function setup(helpers, net, onclick = false) { X = helpers; chain = net; ask = onclick; }
 const e = (v) => X.esc(v);
 
 const contents = new Map();   // Kette:id -> Promise des Inhalts; Fehler werden nicht gemerkt
@@ -110,7 +111,7 @@ export async function resolve(raw) {
   return { ...p, creator: j.creator, name: p.name || j.name, description: j.description || p.description, pics: j.pics };
 }
 
-const loaded = new Set();   // fremde Bilder, die der Nutzer auf dieser Seite schon geladen hat (bis zum Neuladen)
+const loaded = new Set();   // Bilder, die der Nutzer auf dieser Seite schon geladen hat (bis zum Neuladen)
 
 function external(el, s) {
   const key = s.urls[0], hosts = s.urls.map((u) => new URL(u).host);
@@ -132,6 +133,12 @@ function external(el, s) {
 
 function picture(el, c, big) {
   if (c.too_large) { el.innerHTML = `<span class="muted small">${e(c.content_type)} · ${e(c.size)} bytes (too large for a preview)</span>`; return; }
+  if (isImage(c) && ask && !loaded.has(c)) {
+    el.innerHTML = `<div class="tdext"><button type="button" class="alt">Load picture</button>
+      <p class="muted small">From an inscription · ${e(c.content_type)} · ${e(c.size)} bytes</p></div>`;
+    el.querySelector('button').onclick = () => { loaded.add(c); picture(el, c, big); };
+    return;
+  }
   if (isImage(c)) {
     const img = document.createElement('img');
     img.alt = ''; img.className = 'dimg'; img.src = `data:${c.content_type};base64,${c.base64}`;
