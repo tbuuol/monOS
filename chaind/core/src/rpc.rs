@@ -740,7 +740,7 @@ mod http_tests {
     fn cookie_port_share_port_and_block_methods() {
         let (c, d) = chain(3);
         let pool = Arc::new(Pool::new(64 << 20));
-        let mempool = Arc::new(std::sync::Mutex::new(crate::mempool::Mempool::new("t", pool.clone(), crate::mempool::DEFAULT_MIN_FEE_PER_KB)));
+        let mempool = Arc::new(std::sync::Mutex::new(crate::mempool::Mempool::new("t", pool.clone(), crate::mempool::TEST_MIN_FEE_PER_KB)));
         let ctx = Arc::new(RpcCtx { chain: c.clone(), module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None, coins: None, txindex: None });
         let cookie = write_cookie(&d.join(".cookie")).unwrap();
         let (a1, a2) = (free_port(), free_port());
@@ -831,7 +831,7 @@ mod http_tests {
         }
         let (c, _d) = chain(3);
         let pool = Arc::new(Pool::new(64 << 20));
-        let mempool = Arc::new(std::sync::Mutex::new(crate::mempool::Mempool::new("t", pool.clone(), crate::mempool::DEFAULT_MIN_FEE_PER_KB)));
+        let mempool = Arc::new(std::sync::Mutex::new(crate::mempool::Mempool::new("t", pool.clone(), crate::mempool::TEST_MIN_FEE_PER_KB)));
         let mut ctx = RpcCtx { chain: c.clone(), module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None, coins: None, txindex: None };
         let id = json!("07".repeat(32));
         assert_eq!(call(&ctx, "gettxout", &[id.clone(), json!(1)], true).unwrap_err().0, -1, "no coin index: an error, not null");

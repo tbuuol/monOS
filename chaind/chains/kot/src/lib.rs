@@ -42,6 +42,11 @@ impl ChainModule for Kot {
         }
     }
 
+    /// 10 sat/vByte (Kotia Core main.h DEFAULT_MIN_RELAY_TX_FEE 10000)
+    fn min_fee_per_kb(&self, chain: &str) -> Option<u64> {
+        self.params(chain).map(|_| 10_000)
+    }
+
     fn start(&self, _chain: &str, view: ChainView, conf: &ChainConf) -> Result<ModuleRun, String> {
         let idx = Arc::new(index::Index::open(&view.dir)?);
         let name = format!("{}-idx", view.chain);

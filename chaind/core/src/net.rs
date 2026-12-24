@@ -1259,7 +1259,7 @@ mod tests {
         for b in [1u8, 2] {
             m.insert(outkey(&Hash256([b; 32]), 0), Coin { value: 10_000_000, height: 10, coinbase: false, pegout: false, script: vec![0x51] });
         }
-        let mp = Arc::new(Mutex::new(Mempool::new("t", pool, crate::mempool::DEFAULT_MIN_FEE_PER_KB)));
+        let mp = Arc::new(Mutex::new(Mempool::new("t", pool, crate::mempool::TEST_MIN_FEE_PER_KB)));
         c.net.set_txs(mp.clone(), Arc::new(Coins(m)));
         (c, mp, d)
     }

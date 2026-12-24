@@ -6,7 +6,7 @@ use crate::config::{ChainConf, ChainEntry, Watcher};
 use crate::log::log;
 use crate::module::{ChainModule, ChainView, Progress};
 use crate::ram::Pool;
-use crate::mempool::{Mempool, DEFAULT_MIN_FEE_PER_KB};
+use crate::mempool::Mempool;
 use crate::rpc::{self, RpcCtx};
 use crate::slot::InitSlot;
 use crate::sync::Chain;
@@ -53,6 +53,7 @@ impl Engine {
     fn start_chain(&mut self, e: &ChainEntry) -> Result<(), String> {
         let module = self.modules.iter().find(|m| m.name() == e.module).ok_or_else(|| format!("no module '{}' is compiled in", e.module))?;
         let params = module.params(&e.name).ok_or_else(|| format!("module '{}' has no chain '{}'", e.module, e.name))?;
+        let min_fee = module.min_fee_per_kb(&e.name).ok_or_else(|| format!("module '{}' names no minimum fee for '{}'", e.module, e.name))?;
         let base = self.root.join(&e.name);
         let conf = ChainConf::load(&base.join("chain.conf"));
         // where it is kept, as the chain's conf says: `dir` = the chain's directory (the module's database, the RPC
@@ -61,7 +62,7 @@ impl Engine {
         let blocks_dir = conf.get("blocks_dir").map(PathBuf::from).unwrap_or_else(|| dir.clone());
         let progress = Arc::new(Progress::default());
         let chain = Chain::open(&e.name, params, &blocks_dir, &conf, self.pool.clone(), self.slot.clone(), progress.clone())?;
-        let mempool = Arc::new(std::sync::Mutex::new(Mempool::new(&e.name, self.pool.clone(), conf.get_u64("min_fee_per_kb", DEFAULT_MIN_FEE_PER_KB))));
+        let mempool = Arc::new(std::sync::Mutex::new(Mempool::new(&e.name, self.pool.clone(), min_fee)));
         let blocks_out = Arc::new(crate::module::BlockOut::default());
         let view = ChainView { chain: e.name.clone(), params, dir: dir.clone(), store: chain.store.clone(), progress: progress.clone(), mem: self.pool.clone(), mempool: mempool.clone(), blocks_out: blocks_out.clone() };
         let handles = chain.spawn();

@@ -99,7 +99,7 @@ impl ReorgPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mempool::{outkey, Coin, OutKey, DEFAULT_MIN_FEE_PER_KB};
+    use crate::mempool::{outkey, Coin, OutKey, TEST_MIN_FEE_PER_KB};
     use crate::ram::Pool;
     use arcade_chain::Hash256;
     use std::collections::HashMap;
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn a_reorg_brings_back_the_old_blocks_transactions_not_what_the_new_chain_spent() {
         let p = &arcade_chain::params::LITECOIN_REGTEST;
-        let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), DEFAULT_MIN_FEE_PER_KB);
+        let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), TEST_MIN_FEE_PER_KB);
         let mut rp = ReorgPool::new();
         let mut file = Vec::new();
         // in the mempool before: a (coin 1); old block 5: b (coin 2)
@@ -198,7 +198,7 @@ mod tests {
         let p = &arcade_chain::params::LITECOIN_REGTEST;
         let stake = tx(&[(Hash256([2; 32]), 0)], &[(0, vec![]), (10_500_000, vec![0x51])]);
         for (pos, want) in [(true, 0), (false, 1)] {
-            let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), DEFAULT_MIN_FEE_PER_KB);
+            let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), TEST_MIN_FEE_PER_KB);
             let mut rp = ReorgPool::new();
             let mut file = Vec::new();
             rp.took(5, Some(block(&mut file, &[&coinbase(5), &stake])));

@@ -8,7 +8,7 @@
 //!
 //! Everything a chain needs beyond that is in the chain's own `chain.conf` (`<data>/<name>/chain.conf`): `dir` (its
 //! directory: the module's database, the RPC cookie), `blocks_dir` (the core's files: headers, raw blocks; default `dir`),
-//! `rpc`, `rpc_share`, `cookie`, `peers`, `downloaders`, `batch`, `relay`, `min_fee_per_kb` (`ChainConf`).
+//! `rpc`, `rpc_share`, `cookie`, `peers`, `downloaders`, `batch`, `relay` (`ChainConf`).
 //! The core keeps no list of chains of its own: what is in this file is what runs.
 
 use std::collections::HashMap;

@@ -32,8 +32,8 @@ pub struct Home {
     pub pkh: u8,
     pub p2sh: u8,
     pub sig_magic: &'static str,
-    /// Gebuehr je kB und Staubgrenze (kleinste Einheit) wie wallets.rs fee_policy "kot" (chaind kotia
-    /// min_fee_per_kb 10000 = 10 sat/vByte, Nutzer 2026-12-01; Staub 0,01 KOT)
+    /// Gebuehr je kB und Staubgrenze (kleinste Einheit) wie wallets.rs fee_policy "kot" (10 sat/vByte wie
+    /// im Kettenmodul, Nutzer 2026-12-01; Staub 0,01 KOT)
     pub fee_per_kb: u64,
     pub dust: u64,
 }
