@@ -67,6 +67,17 @@ fn segwit_address(n: &Net, a: &str) -> Result<String, String> {
     Ok(a.trim().to_ascii_lowercase())
 }
 
+/// Where an inscription or runes may go (user 2026-12-22): a native SegWit address only, never Legacy, P2SH or Taproot -
+/// there this wallet and many others would not see them. -> the output script
+fn ord_recipient(n: &Net, to: &str) -> Result<String, String> {
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let script = crate::wallets::script_to(p, to).map_err(|_| "Invalid recipient address".to_string())?;
+    if script.len() != 44 || !script.starts_with("0014") {
+        return Err(format!("Inscriptions and runes go to Native SegWit addresses only ({}1q…).", p.bech32_hrp.unwrap_or("")));
+    }
+    Ok(script)
+}
+
 /// Everything the tab shows for one address
 pub fn view(node: &dyn Node, n: &Net, address: &str) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
@@ -655,7 +666,7 @@ pub fn send_offer(node: &dyn Node, n: &Net, address: &str, id: &str, to: &str, r
     if to.starts_with('@') {
         return Err("Inscriptions go to addresses only (no @name).".into());
     }
-    let to_script = crate::wallets::script_to(p, to).map_err(|_| "Invalid recipient address".to_string())?;
+    let to_script = ord_recipient(n, to)?;
     let min = crate::wallets::min_rate(n.net);
     if !(rate.is_finite() && rate >= min && rate <= 10_000.0) {
         return Err(format!("The fee must be at least {min} sat/vByte."));
@@ -937,7 +948,7 @@ pub fn rune_send_offer(node: &dyn Node, n: &Net, address: &str, rune: &str, amou
     if to.starts_with('@') {
         return Err("Runes go to addresses only (no @name).".into());
     }
-    let to_script = crate::wallets::script_to(p, to).map_err(|_| "Invalid recipient address".to_string())?;
+    let to_script = ord_recipient(n, to)?;
     if to_script == mine {
         return Err("That is your own address.".into());
     }
@@ -2077,6 +2088,20 @@ mod tests {
         let outs: u64 = tx["outputs"].as_array().unwrap().iter().map(|o| o["value"].as_u64().unwrap()).sum();
         assert_eq!(50_000 - outs, tx["fee"].as_u64().unwrap());
         assert!(send_offer(&Fake(m.clone()), n, a, &id, "@tbuuol", 2.0).unwrap_err().contains("addresses only"));
+        // nur Native SegWit, auf allen Ketten mit Ord: nie Legacy, P2SH, Taproot oder P2WSH (Nutzer 2026-12-22)
+        for net in ["ltc", "ltctest", "btctest"] {
+            let (n, p) = (super::net(net).unwrap(), crate::wallets::params(net).unwrap());
+            let hrp = p.bech32_hrp.unwrap();
+            let bech = |v: u8, len: usize| crate::swaps::bech32_encode(hrp, v, &vec![7u8; len]);
+            assert_eq!(ord_recipient(n, &bech(0, 20)).unwrap(), format!("0014{}", "07".repeat(20)));
+            for bad in [crate::b58check(p.p2pkh_version, &[7; 20]), crate::b58check(p.p2sh_version, &[7; 20]), bech(1, 32), bech(0, 32)] {
+                assert!(crate::wallets::script_to(p, &bad).is_ok(), "{bad} is a valid address");
+                assert!(ord_recipient(n, &bad).unwrap_err().contains("Native SegWit addresses only"), "{bad}");
+            }
+        }
+        let taproot = crate::swaps::bech32_encode(crate::wallets::params(n.net).unwrap().bech32_hrp.unwrap(), 1, &[7; 32]);
+        assert!(send_offer(&Fake(m.clone()), n, a, &id, &taproot, 2.0).unwrap_err().contains("Native SegWit addresses only"));
+        assert!(rune_send_offer(&Fake(m.clone()), n, a, "LUNA•RUNE", "1", &taproot, 2.0).is_err());
         let mut r = m.clone();
         r.insert("ord_output".into(), out(json!({"RUNE": 5}), mine));
         assert!(send_offer(&Fake(r), n, a, &id, to, 2.0).unwrap_err().contains("runes"));

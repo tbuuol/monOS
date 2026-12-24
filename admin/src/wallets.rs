@@ -367,11 +367,12 @@ fn own_sums(cs: &[Value], pegout_maturity: u32) -> (u64, u64, u64, Option<u64>) 
 
 /// Zurueckgehaltene Coins fuer die Seite: "held"/"held_coins" (Inscription oder Runes, nicht in "confirmed"),
 /// "held_unchecked" (noch nicht geprueft: im Kontostand, aber gerade nicht ausgebbar)
-fn held_fields(item: &mut Value, cs: &[Value]) {
+fn held_fields(item: &mut Value, cs: &[Value], net: &str) {
     let ((n, sats), (u, _)) = crate::ordguard::sums(cs);
     if n > 0 {
         item["held"] = json!(sats);
         item["held_coins"] = json!(n);
+        item["held_what"] = json!(crate::ordguard::what(net));
     }
     if u > 0 {
         item["held_unchecked"] = json!(u);
@@ -743,12 +744,13 @@ pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
                 Ok(Err((h, tip))) => {
                     for (t, a, _) in &ns {
                         match own_coins(&net, port, a, pegout_maturity_of(p)) {
-                            Ok(cs) => {
+                            Ok(mut cs) => {
+                                crate::ordlent::mark(&net, &mut cs, false);
                                 let (confirmed, unconfirmed, young, least) = own_sums(&cs, pegout_maturity_of(p));
                                 let mut item = json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip, "confirmed": confirmed, "unconfirmed": unconfirmed, "coins": cs.len(),
                                     "sendable": tip.saturating_sub(h) <= SEND_LAG});
                                 maturing_fields(&mut item, young, least, pegout_maturity_of(p));
-                                held_fields(&mut item, &cs);
+                                held_fields(&mut item, &cs, &net);
                                 items.push(item);
                             }
                             Err(_) => items.push(json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip})),
@@ -758,11 +760,12 @@ pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
                 Ok(Ok(())) => {
                     for (t, a, _) in &ns {
                         match own_coins(&net, port, a, pegout_maturity_of(p)) {
-                            Ok(cs) => {
+                            Ok(mut cs) => {
+                                crate::ordlent::mark(&net, &mut cs, false);
                                 let (confirmed, unconfirmed, young, least) = own_sums(&cs, pegout_maturity_of(p));
                                 let mut item = json!({"type": t, "address": a, "ready": true, "confirmed": confirmed, "unconfirmed": unconfirmed, "coins": cs.len()});
                                 maturing_fields(&mut item, young, least, pegout_maturity_of(p));
-                                held_fields(&mut item, &cs);
+                                held_fields(&mut item, &cs, &net);
                                 items.push(item);
                             }
                             Err(e) => items.push(json!({"type": t, "address": a, "ready": false, "error": e})),
@@ -773,8 +776,13 @@ pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
             Src::Borrowed => {
                 let list: Vec<(String, Vec<u8>)> = ns.iter().map(|(_, a, s)| (a.clone(), s.clone())).collect();
                 for ((t, a, _), e) in ns.iter().zip(borrowed_state(&net, &list)) {
-                    items.push(json!({"type": t, "address": a, "ready": e.ok, "confirmed": if e.ok { json!(e.confirmed) } else { Value::Null },
-                        "unconfirmed": if e.ok { json!(0) } else { Value::Null }, "immature": e.immature, "coins": e.coins, "unchecked": e.unchecked, "status": e.status, "busy": e.busy, "own_index": e.own_index}));
+                    let mut cs = lent_coins(&e);
+                    crate::ordlent::mark(&net, &mut cs, false);
+                    let held = crate::ordguard::sums(&cs).0.1;
+                    let mut item = json!({"type": t, "address": a, "ready": e.ok, "confirmed": if e.ok { json!(e.confirmed.saturating_sub(held)) } else { Value::Null },
+                        "unconfirmed": if e.ok { json!(0) } else { Value::Null }, "immature": e.immature, "coins": e.coins, "unchecked": e.unchecked, "status": e.status, "busy": e.busy, "own_index": e.own_index});
+                    held_fields(&mut item, &cs, &net);
+                    items.push(item);
                 }
             }
         }
@@ -950,8 +958,19 @@ fn kind_of(s: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn lent_coins(e: &Entry) -> Vec<Value> {
+    e.list.iter().map(|c| json!({"txid": c.0, "vout": c.1, "sats": c.2, "height": c.3, "confirmations": Value::Null, "coinbase": false})).collect()
+}
+
 /// Die unverbrauchten Coins EINER Adresse auf einer Kette
+/// mit "held" an denen, auf denen etwas liegt (ordguard.rs mit eigenem Ord-Index, sonst ordlent.rs)
 pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, String> {
+    let mut coins = coins_unmarked(net, address)?;
+    crate::ordlent::mark(net, &mut coins, true);
+    Ok(coins)
+}
+
+fn coins_unmarked(net: &str, address: &str) -> Result<Vec<Value>, String> {
     let (p, src) = chain_of(net)?;
     let script = hex::decode(script_to(p, address)?).unwrap_or_default();
     kind_of(&script).ok_or("This address type is not kept here.")?;
@@ -967,7 +986,7 @@ pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, Stri
             if !e.ok {
                 return Err(if e.status.is_empty() { "being read …".into() } else { e.status });
             }
-            Ok(e.list.iter().map(|c| json!({"txid": c.0, "vout": c.1, "sats": c.2, "height": c.3, "confirmations": Value::Null, "coinbase": false})).collect())
+            Ok(lent_coins(&e))
         }
     }
 }
@@ -1056,7 +1075,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
         && !maturing(c, pegout_maturity_of(p)));
     // nie ausgegeben: Muenzen mit Inscription oder Runes (Nutzer 2026-12-22), auch nicht bei "All" oder einem Peg-in
-    let held_note = crate::ordguard::note(&coins, unit(net));
+    let held_note = crate::ordguard::note(&coins, net, unit(net));
     let ((held_n, held_sats), (unchecked_n, _)) = crate::ordguard::sums(&coins);
     coins.retain(|c| !blocked(c));
     coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
@@ -1108,7 +1127,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
     }
     offers.insert(id.clone(), (format!("#{net}"), tx.clone(), account.to_string()));
     Ok(json!({"offer": id, "tx": tx, "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": is_testnet(net), "all": all, "left": left, "min_rate": min_rate(net),
-        "held": held_sats, "held_coins": held_n, "held_unchecked": unchecked_n}))
+        "held": held_sats, "held_coins": held_n, "held_what": crate::ordguard::what(net), "held_unchecked": unchecked_n}))
 }
 
 /// Die Coins, die eine Bitte einer App ausgeben darf: bestaetigt, reif, ohne Inscription oder Runes; groesste zuerst
@@ -1285,10 +1304,10 @@ mod tests {
         assert_eq!(cs.iter().map(blocked).collect::<Vec<_>>(), [false, true, true, true]);
         assert_eq!(own_sums(&cs, 6), (100 + 800, 0, 0, None));
         let mut item = json!({});
-        held_fields(&mut item, &cs);
-        assert_eq!(item, json!({"held": 600, "held_coins": 2, "held_unchecked": 1}));
+        held_fields(&mut item, &cs, "ltc");
+        assert_eq!(item, json!({"held": 600, "held_coins": 2, "held_what": "an inscription or runes", "held_unchecked": 1}));
         let mut none = json!({});
-        held_fields(&mut none, &cs[..1]);
+        held_fields(&mut none, &cs[..1], "ltc");
         assert_eq!(none, json!({}));
     }
 

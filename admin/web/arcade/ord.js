@@ -439,12 +439,19 @@ function drawSend(box, addr) {
   box.innerHTML = `<div class="obox">
     <p class="ohelp">Sends one inscription to another address. Only the output that carries it moves (with its ${e(st.data.unit)} value); the fee comes from your free coins.</p>
     <label for="dsid">Inscription</label><select id="dsid">${list.map((i) => `<option value="${e(i.id)}"${i.id === act.sendId ? ' selected' : ''}>#${e(i.number)} · ${e(i.content_type || '?')}</option>`).join('')}</select>
-    <label for="dsto">To (address)</label><input id="dsto" autocapitalize="none" spellcheck="false">
+    <label for="dsto">To (Native SegWit address)</label><input id="dsto" autocapitalize="none" spellcheck="false">
     ${feeHtml('dsfee')}
     <div class="row"><button type="button" id="dsgo">Send …</button></div><div class="oresult" id="dsres"></div></div>`;
   box.querySelector('#dsid').onchange = (ev) => { act.sendId = ev.target.value; };
   const min = feeField(box, 'dsfee');
   box.querySelector('#dsgo').onclick = () => sendInscription(box, addr, min);
+}
+
+/** Inschriften und Runes gehen nur an Native SegWit (Nutzer 2026-12-22), nie an Legacy, P2SH oder Taproot -> Skript */
+export function ordTo(c, to) {
+  const s = T.scriptOf(c, to);
+  if (!/^0014[0-9a-f]{40}$/.test(s)) throw new Error(`Inscriptions and runes go to Native SegWit addresses only (${c.hrp || ''}1q…).`);
+  return s;
 }
 
 /** Prueft das Angebot der Box (Eingang 0 = der Ausgang der Inschrift, Ziel selbst aus der Adresse gerechnet) und signiert */
@@ -453,7 +460,7 @@ export function checkSend(o, k, c, satpoint, to) {
   const [stx, svout] = String(satpoint).split(':');
   if (tx.inputs[0]?.txid !== stx || String(tx.inputs[0]?.vout) !== svout) throw new Error('The box spends another output than the inscription\'s – nothing signed.');
   if (!tx.inputs.every((i) => i.script === k.segScript)) throw new Error('The box offered coins that are not on your SegWit address – nothing signed.');
-  const want = T.scriptOf(c, to);
+  const want = ordTo(c, to);
   if (tx.outputs[0]?.script !== want) throw new Error('Output 0 does not go to the address you typed – nothing signed.');
   if (tx.outputs[0].value !== tx.inputs[0].amount) throw new Error('Output 0 does not carry the whole inscription output – nothing signed.');
   if (tx.outputs.length > 2 || tx.outputs.slice(1).some((x) => x.script !== k.segScript)) throw new Error('The rest does not come back to you – nothing signed.');
@@ -469,7 +476,7 @@ async function sendInscription(box, addr, min) {
     const to = box.querySelector('#dsto').value.trim();
     if (!to) throw new Error('Please give the recipient\'s address.');
     if (to.startsWith('@')) throw new Error('Inscriptions go to addresses only (no @name).');
-    T.scriptOf(X.cp(), to);
+    ordTo(X.cp(), to);
     if (to.toLowerCase() === addr.toLowerCase()) throw new Error('That is your own address.');
     const rate = rateOf(box, 'dsfee', min());
     X.setBusy(true); btn.disabled = true; res.innerHTML = '';
@@ -684,7 +691,7 @@ export function checkMint(o, k, id) {
 export function checkRuneSend(o, k, c, id, units, to) {
   const tx = o.tx, outs = tx.outputs;
   if (!tx.inputs.every((i) => i.script === k.segScript)) throw new Error('The box offered coins that are not on your SegWit address – nothing signed.');
-  if (outs[0]?.script !== T.scriptOf(c, to)) throw new Error('Output 0 does not go to the address you typed – nothing signed.');
+  if (outs[0]?.script !== ordTo(c, to)) throw new Error('Output 0 does not go to the address you typed – nothing signed.');
   const { block, tx: n } = idOf(id);
   const want = T.hex(T.runestone({ edicts: [{ block, tx: n, amount: units, output: 0 }], ...(o.rest ? { pointer: 1 } : {}) }));
   if (outs[outs.length - 1]?.script !== want || outs[outs.length - 1].value !== 0) throw new Error('The runestone of the box does not send exactly this amount – nothing signed.');
@@ -701,7 +708,7 @@ function drawRuneAct(box, addr) {
     <label class="ocheck"><input type="radio" name="drop" value="send"${act.runeOp === 'send' ? ' checked' : ''}> Send</label>
     <label class="ocheck"><input type="radio" name="drop" value="etch"${act.runeOp === 'etch' ? ' checked' : ''}> Etch (create a rune)</label>
     <label for="drname">Rune (name or id)</label><input id="drname" autocapitalize="characters" spellcheck="false" list="drlist"><datalist id="drlist">${mine.map((r) => `<option value="${e(r[0])}">`).join('')}</datalist>
-    <div id="drsend"><label for="dramt">Amount</label><input id="dramt" inputmode="decimal"><label for="drto">To (address)</label><input id="drto" autocapitalize="none" spellcheck="false"></div>
+    <div id="drsend"><label for="dramt">Amount</label><input id="dramt" inputmode="decimal"><label for="drto">To (Native SegWit address)</label><input id="drto" autocapitalize="none" spellcheck="false"></div>
     <div id="dretch"><div id="dretchopen" class="etchopen"></div><p class="muted small">Name: letters A–Z, • or . between words. Etching takes two steps: a commit now, the reveal after 6 blocks (this form finds the commit again by the name – nothing is stored).</p>
     <label for="drdiv">Decimals (0–38)</label><input id="drdiv" inputmode="numeric" value="0"><label for="drsym">Symbol (one character, optional)</label><input id="drsym" maxlength="2">
     <label for="drpre">Premine (to you)</label><input id="drpre" inputmode="decimal"><label for="drper">Open minting: amount per mint</label><input id="drper" inputmode="decimal"><label for="drcap">Open minting: number of mints (cap)</label><input id="drcap" inputmode="numeric">${X.chain() === 'ltctest' ? `
@@ -735,7 +742,7 @@ async function runeGo(box, addr, min) {
       amountText = box.querySelector('#dramt').value.trim();
       if (!to) throw new Error('Please give the recipient\'s address.');
       if (to.startsWith('@')) throw new Error('Runes go to addresses only (no @name).');
-      T.scriptOf(X.cp(), to);
+      ordTo(X.cp(), to);
     }
     X.setBusy(true); btn.disabled = true; res.innerHTML = '';
     X.msg(box, 'Asking the index …', 'wait');

@@ -172,6 +172,16 @@ impl OrdSink {
     })
   }
 
+  /// Liegt auf dem Ausgang eine Inscription, liegen Runes darauf (None ohne Runen-Index)? Nur ob, ohne zu laden, welche.
+  pub fn holds(&self, outpoint: OutPoint) -> R<(bool, Option<bool>)> {
+    self.read(|r, s| {
+      let some = |k: &[u8]| Ok::<_, String>(s.get(r, k)?.is_some_and(|v| !v.is_empty()));
+      let inscriptions = some(&key::utxo(&outpoint))?;
+      let runes = if self.has_rune_index() { Some(some(&key::rune_balances(&outpoint))?) } else { None };
+      Ok((inscriptions, runes))
+    })
+  }
+
   pub fn get_inscriptions_for_output(&self, outpoint: OutPoint) -> R<Option<Vec<InscriptionId>>> {
     let Some(inscriptions) = self.get_inscriptions_on_output_with_satpoints(outpoint)? else {
       return Ok(None);

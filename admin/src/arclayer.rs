@@ -72,7 +72,7 @@ fn own_key(addr: &str) -> Result<Value, String> {
 pub(crate) fn me(app: &App, addr: &str) -> Out {
     let (mut conf, mut wait, mut error) = (0, 0, Value::Null);
     match crate::wallets::coins_on(app, NET, addr) {
-        Ok(coins) => coins.iter().for_each(|c| {
+        Ok(coins) => coins.iter().filter(|c| !crate::wallets::blocked(c)).for_each(|c| {
             let part = if c["confirmations"].as_u64() == Some(0) { &mut wait } else { &mut conf };
             *part += c["sats"].as_u64().unwrap_or(0);
         }),
