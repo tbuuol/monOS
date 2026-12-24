@@ -81,6 +81,8 @@ Bei Widerspruch gilt der Code von arcade-v1. „Martin“ in den Quellen ist der
 
 - Eine Arcade ohne eigene ARCADE-Chain **leiht** sie wie eine Coin-Chain über das Mesh (Rahmen `cr`, Angebot nennt
   Block 0). Eigene Calls: `arcade_headers [from, count]` (≤ 500), `arcade_coinscan`.
+  **monOS verleiht nur Köpfe und Blöcke**, keine Index-Daten (`arcade_coinscan` u. a. beantwortet es nicht und fragt es
+  nicht; Nutzer 2026-12-24).
 - Der Leiher **prüft alle Köpfe selbst** (Signatur, Auslosung, Zeitbeweis, D, Draw-Seed) und nimmt einen Block nur,
   wenn seine ID die der Köpfe an der Höhe ist und Transaktionen/Storage zu den Roots passen.
 - **Was er glaubt:** dass Transaktionen eines Blocks gültige Coins ausgeben (Schreiber mit Gewicht müsste lügen), dass

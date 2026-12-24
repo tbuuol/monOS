@@ -698,7 +698,7 @@ function curType() {
 const curAddr = () => (cw()?.addresses || []).find((a) => a.type === curType()) || null;
 const curUnit = () => cw()?.unit || cp()?.unit || (curChain === ACC ? HU : '');
 /** Zurueckgehaltene Coins (Admin ordguard.rs, Nutzer 2026-12-22): mit Inscription oder Runes, oder darauf noch nicht geprueft */
-const heldLine = (a, unit) => `${a.held_coins ? `<p class="muted">+${pep(a.held)} ${esc(unit)} held back: ${a.held_coins} coin${a.held_coins === 1 ? '' : 's'} with ${esc(a.held_what || 'an inscription')} – never spent as money${(a.held_what || '').includes('runes') ? ', only moved in the Ordinals tab' : ''}</p>` : ''}${a.held_unchecked ? `<p class="muted">${a.held_unchecked} coin${a.held_unchecked === 1 ? '' : 's'} not checked for inscriptions and runes yet – cannot be sent right now</p>` : ''}`;
+const heldLine = (a, unit) => `${a.held_coins ? `<p class="muted">+${pep(a.held)} ${esc(unit)} held back: ${a.held_coins} coin${a.held_coins === 1 ? '' : 's'} with ${esc(a.held_what || 'an inscription')} – never spent as money${(a.held_what || '').includes('runes') ? ', only moved in the Ordinals tab' : ''}</p>` : ''}${a.held_unchecked ? `<p class="muted">${a.held_unchecked} coin${a.held_unchecked === 1 ? '' : 's'} not checked for inscriptions yet – cannot be sent right now</p>` : ''}`;
 const isAccount = () => false;   // seit S4: das Kotia-Konto ist eine Kette wie jede andere (chainpay/chainsend)
 let accMode = null;       // mit welcher Ansicht walletArea zuletzt gebaut hat (Konto oder Muenzen)
 
@@ -947,7 +947,7 @@ function drawKonto() {
     body = '<p class="muted">For this chain the page needs your key once to derive your addresses.</p><div class="row"><button type="button" class="alt" id="unl">Unlock</button></div>';
   } else if (a.ready) {
     body = `<p class="big">${pep(a.confirmed)} <span class="unit">${esc(w.unit)}</span></p>
-      <p class="muted">available on this address${a.unconfirmed ? ` · +${pep(a.unconfirmed)} pending` : ''}${a.unchecked ? ` · ${a.unchecked} coin${a.unchecked === 1 ? '' : 's'} ${a.busy ? 'still being checked' : 'not checked'} (not counted)` : ''}</p>
+      <p class="muted">available on this address${a.unconfirmed ? ` · +${pep(a.unconfirmed)} pending` : ''}</p>
       ${a.immature ? `<p class="muted">+${pep(a.immature)} ${esc(w.unit)} mined, not mature yet (can be sent later)</p>` : ''}
       ${a.maturing ? `<p class="muted">+${pep(a.maturing)} ${esc(w.unit)} from an MWEB peg-out, maturing (${esc(a.maturing_confirmations)}/${esc(a.pegout_maturity)} confirmations) – can be sent after ${esc(a.pegout_maturity)}</p>` : ''}
       ${heldLine(a, w.unit)}`;
@@ -965,7 +965,7 @@ function drawKonto() {
   }
   const multi = (w.addresses || []).length > 1;
   const total = multi && w.total != null ? totalLine(w) : '';
-  el.innerHTML = `<p class="cname">${esc(w.name)} ${src} ${real}</p>${body}${total}${w.source === 'borrowed' && a?.ready ? `<p class="muted small">${a.own_index ? 'Borrowed: the coins come from this arcade\'s own index, made from blocks that at least three arcades agree on. Sending goes through the sharers.' : 'Borrowed: the sharer lists the coins and each one is checked here in its block; the sharer says whether it is still unspent.'}</p>` : ''}${
+  el.innerHTML = `<p class="cname">${esc(w.name)} ${src} ${real}</p>${body}${total}${w.source === 'borrowed' && a?.ready ? `<p class="muted small">Borrowed: the coins come from this arcade\'s own index, made from blocks that at least three arcades agree on. Sending goes through the sharers.</p>` : ''}${
     // Nutzer 2026-12-22 (Plan Eigene Knoten): geliehene Ketten haben keinen Ord-Index, dort haelt der Schutz nichts zurueck
     w.source === 'borrowed' ? '<p class="msg warn">Inscriptions are not recognized on borrowed chains: a coin that carries one looks like any other coin here and can be spent when you send.</p>' : ''}`;
   if ($('#unl')) $('#unl').onclick = async () => { busyNow = true; const ok = await unlock($('#acctbox'), 'Password to derive your addresses on all chains:'); busyNow = false; if (ok) { await loadWallets(); walletArea(); } };
@@ -1106,7 +1106,7 @@ async function loadWallets() {
   drawTypes();
   if (!isAccount()) {
     const before = $('#kbody')?.dataset.sig, w = cw(), a = curAddr();
-    const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.immature, a?.maturing, a?.maturing_confirmations, a?.held, a?.held_unchecked, a?.unchecked, a?.busy, a?.status, a?.address, a?.error, a?.sendable, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
+    const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.immature, a?.maturing, a?.maturing_confirmations, a?.held, a?.held_unchecked, a?.status, a?.address, a?.error, a?.sendable, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
     if (before !== sig) {
       drawKonto(); drawRecv();
       if ($('#kbody')) $('#kbody').dataset.sig = sig;
@@ -1278,7 +1278,7 @@ function sendFormChain() {
         [['Chain', name], ['From', `${from} (${W.TYPE_NAMES[type]})`], ['Amount', `${pep(shown)} ${offer.unit}`],
           ...(part ? [['Kind', 'Peg-in (into MWEB)'], ['Arrives on MWEB', `${MW.amount(part.arrives)} ${offer.unit}`], ['MWEB fee', `${MW.amount(part.fee)} ${offer.unit} (on top: ${String(rate)} sat/vByte × (100 per MWEB weight + 41 for the peg-in))`]] : []),
           ['Size', `${signed.vsize} vByte`], ['Fee', `${pep(offer.tx.fee)} ${offer.unit} (${signed.vsize} × ${String(rate)} + 1 sat)`],
-          ['Total', `${pep(total)} ${offer.unit}`], ...(offer.all ? [['After', offer.left || curAddr()?.immature || curAddr()?.unchecked ? `coins that are not mature or not checked stay${offer.left ? `, and ${offer.left} small ones (too many for one transaction)` : ''}` : offer.held_coins || offer.held_unchecked ? 'only the coins held back stay' : 'the address is empty']] : []),
+          ['Total', `${pep(total)} ${offer.unit}`], ...(offer.all ? [['After', offer.left || curAddr()?.immature ? `coins that are not mature stay${offer.left ? `, and ${offer.left} small ones (too many for one transaction)` : ''}` : offer.held_coins || offer.held_unchecked ? 'only the coins held back stay' : 'the address is empty']] : []),
           ...(offer.all && (offer.held_coins || offer.held_unchecked) ? [['Held back', [offer.held_coins ? `${offer.held_coins} coin${offer.held_coins === 1 ? '' : 's'} (${pep(offer.held)} ${offer.unit}) with ${offer.held_what || 'an inscription'} – not sent` : '', offer.held_unchecked ? `${offer.held_unchecked} not checked for inscriptions yet – not sent` : ''].filter(Boolean).join('; ')]] : [])],
         'Send', offer.testnet ? '' : `REAL MONEY on ${name}. A payment cannot be undone – check the address carefully.`);
       if (!ok) { msg(box, 'Cancelled.', 'muted'); return; }

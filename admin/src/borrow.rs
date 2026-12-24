@@ -9,7 +9,6 @@
 //!   - Bloecke nur roh (getblock h 0): Kennung = angefragter Hash, Merkle-Wurzel und Form (check_block_body),
 //!     Arbeit: scrypt/sha256d des Kopfes oder bei Merge-Mining der Elternblock (AuxPoW). Ohne pruefbare Arbeit
 //!     (Proof of Stake, DigiBytes Algorithmen) zaehlen Hash, Merkle-Wurzel und Form.
-//!   - Transaktionen nur roh (getrawtransaction t 0): ihr Hash = angefragte Kennung.
 //!   - Koepfe roh (getblockheader h false): Hash = angefragt (und die Arbeit, wo der Kopf sie allein traegt).
 //!   - Alles andere (Hoehe, Block an einer Hoehe, Mempool, unverbrauchte Coins, Gebuehren) ist das Wort des
 //!     Teilers. Ausfuehrliche Formen (getblock h 1/2, getrawtransaction t 1) werden nicht gefragt: sie liessen sich
@@ -385,19 +384,19 @@ fn ask_once(peer: &str, net: &str, calls: &[(String, Value)]) -> Result<Vec<Valu
     Ok(a.clone())
 }
 
-/// Was ein Aufruf sein darf: nur pruefbare (rohe) Formen der Lesungen, die Woerter des Teilers, Senden
+/// Was ein Aufruf sein darf: Bloecke und Koepfe in pruefbarer (roher) Form, Stand und Mempool des Knotens, Senden. Nichts
+/// aus einem Index des Teilers (Nutzer 2026-12-24: "wir nehmen auch keine Index Daten an"): keine Coins von Adressen
+/// (arcade_coinscan), kein gettxout, kein getrawtransaction - das sagt unser eigener Index (lent.rs)
 fn allowed(m: &str, p: &Value) -> Result<(), String> {
     let raw = |i: usize| matches!(p.get(i), None | Some(Value::Bool(false))) || p.get(i).and_then(Value::as_u64) == Some(0);
     match m {
-        "getblock" | "getrawtransaction" if raw(1) => Ok(()),
+        "getblock" if raw(1) => Ok(()),
         "getblockheader" if p.get(1) == Some(&Value::Bool(false)) => Ok(()),
-        "getblock" | "getrawtransaction" | "getblockheader" => Err(format!("{m}: only the raw form is borrowed (it can be checked)")),
+        "getblock" | "getblockheader" => Err(format!("{m}: only the raw form is borrowed (it can be checked)")),
         "getblockchaininfo" | "getblockcount" | "getbestblockhash" | "getblockhash" | "getrawmempool" | "getmempoolentry"
-        | "getmempoolinfo" | "gettxout" | "getdifficulty" | "estimatefee" | "estimatesmartfee" | "getnetworkinfo" | "sendrawtransaction" => Ok(()),
-        // die Coins von Adressen (arcade-v1 / arcade coinscan.py): das Wort des Teilers; wallets.rs prueft jede im Block
+        | "getmempoolinfo" | "getdifficulty" | "estimatefee" | "estimatesmartfee" | "getnetworkinfo" | "sendrawtransaction" => Ok(()),
         // ARCADE: die Koepfe ab einer Hoehe (arcade-v1 rpc.rs; arc.rs prueft jeden selbst)
         "arcade_headers" if p.get(0).and_then(Value::as_u64).is_some() && p.get(1).and_then(Value::as_u64).is_some_and(|n| (1..=crate::arc::LENT_HEADERS).contains(&n)) => Ok(()),
-        "arcade_coinscan" if p.get(0).and_then(|o| o["addresses"].as_array()).is_some_and(|a| !a.is_empty() && a.len() <= 20 && a.iter().all(Value::is_string)) => Ok(()),
         _ => Err(format!("{m} is not borrowed")),
     }
 }
@@ -445,12 +444,6 @@ fn check(p: &ChainParams, m: &str, params: &Value, a: &Value) -> Result<(), Stri
                 let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("block is not hex")?;
                 crate::arc::check_block(&raw, &want).map(|_| ())
             }
-            "getrawtransaction" => {
-                let want = params.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or("txid")?;
-                let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("tx is not hex")?;
-                let t = Tx::parse_with(&raw, &p.format).map_err(|_| "tx does not parse".to_string())?;
-                (t.txid == want).then_some(()).ok_or_else(|| "tx is not the one asked for".into())
-            }
             "getblockheader" => Err("ARCADE headers come only as arcade_headers".into()),
             "sendrawtransaction" => sent_txid_ok(p, params, r),
             _ => Ok(()),
@@ -478,12 +471,6 @@ fn check(p: &ChainParams, m: &str, params: &Value, a: &Value) -> Result<(), Stri
             work_ok(p, &b.header, Some(&b))
         }
         "sendrawtransaction" => sent_txid_ok(p, params, r),
-        "getrawtransaction" => {
-            let want = params.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or("txid")?;
-            let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("tx is not hex")?;
-            let t = Tx::parse_with(&raw, &p.format).map_err(|_| "tx does not parse".to_string())?;
-            (t.txid == want).then_some(()).ok_or_else(|| "tx is not the one asked for".into())
-        }
         "getblockheader" => {
             let want = params.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or("hash")?;
             let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("header is not hex")?;
@@ -501,31 +488,11 @@ fn check(p: &ChainParams, m: &str, params: &Value, a: &Value) -> Result<(), Stri
 /// Aufrufe [(method, params)] auf einer geliehenen Chain: (wer geantwortet hat, je Aufruf {"r"} oder {"e"}).
 /// Nur wenn der Betreiber das Leihen dieser Chain freigeschaltet hat.
 pub fn call(net: &str, calls: &[(String, Value)]) -> Result<(String, Vec<Value>), String> {
-    call_skip(net, calls, &[])
-}
-
-/// Wie `call`, aber ohne die Teiler in `skip` (Kennung): fuer einen Aufruf, den nicht jeder Teiler kann
-/// (arcade_coinscan: ein Teiler, der nur seinen Core teilt, sagt "does not answer").
-pub fn call_skip(net: &str, calls: &[(String, Value)], skip: &[String]) -> Result<(String, Vec<Value>), String> {
-    call_pick(net, calls, skip, &[])
-}
-
-/// Wie `call_skip`, aber die Teiler in `prefer` (Kennung, in dieser Reihenfolge) zuerst, soweit sie die Chain gerade
-/// anbieten; danach die anderen wie immer (wallets.rs: wer arcade_coinscan zuletzt beantwortet hat)
-pub fn call_pick(net: &str, calls: &[(String, Value)], skip: &[String], prefer: &[String]) -> Result<(String, Vec<Value>), String> {
     let l = lendable().iter().find(|l| l.net == net).ok_or("unknown chain")?;
     if st().lock().unwrap().borrow.get(net) != Some(&true) {
         return Err(format!("borrowing {} is off (Admin: Chains)", l.name));
     }
     not_paused(net, l.name)?;
-    // eine schon gepushte (gepruefte) Transaktion roh: ohne Frage an einen Teiler
-    if let [(m, p)] = calls {
-        if m == "getrawtransaction" && allowed(m, p).is_ok() {
-            if let Some(raw) = p.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).and_then(|h| pool_tx(net, &h)) {
-                return Ok(("local".repeat(4), vec![json!({"r": hex::encode(raw)})]));
-            }
-        }
-    }
     // der gepushte Mempool (nur hier, von den Teilern gesammelt): arcade_pool
     if calls.len() == 1 && calls[0].0 == "arcade_pool" {
         return Ok(("local".repeat(4), vec![json!({"r": pool(net)})]));
@@ -534,9 +501,7 @@ pub fn call_pick(net: &str, calls: &[(String, Value)], skip: &[String], prefer: 
         allowed(m, p)?;
     }
     let mut tried = Vec::new();
-    let mut order = sharers(net);
-    order.sort_by_key(|p| prefer.iter().position(|x| x == p).unwrap_or(usize::MAX)); // stabil: sonst wie sharers()
-    for peer in order.into_iter().filter(|p| !skip.contains(p)) {
+    for peer in sharers(net) {
         match ask_once(&peer, net, calls) {
             Ok(answers) => {
                 let mut bad = calls.iter().zip(&answers).find_map(|((m, p), a)| check(l.params, m, p, a).err().map(|e| format!("{m}: {e}")));
@@ -627,12 +592,10 @@ fn ask_some(net: &str, calls: &[(String, Value)], done: impl Fn(&[Vec<Value>]) -
     if got.is_empty() { Err(format!("no arcade sharing {} answered ({why})", l.name)) } else { Ok(got) }
 }
 
-/// Woran zwei Antworten verglichen werden. None: ein Fehler, keine Stimme. gettxout: nur ob und was dort liegt (die
-/// Bestaetigungen wachsen mit jedem Block und duerfen sich unterscheiden).
+/// Woran zwei Antworten verglichen werden. None: ein Fehler, keine Stimme
 fn vote(m: &str, a: &Value) -> Option<String> {
     let r = a.get("r")?;
     Some(match m {
-        "gettxout" if !r.is_null() => format!("{:?} {}", r["value"].as_f64(), r["scriptPubKey"]["hex"]),
         "getblockhash" => r.as_str()?.to_ascii_lowercase(),
         _ => r.to_string(),
     })
@@ -651,7 +614,7 @@ fn majority(calls: &[(String, Value)], got: &[Vec<Value>]) -> Vec<Option<Value>>
     }).collect()
 }
 
-/// Fuer Guthaben und Swaps, wo nur das Wort der Teiler zaehlt (gettxout, getblockhash): mehrere fragen, je Aufruf gilt die
+/// Fuer Swaps, wo nur das Wort der Teiler zaehlt (getblockhash): mehrere fragen, je Aufruf gilt die
 /// Mehrheit; ohne sie {"e"}. Teilt nur einer, gilt seine Antwort (die Admin-Seite warnt).
 pub fn call_agreed(net: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
     let got = ask_some(net, calls, |got| got.len() >= MIN_SHARERS || got.len() >= 2 && majority(calls, got).iter().all(Option::is_some))?;
@@ -1034,23 +997,14 @@ mod tests {
 
     #[test]
     fn the_majority_of_the_sharers_counts() {
-        let calls = vec![("gettxout".to_string(), json!(["aa", 0, true])), ("getblockhash".to_string(), json!([5]))];
-        let coin = |v: f64, conf: u64| json!({"r": {"value": v, "confirmations": conf, "scriptPubKey": {"hex": "51"}}});
-        let spent = json!({"r": null});
+        let calls: Vec<(String, Value)> = [4, 5].iter().map(|h| ("getblockhash".to_string(), json!([h]))).collect();
         let (h1, h2, err) = (json!({"r": "ab"}), json!({"r": "cd"}), json!({"e": [-8, "Block height out of range"]}));
         let got = |v: Vec<Vec<&Value>>| majority(&calls, &v.into_iter().map(|a| a.into_iter().cloned().collect()).collect::<Vec<_>>());
-        // zwei gegen einen: die Bestaetigungen duerfen sich unterscheiden, der Betrag nicht
-        let m = got(vec![vec![&coin(1.5, 7), &h1], vec![&spent, &h2], vec![&coin(1.5, 8), &h1]]);
-        assert_eq!((m[0].as_ref().unwrap()["r"]["value"].as_f64(), m[1].clone()), (Some(1.5), Some(h1.clone())));
-        // zwei sagen verbraucht: null ist eine Antwort
-        assert_eq!(got(vec![vec![&spent, &h1], vec![&spent, &h1], vec![&coin(1.5, 7), &h1]])[0], Some(spent.clone()));
+        // zwei gegen einen
+        assert_eq!(got(vec![vec![&h1, &h1], vec![&h2, &h2], vec![&h1, &h1]]), vec![Some(h1.clone()), Some(h1.clone())]);
         // eins gegen eins, und einer mit Fehler: keine Mehrheit
-        assert_eq!(got(vec![vec![&spent, &h1], vec![&coin(1.5, 7), &h2]]), vec![None, None]);
-        assert_eq!(got(vec![vec![&spent, &h1], vec![&spent, &err]]), vec![Some(spent.clone()), None]);
-        assert_eq!(got(vec![vec![&coin(1.5, 7), &h1], vec![&coin(2.5, 7), &h1]])[0], None);
-        // teilt nur einer, gilt er
-        assert_eq!(got(vec![vec![&spent, &h1]]), vec![Some(spent.clone()), Some(h1.clone())]);
-        assert_eq!((middle(vec![9, 5, 7]), middle(vec![9, 5]), middle(vec![9]), middle(vec![])), (Some(7), Some(5), Some(9), None));
+        assert_eq!(got(vec![vec![&h1, &h1], vec![&h2, &h2]]), vec![None, None]);
+        assert_eq!(got(vec![vec![&h1, &h1], vec![&h1, &err]]), vec![Some(h1.clone()), None]);
     }
 
     #[test]
@@ -1123,26 +1077,17 @@ mod tests {
     }
 
     #[test]
-    fn real_tx_passes_forged_fails() {
-        let (txid, raw) = (fixture("peptest-1570000.tx0"), fixture("peptest-1570000.tx0hex"));
-        let ask = json!([txid, 0]);
-        assert_eq!(check(p("test"), "getrawtransaction", &ask, &json!({"r": raw})), Ok(()));
-        assert!(check(p("test"), "getrawtransaction", &ask, &json!({"r": flip(&raw, 50)})).is_err());
-    }
-
-    #[test]
     fn only_checkable_forms_are_asked() {
         assert!(allowed("getblock", &json!(["00", 0])).is_ok());
         assert!(allowed("getblock", &json!(["00"])).is_ok());
         assert!(allowed("getblock", &json!(["00", 2])).is_err());
-        assert!(allowed("getrawtransaction", &json!(["00", true])).is_err());
         assert!(allowed("getblockheader", &json!(["00", false])).is_ok());
         assert!(allowed("getblockheader", &json!(["00"])).is_err());
-        // Coins von Adressen: nur die Form der Arcades, hoechstens 20 Adressen
-        assert!(allowed("arcade_coinscan", &json!([{"addresses": ["a", "b"]}])).is_ok());
-        assert!(allowed("arcade_coinscan", &json!([{"addresses": []}])).is_err());
-        assert!(allowed("arcade_coinscan", &json!([])).is_err());
-        assert!(allowed("arcade_coinscan", &json!([{"addresses": vec!["x"; 21]}])).is_err());
+        // nichts aus einem Index des Teilers (Nutzer 2026-12-24)
+        for (m, p) in [("arcade_coinscan", json!([{"addresses": ["a"]}])), ("getaddresscoins", json!(["a"])), ("gettxout", json!(["00", 0])),
+            ("getrawtransaction", json!(["00", 0])), ("omni_getbalance", json!(["a", 1])), ("ord_held", json!([[]]))] {
+            assert!(allowed(m, &p).is_err(), "{m}");
+        }
         for wallet in ["getbalance", "sendtoaddress", "dumpprivkey", "signrawtransaction", "listunspent", "stop"] {
             assert!(allowed(wallet, &json!([])).is_err(), "{wallet}");
         }

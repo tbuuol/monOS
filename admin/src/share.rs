@@ -6,9 +6,8 @@
 //! Knoten laeuft und synchron ist.
 //!
 //! Was andere fragen duerfen, beantwortet allein der Share-Port des Knotens (chaind CHAIND_RPC_SHARE, nur
-//! 127.0.0.1, ohne Cookie, nur Lesen der Chain + Weitergeben bereits signierter Transaktionen; die Sperre sitzt
-//! im Knoten selbst). Dieser Dienst kennt keine Cookies anderer Knoten und keine Schluessel. Zusaetzlich sperrt er
-//! selbst NEVER (was chaind nur ihm selbst erlaubt) und Namen, die keine Methoden sind.
+//! 127.0.0.1, ohne Cookie, nur Lesen der Chain + Weitergeben bereits signierter Transaktionen), und davon nur SERVED:
+//! Knotendaten, nichts aus unseren Index-DBs. Dieser Dienst kennt keine Cookies anderer Knoten und keine Schluessel.
 //!
 //! Grenzen: hoechstens PER_MINUTE Anfragen je Arcade und Minute (Swap-Einloesungen und -Rueckzahlungen ausgenommen), AT_ONCE_PER_PEER einer Arcade zugleich, CORE_AT_ONCE fuer alle
 //! zusammen (der Knoten arbeitet fuer uns selbst weiter), MAX_CALLS Aufrufe je Anfrage, MAX_ASKED Bytes je
@@ -184,16 +183,19 @@ pub fn own_nets() -> Vec<String> {
     chains().into_iter().map(|c| c.net).collect()
 }
 
-/// Was beantwortet wird (Nutzer 2026-12-21: "mach auch die Index-DBs fuer andere Arcades verfuegbar, natuerlich nur
-/// lesend"): alles, was der Share-Port des Knotens beantwortet. Der ist selbst die Liste (chaind rpc.rs SHARED + was das
-/// Modul teilt: Bloecke, TX, Mempool, fertig signierte TX weitergeben und die Index-Abfragen - Coins einer Adresse,
-/// Omni, Ordinals/Runes, LTC-20/BRC-20/Namen/Maps, MoonBrix - alle nur lesend), so kommt ein neuer Index ohne Liste
-/// hier dazu. Gesperrt bleibt, was am Knoten etwas aendert und chaind nur dem Admin selbst (uid 1001) erlaubt: die
-/// Beobachtungsliste der Swaps.
-const NEVER: &[&str] = &["watchaddress", "unwatchaddress"];
+/// Was beantwortet wird: nur, was der Knoten selbst ist - Bloecke, Koepfe, Stand, Mempool und das Weitergeben fertig
+/// signierter Transaktionen. Nichts aus unseren Index-DBs (Nutzer 2026-12-24: "Wir teilen keine Index daten mehr"): keine
+/// Coins und Adressen, keine Suche nach Transaktionen, kein Omni, Ordinals/Runes, MoonBrix, MWEB, LTC-20/BRC-20, Namen.
+/// Der Share-Port des Knotens beantwortet mehr (der Admin selbst liest dort), darum steht die Liste hier.
+const SERVED: &[&str] = &[
+    "getblockchaininfo", "getblockcount", "getbestblockhash", "getblockhash", "getblockheader", "getblock", "getdifficulty", "getnetworkinfo",
+    "getconnectioncount", "getrawmempool", "getmempoolinfo", "getmempoolentry", "sendrawtransaction",
+    // ARCADE: Koepfe
+    "arcade_headers",
+];
 
-fn served(_net: &str, m: &str) -> bool {
-    !m.is_empty() && m.len() <= 64 && m.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') && !NEVER.contains(&m)
+fn served(m: &str) -> bool {
+    SERVED.contains(&m)
 }
 
 const CHUNK: usize = 48 * 1024;
@@ -742,7 +744,7 @@ fn on_request(peer: &str, f: &Value, blob: Vec<u8>) {
 fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
     let Some(chain) = chains().into_iter().find(|c| c.net == net) else { return answer_err(peer, id, "unknown chain") };
     // nur served(); der Rest bekommt eine Absage an seiner Stelle
-    let asked: Vec<(String, Value)> = calls.iter().filter(|(m, _)| served(net, m)).cloned().collect();
+    let asked: Vec<(String, Value)> = calls.iter().filter(|(m, _)| served(m)).cloned().collect();
     // hoechstens CORE_AT_ONCE Anfragen fremder Arcades zugleich am Knoten
     {
         let (m, c) = core_slots();
@@ -765,7 +767,7 @@ fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
     let mut it = got.into_iter();
     let answers: Vec<Value> = calls
         .iter()
-        .map(|(m, _)| if served(net, m) { it.next().unwrap_or(json!({"e": [-32603, "no answer"]})) } else { json!({"e": [-32601, format!("a shared Core does not answer {m}")]}) })
+        .map(|(m, _)| if served(m) { it.next().unwrap_or(json!({"e": [-32603, "no answer"]})) } else { json!({"e": [-32601, format!("this arcade shares blocks, not its index: {m} is not answered")]}) })
         .collect();
     let data = Value::Array(answers).to_string().into_bytes();
     if data.len() > MAX_ANSWER {
@@ -1056,12 +1058,13 @@ mod tests {
     }
 
     #[test]
-    fn index_reads_are_served_the_swap_watch_never() {
-        for m in ["getblock", "getrawtransaction", "getaddresscoins", "omni_getbalance", "ord_inscription", "mb_owner", "sendrawtransaction"] {
-            assert!(served("ltc", m), "{m}");
+    fn only_node_data_is_served_nothing_of_an_index() {
+        for m in ["getblock", "getblockhash", "getblockheader", "getrawmempool", "sendrawtransaction"] {
+            assert!(served(m), "{m}");
         }
-        for m in ["watchaddress", "unwatchaddress", "", "getBlock", "x/../y", &"a".repeat(65)] {
-            assert!(!served("ltc", m), "{m}");
+        for m in ["getrawtransaction", "getaddresscoins", "gettxout", "getspender", "omni_getbalance", "ord_inscription", "ord_held", "mb_owner", "mweb_data",
+            "watchaddress", "unwatchaddress", "", "getBlock", "x/../y"] {
+            assert!(!served(m), "{m}");
         }
     }
 

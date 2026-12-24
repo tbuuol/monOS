@@ -4,8 +4,9 @@
 //!
 //! Ein Ort fuer alle: wallets.rs own_coins laesst hier jede Muenze eines eigenen Knotens markieren ("held"), jeder Sender
 //! laesst markierte weg (wallets::blocked). Gilt fuer jede Kette, deren chaind einen Ord-Index fuehrt; bekommt eine
-//! weitere Kette einen, ist sie ohne Liste hier dabei. Laesst sich eine Muenze nicht pruefen (Index noch nicht so weit,
-//! keine Antwort), gilt sie als nicht ausgebbar ("unchecked"), geraten wird nicht.
+//! weitere Kette einen, ist sie ohne Liste hier dabei. Auf tPEP und tARC antwortet unser Ledger (ledger.rs ord_ask). Nur
+//! eigene Index-DBs zaehlen: auf geliehenen Ketten gibt es keine Sperre (Nutzer 2026-12-24).
+//! Laesst sich eine Muenze nicht pruefen (Index noch nicht so weit, keine Antwort), gilt sie als nicht ausgebbar ("unchecked"), geraten wird nicht.
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -62,14 +63,17 @@ fn held(o: &Value) -> &'static str {
     }
 }
 
+/// Eine Kette, deren Ord-Index antworten muss (tut er es nicht, ist das ein Ausfall)
+fn known(net: &str) -> bool {
+    crate::ord::net(net).is_some() || crate::ledger::coin_run(net).is_some()
+}
+
 /// Was auf den gesperrten Coins einer Kette liegen kann, in Worten fuer die Seite
 pub fn what(net: &str) -> &'static str {
-    if crate::ord::net(net).is_some() {
-        "an inscription or runes"
-    } else if net == crate::arc::NET {
-        "a .arcade name"
-    } else {
-        "an inscription"
+    match net {
+        crate::arc::NET => "a .arcade name",
+        _ if crate::ord::net(net).is_some() => "an inscription or runes",
+        _ => "an inscription",
     }
 }
 
@@ -81,7 +85,7 @@ fn known_coins() -> &'static Mutex<HashMap<String, &'static str>> {
 /// Bestaetigte Muenzen markieren: "held" = "inscription", "runes", "inscription and runes" oder "unchecked"; ohne "held"
 /// ist die Muenze frei. Unbestaetigte gibt ohnehin kein Sender aus.
 pub fn mark(net: &str, coins: &mut [Value], ask: Ask) {
-    mark_with(net, crate::ord::net(net).is_some(), coins, ask, known_coins());
+    mark_with(net, known(net), coins, ask, known_coins());
 }
 
 fn mark_with(net: &str, known: bool, coins: &mut [Value], ask: Ask, seen: &Mutex<HashMap<String, &'static str>>) {
@@ -165,7 +169,7 @@ pub fn note(coins: &[Value], net: &str, unit: &str) -> String {
         s += &format!(" Held back: {} ({} {unit}) with {}{tab}.", n(h), crate::fmt_pep(hs), what(net));
     }
     if u > 0 {
-        s += &format!(" Not usable right now: {} ({} {unit}) not checked for inscriptions and runes yet – try again in a moment.", n(u), crate::fmt_pep(us));
+        s += &format!(" Not usable right now: {} ({} {unit}) not checked for inscriptions yet – try again in a moment.", n(u), crate::fmt_pep(us));
     }
     s
 }
@@ -220,7 +224,7 @@ mod tests {
         assert_eq!(why(&c), want);
         assert_eq!(sums(&c), ((3, 3000), (2, 2000)));
         assert!(note(&c, "ltc", "LTC").contains("LTC) with an inscription or runes – move") && note(&c, "ltc", "LTC").contains("3 coins") && note(&c, "ltc", "LTC").contains("2 coins") && note(&c[..1], "ltc", "LTC").is_empty());
-        assert!(note(&c[1..2], "doge", "DOGE").ends_with("with an inscription."), "ohne Reiter Ordinals kein Verweis darauf");
+        assert!(note(&c[1..2], "test", "tPEP").ends_with("with an inscription."), "ohne Reiter Ordinals kein Verweis darauf");
         // noch einmal: gefragt wird nur, was jung oder ungeprueft ist
         asked.lock().unwrap().clear();
         mark_with("x", false, &mut again, &ask, &seen);

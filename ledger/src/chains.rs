@@ -7,6 +7,7 @@ use arcade_arc::params::{Net, BLOCK_SECONDS, COIN, TESTNET};
 use arcade_chain::params::{by_key, ChainParams};
 use arcade_chain::Hash256;
 use arcade_chaindb::Indexer;
+use arcade_ledger::arcnames::ArcNamesIndexer;
 use arcade_ledger::engine::LedgerIndexer;
 use arcade_ledger::index::ProfileIndexer;
 use arcade_ledger::inscnames::InscNamesIndexer;
@@ -22,6 +23,7 @@ const TPEP_RULES: &str = "arcade-v1 c870e259 / 1";
 /// 2: mit den .arcade-Namen (inscnames)
 const TARC_RULES: &str = "arcade-v1 c870e259 / 2";
 const ORD_RULES: &str = "arcade-v1 c870e259 / ord 1";
+const COIN_RULES: &str = "arcade-v1 c870e259 / coins 1";
 
 /// Der Ledger der Arcade: Tokens, Markt, Inschriften, @namen, Profile, Beitraege
 const LEDGER: [&dyn Indexer; 3] = [&LedgerIndexer, &ProfileIndexer, &MessageIndexer];
@@ -99,6 +101,12 @@ pub fn tarc() -> Result<Chain, String> {
     Ok(Chain { net: "arctest", dir: "arctest", params: p, kind: Kind::Arc { net, zero, time: genesis.time, ledger }, start: p.index_start, rules: TARC_RULES, ixs: &WITH_NAMES })
 }
 
+/// Auf welchen Coins der ARCADE-Chain etwas liegt (die Stuecke von arcnames, je Coin): ein eigener Lauf, damit der Ledger
+/// dafuer nicht neu gelesen wird. Nur diese Zuordnung gilt; die Namen selbst liest der Ledger (inscnames).
+pub fn tarc_coins() -> Result<Chain, String> {
+    Ok(Chain { dir: "arctest-coins", rules: COIN_RULES, ixs: &[&ArcNamesIndexer], ..tarc()? })
+}
+
 /// Der Stand, den Block 0 nennt, geprueft gegen dessen Pruefsumme
 pub fn snapshot(want: &[u8; 32]) -> Result<Value, String> {
     use sha2::{Digest, Sha256};
@@ -125,6 +133,9 @@ mod tests {
         assert_eq!(zero.to_hex(), "afc2b0cf1de63951967e98c69480d2701dc0b10a90e85e02e096c043534c913a");
         assert_eq!(snapshot(ledger).unwrap()["tags"].as_array().unwrap().len(), 322);
         assert!(snapshot(&[0; 32]).is_err());
+        let k = tarc_coins().unwrap();
+        assert_eq!((k.net, k.dir, k.start, k.params.chain_no), ("arctest", "arctest-coins", 0, a.params.chain_no));
+        assert!(k.ixs.len() == 1 && arcade_ledger::arcnames::runs_on(k.params));
         assert_ne!(a.params.chain_no, p.params.chain_no);
     }
 }

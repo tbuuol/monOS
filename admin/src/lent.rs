@@ -3,9 +3,9 @@
 //! 2026-12-22: "Wallet und Swaps je Kette umstellen, sobald ihr Index fertig ist; Unbestaetigte Tx und Senden weiter ueber
 //! die Teiler").
 //!
-//! Alles hier antwortet nur, wenn lentd diese Kette bis zur Spitze gelesen hat (sonst sagt er -28); None heisst fuer jeden
-//! Aufrufer: wie bisher ueber die Teiler. So stellt sich jede Kette von selbst um, sobald ihr Index fertig ist, und
-//! zurueck, wenn lentd steht.
+//! Alles hier antwortet nur, wenn lentd diese Kette bis zur Spitze gelesen hat (sonst sagt er -28). None heisst: unser
+//! Index ist nicht (ganz) da. Coins, Kontostaende und wo eine Transaktion steht, fragen wir dann auch keinen anderen
+//! (Nutzer 2026-12-24: "wir nehmen auch keine Index Daten an"); nur Hoehen und Block-Kennungen nennen weiter die Teiler.
 
 use arcade_chain::{Hash256, Tx};
 use serde_json::{json, Value};
@@ -83,6 +83,17 @@ pub fn block_id(net: &str, h: u32) -> Option<Hash256> {
 /// In welchem Block eine Transaktion steht (lentd holt ihn dafuer noch einmal und sieht nach)
 pub fn tx_height(net: &str, txid: &str) -> Option<u32> {
     one(net, "getrawtransaction", json!([txid]))?["height"].as_u64()?.try_into().ok()
+}
+
+/// Eine bestaetigte Transaktion (lentd nennt den Block und holt ihn noch einmal)
+pub fn raw_tx(net: &str, txid: &str) -> Option<Vec<u8>> {
+    hex::decode(one(net, "getrawtransaction", json!([txid]))?["hex"].as_str()?).ok()
+}
+
+/// Sind diese Ausgaenge verbraucht (in einem Block)? None: der Index ist nicht da
+pub fn spent(net: &str, txid: &str, vouts: usize) -> Option<Vec<bool>> {
+    let calls: Vec<(&str, Value)> = (0..vouts).map(|n| ("gettxout", json!([txid, n]))).collect();
+    many(net, &calls)?.into_iter().map(|r| Some(r.ok()?.is_null())).collect()
 }
 
 /// Bestaetigungen einer Transaktion, von der eine der ersten vier Ausgaben noch nicht ausgegeben ist

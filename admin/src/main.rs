@@ -11,7 +11,7 @@
 //! HTTP nur auf 127.0.0.1 (Caddy reicht /admin/api/ nur aus dem LAN weiter). Keine privaten Schluessel, kein
 //! Signieren auf der Box.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -48,7 +48,6 @@ mod wallets;
 mod omni;
 mod ord;
 mod ordguard;
-mod ordlent;
 mod arc;
 mod appnets;
 mod arcpay;
@@ -424,15 +423,13 @@ fn clean_name(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_string()
 }
 
-/// Die Coins eines Kontos auf ARCADE (wallets.rs coins_on: vom eigenen Knoten; geliehen jede in ihrem geprueften Block
-/// nachgesehen): {txid, vout, sats, confirmations (1 = im Block), scriptPubKey}
+/// Die Coins eines Kontos auf ARCADE (wallets.rs coins_on: vom eigenen Knoten): {txid, vout, sats, confirmations (1 = im Block), scriptPubKey}
 pub(crate) fn utxos(app: &App, addr: &str) -> Result<Vec<Value>, String> {
     let h = home::key_hash(addr).ok_or("P2PKH addresses only")?;
     let arc = b58check(home::arcade().pkh, &h);
     let script = p2pkh_script(&h);
-    wallets::read_borrowed(arc::NET, &arc);
     // nur Coins im Block: was noch wartet, zeigt das Wallet an, ausgegeben wird es nicht (eigenes Wechselgeld: arcpay.rs);
-    // und keiner, auf dem etwas liegt (ordlent.rs)
+    // und keiner, der gesperrt ist
     Ok(wallets::coins_on(app, arc::NET, &arc)?.into_iter().filter(|c| c["confirmations"].as_u64() != Some(0) && !wallets::blocked(c))
         .map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"], "confirmations": 1, "scriptPubKey": script}))
         .collect())
