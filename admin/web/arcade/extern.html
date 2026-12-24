@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="referrer" content="no-referrer">
+<title>External picture</title>
+<style>html,body{margin:0;height:100%;background:#01070d;color:#8fb3c7;font:14px/1.4 sans-serif}body{display:grid;place-items:center;overflow:hidden}img,video{max-width:100%;max-height:100vh;object-fit:contain;display:block}p{margin:0;padding:1em;text-align:center}</style>
+</head>
+<body><p>Loading …</p>
+<script>
+// Zeigt EIN fremdes Bild oder Video (Adresse nach dem #), nur im abgeschotteten Rahmen der Token-Seite (tokdata.js).
+// Die Regeln stehen im Caddyfile: Bilder und Videos von https, sonst nichts. Kein Zugriff auf die Seite aussen herum.
+(function () {
+  var say = function (t) { var p = document.createElement('p'); p.textContent = t; document.body.replaceChildren(p); };
+  if (window.top === window) return say('');
+  var o;
+  try { o = JSON.parse(decodeURIComponent(location.hash.slice(1))); } catch (e) { return say('No picture.'); }
+  var urls = (Array.isArray(o.urls) ? o.urls : []).filter(function (u) { return /^https:\/\//.test(u); }).slice(0, 2);
+  // je Quelle erst die genannte Art, dann die andere; antwortet eine Quelle gar nicht, weiter zur naechsten
+  var next = function (i, second) {
+    if (i >= urls.length) return say('This picture is not available any more.');
+    var video = !!o.video !== second;
+    var el = document.createElement(video ? 'video' : 'img');
+    var done = false, timer;
+    var go = function (j, s) { if (done) return; done = true; clearTimeout(timer); el.removeAttribute('src'); next(j, s); };
+    var ok = function () { if (done) return; done = true; clearTimeout(timer); document.body.replaceChildren(el); };
+    if (video) { el.controls = true; el.loop = true; el.muted = true; el.playsInline = true; el.preload = 'metadata'; el.onloadedmetadata = ok; } else { el.alt = ''; el.onload = ok; }
+    el.onerror = function () { if (second) go(i + 1, false); else go(i, true); };
+    var wait = function () { if (!video && el.naturalWidth > 0) { timer = setTimeout(wait, 30000); return; } go(i + 1, false); };
+    timer = setTimeout(wait, 25000);
+    el.src = urls[i];
+  };
+  next(0, false);
+})();
+</script>
+</body>
+</html>

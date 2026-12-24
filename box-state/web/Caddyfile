@@ -89,6 +89,16 @@ liteworlds.quest {
 			request_buffers 1MiB
 		}
 	}
+	# Fremde Bilder der Token (IPFS, Weblinks; Nutzer 2026-12-24): nur diese eine Datei darf Bilder und Videos von aussen laden,
+	# erst nach einem Klick, immer in der Sandbox (keine Herkunft, kein Zugriff auf die Arcade), ohne Referer. Die Hashes
+	# gehoeren zu <style> und <script> in extern.html: aendert sich die Datei, muessen sie hier mit.
+	handle /extern.html {
+		root * /state/web/sites/arcade.liteworlds.quest
+		header Content-Security-Policy "sandbox allow-scripts; default-src 'none'; script-src 'sha256-MHp5tzWLQ3TmUItK9t/u022Eveviwc++wXRQRulvlRQ='; style-src 'sha256-llbc0dCGaWhh91W2FdcxfWMV+8ibJ3kor7H2VQEL5kM='; img-src https:; media-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+		header Referrer-Policy no-referrer
+		header Cache-Control no-cache
+		file_server
+	}
 	# LiteWorldsQuest beta: the house (WebSocket, sign-in through the arcade cookie) and the game page
 	handle /lwq/ws {
 		# Sicherheits-Fix 2026-12-21 (A-08): das Haus bekommt nie das 30-Tage-Cookie, nur ein Spiel-Ticket (60 s, nur
