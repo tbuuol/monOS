@@ -8,9 +8,10 @@
 //   Senden wie bisher: die Box prueft wie OmniLite, baut die Transaktion und laesst sie im Trockenlauf pruefen, der
 //   Browser signiert (Schluessel bleiben hier), /api/chainsend.
 import * as W from './wallet.js?v=13';
+import * as TD from './tokdata.js?v=1';
 
 let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, acct, cp, cw, curType, setType, panel, setBusy, txLink)
-export function setup(helpers) { X = helpers; }
+export function setup(helpers) { X = helpers; TD.setup(helpers, () => NET); }
 
 // Omnilayer auf tLTC und tBTC (Nutzer 2026-12-11): die Kette kommt aus dem Konto (X.chain()). Die Texte sind fuer tLTC
 // geschrieben; auf tBTC tauscht loc() Einheit, Name der Implementierung und Kette aus (die Saetze, die nur
@@ -85,11 +86,16 @@ function props() {
 
 // Litecoin main hat rund 4.500 Properties (2,7 MB): dort nie die ganze Liste, nur die Namen, die gebraucht werden
 const names = new Map();
-async function propName(id) {
+const datas = new Map();   // Kette:id -> Datenfeld (aendert sich nie)
+async function propLoad(id) {
   const k = `${NET}:${Number(id)}`;
-  if (!names.has(k)) names.set(k, (await q('omni_getproperty', [Number(id)])).name || 'Property');
-  return names.get(k);
+  if (names.has(k) && datas.has(k)) return k;
+  const p = await q('omni_getproperty', [Number(id)]);
+  names.set(k, p.name || 'Property'); datas.set(k, p.data || '');
+  return k;
 }
+const propName = async (id) => names.get(await propLoad(id));
+const propData = async (id) => datas.get(await propLoad(id));
 async function namesFor(ids) {
   const left = [...new Set(ids.map(Number))];
   await Promise.all([1, 2, 3, 4].map(async () => { while (left.length) await propName(left.pop()).catch(() => null); }));
@@ -164,7 +170,7 @@ async function drawList(body, addr) {
   body.innerHTML = `${resv}<div class="otoks">${toks.map((t) => {
     const extra = [num(t.reserved) ? `reserved ${e(t.reserved)}` : '', num(t.frozen) ? `frozen ${e(t.frozen)}` : '',
       num(t.pending_out) ? `<span class="tag wait">−${e(t.pending_out)} pending</span>` : '', String(t.balance) !== String(t.available) ? `balance ${e(t.balance)}` : ''].filter(Boolean).join(' · ');
-    return `<div class="otk olink" role="button" tabindex="0" data-id="${e(t.propertyid)}"><div class="otn"><b>${e(t.name || 'Property')}</b><span class="muted small mono">#${e(t.propertyid)}</span></div>
+    return `<div class="otk olink" role="button" tabindex="0" data-id="${e(t.propertyid)}"><span class="otpic hidden"></span><div class="otn"><b>${e(t.name || 'Property')}</b><span class="muted small mono">#${e(t.propertyid)}</span></div>
       <div class="amt pos">${e(t.available)}</div>${extra ? `<div class="muted small">${extra}</div>` : ''}</div>`;
   }).join('')}</div>
     <p class="muted small">Available = balance minus your own unconfirmed sends (as OmniLite shows it). Click a token for its details and actions.</p>`;
@@ -172,6 +178,20 @@ async function drawList(body, addr) {
   body.querySelectorAll('.olink').forEach((b) => {
     b.onclick = () => { resetToken(); st.detail = Number(b.dataset.id); drawDetail(body, addr, st.detail); actionsPane(actEl()); };
     b.onkeydown = (ev) => { if (ev.key === 'Enter') b.onclick(); };
+  });
+  // kleine Bilder (nur aus Inschriften, aus unserem Index), hoechstens vier Abfragen zugleich
+  const left = [...body.querySelectorAll('.olink')];
+  [1, 2, 3, 4].forEach(async () => {
+    while (left.length) {
+      const b = left.shift();
+      if (!b.isConnected) return;
+      const src = await propData(b.dataset.id).then(TD.thumb).catch(() => null);
+      if (!src) continue;
+      const img = document.createElement('img');
+      img.alt = ''; img.src = src;
+      const at = b.querySelector('.otpic');
+      at.replaceChildren(img); at.classList.remove('hidden');
+    }
   });
 }
 
@@ -219,10 +239,10 @@ async function drawDetail(body, addr, id, quiet = false) {
   st.info = info;
   const { p, tok } = info;
   const url = /^https?:\/\//i.test(p.url || '') ? `<a href="${e(p.url)}" target="_blank" rel="noopener noreferrer">${e(p.url)}</a>` : e(p.url || '');
-  const parts = [`<h3 class="oh">${e(p.name || 'Property')} <span class="muted small mono">#${e(id)}</span></h3>`,
-    kvh([['Issuer', `<span class="mono">${e(p.issuer)}</span>${info.issuer ? ' <span class="tag ok">you</span>' : ''}`], ['Type', e(typeName(p))],
+  const plain = ['text', 'empty'].includes(TD.parse(p.data).form);
+  const parts = [kvh([['Issuer', `<span class="mono">${e(p.issuer)}</span>${info.issuer ? ' <span class="tag ok">you</span>' : ''}`], ['Type', e(typeName(p))],
       ['Divisible', p.divisible ? 'yes' : 'no'], ['Total supply', e(p.totaltokens)], ['Category', e(p.category || '')], ['Subcategory', e(p.subcategory || '')],
-      ['URL', url], ['Description', e(p.data || '')], ['Created in tx', p.creationtxid ? txa(p.creationtxid) : ''],
+      ['URL', url], ['Description', plain ? e(p.data || '') : ''], ['Created in tx', p.creationtxid ? txa(p.creationtxid) : ''],
       ['Freezing', p.managedissuance ? (p.freezingenabled ? 'enabled' : 'disabled') : '']])];
   parts.push('<h4 class="oh">Your balance</h4>', tok
     ? kvh([['Available', e(tok.available)], ['Balance', String(tok.balance) !== String(tok.available) ? e(tok.balance) : ''], ['Reserved', num(tok.reserved) ? e(tok.reserved) : ''], ['Frozen', num(tok.frozen) ? e(tok.frozen) : ''],
@@ -255,13 +275,52 @@ async function drawDetail(body, addr, id, quiet = false) {
     : '<p class="muted small">No active offers.</p>');
   parts.push(`<details class="omore"><summary>All fields</summary><pre class="opre">${e(JSON.stringify(p, null, 2))}</pre></details>`,
     '<div class="row"><button type="button" class="alt" id="oback">Back to all tokens</button><button type="button" class="alt onlymob" id="oacts">Actions</button></div>');
-  body.innerHTML = parts.join('');
+  // oben Name, Bild und (bei NFTs) die einzelne Nummer: bleibt beim Auffrischen nach einem Block stehen, damit ein geladenes
+  // Bild nicht jedes Mal neu geholt wird
+  let top = quiet ? body.querySelector(`.otop[data-id="${id}"]`) : null;
+  if (!top) {
+    body.innerHTML = `<div class="otop" data-id="${e(id)}"><h3 class="oh">${e(p.name || 'Property')} <span class="muted small mono">#${e(id)}</span></h3><div class="tdview"></div>${info.nft ? '<div class="onft"></div>' : ''}</div><div class="orest"></div>`;
+    top = body.querySelector('.otop');
+    if (!plain) TD.view(top.querySelector('.tdview'), p.data).catch(() => { /* der rohe Inhalt steht unter "All fields" */ });
+    if (info.nft) drawNft(top.querySelector('.onft'), id, info);
+  }
+  if (quiet && info.nft && !top.querySelector('#onftn')) drawNft(top.querySelector('.onft'), id, info);   // inzwischen welche gemintet?
+  body.querySelector('.orest').innerHTML = parts.join('');
   body.querySelector('#oback').onclick = backToAll;
   const toRight = () => { X.panel('R'); actEl()?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); };
   body.querySelector('#oacts').onclick = toRight;
   body.querySelectorAll('.obuy').forEach((b) => { b.onclick = () => { st.act = 'buy'; st.pre = { offer: b.dataset.t }; st.sig = ''; actionsPane(actEl()); toRight(); }; });
   body.querySelectorAll('.opay').forEach((b) => { b.onclick = () => { st.act = 'dexpay'; st.pre = { seller: b.dataset.s }; st.sig = ''; actionsPane(actEl()); toRight(); }; });
   actionsPane(actEl(), quiet);
+}
+
+/** Eine einzelne NFT ansehen: Nummer eintippen oder blaettern, immer genau EINE Nummer je Abfrage (Nutzer 2026-12-22) */
+function drawNft(el, id, info) {
+  const max = () => Math.floor(num(st.info?.id === id ? st.info.p.totaltokens : info.p.totaltokens));
+  if (max() < 1) { el.innerHTML = '<h4 class="oh">NFTs</h4><p class="muted small">None minted yet.</p>'; return; }
+  let n = Number(info.ranges[0]?.tokenstart) || 1, seq = 0;
+  el.innerHTML = `<h4 class="oh">NFT</h4><div class="inrow"><button type="button" class="alt sm" data-d="-1" aria-label="Previous">‹</button><input id="onftn" inputmode="numeric" autocapitalize="none" spellcheck="false" aria-label="Token number"><button type="button" class="alt sm" data-d="1" aria-label="Next">›</button></div>
+    <p class="muted small onftof"></p><div class="tdview"></div><div class="onftkv"></div>`;
+  const inp = el.querySelector('#onftn'), pic = el.querySelector('.tdview'), kv = el.querySelector('.onftkv');
+  const show = async (k) => {
+    if (!Number.isInteger(k) || k < 1 || k > max()) { kv.innerHTML = `<p class="msg wait">Please enter a number from 1 to ${e(max())}.</p>`; pic.innerHTML = ''; seq++; return; }
+    n = k; inp.value = String(k);
+    const my = ++seq;
+    el.querySelector('.onftof').textContent = `Number ${k} of ${max()}`;
+    pic.innerHTML = '<p class="muted">Loading …</p>'; kv.innerHTML = '';
+    let d;
+    try { d = await q('omni_getnonfungibletokendata', [id, k]); } catch (err) { if (my === seq) { pic.innerHTML = ''; kv.innerHTML = `<p class="msg wait">${e(err.message)}</p>`; } return; }
+    if (my !== seq || !el.isConnected) return;
+    const t = (Array.isArray(d) ? d[0] : d) || {};
+    const read = await TD.view(pic, t.grantdata, () => my === seq).catch(() => false);
+    if (my !== seq || !el.isConnected) return;
+    if (!read) pic.innerHTML = '';
+    kv.innerHTML = kvh([['Owner', t.owner ? `<span class="mono">${e(t.owner)}</span>` : ''], ['Data', read ? '' : e(t.grantdata || '')], ['Issuer data', e(t.issuerdata || '')], ['Holder data', e(t.holderdata || '')]])
+      + (read ? `<details class="omore"><summary>Stored data</summary><pre class="opre">${e(t.grantdata)}</pre></details>` : '');
+  };
+  el.querySelectorAll('[data-d]').forEach((b) => { b.onclick = () => show(Math.min(max(), Math.max(1, n + Number(b.dataset.d)))); });
+  inp.onchange = () => show(/^\d+$/.test(inp.value.trim()) ? Number(inp.value.trim()) : NaN);
+  show(n);
 }
 
 // ------------------------------------------------------------------ Verlauf
@@ -321,6 +380,9 @@ const FEEADDR = F('feeaddress', 'Fee address (yours)', 'fee', { show: (v) => v._
 const FUNDNOTE = F('_fnote', '', 'note', { show: (v) => v._funded, html: 'All tLTC of the sending address are spent; the fee address pays the rest and gets the change (as OmniLite does).' });
 const NOFUND = (f) => ({ ...f, show: (v) => !v._funded });
 
+// Neue Token und NFTs tragen nur noch die ID einer Inschrift (Nutzer 2026-12-24): sie sagt selbst, was sie ist
+const INSC_HELP = 'Picture or description of the token: an inscription that is already in a block. Only its ID is stored, and it can never be changed later. Leave it empty for none.';
+
 /** Kurze Erklaerung "Was macht das?" je Aktion (oben im Formular) */
 const HELP = {
   create: 'Creates a new token (an Omni “property”) on Litecoin testnet. Your address becomes its issuer. The kind decides how the supply works – see the note below the kind.',
@@ -372,6 +434,7 @@ function actBuy(addr, given) {
     const pick = a.offers.find((o) => o.txid === st.pre.offer) || a.offers[0];
     if (!pick) { a.empty = 'No active DEx offers from other addresses right now.'; return; }
     a.f = [F('_offer', 'Offer', 'sel', { opts: a.offers.map((o) => [o.txid, offerLabel(o)]), def: pick.txid }),
+      F('_pic', '', 'slot'),
       F('amount', 'Amount to buy', 'amt', { def: pick.amountavailable }),
       F('override', 'Override the minimum-fee and payment-window checks (careful!)', 'bool', { more: true })];
   };
@@ -383,7 +446,18 @@ function actBuy(addr, given) {
     if (site().main) await namesFor(list.map((o) => o.propertyid));
     setup(list);
   };
-  a.onchange = (box, ev) => { if (ev.target.id === 'of-_offer') { const o = a.offers.find((x) => x.txid === ev.target.value); if (o) box.querySelector('#of-amount').value = o.amountavailable; } };
+  // Bild und Beschreibung des gewaehlten Angebots (nur wo mehrere Token zur Wahl stehen: in den Details stehen sie schon)
+  const pic = async (box) => {
+    const at = box.querySelector('#of-_pic'), sel = box.querySelector('#of-_offer');
+    if (!at || given) return;
+    const o = a.offers.find((x) => x.txid === sel.value), now = () => at.isConnected && sel.value === o?.txid;
+    at.innerHTML = '';
+    if (!o) return;
+    const data = await propData(o.propertyid).catch(() => '');
+    if (now() && !await TD.view(at, data, now).catch(() => true) && data && now()) at.innerHTML = `<p class="muted small brk">${e(data)}</p>`;
+  };
+  a.onready = pic;
+  a.onchange = (box, ev) => { if (ev.target.id === 'of-_offer') { const o = a.offers.find((x) => x.txid === ev.target.value); if (o) box.querySelector('#of-amount').value = o.amountavailable; pic(box); } };
   a.map = (v) => { const o = a.offers.find((x) => x.txid === v._offer); if (!o) throw new Error('Please pick an offer.'); return { toaddress: o.seller, propertyid: Number(o.propertyid), amount: v.amount, override: !!v.override }; };
   return a;
 }
@@ -416,7 +490,7 @@ function generalActions(addr) {
         F('issuerpercentage', 'Percentage for the issuer (0–255)', 'int', { def: '0', show: (v) => K(v) === 'crowd' }),
         F('_cnote', '', 'note', { show: (v) => K(v) === 'crowd', html: 'To take part in a crowdsale, others send the desired property to the issuer.' }),
         F('category', 'Category', 'text', { empty: true }), F('subcategory', 'Subcategory', 'text', { empty: true }),
-        F('url', 'URL', 'text', { empty: true }), F('data', 'Description', 'text', { empty: true })],
+        F('url', 'URL', 'text', { empty: true }), F('data', 'Inscription (optional)', 'insc', { empty: true, help: INSC_HELP })],
       map: (v) => {
         const out = strip(v);
         out.type = v._kind === 'nft' ? 5 : v._div ? 2 : 1;
@@ -460,7 +534,7 @@ function tokenActions(info, addr) {
     if (managed) {
       A.push({ k: 'grant', t: 'Mint', fixed, btns: [{ t: 'Next', fn: 'grant', title: 'Mint (grant)' }],
         f: [F('toaddress', 'To (optional, default: yourself)', 'to', { opt: true }), F('amount', info.nft ? 'Number of tokens' : 'Amount', 'amt'),
-          ...(info.nft ? [F('grantdata', 'Data for the new tokens (optional)', 'text', { opt: true })] : [])] });
+          ...(info.nft ? [F('grantdata', 'Inscription for the new tokens (optional)', 'insc', { opt: true, help: INSC_HELP })] : [])] });
       A.push({ k: 'revoke', t: 'Burn', fixed, btns: [{ t: 'Next', fn: 'revoke', title: 'Burn (revoke)' }], f: [F('amount', 'Amount', 'amt'), F('memo', 'Memo (optional)', 'text', { opt: true })] });
     }
     A.push({ k: 'issuer', t: 'Transfer ownership', fixed, btns: [{ t: 'Next', fn: 'changeissuer', title: 'Transfer ownership' }],
@@ -537,6 +611,9 @@ function field(f, addr) {
   const opt = (val, t) => `<option value="${e(val)}"${String(val) === String(v) ? ' selected' : ''}>${e(t)}</option>`;
   let h;
   switch (f.kind) {
+    case 'slot': h = `<div id="${id}" class="tdview"></div>`; break;
+    case 'insc': h = `${lbl}<select id="${id}-own" class="hidden" aria-label="Your inscriptions"></select><input id="${id}" class="oinsc" autocapitalize="none" spellcheck="false" placeholder="Inscription ID"><div class="tdview"></div><p class="msg wait oinscmsg"></p>
+      <div class="row"><button type="button" class="link oinscnew">New inscription …</button></div>${help}`; break;
     case 'note': h = `<p class="muted small">${e(f.html)}</p>`; break;
     case 'eco': h = `${lbl}<select id="${id}">${opt(2, 'Test ecosystem (2)')}${opt(1, 'Main ecosystem (1)')}</select>${help}`; break;
     case 'sel': h = `${lbl}<select id="${id}">${f.opts.map(([k, t]) => opt(k, t)).join('')}</select>${help}`; break;
@@ -612,6 +689,8 @@ async function drawForm(host, addr, act) {
       if (i.value.trim() === v) out.textContent = n;
     };
   });
+  box.querySelectorAll('.oinsc').forEach(inscField);
+  act.onready?.(box);
   if (!site().main && act.f.some((f) => f.kind === 'prop')) props().then(() => { if (box.isConnected) sync(box, act); }).catch(() => { /* Auswahl bleibt leer */ });
   let min = 1;
   X.api(`/api/feehint?chain=${NET}`).then((h) => {
@@ -626,6 +705,37 @@ async function drawForm(host, addr, act) {
     if (sug && sug > min) { const u = box.querySelector('#ofeeuse'); u.classList.remove('hidden'); u.onclick = () => { fe.value = String(sug); }; }
   }).catch(() => { const h = box.querySelector('#ofeehint'); if (h) h.textContent = 'No fee level – the minimum fee of the chain applies.'; const mf = box.querySelector('#of-minacceptfee'); if (mf && !mf.value) mf.value = acceptMinFee(min); });
   box.querySelectorAll('button[data-b]').forEach((b) => { b.onclick = () => submit(box, addr, act, act.btns[Number(b.dataset.b)], () => min); });
+}
+
+/** Feld "Inscription": eigene Inschriften zur Auswahl (Native-SegWit-Adresse des Kontos), ID von Hand, Vorschau darunter */
+function inscField(inp) {
+  const own = inp.parentElement.querySelector('select'), pic = inp.parentElement.querySelector('.tdview'), msg = inp.parentElement.querySelector('.oinscmsg');
+  const show = async () => {
+    const v = inp.value.trim(), now = () => inp.isConnected && inp.value.trim() === v;
+    pic.innerHTML = ''; msg.textContent = '';
+    if (own.options.length) own.value = [...own.options].some((o) => o.value === TD.inscId(v)) ? TD.inscId(v) : '';
+    if (!v) return;
+    try { const id = await knownInsc(v); if (now()) await TD.view(pic, id, now); } catch (err) { if (now()) msg.textContent = err.message; }
+  };
+  inp.onchange = show;
+  own.onchange = (ev) => { ev.stopPropagation(); inp.value = own.value; show(); };
+  inp.parentElement.querySelector('.oinscnew').onclick = () => document.querySelector('#ct [data-t="ord"]')?.click();
+  const a = addrs().find((x) => x.type === 'native');
+  if (!a) return;
+  X.api('/api/ord/view', { chain: NET, address: a.address }).then((d) => {
+    const l = d.inscriptions || [];
+    if (!l.length || !own.isConnected) return;
+    own.innerHTML = `<option value="">Choose one of yours …</option>${l.map((i) => `<option value="${e(i.id)}">#${e(i.number)} · ${e(i.content_type || '?')} · ${e(String(i.id).slice(0, 10))}…</option>`).join('')}`;
+    own.classList.remove('hidden');
+    own.value = [...own.options].some((o) => o.value === inp.value) ? inp.value : '';
+  }).catch(() => { /* die ID laesst sich weiter eintippen */ });
+}
+/** Die volle ID einer Inschrift, die unser Index kennt; sonst ein Fehler (was gespeichert ist, bleibt fuer immer) */
+async function knownInsc(v) {
+  const id = TD.inscId(v);
+  if (!id) throw new Error('This is not an inscription ID (64 characters, then i0).');
+  try { await TD.content(id); } catch (err) { throw new Error(/no such inscription|not found/.test(err.message) ? 'Our index does not know this inscription. Is the ID right, and is it already in a block?' : `The inscription could not be checked: ${err.message}`); }
+  return id;
 }
 
 const strip = (v) => Object.fromEntries(Object.entries(v).filter(([k]) => !k.startsWith('_')));
@@ -668,6 +778,7 @@ async function submit(box, addr, act, b, minRate) {
   if (rate < minRate()) return X.msg(box, `The fee must be at least ${String(minRate())} sat/vByte (otherwise the node will not take it).`);
   X.setBusy(true); btns.forEach((x) => { x.disabled = true; }); res.innerHTML = '';
   try {
+    if (!b.bare) for (const f of act.f) if (f.kind === 'insc' && params[f.k]) params[f.k] = await knownInsc(params[f.k]);
     if (!await X.unlock(box, 'To sign, I need your password (it signs the transaction):')) return;
     X.msg(box, 'Checking like OmniLite and building the transaction …', 'wait');
     // die Schluessel aller tLTC-Adressen dieses Kontos (Absender, Gebuehren-Adresse): nur hier im Browser
