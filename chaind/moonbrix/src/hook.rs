@@ -111,6 +111,28 @@ impl Lookup for On {
     }
 }
 
+/// Finds a transaction among the waiting ones first, then in the best chain
+struct OrPool(On);
+
+impl Lookup for OrPool {
+    fn find(&self, txid: &arcade_chain::Hash256) -> Result<Option<(u32, arcade_chain::Tx)>, String> {
+        if let Some(t) = self.0.view.mempool.lock().unwrap().txs.get(txid) {
+            return Ok(Some((u32::MAX, t.tx.clone())));
+        }
+        self.0.find(txid)
+    }
+}
+
+/// `mb_waiting([[tld, ip or name], ..])` (user 2026-12-24): the messages to these IPs that wait in the mempool, read
+/// only; a chain module with a mempool answers it itself
+pub fn waiting(view: &ChainView, tx: &Arc<TxIndex>, mb: &Mb, p: &[serde_json::Value]) -> Result<serde_json::Value, String> {
+    let (to, there) = crate::rpc::ips(&mb.store, p.first())?;
+    // copied out of the pool first: nothing else is asked while it is locked
+    let txs: Vec<arcade_chain::Tx> = view.mempool.lock().unwrap().txs_with(&crate::extract::maybe);
+    let look = OrPool(On { view: view.clone(), tx: tx.clone() });
+    Ok(serde_json::json!(crate::run::waiting(mb.net, &look, &txs, &to, &|t, ip| there.iter().any(|x| x.0 == t && x.1 == ip))))
+}
+
 impl Chain for On {
     fn stopping(&self) -> bool {
         self.view.stopping()

@@ -119,6 +119,12 @@ fn msgs(after: &str, rev: &str) -> Out {
     Ok(out)
 }
 
+/// Was im Mempool wartet (Nutzer 2026-12-24): jedes Mal alles, fuer jeden gleich; der Browser probiert wie bei `msgs`
+fn waiting() -> Out {
+    let items: Vec<Value> = ledger::waiting(NET).map_err(down)?.iter().map(|v| json!({"txid": v["txid"], "from": v["from"], "p": v["payload"]})).collect();
+    Ok(json!({"items": items}))
+}
+
 /// Eine private Nachricht als Ausgabe: nur das, was der Messenger baut, und nur, was in einen Eintrag passt
 fn message_out(payload: &str) -> Result<(u64, String), (u16, String)> {
     let p = hex::decode(payload).map_err(|_| (400, "message unreadable: not hex".to_string()))?;
@@ -207,6 +213,7 @@ pub fn api(app: &App, addr: &str, method: &str, op: &str, query: &str, b: &Value
     match (method, op) {
         ("GET", "me") => me(app, addr),
         ("GET", "msgs") => msgs(&q("after"), &q("rev")),
+        ("GET", "waiting") => waiting(),
         ("GET", "name") => {
             let mut v = crate::name_check_for(&q("q"), Some(addr));
             if v["ok"] == true && v["free"] == true {

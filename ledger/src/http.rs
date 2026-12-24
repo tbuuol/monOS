@@ -13,6 +13,7 @@
 //!   /explorer/<name>?net=&args=<json>    die Ledger-Seiten des Explorers (explore.rs)
 //!   /write/<art>?net=&who=&args=<json>    was eine Bitte auf die Kette schreiben wuerde (write.rs); gesendet wird hier nichts
 //!   /holder?net=&tag= | &address=        wer einen @namen auf genau dieser Kette haelt: {tag, address, height} oder null
+//!   /waiting?net=                       private Nachrichten im Mempool, die noch in keinem Block stehen (live.rs)
 //!   /rows?net=&table=&prefix=&after=&limit=   Zeilen einer Tabelle: [Schluessel (hex, ohne Kettennummer), Wert]
 
 use std::io::Read;
@@ -175,6 +176,7 @@ fn table(leds: &[Arc<Led>], ords: &[Arc<Led>], coins: &Arc<Led>, url: &str) -> R
             let h = num("h")?.ok_or("h is missing")?;
             Ok(json!({"h": h, "digest": engine::block_digest(&l.db, c, h).map_err(e)?, "records": engine::block_records(&l.db, c, h).map_err(e)?}))
         }
+        "/waiting" => Ok(json!({"items": l.waiting_messages()})),
         "/rows" => {
             let table = arg("table").ok_or("table is missing")?;
             let key = |k: Vec<u8>| [&c.to_be_bytes()[..], &k].concat();

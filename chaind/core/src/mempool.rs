@@ -167,6 +167,11 @@ impl Mempool {
         }
     }
 
+    /// The transactions `f` wants, in the order they came
+    pub fn txs_with(&self, f: &dyn Fn(&Tx) -> bool) -> Vec<Tx> {
+        self.order.iter().filter_map(|id| self.txs.get(id)).filter(|t| f(&t.tx)).map(|t| t.tx.clone()).collect()
+    }
+
     /// MWEB transactions from now on, checked against these coins (the MWEB index)
     pub fn set_mweb(&mut self, coins: Arc<dyn MwebCoins>) {
         self.mweb = Some(coins);

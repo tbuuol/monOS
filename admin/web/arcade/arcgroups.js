@@ -11,6 +11,8 @@ export const INVITE = '\u0000arcade-group/1\n', LEFT = '\u0000arcade-group-left/
 export const MOST = 50;
 const HEX64 = /^[0-9a-f]{64}$/, ID = /^[0-9a-f]{16}$/, ADDR = /^[1-9A-HJ-NP-Za-km-z]{25,64}$/;
 const now = () => Math.floor(Date.now() / 1000);
+/** So lange (s) bleibt stehen, was nicht mehr im Mempool wartet: bis dahin steht es in einem Block, oder es kam nie */
+export const HOLD_GONE = 60;
 const member = (m) => (m && HEX64.test(m.key) && ADDR.test(m.address) ? { tag: /^[a-z0-9_]{1,24}$/i.test(m.tag || '') ? m.tag : null, key: m.key, address: m.address } : null);
 const extras = (v) => ({
   admins: (Array.isArray(v?.admins) ? v.admins : []).filter((k) => HEX64.test(k)).slice(0, 200),
@@ -36,6 +38,9 @@ export const isAdmin = (g, key) => g.creator === key || g.v1.admins.includes(key
 export function book(me, address) {
   const raw = [], seen = new Set(), opened = new Map(), local = new Map(), readers = new Map(), direct = M.reader(me);
   let groups = new Map(), mails = [], lines = [];
+  const pool = new Map();   // txid -> was im Mempool wartet: {it, tried (Schluessel), e (geoeffnet) oder null, last}
+  let came = 0;
+  const waits = () => [...pool.values()].map((w) => w.e).filter((e) => e && !opened.has(e.id));
   const entry = (it, x, gid) => ({ ...M.parseBody(x.message), id: x.first, sender: x.sender, from: it.from, h: it.h, t: it.t || 0, gid, n: it.n, stamp: x.stamp });
 
   function newest(g) { let x = g; for (let i = 0; x.next && groups.has(x.next) && i < 1000; i++) x = groups.get(x.next); return x; }
@@ -80,7 +85,8 @@ export function book(me, address) {
   function replay() {
     groups = new Map(); mails = []; lines = [];
     const early = new Map();   // Zeilen aus der Zeit vor unserer Einladung
-    const all = [...opened.values(), ...[...local.values()].filter((e) => !opened.has(e.id))].sort((a, b) => a.h - b.h || a.n - b.n);
+    const wait = waits(), had = new Set(wait.map((e) => e.id));
+    const all = [...opened.values(), ...wait, ...[...local.values()].filter((e) => !opened.has(e.id) && !had.has(e.id))].sort((a, b) => a.h - b.h || a.n - b.n);
     for (const e of all) {
       if (e.gid) { if (groups.has(e.gid)) line(e); else early.set(e.gid, [...(early.get(e.gid) || []), e]); continue; }
       if (e.stamp != null || !e.text.startsWith(INVITE)) { mails.push(e); continue; }
@@ -97,6 +103,20 @@ export function book(me, address) {
       for (; r.at < raw.length; r.at++) {
         const it = raw[r.at], x = r.read.add(it.txid, it.from, it.p);
         if (x && !opened.has(x.first)) { opened.set(x.first, entry(it, x, g.id)); n++; }
+      }
+    }
+    return n;
+  }
+  /** Wartendes mit unserem und den Gruppenschluesseln probieren, jeden Schluessel nur einmal */
+  function openPool() {
+    let n = 0;
+    for (const w of pool.values()) {
+      if (w.e || seen.has(w.it.txid)) continue;
+      for (const [gid, key] of [[null, me], ...[...groups.values()].map((g) => [g.id, g.key])]) {
+        if (w.tried.has(gid)) continue;
+        w.tried.add(gid);
+        const x = M.reader(key).add(w.it.txid, w.it.from, w.it.p);
+        if (x) { w.e = entry(w.it, x, gid); n++; break; }
       }
     }
     return n;
@@ -121,8 +141,31 @@ export function book(me, address) {
         const got = direct.add(x.txid, x.from, x.p);
         if (got) opened.set(got.first, entry(x, got, null));
       }
-      if (raw.length) { replay(); if (openLines()) replay(); }
+      for (const id of pool.keys()) if (seen.has(id)) pool.delete(id);   // steht jetzt in einem Block
+      if (raw.length) { replay(); if (openLines()) replay(); if (openPool()) replay(); }
       return [...mails, ...lines].filter((e) => !before.has(e.id) && opened.has(e.id));
+    },
+    /** Was im Mempool wartet, jedes Mal die ganze Liste (wie v1 nur Nachrichten aus einer Transaktion).
+     *  -> {fresh: Eintraege, die neu dazukamen, gone: etwas von uns wartet dort nicht mehr (steht es im Block?)} */
+    waiting(items) {
+      const t = now(), before = new Set(waits().map((e) => e.id)), there = new Set();
+      let changed = false, gone = false;
+      for (const it of items) {
+        there.add(it.txid);
+        if (seen.has(it.txid)) continue;
+        const w = pool.get(it.txid);
+        if (w) w.last = t; else pool.set(it.txid, { it: { ...it, h: Infinity, t, n: 1e9 + came++ }, tried: new Set(), e: null, last: t });
+      }
+      for (const [id, w] of pool) {
+        if (there.has(id)) continue;
+        if (w.e && t - w.last < HOLD_GONE) { gone = true; continue; }
+        pool.delete(id);
+        changed ||= !!w.e;
+      }
+      if (openPool()) { replay(); openLines(); openPool(); changed = true; }   // eine wartende Einladung bringt einen Schluessel mit
+      if (changed) replay();
+      const now_ = new Set(waits().map((e) => e.id));
+      return { fresh: [...mails, ...lines].filter((e) => now_.has(e.id) && !before.has(e.id)), gone, changed };
     },
     /** Eben Gesendetes, bis es in einem Block steht. gid: an diese Gruppe; sonst eine Einladung an uns selbst */
     sent(id, text, gid, more) {

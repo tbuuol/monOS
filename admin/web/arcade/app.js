@@ -12,7 +12,7 @@ import * as O from './omni.js?v=19';
 import * as S from './swap.js?v=4';
 import * as D from './ord.js?v=15';
 import * as U from './upload.js?v=11';
-import * as MT from './mbtools.js?v=12';
+import * as MT from './mbtools.js?v=13';
 import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=2';
 import * as N from './notify.js?v=3';
@@ -35,9 +35,10 @@ let A = null;                      // arc.js, sobald gebraucht
 const $ = (s) => document.querySelector(s);
 const P = { L: $('#L'), M: $('#M'), R: $('#R') };   // Inhalte der drei Panels
 let acct = null;      // entsperrtes Konto (nur in diesem Tab): {words, priv, pub, address, login, msg}
-let timer = null;
+let timer = null, quickTimer = null;
 const draft = { to: '', tx: '' };   // halb geschriebene Nachricht ueberlebt das Auffrischen
-let inbox = { next: 0, mine: [], keys: {}, seen: new Set() };   // entschluesselte Nachrichten (nur in diesem Tab)
+const emptyInbox = () => ({ mine: [], seen: new Set(), wait: new Map(), told: new Set(), ready: false });
+let inbox = emptyInbox();   // entschluesselte Nachrichten (nur in diesem Tab)
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 N.setup({ esc });   // Sicherheits-Fix 2026-12-20 (A-W01): Meldungstexte escapen
 const pep = (s) => (Number(s || 0) / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 });
@@ -140,7 +141,7 @@ function layerWire() {
 async function loadArc(m) {
   if (!isArc()) return m;
   if (!A) {
-    const a = await import('./arc.js?v=6');
+    const a = await import('./arc.js?v=7');
     a.setup({ api, esc, pep, msg, toast, confirmCard, copy, loadParams, layout, showPanel, stats, P, me: () => me, acct: () => acct,
       setBusy: (on) => { busyNow = on; }, reload: () => home(), opened: () => store.get('arcade-recent-apps', []).length > 0,
       arrived: (n) => { if (area() !== 'msgs') { unread += n; navMenu(area()); } toast(n === 1 ? 'New message' : `${n} new messages`); },
@@ -444,7 +445,7 @@ function gateSvg(apps) {
 // Abschnitten (Messringe, Macher, Konto, Protokoll waechst bis unten), Mitte das Tor mit dem Formular und eingepassten
 // Eck-Kacheln, rechts alle Apps als Leisten. Handy: Info / Sign in / Apps wie bisher.
 function start() {
-  clearInterval(timer);
+  clearInterval(timer); clearInterval(quickTimer);
   me = null;
   if (location.hash) { try { window.history.replaceState(null, '', location.pathname); } catch { /* egal */ } }
   layout('in', ['Info', 'Sign in', 'Apps']);
@@ -563,7 +564,7 @@ function passwordPane(w) {
 
 // Gesperrt (nach dem Neuladen, oder "gemerkt" auf diesem Geraet): das Passwort oeffnet die Woerter wieder
 function lockPane(blob) {
-  clearInterval(timer);
+  clearInterval(timer); clearInterval(quickTimer);
   layout('in', ['Info', 'Locked', 'Apps']);
   P.L.innerHTML = `<div class="box"><h2>Locked</h2><p class="muted">Your 12 words are in this browser, locked with the password of this tab. Nobody else – not even the box – can open them.</p></div>`;
   P.M.innerHTML = `<div class="box hero-box"><h2>Unlock</h2>${layerChoice()}
@@ -627,10 +628,10 @@ function words(w) {
 
 // ------------------------------------------------------------------ Angemeldet: vier Bereiche
 async function home() {
-  clearInterval(timer);
+  clearInterval(timer); clearInterval(quickTimer);
   if (!acct) return boot();
   if (!N.ready()) await N.open(acct.words, localId()).catch(() => {});
-  try { me = await loadArc(await api('/api/me')); } catch (e) {
+  try { me = keepName(await loadArc(await api('/api/me'))); } catch (e) {
     // Sitzung weg (z. B. Neustart der Box, sie haelt Sitzungen nur im RAM): mit den entsperrten Woertern neu anmelden
     if (e.status === 401) { try { await signIn(acct); return home(); } catch { me = null; acct = null; return boot(); } }
     layout('wallet', ['Info', 'Error', '–']);
@@ -649,7 +650,7 @@ async function home() {
   timer = setInterval(async () => {
     if (document.hidden || document.querySelector('.ask') || busyNow) return;
     try {
-      const now = await loadArc(await api('/api/me'));
+      const now = keepName(await loadArc(await api('/api/me')));
       const changed = sig(now) !== was;
       me = now;
       was = sig(now);
@@ -659,11 +660,16 @@ async function home() {
       if (changed && area() === 'wallet') walletRefresh();
     } catch (e) { if (e.status === 401) home(); }
   }, 30000);
+  // der offene Messenger fragt oefter, aber nur nach dem, was im Mempool wartet
+  quickTimer = setInterval(() => {
+    if (document.hidden || document.querySelector('.ask') || busyNow || area() !== 'msgs') return;
+    (isArc() ? A.quick() : quickMsgs()).catch(() => {});
+  }, 5000);
 }
 
 // Gast: nur die Apps (Spielen geht ohne Konto)
 function guest() {
-  clearInterval(timer);
+  clearInterval(timer); clearInterval(quickTimer);
   appsArea();
 }
 
@@ -707,8 +713,9 @@ let accMode = null;       // mit welcher Ansicht walletArea zuletzt gebaut hat (
 const hasTokens = () => ['ltc', 'ltctest', 'btctest'].includes(curChain);
 // Ordinals: auf denselben Ketten (Litecoin main seit 2026-12-20)
 const hasOrd = () => hasTokens();
-// MoonBrix-Reiter: Kotia (2026-12-19), Litecoin Testnet4 + Litecoin (Nutzer 2026-12-20: fuer alle, folgt der Wallet-Kette)
-const hasMb = () => !isArc() && (curChain === ACC || curChain === 'ltctest' || curChain === 'ltc');
+// MoonBrix-Reiter: Kotia (2026-12-19), Litecoin Testnet4 + Litecoin (Nutzer 2026-12-20: fuer alle, folgt der Wallet-Kette),
+// in beiden Ebenen (Nutzer 2026-12-24: fehlte in der Arcade-Ebene)
+const hasMb = () => (curChain === ACC || curChain === 'ltctest' || curChain === 'ltc');
 // mit MWEB gewaehlt keine Protokoll-Reiter (Omni/Ord/MoonBrix leben auf den normalen Adressen)
 const hasTabs = () => (hasTokens() || hasOrd() || hasMb()) && curType() !== 'mweb';
 const tabKey = () => (curChain === ACC ? 'arcade-kot-tab' : 'arcade-ltctest-tab');
@@ -763,7 +770,7 @@ let kotTab = store.get('arcade-kot-tab', 'coins');
 function mtSetup() {
   if (mtReady) return;
   mtReady = true;
-  MT.setup({ mb, mbSend, esc, msg, toast, pep, HU, me: () => me, kotAddress, feeFields, readFees, priceLines, dustFor, checkDust, ACC,
+  MT.setup({ mb, mbSend, named: namedNow, esc, msg, toast, pep, HU, me: () => me, kotAddress, feeFields, readFees, priceLines, dustFor, checkDust, ACC,
     api, confirmCard, unlock, loadParams, acct: () => acct, chainParams: () => chainParams, chain: () => curChain,
     uploadDraw: async (el, pick) => { U.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, chainParams: () => chainParams }); try { await loadParams(); } catch (e) { return toast(e.message, 'err'); } U.draw(el, pick); } });
 }
@@ -1098,12 +1105,17 @@ let walletsTimer = null;
 async function loadWallets() {
   clearTimeout(walletsTimer);
   let addrs;
+  const open = accOpen();
   try { addrs = await myAddrs(); wallets = await api('/api/wallets', { addrs }); } catch { return; }
   if (me) head();
   if (area() !== 'wallet' || !$('#chainsel')) return;
   if (accMode !== isAccount()) return walletArea();
+  // die gemerkte Kette gibt es hier nicht (mehr): neu aufbauen mit der, die die Auswahl zeigt
+  if (curChain !== ACC && wallets.wallets?.length && !cw()) return walletArea();
   drawChainSelect();
   drawTypes();
+  // erst jetzt ist das Konto offen (direkt nach der Anmeldung): Names-Box und erste Schritte standen noch auf "unlock"
+  if (accOpen() !== open) { namesBox(); firstSteps(); }
   if (!isAccount()) {
     const before = $('#kbody')?.dataset.sig, w = cw(), a = curAddr();
     const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.immature, a?.maturing, a?.maturing_confirmations, a?.held, a?.held_unchecked, a?.status, a?.address, a?.error, a?.sendable, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
@@ -1591,7 +1603,7 @@ async function access() {
 async function logout() {
   await api('/api/logout', {}).catch(() => {});
   await sealed.forget();
-  acct = null; me = null; ringSync(); N.close(); forgetKeys(); inbox = { next: 0, mine: [], keys: {}, seen: new Set() };
+  acct = null; me = null; ringSync(); N.close(); forgetKeys(); inbox = emptyInbox();
   sentMem.length = 0; unread = 0; conv = null; unseen.clear(); A?.reset();
   try { window.history.replaceState(null, '', location.pathname); } catch { /* egal */ }
   toast('Signed out.');
@@ -1616,6 +1628,8 @@ async function unlock(box) {
 // Bytes, sonst nur das Ziel, die Zahlungen und Wechselgeld ans Konto. Gesendet wird ueber /api/chainsend.
 const mb = (method, params = [], net) => api('/api/mb', net ? { method, params, net } : { method, params }).then((r) => r.result);
 let mine = null;   // mb_owner des Kontos: {shown, tlds, ips, wallets}
+// /api/me merkt sich "kein Name" bis zu einer Minute: was die Seite schon von der Kette weiss, bleibt so lange stehen
+const keepName = (m) => { if (m && !m.held && me && m.address === me.address && mine?.shown) m.held = mine.shown; return m; };
 async function loadMine() { if (!me) return null; try { mine = await mb('mb_owner', [me.address]); } catch { mine = null; } return mine; }
 const nameOf = (x) => `${x.name || x.ip}.${x.tld}`;
 /** "home.moon" / "10.0.0.1.moon" -> {who, tld}; sonst null (eine Adresse hat keinen Punkt) */
@@ -1734,24 +1748,38 @@ function faucetDraw(el, f) {
     try { r = await api('/api/faucet', {}); } catch (x) { r = { error: x.message }; }
     faucetBusy = false;
     if (r.txid) { toast(`${pep(r.amount)} ${HU} are on their way to you.`); loadWallets(); if ($('#coins')) loadCoins(); return faucetBox(); }
-    if (r.code === 'cooldown') return faucetBox();
+    if (r.code === 'cooldown') { toast('No coins this time: this account or your internet connection has already claimed in the last 24 hours.', 'err'); return faucetBox(); }
     if (box.isConnected) { msg(box, r.code === 'empty' ? 'The faucet is empty right now.' : r.error || 'That did not work.'); e.target.disabled = false; }
   };
 }
+/** Ein Name-Claim ist gesendet oder steht im Block (mbtools.js): Kopf, Names-Box und Reiter neu */
+async function namedNow() {
+  if (!me) return;
+  if (isArc()) { if (area() === 'wallet') MT.namesRefresh(); return; }
+  const m = await loadMine();
+  if (me && m?.shown && me.held !== m.shown) { me.held = m.shown; head(); }
+  if (area() !== 'wallet') return;
+  namesBox(); firstSteps(); MT.namesRefresh();
+}
+let namesTurn = 0;
 async function namesBox() {
-  const el = $('#names');
+  const el = $('#names'), turn = ++namesTurn;
   if (!el) return;
   if (me && isArc()) return A.nameBox();
   if (!me) { el.innerHTML = ''; return; }
   // gesperrt oder andere Kette: sichtbar sagen, wo es weitergeht (Nutzer 2026-12-19 sah die Aktivierung nicht)
   if (curChain !== ACC) { el.innerHTML = `<div class="box"><h2>Names · MoonBrix</h2><p class="muted">Names, messages, apps and the MoonBrix activation live on ${esc(HN)}: pick <b>${esc(HN)}</b> under Chain above.</p></div>`; return; }
+  if (!accOpen() && acct) { el.innerHTML = '<div class="box"><h2>Names · MoonBrix</h2><p class="muted">Loading …</p></div>'; return; }   // offen, die Guthaben kommen gleich (loadWallets)
   if (!accOpen()) { el.innerHTML = `<div class="box"><h2>Names · MoonBrix</h2><p class="muted">Unlock your wallet above (password of this tab) – then your names, the IP claim and, while ${esc(HN)} is not activated yet, “Activate MoonBrix” show here.</p></div>`; return; }
   const m = await loadMine();
-  if (!$('#names')) return;
+  if (turn !== namesTurn || !$('#names')) return;
   if (!m) { el.innerHTML = '<div class="box"><h2>Names</h2><p class="muted">MoonBrix is not readable right now.</p></div>'; return; }
-  const ips = m.ips || [], tlds = m.tlds || [];
+  const ips = m.ips || [], tlds = m.tlds || [], coming = MT.claiming(ACC);
   const st = await mb('mb_status').catch(() => null);
-  if (!$('#names')) return;
+  // Auffrischen im Hintergrund: eine offene Karte bleibt stehen, ein halb eingetippter Name auch (Nutzer 2026-12-24)
+  if (turn !== namesTurn || !$('#names') || el.querySelector('.ask')) return;
+  const typed = coming ? null : $('#ipc');
+  const keep = typed && { v: typed.value, on: document.activeElement === typed, at: typed.selectionStart };
   el.innerHTML = `<div class="box" id="namebox"><h2>Names <span class="hx">MoonBrix · ${esc(HN)}</span></h2>
     ${m.shown ? `<p class="name">${esc(m.shown)}</p><p class="muted small">Your shown name: the IP you have held the longest. Others pay and write to it.</p>`
       : '<p class="muted">No IP yet. With an IP you get a name others can pay and write to – messages go only to IPs.</p>'}
@@ -1759,7 +1787,7 @@ async function namesBox() {
       <span class="row tight"><button type="button" class="link" data-n="${i}">Name</button><button type="button" class="link" data-g="${i}">Give</button></span></div>`).join('')}</div>` : ''}
     ${tlds.length ? `<p class="muted small">Your TLDs: ${tlds.map((t) => `<b>.${esc(t)}</b>`).join(' ')}</p>` : ''}
     <label for="ipc">Get a name</label><div class="inrow"><input id="ipc" autocapitalize="none" spellcheck="false" placeholder="your name"><span class="muted">.${MT.PUBLIC_TLD}</span><button type="button" class="alt sm" id="ipgo">Get</button></div>
-    <p class="msg muted small" id="ipm"></p>
+    <p class="msg ${coming ? 'wait' : 'muted'} small" id="ipm">${coming ? esc(MT.claimText(coming)) : ''}</p>
     <p class="small"><button type="button" class="link" id="mbopen">More: TLDs, tokens, files, apps → MoonBrix tab</button></p>
     <div id="proofs"></div></div>`;
   const box = $('#namebox');
@@ -1779,6 +1807,8 @@ async function namesBox() {
       } catch (e) { out.className = 'msg err small'; out.textContent = e.message; }
     }, 350);
   };
+  if (keep?.v) { $('#ipc').value = keep.v; $('#ipc').oninput(); }
+  if (keep?.on) { $('#ipc').focus({ preventScroll: true }); $('#ipc').setSelectionRange(keep.at, keep.at); }
   $('#ipgo').onclick = () => MT.claimName(box, $('#ipc').value, ACC).catch((e) => msg(box, e.message));
   el.querySelectorAll('[data-n]').forEach((b) => { b.onclick = () => ipNameAsk(box, ips[Number(b.dataset.n)]); });
   el.querySelectorAll('[data-g]').forEach((b) => { b.onclick = () => ipGiveAsk(box, ips[Number(b.dataset.g)]); });
@@ -1960,6 +1990,7 @@ const whoOf = (addr) => names[addr] || `${String(addr).slice(0, 10)}…`;
 function allMessages() {
   return [
     ...inbox.mine.map((x) => ({ in: true, txid: x.txid, who: whoOf(x.from), from: x.from, text: x.text, to: x.to, when: `Block ${x.h}`, sort: x.h })),
+    ...[...inbox.wait.values()].filter((x) => x.text != null).map((x) => ({ in: true, txid: x.txid, who: whoOf(x.from), from: x.from, text: x.text, to: x.to, when: 'just now · waiting for the block', sort: Infinity })),
     ...sentMem.map((x) => ({ in: false, txid: x.txid, who: x.to, text: x.text, when: 'sent from this tab', sort: Infinity })),
   ].sort((a, b) => b.sort - a.sort);
 }
@@ -2015,7 +2046,7 @@ async function sendNow() {
     if (!r) return;
     sentMem.push({ to: t.label, text, txid: r.txid });
     $('#tx').value = ''; draft.tx = '';
-    toast(`Sent to ${t.label} – arrives with the next block.`);
+    toast(`Sent to ${t.label}.`);
     if (composeNew) { composeNew = false; conv = t.label; }
     showList();
   } catch (e) { msg(box, e.message); }
@@ -2040,27 +2071,80 @@ function checkMsgTo() {
 async function pollMsgs(m, draw = false) {
   if (!acct || !m) return;
   if (!mine) await loadMine();
-  const first = !inbox.seen.size;
+  const box = inbox, first = !box.ready;
   let fresh = 0;
   try {
     for (const x of (mine && mine.ips) || []) {
       for (const it of await mb('mb_messages', [x.tld, x.ip])) {
-        if (inbox.seen.has(it.txid)) continue;
-        inbox.seen.add(it.txid);
+        if (box !== inbox) return;   // inzwischen abgemeldet
+        if (box.seen.has(it.txid)) continue;
+        box.seen.add(it.txid);
         const text = await MB.open(C.secp256k1, acct.priv, it.cipher);
         if (text == null) continue;   // nicht fuer diesen Schluessel (z. B. an einen frueheren Besitzer der IP)
         await nameFor(it.from);
-        inbox.mine.push({ ...it, text, to: nameOf(x) });
+        box.mine.push({ ...it, text, to: nameOf(x) });
+        box.wait.delete(it.txid);
         draw = true;
-        if (!first) { fresh++; unseen.add(it.txid); }
+        if (!first && !box.told.has(it.txid)) { fresh++; unseen.add(it.txid); }
       }
     }
+    const w = await pollWaiting(box);
+    if (box !== inbox) return;
+    if (!first) { fresh += w.ids.length; w.ids.forEach((id) => unseen.add(id)); }
+    draw ||= w.changed;
+    box.ready = true;
   } catch (e) { if ($('#list')) $('#list').innerHTML = `<p class="msg err">${esc(e.message)}</p>`; return; }
-  if (fresh) {
-    if (area() !== 'msgs') { unread += fresh; navMenu(area()); }
-    toast(fresh === 1 ? 'New message' : `${fresh} new messages`);
-  }
+  arrivedMsgs(fresh);
   if (draw && $('#list')) showList();
+}
+function arrivedMsgs(n) {
+  if (!n) return;
+  if (area() !== 'msgs') { unread += n; navMenu(area()); }
+  toast(n === 1 ? 'New message' : `${n} new messages`);
+}
+
+/** Was im Mempool an die eigenen IPs wartet (Nutzer 2026-12-24), jedes Mal alles. -> {ids: neu, gone: etwas wartet dort nicht mehr, changed}.
+ *  Was fehlt, bleibt noch eine Minute stehen: meist steht es gerade in einem Block, den die Seite noch nicht las */
+async function pollWaiting(box) {
+  const ips = (mine && mine.ips) || [], out = { ids: [], gone: false, changed: false };
+  let list = [];
+  if (ips.length) { try { list = await mb('mb_waiting', [ips.slice(0, 500).map((x) => [x.tld, x.ip])]); } catch { return out; } }
+  const there = new Set(list.map((it) => it.txid)), now = Date.now();
+  for (const it of list) {
+    if (box !== inbox || !acct) return out;
+    if (box.seen.has(it.txid)) continue;
+    const w = box.wait.get(it.txid);
+    if (w) { w.last = now; continue; }
+    const x = ips.find((i) => i.tld === it.tld && i.ip === it.ip), e = { ...it, text: null, to: x ? nameOf(x) : '', last: now };
+    box.wait.set(it.txid, e);
+    const text = await MB.open(C.secp256k1, acct.priv, it.cipher);
+    if (text == null) continue;
+    await nameFor(it.from);
+    e.text = text; out.changed = true;
+    if (!box.told.has(it.txid)) { box.told.add(it.txid); out.ids.push(it.txid); }
+  }
+  for (const [id, w] of box.wait) {
+    if (there.has(id)) continue;
+    if (w.text != null && now - w.last < 60000) { out.gone = true; continue; }
+    box.wait.delete(id);
+    out.changed ||= w.text != null;
+  }
+  return out;
+}
+/** Bei offenem Messenger alle paar Sekunden: nur das Wartende; ist etwas davon weg, gleich nach dem Block sehen */
+let quickBusy = false;
+async function quickMsgs() {
+  const box = inbox;
+  if (quickBusy || !box.ready || !acct) return;
+  quickBusy = true;
+  try {
+    const w = await pollWaiting(box);
+    if (box !== inbox) return;
+    w.ids.forEach((id) => unseen.add(id));
+    arrivedMsgs(w.ids.length);
+    if (w.gone) await pollMsgs(me);
+    if ((w.changed || w.ids.length) && $('#list')) showList();
+  } finally { quickBusy = false; }
 }
 
 function shown(text) { return String(text || '').replace(/[\u0000-\u0008\u000b-\u001f]/g, ''); }

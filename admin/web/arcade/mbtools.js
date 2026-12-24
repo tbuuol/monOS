@@ -100,7 +100,33 @@ export async function nextFreeIp(tld) {
   throw new Error(`.${tld} is full.`);
 }
 
-/** Name eingeben -> freie IP auf .liteworlds claimen, nach dem Block benennen. `box` bekommt die Meldungen. */
+// Ein Claim, der auf seinen Block wartet (Nutzer 2026-12-24: IP + Name in einem Rutsch): {net, addr, name, ip, at}. Solange er
+// laeuft, zeigen Names-Box und Reiter das an und nehmen keinen zweiten an; mit dem Block zeichnet X.named() alles neu
+let wait = null, waitTimer = null;
+const CLAIM_EVERY = 10e3, CLAIM_MOST = 3600e3;
+const fullName = (w) => `${w.name}.${PUBLIC_TLD}`;
+/** Der wartende Claim dieses Kontos auf `on` (sonst null) */
+export function claiming(on = net()) { return wait && wait.net === on && wait.addr === (on === 'kot' ? X.me()?.address : myAddr()) ? wait : null; }
+export const claimText = (w) => `${fullName(w)} is on its way – yours with the next block (IP ${w.ip}).`;
+function watchClaim(w) {
+  clearTimeout(waitTimer);
+  wait = w;
+  waitTimer = setTimeout(() => claimTick(w).catch(() => {}).then(() => { if (wait === w) watchClaim(w); }), CLAIM_EVERY);
+}
+function claimEnd(text, kind) { clearTimeout(waitTimer); wait = null; X.toast(text, kind); X.named(); }
+async function claimTick(w) {
+  if (wait !== w) return;
+  if (!X.me() || Date.now() - w.at > CLAIM_MOST) { clearTimeout(waitTimer); wait = null; if (X.me()) X.named(); return; }
+  const ask = (x) => X.mb('mb_ip', [PUBLIC_TLD, x], w.net === 'kot' ? undefined : w.net);
+  const v = await ask(w.ip);
+  if (wait !== w || !v) return;
+  if (v.owner !== w.addr) return claimEnd(`${w.ip}.${PUBLIC_TLD} went to someone else in the same block – please get your name again.`, 'err');
+  if (v.name === w.name) return claimEnd(`${fullName(w)} is yours.`, 'ok');
+  const other = await ask(w.name);
+  if (wait === w && other && other.owner !== w.addr) claimEnd(`${fullName(w)} went to someone else. ${w.ip}.${PUBLIC_TLD} is yours: pick another name.`, 'err');
+}
+
+/** Name eingeben -> freie IP auf .lwq claimen und im selben Block benennen. `box` bekommt die Meldungen. */
 export async function claimName(box, raw, onNet) {
   const was = X.chain;
   if (onNet !== undefined) X.chain = () => onNet;   // die Namen-Box links meint immer Kotia
@@ -109,6 +135,8 @@ export async function claimName(box, raw, onNet) {
 async function claimOn(box, raw) {
   const name = String(raw || '').trim().toLowerCase();
   if (!okName(name)) return X.msg(box, 'A name has 1–32 of a–z, 0–9, - and _.');
+  const now = claiming();
+  if (now) return X.msg(box, claimText(now), 'wait');
   const me = myAddr();
   if (!me) return X.msg(box, `Unlock the page first: your ${NETS[net()]} address comes from your keys.`);
   const [t, taken, mine] = await Promise.all([mb('mb_tld', [PUBLIC_TLD]), mb('mb_ip', [PUBLIC_TLD, name]), mb('mb_owner', [me])]);
@@ -128,12 +156,16 @@ async function claimOn(box, raw) {
     const r = await send(box, { cmd: 'ipClaim', tld: PUBLIC_TLD, ip }, `Get ${name}.${PUBLIC_TLD}?`,
       [['Transaction 1', `claim the free IP ${ip}.${PUBLIC_TLD}`], ['Transaction 2', `name it “${name}” – sent right after this one without asking again (about the same fee), both in the same block`]]);
     if (!r || !r.txid) return;
+    const w = { net: net(), addr: me, name, ip, at: Date.now() };
+    watchClaim(w);
     try {
       // auf tLTC/LTC genauso (Nutzer 2026-12-20): das Benennen gibt das Wechselgeld des Claims aus
       const r2 = kot() ? await X.mbSend(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, { parent: r.txid, ask: false })
         : await sendRaw(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, { parent: r.txid, ask: false });
-      if (r2) X.msg(box, `${name}.${PUBLIC_TLD} – yours with the next block (IP ${ip}).`, 'ok');
+      if (!r2) throw new Error('not sent');
+      X.named();
     } catch (err) {
+      clearTimeout(waitTimer); wait = null;
       X.msg(box, `${ip}.${PUBLIC_TLD} is being claimed, but naming it failed (${err.message}). After the next block enter the name again: only the name is sent then.`);
     }
     return;
@@ -145,7 +177,11 @@ async function claimOn(box, raw) {
 }
 
 // ------------------------------------------------------------------ Reiter
+let shownIn = null;
+/** Den offenen Reiter "Names" neu zeichnen (ein Claim ist unterwegs oder fertig) */
+export function namesRefresh() { if (sub === 'names' && shownIn && shownIn[0].isConnected && !shownIn[0].classList.contains('hidden')) draw(...shownIn); }
 export function draw(view, act) {
+  shownIn = [view, act];
   if (!kot() && !myAddr()) {
     view.innerHTML = `<h2>MoonBrix on ${e(NETS[net()])}</h2><p class="muted">Unlock the page: your ${e(NETS[net()])} address comes from your keys.</p>`;
     act.innerHTML = '';
@@ -162,13 +198,13 @@ export function draw(view, act) {
 // ---- Names
 async function names(v, act) {
   const m = await mb('mb_owner', [myAddr()]) || {};
-  const ips = m.ips || [];
+  const ips = m.ips || [], now = claiming();
   v.innerHTML = `<h2>Your names <span class="hx">${e(NETS[net()])}</span></h2>${m.shown ? `<p class="name">${e(m.shown)}</p><p class="muted small">Shown name: the IP you have held the longest.</p>` : '<p class="muted">No IP yet.</p>'}
     ${ips.length ? `<table class="tbl"><tr><th>Name</th><th>IP</th></tr>${ips.map((x) => `<tr><td><b>${e(x.name ? `${x.name}.${x.tld}` : '–')}</b></td><td class="mono">${e(x.ip)}.${e(x.tld)}</td></tr>`).join('')}</table>` : ''}`;
   const own = ips.map((x) => `<option value="${e(x.tld)} ${e(x.ip)}">${e(x.name ? `${x.name}.${x.tld}` : `${x.ip}.${x.tld}`)}</option>`).join('');
   act.innerHTML = `<div class="box" id="mbn1"><h2>Get a name</h2><p class="muted small">Just your name: a free IP on .${PUBLIC_TLD} is claimed for you and named – two transactions, one confirmation, the same block.</p>
       <div class="inrow"><input id="nn" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="your name"><span class="muted">.${PUBLIC_TLD}</span></div>
-      <p class="msg muted small" id="nnm"></p>${btn('nngo', 'Get this name')}</div>
+      <p class="msg ${now ? 'wait' : 'muted'} small" id="nnm">${now ? e(claimText(now)) : ''}</p>${btn('nngo', 'Get this name')}</div>
     <div class="box" id="mbn2"><h2>Claim a certain IP</h2>${field('ipx', 'IP and TLD', 'placeholder="e.g. 10.0.0.1.moon"')}${btn('ipxgo', 'Claim', 'alt')}</div>
     ${ips.length ? `<div class="box" id="mbn3"><h2>Your IPs</h2><label for="ips">IP</label><select id="ips">${own}</select>
       ${field('ipn', 'New name (empty = remove the name)')}${btn('ipngo', 'Set name', 'alt')}

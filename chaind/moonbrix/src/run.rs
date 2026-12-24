@@ -67,6 +67,38 @@ pub fn mono_ok(look: &dyn Lookup) -> bool {
     data.is_some_and(|d| d.len() >= 15 + crate::MONO_TEXT.len() && d[..15] == [0; 15] && d[15..].starts_with(crate::MONO_TEXT))
 }
 
+/// The messages (command 22) among waiting transactions, sent to one of `to` (TLD, IP), as `rules::message` would take
+/// them from a block: the same form as in the index, with "h": null. `ip_there`: is this IP given out?
+pub fn waiting(net: &Net, look: &dyn Lookup, txs: &[Tx], to: &[(String, [u8; 4])], ip_there: &dyn Fn(&str, [u8; 4]) -> bool) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for tx in txs.iter().filter(|t| extract::maybe(t)) {
+        let Some(Ok((via, payload))) = extract::payload(tx) else { continue };
+        let Ok(Cmd::Message { tld, ip, cipher }) = Cmd::parse(&payload, net.mono_ref) else { continue };
+        let Some(t) = rules::tld_name(&tld).filter(|t| to.iter().any(|x| x.0 == *t && x.1 == ip)) else { continue };
+        if cipher.is_empty() || !ip_there(&t, ip) {
+            continue;
+        }
+        // a sender still unknown (its coin's transaction is not here): the message comes with the block
+        let Ok(Some(from)) = sender_of(net, look, tx, &via) else { continue };
+        out.push(json!({"tld": t, "ip": crate::wire::ip_text(ip), "from": from, "txid": crate::cmd::id_hex(&id_of(&tx.txid)), "h": null, "cipher": rules::hex(&cipher)}));
+    }
+    out
+}
+
+/// Who sent the command: the address its first input spends from; in a Taproot envelope the one that paid the commit
+fn sender_of(net: &Net, look: &dyn Lookup, tx: &Tx, via: &Via) -> Result<Option<String>, String> {
+    match via {
+        Via::OpReturn => spent_addr(net, look, &tx.inputs[0]),
+        Via::Taproot(i) => match look.find(&tx.inputs[*i].prevout.txid)? {
+            Some((_, commit)) => match commit.inputs.first() {
+                Some(ci) => spent_addr(net, look, ci),
+                None => Ok(None),
+            },
+            None => Ok(None),
+        },
+    }
+}
+
 /// One block: its commands in block order, the shown keys of IP owners; writes go through St (undo of this height).
 /// Returns how many commands it saw.
 pub fn connect(s: &Store, w: &mut RwTxn, net: &'static Net, look: &dyn Lookup, h: u32, time: u32, txs: &[Tx]) -> Result<usize, String> {
@@ -120,16 +152,7 @@ pub fn connect(s: &Store, w: &mut RwTxn, net: &'static Net, look: &dyn Lookup, h
         if !active && !matches!(cmd, Ok(Cmd::Activate { .. })) {
             continue;
         }
-        let sender = match via {
-            Via::OpReturn => spent_addr(net, look, &tx.inputs[0])?,
-            Via::Taproot(i) => match look.find(&tx.inputs[i].prevout.txid)? {
-                Some((_, commit)) => match commit.inputs.first() {
-                    Some(ci) => spent_addr(net, look, ci)?,
-                    None => None,
-                },
-                None => None,
-            },
-        };
+        let sender = sender_of(net, look, tx, &via)?;
         let op = cmd.as_ref().ok().map(Cmd::op);
         let Some(sender) = sender else {
             event(&mut st, op, "", Err("the sender has no address".into()))?;
@@ -258,5 +281,47 @@ mod tests {
         assert!(raw_maybe(&[0x00, 0x63, 0x02, b'M', b'B']));
         assert!(!raw_maybe(b"xxMBxx"));
         assert!(!raw_maybe(&[0x6a, 0x01, b'M', b'B']));
+    }
+
+    /// Transactions by id, as the pool and the chain give them
+    struct Known(Vec<Tx>);
+    impl Lookup for Known {
+        fn find(&self, txid: &Hash256) -> Result<Option<(u32, Tx)>, String> {
+            Ok(self.0.iter().find(|t| t.txid == *txid).map(|t| (1, t.clone())))
+        }
+    }
+
+    fn tx(id: u8, spends: u8, scripts: Vec<Vec<u8>>) -> Tx {
+        use arcade_chain::{OutPoint, TxIn, TxOut};
+        Tx {
+            version: 1, time: None, lock_time: 0, txid: Hash256([id; 32]), raw: vec![], hogex: false,
+            inputs: vec![TxIn { prevout: OutPoint { txid: Hash256([spends; 32]), vout: 0 }, script_sig: vec![], sequence: 0, witness: vec![] }],
+            outputs: scripts.into_iter().map(|s| TxOut { value: 1, script_pubkey: s }).collect(),
+        }
+    }
+
+    #[test]
+    fn waiting_messages_look_like_the_ones_of_a_block() {
+        let net = crate::net_of("kot").unwrap();
+        let pay = [&[0x76, 0xa9, 20][..], &[5; 20], &[0x88, 0xac]].concat();
+        let from = addr(net, &pay).unwrap();
+        let cmd = |c: Cmd| extract::op_returns(&c.encode(), 15_000, 6).unwrap();
+        let msg = |tld: &str, ip: [u8; 4], cipher: Vec<u8>| cmd(Cmd::Message { tld: tld.into(), ip, cipher });
+        let ip = [10, 0, 0, 1];
+        let txs = vec![
+            tx(1, 90, msg("Moon", ip, vec![8; 60])),
+            tx(2, 90, msg("moon", [10, 0, 0, 2], vec![8; 60])), // another IP
+            tx(3, 90, msg("moon", ip, vec![])),                   // empty
+            tx(4, 91, msg("moon", ip, vec![9; 60])),              // its coin is not known here
+            tx(5, 90, cmd(Cmd::TldGive { tld: "moon".into() })),  // another command
+            tx(6, 90, vec![pay.clone()]),
+        ];
+        let look = Known(vec![tx(90, 0, vec![pay.clone()])]);
+        let to = [("moon".to_string(), ip)];
+        let got = waiting(net, &look, &txs, &to, &|_, _| true);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0], json!({"tld": "moon", "ip": "10.0.0.1", "from": from, "txid": "01".repeat(32), "h": null, "cipher": "08".repeat(60)}));
+        assert!(waiting(net, &look, &txs, &to, &|_, _| false).is_empty(), "an IP nobody has");
+        assert!(waiting(net, &look, &txs, &[], &|_, _| true).is_empty());
     }
 }
