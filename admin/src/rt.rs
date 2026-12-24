@@ -292,7 +292,6 @@ fn mesh_loop() {
                     Some("frame") => {
                         let peer = h["peer"].as_str().unwrap_or("");
                         crate::relay::heard(peer, &h["h"]);
-                        crate::ordlent::heard(peer, &h["h"], &blob);
                     }
                     _ => {}
                 }

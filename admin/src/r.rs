@@ -143,7 +143,6 @@ fn wallet(app: &App, query: &str, pass: &str, origin: Option<&str>) -> (u16, Val
     };
     // Wallet, Coins und Inschriften auf der Kette der App; spendable null, solange die Quelle die Coins nicht kennt
     let net = t.net;
-    crate::wallets::read_borrowed(net, &t.address);
     let spendable = crate::wallets::coins_on(app, net, &t.address)
         .ok()
         .map(|c| c.iter().filter(|x| !crate::wallets::blocked(x)).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>() as f64 / crate::COIN as f64);

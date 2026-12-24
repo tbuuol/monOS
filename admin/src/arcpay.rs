@@ -47,8 +47,7 @@ fn sent() -> &'static Mutex<Vec<Sent>> {
 }
 
 /// Die verfuegbaren Coins einer ARCADE-Adresse zum Ausgeben: (txid, vout, Wert) - wie v1 plan_spend nur bestaetigte
-/// Coins und das eigene Wechselgeld, nicht fremde unbestaetigte Eingaenge. Die Coins kommen von den Teilern des
-/// geliehenen ARCADE (wallets.rs coins_on: arcade_coinscan, jede im gepruefen Block nachgesehen; MoonBrix S5); was
+/// Coins und das eigene Wechselgeld, nicht fremde unbestaetigte Eingaenge. Die Coins nennt der eigene Knoten; was
 /// diese Box gerade eingereicht hat, gilt als verbraucht, sein Wechselgeld als verfuegbar, bis die Teiler es selbst
 /// nennen oder PENDING_FOR um ist.
 fn coins(app: &App, account: &str, script_hex: &str) -> Result<Vec<(String, u32, u64)>, String> {

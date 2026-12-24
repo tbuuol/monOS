@@ -49,11 +49,12 @@ const KNOWN_MOST: usize = 400_000;
 /// Geliehen: so lange gilt eine Antwort (s); eine Adresse laenger
 const KEEP: u64 = 20;
 const KEEP_ADDRESS: u64 = 120;
-/// Geliehen: so viele Abfragen zugleich, und so viele Adressen je Minute
+/// Geliehen: so viele Abfragen zugleich
 const AT_ONCE: usize = 4;
-const ADDRESSES_A_MINUTE: usize = 6;
 /// Geliehen und ARCADE: so viele Vor-Transaktionen werden fuer Werte und Gebuehr geholt
 const PREVS: usize = 50;
+/// geliehen kostet jede einen ganzen Block von einem Teiler
+const PREVS_LENT: usize = 5;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Src {
@@ -157,18 +158,6 @@ fn kept(key: String, keep: u64, ask: impl FnOnce() -> R) -> R {
     }
     g.insert(key, (crate::now(), r.clone()));
     r
-}
-
-/// Hoechstens ADDRESSES_A_MINUTE neue Adressen je Minute an die Teiler (auch das Wallet fragt sie, und sie begrenzen)
-fn address_turn(now: u64) -> bool {
-    static T: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-    let mut t = T.lock().unwrap();
-    t.retain(|x| now.saturating_sub(*x) < 60);
-    let ok = t.len() < ADDRESSES_A_MINUTE;
-    if ok {
-        t.push(now);
-    }
-    ok
 }
 
 /// GET /r/explorer/<name>?args=<json>; None fuer jeden anderen Pfad
@@ -476,8 +465,8 @@ fn block(x: &Ctx, id: &str) -> R {
 
 // ------------------------------------------------------------------ Transaktionen
 
-/// Eine Transaktion und ihre Hoehe (None: wartet): hier gelesene Bloecke, der TX-Index des eigenen Knotens (geliehen: der
-/// Teiler), sonst die letzten SCAN_BACK Bloecke
+/// Eine Transaktion und ihre Hoehe (None: wartet): hier gelesene Bloecke, unser TX-Index (eigener
+/// Knoten, geliehen lentd), sonst die letzten SCAN_BACK Bloecke
 fn find_tx(x: &Ctx, txid: &Hash256, scan: bool) -> Result<Option<(Tx, Option<u32>)>, String> {
     if x.src == Src::Arc && own_node(x) {
         // arcnode kennt jede Transaktion, auch die wartenden
@@ -528,36 +517,37 @@ fn tx_from(x: &Ctx, hexs: Option<&str>) -> Option<Tx> {
     Tx::parse_with(&hex::decode(hexs?).ok()?, &x.p.format).ok()
 }
 
-/// Geliehen: in welchem Block eine Transaktion steht, aus einer ihrer noch unverbrauchten Ausgaben (gettxout nennt die
-/// Bestaetigungen). Ob sie dort wirklich steht, sieht find_tx im geprueften Block nach.
+/// Geliehen: in welchem Block eine Transaktion steht, sagt nur unser eigener Index. Ob sie dort wirklich steht, sieht find_tx
+/// im geprueften Block nach.
 fn borrowed_tx_height(x: &Ctx, txid: &Hash256) -> Option<u32> {
-    if let Some(h) = crate::lent::tx_height(x.net, &txid.to_hex()) {
-        return Some(h);
-    }
-    let mut calls = vec![("getblockcount".to_string(), json!([]))];
-    calls.extend((0..20).map(|n| ("gettxout".to_string(), json!([txid.to_hex(), n, false]))));
-    let a = x.many(calls).ok()?;
-    let tip = a.first()?.as_ref().ok()?.as_u64()?;
-    let conf = a[1..].iter().find_map(|r| r.as_ref().ok()?["confirmations"].as_u64().filter(|c| *c > 0))?;
-    (tip + 1).checked_sub(conf).map(|h| h as u32)
+    crate::lent::tx_height(x.net, &txid.to_hex())
 }
 
-/// Die Vor-Transaktionen der Eingaenge (hoechstens PREVS), in einer Anfrage (ARCADE und geliehene Ketten)
+/// Die Vor-Transaktionen der Eingaenge: ARCADE hoechstens PREVS, in einer Anfrage; geliehen hoechstens PREVS_LENT, zugleich
+/// (unser Index nennt den Block, der dafuer noch einmal geholt wird)
 fn prevs(x: &Ctx, t: &Tx) -> HashMap<[u8; 32], Tx> {
     if matches!(x.src, Src::Own(_)) || t.is_coinbase() {
         return HashMap::new();
     }
     let mut ids: Vec<Hash256> = Vec::new();
+    let most = if x.src == Src::Borrowed { PREVS_LENT } else { PREVS };
     for i in &t.inputs {
-        if ids.len() < PREVS && !ids.contains(&i.prevout.txid) {
+        if ids.len() < most && !ids.contains(&i.prevout.txid) {
             ids.push(i.prevout.txid);
         }
+    }
+    if x.src == Src::Borrowed {
+        let got: Vec<Option<Tx>> = std::thread::scope(|s| {
+            let all: Vec<_> = ids.iter().map(|i| s.spawn(move || Tx::parse_with(&crate::lent::raw_tx(x.net, &i.to_hex())?, &x.p.format).ok().filter(|t| t.txid == *i))).collect();
+            all.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        return got.into_iter().flatten().map(|t| (t.txid.0, t)).collect();
     }
     x.many(ids.iter().map(|i| ("getrawtransaction".to_string(), json!([i.to_hex()]))).collect()).unwrap_or_default().into_iter()
         .filter_map(|r| tx_from(x, r.ok()?.as_str())).map(|t| (t.txid.0, t)).collect()
 }
 
-/// Wer die ersten 20 Ausgaben ausgab: arcnode sagt es genau; geliehen sagt der Teiler nur, dass es geschah
+/// Wer die ersten 20 Ausgaben ausgab: arcnode sagt es genau; geliehen weiss unser Index nur, dass es geschah
 fn spends(x: &Ctx, t: &Tx) -> Vec<Value> {
     let id = t.txid.to_hex();
     let n = t.outputs.len().min(20);
@@ -565,8 +555,9 @@ fn spends(x: &Ctx, t: &Tx) -> Vec<Value> {
     match x.src {
         Src::Own(_) => Vec::new(),
         Src::Arc if own_node(x) => ask("getspender", &|k| json!([id, k])).into_iter().map(|r| r.unwrap_or(Value::Null)).collect(),
-        Src::Arc | Src::Borrowed => ask("gettxout", &|k| json!([id, k, true])).into_iter().enumerate()
-            .map(|(k, r)| if matches!(r, Ok(Value::Null)) && t.outputs[k].script_pubkey.first() != Some(&0x6a) { json!({"txid": null, "vin": null}) } else { Value::Null }).collect(),
+        Src::Arc => Vec::new(),
+        Src::Borrowed => crate::lent::spent(x.net, &id, n).unwrap_or_default().into_iter().enumerate()
+            .map(|(k, gone)| if gone && t.outputs[k].script_pubkey.first() != Some(&0x6a) { json!({"txid": null, "vin": null}) } else { Value::Null }).collect(),
     }
 }
 
@@ -719,14 +710,8 @@ fn tx(x: &Ctx, id: &str) -> R {
 /// Unverbrauchte Coins einer Adresse: getaddresscoins am Lese-Port
 fn coins(x: &Ctx, a: &str) -> Result<Vec<Value>, String> {
     if x.src == Src::Borrowed {
-        if !address_turn(crate::now()) {
-            return Err("many addresses were asked for just now – try again in a minute".into());
-        }
-        let r = crate::wallets::coinscan(x.net, &[a.to_string()])?;
-        if r["waiting"].as_array().is_some_and(|w| w.iter().any(|x| x == a)) {
-            return Err("the sharer is reading this address for the first time – try again in a few minutes".into());
-        }
-        return Ok(r["coins"][a].as_array().cloned().unwrap_or_default().iter().map(|c| json!({"txid": c[0], "vout": c[1], "sats": c[2], "height": c[3]})).collect());
+        let v = crate::lent::coins(x.net, &[a.to_string()]).and_then(|mut v| v.pop()).ok_or(NOT_READ)?;
+        return Ok(v.into_iter().map(|c| json!({"txid": c.txid, "vout": c.vout, "sats": c.sats, "height": c.height})).collect());
     }
     if x.src == Src::Arc {
         return if own_node(x) { crate::arc::node_coins(a) } else { Err("ARCADE coins are read by the wallet only".into()) };
@@ -735,16 +720,17 @@ fn coins(x: &Ctx, a: &str) -> Result<Vec<Value>, String> {
     Ok(r.as_array().cloned().or_else(|| r["coins"].as_array().cloned()).unwrap_or_default())
 }
 
-/// Wert und Zahl der Coins einer Adresse, und ob die Liste von einem Teiler kam
-fn balance(x: &Ctx, a: &str) -> Result<(u64, u64, bool), String> {
+/// Der eigene Index einer geliehenen Kette ist nicht an der Spitze
+const NOT_READ: &str = "this arcade's own index of this chain is still being read";
+
+/// Wert und Zahl der Coins einer Adresse
+fn balance(x: &Ctx, a: &str) -> Result<(u64, u64), String> {
     if x.src == Src::Borrowed {
         // unser eigener Index zaehlt selbst: eine Adresse kann hunderttausende Coins haben
-        if let Some((sats, n)) = crate::lent::balance(x.net, a) {
-            return Ok((sats, n, false));
-        }
+        return crate::lent::balance(x.net, a).ok_or_else(|| NOT_READ.to_string());
     }
     let list = coins(x, a)?;
-    Ok((sum(&list), list.len() as u64, x.src == Src::Borrowed))
+    Ok((sum(&list), list.len() as u64))
 }
 
 fn address(x: &Ctx, a: &str) -> R {
@@ -752,10 +738,10 @@ fn address(x: &Ctx, a: &str) -> R {
     crate::wallets::script_to(x.p, a).map_err(|_| format!("{a} is not a {} address", x.p.name))?;
     let mut v = json!({"address": a, "tag": null, "unit": x.unit});
     match balance(x, a) {
-        Ok((sats, n, sharer)) => {
+        Ok((sats, n)) => {
             v["balance"] = json!(sats);
-            v["note"] = json!(format!("Balance from the address's {} unspent coin{}{}. This arcade keeps no history per address.",
-                n, if n == 1 { "" } else { "s" }, if sharer { ", as the sharer lists them" } else { "" }));
+            v["note"] = json!(format!("Balance from the address's {} unspent coin{}. This arcade keeps no history per address.",
+                n, if n == 1 { "" } else { "s" }));
         }
         Err(e) => v["note"] = json!(format!("The balance can't be read on {} right now: {e}", x.p.name)),
     }
@@ -875,7 +861,6 @@ mod tests {
         assert!(kept("t b".into(), 60, ask).is_err(), "all places taken");
         drop(slots);
         assert!(kept("t b".into(), 60, ask).is_ok(), "that refusal is not kept");
-        assert!((0..ADDRESSES_A_MINUTE).all(|_| address_turn(1000)) && !address_turn(1059) && address_turn(1060));
     }
 
     #[test]

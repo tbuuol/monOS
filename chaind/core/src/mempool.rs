@@ -16,9 +16,9 @@ use arcade_chain::{Hash256, Tx};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// The minimum fee per 1000 bytes: 0.001 coins, as chaind 0.1 had it. A chain's conf may set `min_fee_per_kb` (what the
-/// coin's own nodes relay is the coin's own rule; a fee below theirs only means the transaction waits).
-pub const DEFAULT_MIN_FEE_PER_KB: u64 = 100_000;
+/// The minimum fee the tests work with; a real chain's comes from its module (`ChainModule::min_fee_per_kb`)
+#[cfg(test)]
+pub const TEST_MIN_FEE_PER_KB: u64 = 100_000;
 /// The largest transaction taken: Core's MAX_STANDARD_TX_WEIGHT (400,000 weight units = 100 kvB). Weight = size without
 /// witness x 3 + full size, so witness data (inscriptions) counts a quarter (until 2026-12-11 the full size was held
 /// against 100,000 bytes: a reveal over 100 kB was refused with tx-size although Core relays it).
@@ -523,7 +523,7 @@ mod tests {
         let op_true = vec![0x51];
         m.insert(outkey(&Hash256([1; 32]), 0), Coin { value: 10_000_000, height: 10, coinbase: false, pegout: false, script: op_true.clone() });
         m.insert(outkey(&Hash256([2; 32]), 0), Coin { value: 10_000_000, height: 195, coinbase: true, pegout: false, script: op_true });
-        (Mempool::new("t", Arc::new(Pool::new(64 << 20)), DEFAULT_MIN_FEE_PER_KB), Coins(m, 200), p)
+        (Mempool::new("t", Arc::new(Pool::new(64 << 20)), TEST_MIN_FEE_PER_KB), Coins(m, 200), p)
     }
 
     #[test]
@@ -628,7 +628,7 @@ mod tests {
         let p = &arcade_chain::params::LITECOIN_REGTEST;
         let pool = Arc::new(Pool::new(64 << 20));
         let (_, coins, _) = setup();
-        let mut mp = Mempool::new("t", pool.clone(), DEFAULT_MIN_FEE_PER_KB);
+        let mut mp = Mempool::new("t", pool.clone(), TEST_MIN_FEE_PER_KB);
         let raw = tx(&[(Hash256([1; 32]), 0)], &[(9_000_000, vec![0x51])]);
         mp.accept(p, &raw, &coins).unwrap();
         assert_eq!(pool.used_by("t"), raw.len() as u64);

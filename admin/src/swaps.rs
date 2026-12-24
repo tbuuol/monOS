@@ -933,10 +933,9 @@ fn maker_funds(app: &App, maker: &str, net: &str) -> Result<u64, String> {
             return Err(format!("{} is not open on this arcade right now", chain_name(net)));
         }
         if crate::wallets::own_port(net).is_none() {
-            // geliehen: erst lesen lassen; ein Fehler ist kein leeres Konto
-            crate::wallets::read_borrowed(net, &a);
+            // geliehen: ein Fehler ist kein leeres Konto
             sum += crate::wallets::coins_on(app, net, &a)
-                .map_err(|e| format!("the maker's coins on {} are being read from the borrowed node - try again in a minute ({e})", chain_name(net)))?
+                .map_err(|e| format!("the maker's coins on {} cannot be read right now ({e})", chain_name(net)))?
                 .iter().filter(|c| !crate::wallets::blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
             continue;
         }

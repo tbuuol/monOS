@@ -47,6 +47,11 @@ impl ChainModule for Ltc {
         }
     }
 
+    /// 1 sat/vByte (Litecoin Core validation.h DEFAULT_MIN_RELAY_TX_FEE 1000)
+    fn min_fee_per_kb(&self, chain: &str) -> Option<u64> {
+        self.params(chain).map(|_| 1_000)
+    }
+
     fn start(&self, chain: &str, view: ChainView, conf: &ChainConf) -> Result<ModuleRun, String> {
         // Omni (OmniLite 0.18.1 rules) runs in the index pass: on tLTC (plan step 8, live comparison with omnilited;
         // user 2026-12-02: one full index rebuild), on the local regtest and, with Ordinals in the same pass, on ltcmain
@@ -137,6 +142,11 @@ impl ChainModule for Btc {
         }
     }
 
+    /// 0.1 sat/vByte (Bitcoin Core from 29.1 on; user 2026-12-12)
+    fn min_fee_per_kb(&self, chain: &str) -> Option<u64> {
+        self.params(chain).map(|_| 100)
+    }
+
     fn start(&self, chain: &str, view: ChainView, conf: &ChainConf) -> Result<ModuleRun, String> {
         // Omni: on the local regtest and on testnet4 (our own open Omni from block 164,000, user 2026-12-02; switched on
         // 2026-12-11 with the parameters as they are, OMNI_BTCTEST4)
@@ -174,6 +184,11 @@ impl ChainModule for Pep {
             "peptest" => Some(&PEPECOIN_TEST),
             _ => None,
         }
+    }
+
+    /// 100 sat/vByte (Pepecoin Core validation.h DEFAULT_MIN_RELAY_TX_FEE = COIN / 100 / 10)
+    fn min_fee_per_kb(&self, chain: &str) -> Option<u64> {
+        self.params(chain).map(|_| 100_000)
     }
 
     fn start(&self, _chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
@@ -618,6 +633,16 @@ impl LtcRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The chains' own relay minimum, and nothing for a chain the module does not have
+    #[test]
+    fn every_chain_names_its_minimum_fee() {
+        let fee = |m: &dyn ChainModule, c: &str| (m.params(c).is_some(), m.min_fee_per_kb(c));
+        assert_eq!([fee(&Ltc, "ltcmain"), fee(&Ltc, "ltctest")], [(true, Some(1_000)); 2]);
+        assert_eq!([fee(&Btc, "btcmain"), fee(&Btc, "btctest")], [(true, Some(100)); 2]);
+        assert_eq!(fee(&Pep, "peptest"), (true, Some(100_000)));
+        assert_eq!(fee(&Pep, "pepmain"), (false, None));
+    }
     use arcade_chain::Tx;
     use chaind_core::module::Progress;
     use chaind_core::ram::Pool;

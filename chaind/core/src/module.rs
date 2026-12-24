@@ -23,6 +23,11 @@ pub trait ChainModule: Send + Sync {
     /// The parameters of the chain `chain` (the list's name, e.g. "ltctest"): None if this module has no such chain.
     fn params(&self, chain: &str) -> Option<&'static ChainParams>;
 
+    /// The least fee per 1000 vbytes a transaction pays to be taken into the mempool and passed on (what the coin's own
+    /// nodes relay from), for every chain `params` knows. It is the module's to say: the core has no value of its own and
+    /// no setting for it (user 2026-12-24).
+    fn min_fee_per_kb(&self, chain: &str) -> Option<u64>;
+
     /// Start the module's work for this chain. Returns at once with its threads (they end when `view.stopping()`; the
     /// core waits for them) and, if the module answers RPC methods of its own, the object that answers them.
     /// `view.dir` is the chain's directory (the module keeps its database below it).

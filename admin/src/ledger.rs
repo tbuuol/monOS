@@ -48,18 +48,56 @@ pub fn encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// HTTP/1.0: die Antwort kommt am Stueck
 fn get(path: &str, q: &[(&str, &str)]) -> Result<(u16, Value), String> {
+    ask_http("GET", path, q, "")
+}
+
+/// HTTP/1.0: die Antwort kommt am Stueck
+fn ask_http(method: &str, path: &str, q: &[(&str, &str)], body: &str) -> Result<(u16, Value), String> {
     let down = |_| DOWN.to_string();
     let q: Vec<String> = q.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect();
     let mut s = TcpStream::connect_timeout(&addr().parse().map_err(|_| "ADMIN_LEDGER: no address")?, Duration::from_secs(2)).map_err(down)?;
     s.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    write!(s, "GET {path}?{} HTTP/1.0\r\nHost: {}\r\n\r\n", q.join("&"), addr()).map_err(down)?;
+    write!(s, "{method} {path}?{} HTTP/1.0\r\nHost: {}\r\nContent-Length: {}\r\n\r\n{body}", q.join("&"), addr(), body.len()).map_err(down)?;
     let mut r = Vec::new();
     s.read_to_end(&mut r).map_err(down)?;
     let at = r.windows(4).position(|w| w == b"\r\n\r\n").ok_or(DOWN)?;
     let code = std::str::from_utf8(&r[..at]).ok().and_then(|h| h.split(' ').nth(1)?.parse().ok()).ok_or(DOWN)?;
     Ok((code, serde_json::from_slice(&r[at + 4..]).map_err(|_| DOWN)?))
+}
+
+/// Der Lauf des Ledgers, der weiss, auf welchen Coins einer Kette etwas liegt (chaind und arcnode wissen es dort nicht):
+/// tPEP die Ordinals, tARC die Stuecke der Kette. None: fuer diese Kette sagt es chaind (LTC, tLTC, tBTC)
+pub fn coin_run(net: &str) -> Option<&'static str> {
+    match net {
+        "test" => Some("test-ord"),
+        crate::arc::NET => Some("arctest-coins"),
+        _ => None,
+    }
+}
+
+/// Die Fragen von ordguard.rs, aus unserem Ledger beantwortet statt von chaind (Runes gibt es auf diesen Ketten keine)
+pub fn ord_ask(net: &str, calls: &[(&str, Value)]) -> Result<Vec<R>, String> {
+    let run = coin_run(net).ok_or("the ledger does not read the coins of this chain")?;
+    calls.iter().map(|(m, p)| {
+        let (code, v) = match *m {
+            "ord_status" => get("/status", &[])?,
+            _ => ask_http("POST", "/held", &[("net", net)], &p[0].to_string())?,
+        };
+        if code != 200 {
+            return Err(v["error"].as_str().unwrap_or(DOWN).to_string());
+        }
+        Ok(Ok(as_chaind(m, run, &v)))
+    }).collect()
+}
+
+/// Die Antwort des Ledgers in der Form, in der chaind sie gibt (ord_status, ord_held)
+fn as_chaind(m: &str, run: &str, v: &Value) -> Value {
+    if m == "ord_status" {
+        let h = &v[run]["height"];
+        return json!({"inscription_index": h.is_u64(), "rune_index": h.is_u64(), "height": h, "parts": {"inscriptions": h, "runes": h}});
+    }
+    v["held"].as_array().into_iter().flatten().map(|x| json!({"indexed": x.is_boolean(), "inscriptions": x, "runes": false})).collect()
 }
 
 /// (Hoehe, auf dem obersten Block des Knotens?), wenn der Ledger dieser Kette laeuft und nicht gerade neu einliest
@@ -267,5 +305,19 @@ mod tests {
         assert!(holder("arctest", "tag", "alice").is_err());
         assert!(page("test", &["balances", "x"], "").unwrap().is_err());
         assert!(page("kot", &["balances", "x"], "").is_none() && page("test", &["wallet"], "").is_none());
+    }
+
+    #[test]
+    fn the_ledger_answers_ordguard_like_chaind() {
+        let v = json!({"test-ord": {"height": 7}, "test": {"height": 9}, "arctest-coins": {"height": null}});
+        let st = as_chaind("ord_status", "test-ord", &v);
+        assert_eq!((st["height"].clone(), st["parts"]["inscriptions"].clone(), st["inscription_index"].clone()), (json!(7), json!(7), json!(true)));
+        // noch nichts gelesen
+        assert_eq!(as_chaind("ord_status", "arctest-coins", &v)["inscription_index"], json!(false));
+        assert_eq!(as_chaind("ord_held", "", &json!({"held": [true, false]})),
+            json!([{"indexed": true, "inscriptions": true, "runes": false}, {"indexed": true, "inscriptions": false, "runes": false}]));
+        // kein Ledger: ein Ausfall, die Coins gelten als nicht geprueft; fuer andere Ketten ist er nicht zustaendig
+        assert!(ord_ask("test", &[("ord_status", json!([]))]).is_err());
+        assert_eq!((coin_run("test"), coin_run("arctest"), coin_run("ltc"), coin_run("main")), (Some("test-ord"), Some("arctest-coins"), None, None));
     }
 }

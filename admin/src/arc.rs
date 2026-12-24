@@ -652,9 +652,8 @@ pub(crate) fn broadcast(hexs: &str) -> Result<String, String> {
     one("sendrawtransaction", json!([hexs])).map(|r| r.as_str().unwrap_or("").to_string())
 }
 
-/// Bestaetigungen einer gesendeten Transaktion, 0 = im Mempool. Der eigene Knoten weiss es genau (TX-Index); geliehen
-/// (das Wort des Teilers) die einer ihrer noch unverbrauchten Ausgaben (gettxout, die ersten vier); None = unbekannt
-/// (geliehen auch: alle Ausgaben schon verbraucht)
+/// Bestaetigungen einer gesendeten Transaktion, 0 = im Mempool: der eigene Knoten weiss es genau (TX-Index); geliehen ist
+/// nur bekannt, ob sie noch wartet. None = unbekannt
 pub fn confirmations(txid: &str) -> Option<u64> {
     if own() {
         return node_one("gettxheight", json!([txid])).ok()?["confirmations"].as_u64();
@@ -662,5 +661,5 @@ pub fn confirmations(txid: &str) -> Option<u64> {
     if one("getrawmempool", json!([])).ok()?.as_array()?.iter().any(|t| t.as_str() == Some(txid)) {
         return Some(0);
     }
-    (0..4).find_map(|n| one("gettxout", json!([txid, n, false])).ok().filter(|r| !r.is_null()).and_then(|r| r["confirmations"].as_u64()))
+    None
 }
