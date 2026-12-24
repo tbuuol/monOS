@@ -289,7 +289,11 @@ fn mesh_loop() {
                         }
                     }
                     Some("room-event") => deliver(&h, &blob),
-                    Some("frame") => crate::relay::heard(h["peer"].as_str().unwrap_or(""), &h["h"]),
+                    Some("frame") => {
+                        let peer = h["peer"].as_str().unwrap_or("");
+                        crate::relay::heard(peer, &h["h"]);
+                        crate::ordlent::heard(peer, &h["h"], &blob);
+                    }
                     _ => {}
                 }
             }

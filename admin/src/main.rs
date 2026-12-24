@@ -48,6 +48,7 @@ mod wallets;
 mod omni;
 mod ord;
 mod ordguard;
+mod ordlent;
 mod arc;
 mod appnets;
 mod arcpay;
@@ -430,8 +431,9 @@ pub(crate) fn utxos(app: &App, addr: &str) -> Result<Vec<Value>, String> {
     let arc = b58check(home::arcade().pkh, &h);
     let script = p2pkh_script(&h);
     wallets::read_borrowed(arc::NET, &arc);
-    // nur Coins im Block: was noch wartet, zeigt das Wallet an, ausgegeben wird es nicht (eigenes Wechselgeld: arcpay.rs)
-    Ok(wallets::coins_on(app, arc::NET, &arc)?.into_iter().filter(|c| c["confirmations"].as_u64() != Some(0))
+    // nur Coins im Block: was noch wartet, zeigt das Wallet an, ausgegeben wird es nicht (eigenes Wechselgeld: arcpay.rs);
+    // und keiner, auf dem etwas liegt (ordlent.rs)
+    Ok(wallets::coins_on(app, arc::NET, &arc)?.into_iter().filter(|c| c["confirmations"].as_u64() != Some(0) && !wallets::blocked(c))
         .map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"], "confirmations": 1, "scriptPubKey": script}))
         .collect())
 }

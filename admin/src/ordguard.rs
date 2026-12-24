@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 /// Muenzen je Paket an chaind, und wie lange eine Markierung insgesamt fragen darf (der Rest: "unchecked", beim naechsten
 /// Mal geht es weiter, geprueft bleibt geprueft)
-const BATCH: usize = 100;
+const BATCH: usize = 500;
 const TIME: Duration = Duration::from_secs(10);
 /// Ab so vielen Bestaetigungen wird das Ergebnis gemerkt (was auf einem unverbrauchten Ausgang liegt, aendert sich nicht
 /// mehr; juengere koennte ein Reorg anders ordnen)
@@ -50,15 +50,26 @@ fn index(known: bool, ask: Ask) -> Index {
     }
 }
 
-/// Was auf einem Ausgang liegt (ord_output): "" nichts, sonst der Grund
+/// Was auf einem Ausgang liegt (chaind ord_held: nur ja oder nein, auch bei tausenden Inscriptions sofort): "" nichts,
+/// sonst der Grund
 fn held(o: &Value) -> &'static str {
-    let (Some(i), Some(r)) = (o["inscriptions"].as_array(), o["runes"].as_object()) else { return "unchecked" };
-    match (o["indexed"] == true, i.is_empty(), r.is_empty()) {
-        (false, _, _) => "unchecked",
-        (_, true, true) => "",
-        (_, false, true) => "inscription",
-        (_, true, false) => "runes",
-        _ => "inscription and runes",
+    match (o["indexed"] == true, o["inscriptions"].as_bool(), o["runes"].as_bool()) {
+        (true, Some(false), Some(false)) => "",
+        (true, Some(true), Some(false)) => "inscription",
+        (true, Some(false), Some(true)) => "runes",
+        (true, Some(true), Some(true)) => "inscription and runes",
+        _ => "unchecked",
+    }
+}
+
+/// Was auf den gesperrten Coins einer Kette liegen kann, in Worten fuer die Seite
+pub fn what(net: &str) -> &'static str {
+    if crate::ord::net(net).is_some() {
+        "an inscription or runes"
+    } else if net == crate::arc::NET {
+        "a .arcade name"
+    } else {
+        "an inscription"
     }
 }
 
@@ -106,8 +117,9 @@ fn mark_with(net: &str, known: bool, coins: &mut [Value], ask: Ask, seen: &Mutex
         if Instant::now() >= until {
             break;
         }
-        let calls: Vec<(&str, Value)> = part.iter().map(|&n| ("ord_output", json!([format!("{}:{}", coins[n]["txid"].as_str().unwrap_or(""), coins[n]["vout"])]))).collect();
-        let Ok(got) = ask(&calls) else { break };
+        let ops: Vec<String> = part.iter().map(|&n| format!("{}:{}", coins[n]["txid"].as_str().unwrap_or(""), coins[n]["vout"])).collect();
+        let Ok(mut got) = ask(&[("ord_held", json!([ops]))]) else { break };
+        let Some(Ok(Value::Array(got))) = got.pop() else { break };
         if got.len() != part.len() {
             break;
         }
@@ -116,7 +128,7 @@ fn mark_with(net: &str, known: bool, coins: &mut [Value], ask: Ask, seen: &Mutex
             g.clear();
         }
         for (&n, r) in part.iter().zip(got) {
-            let why = r.map_or("unchecked", |o| held(&o));
+            let why = held(&r);
             let c = &mut coins[n];
             if why.is_empty() {
                 c.as_object_mut().map(|m| m.remove("held"));
@@ -144,12 +156,13 @@ pub fn sums(coins: &[Value]) -> ((usize, u64), (usize, u64)) {
 }
 
 /// Der Satz fuer eine Fehlermeldung, wenn Muenzen zurueckgehalten werden (sonst leer)
-pub fn note(coins: &[Value], unit: &str) -> String {
+pub fn note(coins: &[Value], net: &str, unit: &str) -> String {
     let ((h, hs), (u, us)) = sums(coins);
     let n = |n: usize| if n == 1 { "1 coin".to_string() } else { format!("{n} coins") };
     let mut s = String::new();
     if h > 0 {
-        s += &format!(" Held back: {} ({} {unit}) with an inscription or runes – move those in the Ordinals tab.", n(h), crate::fmt_pep(hs));
+        let tab = if crate::ord::net(net).is_some() { " – move those in the Ordinals tab" } else { "" };
+        s += &format!(" Held back: {} ({} {unit}) with {}{tab}.", n(h), crate::fmt_pep(hs), what(net));
     }
     if u > 0 {
         s += &format!(" Not usable right now: {} ({} {unit}) not checked for inscriptions and runes yet – try again in a moment.", n(u), crate::fmt_pep(us));
@@ -167,7 +180,7 @@ mod tests {
     fn status(h: u64) -> Value {
         json!({"height": h, "inscription_index": true, "rune_index": true, "parts": {"inscriptions": h, "runes": h, "sats": "off"}})
     }
-    fn out(i: &[&str], r: Value) -> Value {
+    fn out(i: bool, r: Value) -> Value {
         json!({"indexed": true, "inscriptions": i, "runes": r})
     }
     fn why(c: &[Value]) -> Vec<Option<&str>> {
@@ -178,21 +191,23 @@ mod tests {
     fn inscriptions_and_runes_are_held_and_deep_answers_kept() {
         let asked = Mutex::new(Vec::new());
         let ask = |calls: &[(&str, Value)]| -> Result<Vec<Result<Value, String>>, String> {
-            Ok(calls.iter().map(|(m, p)| {
-                if *m == "ord_status" {
-                    return Ok(status(100));
+            let (m, p) = &calls[0];
+            if *m == "ord_status" {
+                return Ok(vec![Ok(status(100))]);
+            }
+            assert_eq!((*m, calls.len()), ("ord_held", 1));
+            Ok(vec![Ok(p[0].as_array().unwrap().iter().map(|o| {
+                let o = &o.as_str().unwrap()[..2];
+                asked.lock().unwrap().push(o.to_string());
+                match o {
+                    "01" => out(false, json!(false)),
+                    "02" => out(true, json!(false)),
+                    "03" => out(false, json!(true)),
+                    "04" => out(true, json!(true)),
+                    "05" => json!({"indexed": false, "inscriptions": false, "runes": false}),
+                    _ => out(false, Value::Null),
                 }
-                let o = p[0].as_str().unwrap();
-                asked.lock().unwrap().push(o[..2].to_string());
-                match &o[..2] {
-                    "01" => Ok(out(&[], json!({}))),
-                    "02" => Ok(out(&["abi0"], json!({}))),
-                    "03" => Ok(out(&[], json!({"RUNE": {"amount": 5}}))),
-                    "04" => Ok(out(&["abi0"], json!({"RUNE": {"amount": 5}}))),
-                    "05" => Err("output not found".into()),
-                    _ => Ok(json!({"indexed": true, "inscriptions": [], "runes": null})),
-                }
-            }).collect())
+            }).collect())])
         };
         let seen = Mutex::new(HashMap::new());
         // 1-6 tief, 7 (Kennung 01) jung, 8 unbestaetigt
@@ -204,7 +219,8 @@ mod tests {
         let want = [None, Some("inscription"), Some("runes"), Some("inscription and runes"), Some("unchecked"), Some("unchecked"), None, None];
         assert_eq!(why(&c), want);
         assert_eq!(sums(&c), ((3, 3000), (2, 2000)));
-        assert!(note(&c, "LTC").contains("3 coins") && note(&c, "LTC").contains("2 coins") && note(&c[..1], "LTC").is_empty());
+        assert!(note(&c, "ltc", "LTC").contains("LTC) with an inscription or runes – move") && note(&c, "ltc", "LTC").contains("3 coins") && note(&c, "ltc", "LTC").contains("2 coins") && note(&c[..1], "ltc", "LTC").is_empty());
+        assert!(note(&c[1..2], "doge", "DOGE").ends_with("with an inscription."), "ohne Reiter Ordinals kein Verweis darauf");
         // noch einmal: gefragt wird nur, was jung oder ungeprueft ist
         asked.lock().unwrap().clear();
         mark_with("x", false, &mut again, &ask, &seen);
@@ -216,7 +232,7 @@ mod tests {
     fn what_cannot_be_checked_is_not_spendable() {
         let mark = |known: bool, st: Result<Value, String>, c: &mut [Value]| {
             let ask = |calls: &[(&str, Value)]| -> Result<Vec<Result<Value, String>>, String> {
-                if calls[0].0 == "ord_status" { Ok(vec![st.clone()]) } else { Ok(calls.iter().map(|_| Ok(out(&[], json!({})))).collect()) }
+                if calls[0].0 == "ord_status" { Ok(vec![st.clone()]) } else { Ok(vec![Ok(json!(vec![out(false, json!(false)); calls[0].1[0].as_array().unwrap().len()]))]) }
             };
             mark_with("x", known, c, &ask, &Mutex::new(HashMap::new()));
         };

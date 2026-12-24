@@ -1348,7 +1348,7 @@ pub fn build(node: &dyn Node, b: &Value) -> Result<(Spec, Draft, Value), String>
             Layout::Funded { fee_address, .. } => fee_address,
             _ => &spec.from,
         };
-        e + &crate::ordguard::note(&node.coins(from).unwrap_or_default(), site().unit)
+        e + &crate::ordguard::note(&node.coins(from).unwrap_or_default(), site().net, site().unit)
     })?;
     let decoded = dry_run(node, &spec, &unsigned_raw(&draft))?;
     Ok((spec, draft, decoded))

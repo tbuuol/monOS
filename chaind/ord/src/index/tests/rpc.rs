@@ -56,7 +56,7 @@ impl OrdChain for Context {
       .i
       .utxos_of_script(script)
       .into_iter()
-      .map(|(op, value, _, _)| (op[..32].try_into().unwrap(), u32::from_be_bytes(op[32..].try_into().unwrap()), value))
+      .map(|(op, value, _, _, _)| (op[..32].try_into().unwrap(), u32::from_be_bytes(op[32..].try_into().unwrap()), value))
       .collect()
   }
   fn started(&self) -> SystemTime {
@@ -298,6 +298,21 @@ fn get_output() {
       "value": 3 * 50 * COIN_VALUE,
     })
   );
+
+  // ord_held: nur ob etwas darauf liegt, in der Reihenfolge der Frage
+  let empty = format!("{}:0", txh(&context.tx(4, 0).txid.0));
+  assert_eq!(
+    context.ok("ord_held", json!([[empty, outpoint, format!("{}:9", txh(&txid))]])),
+    json!([
+      {"indexed": true, "inscriptions": false, "runes": null},
+      {"indexed": true, "inscriptions": true, "runes": null},
+      {"indexed": false, "inscriptions": false, "runes": null},
+    ])
+  );
+  assert_eq!(context.ok("ord_held", json!([[]])), json!([]));
+  for bad in [json!([]), json!(["x"]), json!([["x"]]), json!([vec![empty.clone(); 501]])] {
+    assert!(context.q("ord_held", bad).is_err());
+  }
 
   // im Mempool ausgegeben: gettxout sieht ihn nicht mehr -> aus der Tx, spent
   let spend = context.broadcast_tx(TransactionTemplate { inputs: &[(4, 1, 0, Witness::new())], ..default() });
@@ -560,7 +575,7 @@ fn children_and_parents() {
 fn not_an_ord_method() {
   let context = Context::builder().build();
   assert!(rpc::call(&context.ord, &context, "omni_getinfo", &[]).is_none());
-  assert_eq!(rpc::METHODS.len(), 17);
+  assert_eq!(rpc::METHODS.len(), 18);
 }
 
 // ------------------------------------------------------------------ Runen (Schritt 5c)
@@ -673,6 +688,8 @@ fn get_runes() {
     context.ok("ord_output", json!([format!("{}:0", txh(&a))]))["runes"],
     json!({ name(RUNE): {"amount": 1000, "divisibility": 0, "symbol": "¢"} })
   );
+  let held = context.ok("ord_held", json!([[format!("{}:0", txh(&a)), format!("{}:0", txh(&context.tx(1, 0).txid.0))]]));
+  assert_eq!((held[0]["runes"].clone(), held[1]["runes"].clone()), (json!(true), json!(false)));
   assert_eq!(context.ok("ord_output", json!([format!("{}:1", txh(&a))]))["runes"], json!({}));
   assert_eq!(context.ok("ord_block", json!([a_id.block]))["runes"], json!([name(RUNE)]));
   assert_eq!(context.ok("ord_block", json!([a_id.block - 1]))["runes"], json!([]));

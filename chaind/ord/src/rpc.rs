@@ -10,6 +10,7 @@
 //! | ord_inscriptions [page?] | /inscriptions[/{page}] |
 //! | ord_inscriptions_block [hoehe, page?] | /inscriptions/block/{h}[/{page}] |
 //! | ord_output ["txid:vout"] | /output/{outpoint} |
+//! | ord_held [["txid:vout",...]] | keine: je Ausgang ja/nein, ob Inscriptions oder Runes darauf liegen |
 //! | ord_content [id] | /content/{id} |
 //! | ord_block [hoehe/hash] | /block/{q} |
 //! | ord_children [id, page?] | /r/children/{id}[/{page}] |
@@ -61,6 +62,8 @@ const INTERNAL_ERROR: i64 = -32603;
 
 /// ord server.rs PAGE_SIZE
 const PAGE_SIZE: usize = 100;
+/// ord_held: Ausgaenge je Aufruf
+const HELD_MAX: usize = 500;
 
 /// ord_rare: seltene Sats je Aufruf (Abweichung: ord liefert /rare.txt in einem Stueck)
 const RARE_PAGE: usize = 1000;
@@ -102,6 +105,7 @@ pub const METHODS: &[&str] = &[
   "ord_inscriptions",
   "ord_inscriptions_block",
   "ord_output",
+  "ord_held",
   "ord_content",
   "ord_block",
   "ord_children",
@@ -153,6 +157,10 @@ fn dispatch(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> 
     "ord_output" => {
       arity(p, 1, 1, "ord_output \"txid:vout\"")?;
       q.output(parse_outpoint(get_str(&p[0])?)?)
+    }
+    "ord_held" => {
+      arity(p, 1, 1, "ord_held [\"txid:vout\",...]")?;
+      q.held(&p[0])
     }
     "ord_content" => {
       arity(p, 1, 1, "ord_content \"id\"")?;
@@ -801,6 +809,25 @@ impl Q<'_> {
     }
 
     Ok(json!({"ids": ids(&inscriptions), "more": more, "page_index": page_index}))
+  }
+
+  /// ord_held ["txid:vout", ...] (eigene Methode, nicht aus ord): je Ausgang nur, OB eine Inscription oder Runes darauf
+  /// liegen. Liest zwei Schluessel und laedt keine Kennungen - ord_output stellt bei tausenden Inscriptions auf einem
+  /// Ausgang minutenlang die Liste zusammen. "indexed" wie in ord_output; "runes" ist null ohne Runen-Index.
+  fn held(&self, list: &Value) -> Res {
+    let list = list.as_array().ok_or_else(|| param("expected an array of outpoints"))?;
+    if list.len() > HELD_MAX {
+      return Err(param(format!("at most {HELD_MAX} outpoints")));
+    }
+    let rows = list
+      .iter()
+      .map(|o| {
+        let outpoint = parse_outpoint(get_str(o)?)?;
+        let (inscriptions, runes) = self.sink.holds(outpoint).map_err(internal)?;
+        Ok(json!({"indexed": self.chain.in_index(&outpoint.txid, outpoint.vout), "inscriptions": inscriptions, "runes": runes}))
+      })
+      .collect::<Result<Vec<Value>, RpcErr>>()?;
+    Ok(Value::Array(rows))
   }
 
   /// Index::get_output_info (api::Output)
