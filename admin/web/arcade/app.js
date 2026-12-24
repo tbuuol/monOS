@@ -280,6 +280,8 @@ function layout(active, names, first = 'M') {
 // Bereiche als Dropdown im Kopf (User 2026-12-08: Platz): der Knopf zeigt den aktuellen Bereich (und neue Nachrichten),
 // das Menue haengt am body (der Kopf ist ein Glas-Panel mit clip-path, das schnitte es ab) und schliesst bei Klick
 // daneben, Escape oder Auswahl
+// Die Explorer (User 2026-12-24) sind eigene, oeffentliche Seiten: neuer Tab, denn Neuladen sperrt das Konto
+const EXPLORERS = [['/omni-explorer/', 'Omni Explorer'], ['/ord-explorer/', 'Ordinals Explorer']];
 function navMenu(active) {
   const items = me ? areas() : [['apps', 'Apps'], ['in', 'Sign in']];
   const cur = items.find(([k]) => k === active) || items[0];
@@ -296,6 +298,7 @@ function navMenu(active) {
     m.className = 'navmenu';
     m.setAttribute('role', 'menu');
     m.innerHTML = items.map(([k, t]) => `<button type="button" role="menuitem" data-a="${k}" class="${k === active ? 'on' : ''}">${esc(t)}${badge(k)}</button>`).join('')
+      + EXPLORERS.map(([u, t], i) => `<a role="menuitem" href="${u}" target="_blank" rel="noopener"${i ? '' : ' class="first"'}>${esc(t)}<span aria-hidden="true">↗</span></a>`).join('')
       // am Handy steckt der Stil-Schalter im Menue (der im Kopf ist dort ausgeblendet); theme.js bleibt der Schalter
       + `<div class="navtheme" role="group" aria-label="Theme"><span>Style</span>${[...document.querySelectorAll('.top .switch button')]
         .map((b) => `<button type="button" data-t="${esc(b.dataset.t)}" aria-pressed="${b.getAttribute('aria-pressed')}">${esc(b.textContent)}</button>`).join('')}</div>`;
@@ -319,6 +322,7 @@ function navMenu(active) {
         location.hash = b.dataset.a;   // hashchange zeichnet
       };
     });
+    m.querySelectorAll('a').forEach((l) => { l.onclick = () => close(); });
     m.querySelector('button.on, button[data-a]')?.focus();
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('keydown', esc_);
