@@ -9,6 +9,7 @@ keine Daten, keine Schluessel, keine Konten):
 | arcnode/start | /state/arcnode/ | Start von arcnode (abgeschaltet seit 2026-12-19) |
 | lentd/start | /state/lentd/ | Start von lentd (geliehene Ketten mit eigenem Index aus Coins + TX, zuerst Pepecoin, seit 2026-12-23; Dienst S66lentd) |
 | arcledger/start | /state/arcledger/ | Start von arcledger (Ledger der Arcade fuer tPEP und tARC, seit 2026-12-22; Dienst S65arcledger) |
+| omniexplorer/start | /state/omniexplorer/ | Start von omniexplorer (Omni-Explorer unter liteworlds.quest/omni-explorer, seit 2026-12-24; Dienst S66omniexplorer; Programm: omniexplorer/, Seite: admin/web/omni-explorer) |
 | lwq/lwq-house | /state/lwq/ | Start des LWQ-Hauses (S68lwq); das Spiel selbst: Repo LiteWorldsQuest_RPG |
 | web/Caddyfile | /state/web/ | Webserver (Arcade, Admin, Monitor) |
 | web/monitor/ | /state/web/monitor/ | Monitor-Seite, wie sie ausgeliefert wird |

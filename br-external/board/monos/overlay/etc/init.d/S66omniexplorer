@@ -1,0 +1,29 @@
+#!/bin/sh
+#
+# omniexplorer als Dienst: der Omni-Explorer unter liteworlds.quest/omni-explorer (Rust, eigenes Programm; Plan
+# omni-explorer 2026-12-24), sofern eingerichtet: /state/omniexplorer/start (Startskript des Geraets: Programm,
+# Nutzer 1034; startet im Vordergrund und gibt 3 zurueck, wenn Programm oder Daten fehlen). Er liest den Omni-Index
+# von chaind (S64chaind); fehlt der Knoten, wartet er.
+# Abschalten: Datei /state/omniexplorer/disabled anlegen. Ueberwachung und Neustart: /usr/lib/monos/node-supervise.
+#
+
+NAME=omniexplorer PROC=omniexplorer START=/state/omniexplorer/start
+
+start() {
+	printf "Starting %s: " $NAME
+	if [ ! -x $START ]; then echo "nicht eingerichtet ($START)"; return 0; fi
+	if [ -f /state/$NAME/disabled ]; then echo "abgeschaltet (/state/$NAME/disabled)"; return 0; fi
+	rm -f /run/$NAME.stop
+	start-stop-daemon -S -b -m -p /run/$NAME-supervise.pid -x /usr/lib/monos/node-supervise -- $NAME $START && echo "OK" || echo "FAIL"
+}
+
+stop() {
+	printf "Stopping %s: " $NAME
+	/usr/lib/monos/node-stop $NAME $PROC
+}
+
+case "$1" in
+	start|stop) "$1";;
+	restart|reload) stop; start;;
+	*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1;;
+esac

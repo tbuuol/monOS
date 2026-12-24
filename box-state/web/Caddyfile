@@ -99,6 +99,21 @@ liteworlds.quest {
 		header Cache-Control no-cache
 		file_server
 	}
+	# Omni-Explorer (Nutzer 2026-12-24): oeffentliche Seite nur zum Lesen, ohne Anmeldung. Fragen gehen an omniexplorer
+	# (eigenes Programm ohne Schluessel, 127.0.0.1:47740), alles andere ist die Seite selbst (eine Datei fuer alle Pfade).
+	# Dieselbe Herkunft wie die Arcade, darum dieselbe strenge Regel, hier ganz ohne WebAssembly.
+	redir /omni-explorer /omni-explorer/ 308
+	handle /omni-explorer/api/* {
+		uri strip_prefix /omni-explorer
+		reverse_proxy 127.0.0.1:47740
+	}
+	handle_path /omni-explorer/* {
+		root * /state/web/sites/omni-explorer
+		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		header Cache-Control no-cache
+		try_files {path} /index.html
+		file_server
+	}
 	# LiteWorldsQuest beta: the house (WebSocket, sign-in through the arcade cookie) and the game page
 	handle /lwq/ws {
 		# Sicherheits-Fix 2026-12-21 (A-08): das Haus bekommt nie das 30-Tage-Cookie, nur ein Spiel-Ticket (60 s, nur

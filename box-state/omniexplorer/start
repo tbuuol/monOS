@@ -1,0 +1,8 @@
+#!/bin/sh
+# Startskript von omniexplorer (Omni-Explorer unter liteworlds.quest/omni-explorer, Nutzer 2026-12-24) fuer
+# /etc/init.d/S66omniexplorer (ueber node-supervise). Laeuft im Vordergrund; 3 = Programm oder Daten fehlen. Kerne 0-2
+# (taskset 7) und nice 10 wie arcledger. Eigener Nutzer 1034: braucht nur 127.0.0.1 (Lese-Ports von chaind) und sein
+# Verzeichnis. Argumente von node-supervise (-printtoconsole=0) werden ignoriert. Daten: aus dem Omni-Index neu lesbar.
+D=/state/omniexplorer
+[ -x $D/bin/omniexplorer ] && [ -d $D/data ] || exit 3
+exec nice -n 10 taskset 7 /usr/lib/monos/runas 1034 1034 env OMNIEXPLORER_DIR=$D/data $D/bin/omniexplorer >> $D/omniexplorer.log 2>&1

@@ -8,7 +8,7 @@
 //   Senden wie bisher: die Box prueft wie OmniLite, baut die Transaktion und laesst sie im Trockenlauf pruefen, der
 //   Browser signiert (Schluessel bleiben hier), /api/chainsend.
 import * as W from './wallet.js?v=13';
-import * as TD from './tokdata.js?v=1';
+import * as TD from './tokdata.js?v=2';
 
 let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, acct, cp, cw, curType, setType, panel, setBusy, txLink)
 export function setup(helpers) { X = helpers; TD.setup(helpers, () => NET); }
@@ -221,6 +221,12 @@ async function loadInfo(addr, id) {
 }
 
 const kvh = (rows) => `<div class="kv">${rows.filter((x) => x[1] !== undefined && x[1] !== null && x[1] !== '').map(([k, v]) => `<b>${e(k)}</b><span class="brk">${v}</span>`).join('')}</div>`;
+// Der Omni-Explorer der Box (Nutzer 2026-12-24): Token, Adressen und Omni-Transaktionen, in einem neuen Tab (die Wallet bleibt offen)
+const XPL = { ltc: '', ltctest: '/tltc', btctest: '/tbtc' };
+const xurl = (path) => `/omni-explorer${XPL[NET] ?? ''}/${path}`;
+const xa = (path, html, cls = 'mono') => `<a href="${e(xurl(path))}" target="_blank" rel="noopener"${cls ? ` class="${cls}"` : ''}>${html}</a>`;
+const txo = (txid) => xa(`tx/${txid}`, `${e(String(txid).slice(0, 16))}…`);
+/** Eine Transaktion ohne Omni-Daten (Rueckholung der Multisig-Betraege): die kennt nur der Explorer der Kette */
 const txa = (txid) => { const u = X.txLink(NET, txid); return u ? `<a href="${e(u)}" target="_blank" rel="noopener noreferrer" class="mono">${e(String(txid).slice(0, 16))}…</a>` : `<span class="mono">${e(txid)}</span>`; };
 const when = (t) => (num(t) > 0 ? new Date(num(t) * 1000).toLocaleString('en-US') : '–');
 const typeName = (p) => (p['non-fungibletoken'] ? 'NFT (non-fungible)' : p.fixedissuance ? 'Fixed supply' : p.managedissuance ? 'Managed supply' : 'Crowdsale');
@@ -240,9 +246,9 @@ async function drawDetail(body, addr, id, quiet = false) {
   const { p, tok } = info;
   const url = /^https?:\/\//i.test(p.url || '') ? `<a href="${e(p.url)}" target="_blank" rel="noopener noreferrer">${e(p.url)}</a>` : e(p.url || '');
   const plain = ['text', 'empty'].includes(TD.parse(p.data).form);
-  const parts = [kvh([['Issuer', `<span class="mono">${e(p.issuer)}</span>${info.issuer ? ' <span class="tag ok">you</span>' : ''}`], ['Type', e(typeName(p))],
+  const parts = [kvh([['Issuer', `${xa(`address/${p.issuer}`, e(p.issuer))}${info.issuer ? ' <span class="tag ok">you</span>' : ''}`], ['Type', e(typeName(p))],
       ['Divisible', p.divisible ? 'yes' : 'no'], ['Total supply', e(p.totaltokens)], ['Category', e(p.category || '')], ['Subcategory', e(p.subcategory || '')],
-      ['URL', url], ['Description', plain ? e(p.data || '') : ''], ['Created in tx', p.creationtxid ? txa(p.creationtxid) : ''],
+      ['URL', url], ['Description', plain ? e(p.data || '') : ''], ['Created in tx', p.creationtxid ? txo(p.creationtxid) : ''],
       ['Freezing', p.managedissuance ? (p.freezingenabled ? 'enabled' : 'disabled') : '']])];
   parts.push('<h4 class="oh">Your balance</h4>', tok
     ? kvh([['Available', e(tok.available)], ['Balance', String(tok.balance) !== String(tok.available) ? e(tok.balance) : ''], ['Reserved', num(tok.reserved) ? e(tok.reserved) : ''], ['Frozen', num(tok.frozen) ? e(tok.frozen) : ''],
@@ -258,11 +264,11 @@ async function drawDetail(body, addr, id, quiet = false) {
   if (info.g) {
     const list = info.g.issuances || [];
     parts.push(`<h4 class="oh">Grants and revokes (${e(list.length)})</h4>`, list.length
-      ? `<div class="list">${list.map((x) => `<div class="li"><span>${txa(x.txid)}</span><span class="amt ${x.grant ? 'pos' : 'neg'}">${x.grant ? `+${e(x.grant)}` : `−${e(x.revoke)}`}</span></div>`).join('')}</div>`
+      ? `<div class="list">${list.map((x) => `<div class="li"><span>${txo(x.txid)}</span><span class="amt ${x.grant ? 'pos' : 'neg'}">${x.grant ? `+${e(x.grant)}` : `−${e(x.revoke)}`}</span></div>`).join('')}</div>`
       : '<p class="muted small">None yet.</p>');
   }
   parts.push(`<h4 class="oh">Holders (${e(info.holders.length)})</h4>`, info.holders.length
-    ? `<div class="list">${info.holders.slice(0, 100).map((h) => `<div class="li"><span class="mono small brk">${e(h.address)}${h.address === addr ? ' <span class="tag ok">you</span>' : ''}</span><span class="amt">${e(h.balance)}</span></div>`).join('')}</div>${info.holders.length > 100 ? '<p class="muted small">The first 100 are shown.</p>' : ''}`
+    ? `<div class="list">${info.holders.slice(0, 100).map((h) => `<div class="li"><span class="mono small brk">${xa(`address/${h.address}`, e(h.address), '')}${h.address === addr ? ' <span class="tag ok">you</span>' : ''}</span><span class="amt">${e(h.balance)}</span></div>`).join('')}</div>${info.holders.length > 100 ? '<p class="muted small">The first 100 are shown.</p>' : ''}`
     : '<p class="muted small">Nobody holds it.</p>');
   parts.push('<h4 class="oh">DEx offers</h4>', info.offers.length
     ? `<div class="list">${info.offers.map((o) => {
@@ -279,7 +285,7 @@ async function drawDetail(body, addr, id, quiet = false) {
   // Bild nicht jedes Mal neu geholt wird
   let top = quiet ? body.querySelector(`.otop[data-id="${id}"]`) : null;
   if (!top) {
-    body.innerHTML = `<div class="otop" data-id="${e(id)}"><h3 class="oh">${e(p.name || 'Property')} <span class="muted small mono">#${e(id)}</span></h3><div class="tdview"></div>${info.nft ? '<div class="onft"></div>' : ''}</div><div class="orest"></div>`;
+    body.innerHTML = `<div class="otop" data-id="${e(id)}"><h3 class="oh">${e(p.name || 'Property')} <span class="muted small mono">#${e(id)}</span></h3><p class="small">${xa(`token/${id}`, 'Show in the Omni Explorer', '')}</p><div class="tdview"></div>${info.nft ? '<div class="onft"></div>' : ''}</div><div class="orest"></div>`;
     top = body.querySelector('.otop');
     if (!plain) TD.view(top.querySelector('.tdview'), p.data).catch(() => { /* der rohe Inhalt steht unter "All fields" */ });
     if (info.nft) drawNft(top.querySelector('.onft'), id, info);
@@ -360,12 +366,11 @@ async function drawHistory(body, addr) {
     const out = t.sendingaddress === addr;
     const unconf = !t.confirmations;
     const state = unconf ? '<span class="tag wait">unconfirmed</span>' : t.valid === false ? `<span class="tag warnt">invalid</span>` : '<span class="tag ok">valid</span>';
-    const link = X.txLink(NET, t.txid);
     const { what, cls, who } = histLine(t, addr);
-    return `${link ? `<a class="li" href="${e(link)}" target="_blank" rel="noopener noreferrer">` : '<div class="li">'}<div><b>${e(t.type || `type ${t.type_int}`)}</b> ${state}
+    return `<a class="li" href="${e(xurl(`tx/${t.txid}`))}" target="_blank" rel="noopener"><div><b>${e(t.type || `type ${t.type_int}`)}</b> ${state}
       <div class="muted small">${t.propertyid !== undefined ? `<span class="mono">#${e(t.propertyid)}</span> · ` : ''}${unconf ? 'waiting for a block' : `Block ${e(Number(t.block).toLocaleString('en-US'))}`}${who ? ` · <span class="mono brk">${e(who)}</span>` : ''}</div>
       ${t.valid === false && t.invalidreason ? `<div class="msg err small">${e(t.invalidreason)}</div>` : ''}<div class="muted small mono">${e(String(t.txid).slice(0, 20))}…</div></div>
-      <div class="amt ${cls}">${e(what)}</div>${link ? '</a>' : '</div>'}`;
+      <div class="amt ${cls}">${e(what)}</div></a>`;
   }).join('')}</div>`;
 }
 
@@ -816,7 +821,7 @@ async function submit(box, addr, act, b, minRate) {
     const r = await X.api('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: NET });
     if (owed) paid.add(owed);
     if (r.reclaim_note) notes.add(r.reclaim_note);
-    res.innerHTML = `<p class="msg ok">Sent – waiting for the next block. ${txa(r.txid)}</p>`;
+    res.innerHTML = `<p class="msg ok">Sent – waiting for the next block. ${txo(r.txid)}</p>`;
     X.toast(`${title}: sent (${String(r.txid).slice(0, 12)}…) – waiting for the next block.`);
     // Class B (User 2026-12-16): gleich danach die Rueckholung der Multisig-Ausgaenge aus der txid, mit denselben Schluesseln
     if (offer.tx.classb) {
