@@ -1,0 +1,8 @@
+#!/bin/sh
+# Startskript von ordexplorer (Ordinals-Explorer unter liteworlds.quest/ord-explorer, Nutzer 2026-12-24) fuer
+# /etc/init.d/S66ordexplorer (ueber node-supervise). Laeuft im Vordergrund; 3 = Programm oder Daten fehlen. Kerne 0-2
+# (taskset 7) und nice 10 wie arcledger. Eigener Nutzer 1035: braucht nur 127.0.0.1 (Lese-Ports von chaind) und sein
+# Verzeichnis. Argumente von node-supervise (-printtoconsole=0) werden ignoriert. Daten: aus dem Ordinals-Index neu lesbar.
+D=/state/ordexplorer
+[ -x $D/bin/ordexplorer ] && [ -d $D/data ] || exit 3
+exec nice -n 10 taskset 7 /usr/lib/monos/runas 1035 1035 env ORDEXPLORER_DIR=$D/data $D/bin/ordexplorer >> $D/ordexplorer.log 2>&1

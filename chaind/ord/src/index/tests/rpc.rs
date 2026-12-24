@@ -570,12 +570,64 @@ fn children_and_parents() {
 }
 
 
+/// Fuer den Explorer: ord_media (nur Sichtbares, rueckwaerts, in Stuecken), ord_collections, ord_galleries (Reihenfolge wie
+/// ord's get_collections_paginated/get_galleries_paginated), ord_details (Metadaten, Delegate, Verbrennen)
+#[test]
+fn explorer_lists_and_details() {
+  let context = Context::builder().build();
+  assert_eq!(context.ok("ord_media", json!([])), json!({"rows": [], "next": null, "newest": null}));
+  context.mine_blocks(4);
+  let send = |inputs: &[(usize, usize, usize, Witness)]| {
+    let txid = context.broadcast_tx(TransactionTemplate { inputs, ..default() });
+    context.mine_blocks(1);
+    InscriptionId { txid, index: 0 }
+  };
+  let png = |parents: Vec<Vec<u8>>| Inscription { content_type: Some("image/png".into()), body: Some("x".into()), parents, ..default() }.to_witness();
+
+  // Bloecke 5 bis 8: Bild, Text (unsichtbar), Kind des Bildes, Delegate auf das Bild mit Metadaten
+  let picture = send(&[(1, 0, 0, png(vec![]))]);
+  let text = send(&[(2, 0, 0, inscription("text/plain", "hi").to_witness())]);
+  let child = send(&[(3, 0, 0, default()), (5, 1, 0, png(vec![picture.value()]))]);
+  let gallery = {
+    let properties = Properties {
+      gallery: vec![crate::properties::Item { id: Some(picture), ..default() }],
+      attributes: default(),
+      txids: Vec::new(),
+    };
+    let cbor = minicbor::to_vec(&properties).unwrap();
+    let w = envelope(&[b"ord", &[1], b"image/webp", &[5], &[0x63, b'a', b'b', b'c'], &[11], &picture.value(), &[17], &cbor, &[], b"x"]);
+    send(&[(4, 0, 0, w)])
+  };
+
+  let v = context.ok("ord_media", json!([]));
+  let seen: Vec<_> = v["rows"].as_array().unwrap().iter().map(|r| (r["id"].clone(), r["sequence"].clone(), r["type"].clone())).collect();
+  // das Delegate zaehlt mit dem Typ des Originals; der Text fehlt
+  assert_eq!(seen, [(json!(gallery.to_string()), json!(3), json!("image/png")), (json!(child.to_string()), json!(2), json!("image/png")), (json!(picture.to_string()), json!(0), json!("image/png"))]);
+  assert_eq!((v["next"].clone(), v["newest"].clone()), (Value::Null, json!(3)));
+  assert_eq!(context.ok("ord_media", json!([2]))["rows"].as_array().unwrap().len(), 1);
+  assert_eq!(context.ok("ord_media", json!([0]))["rows"], json!([]));
+
+  assert_eq!(context.ok("ord_collections", json!([])), json!({"ids": [picture.to_string()], "more": false, "page_index": 0}));
+  assert_eq!(context.ok("ord_collections", json!([1]))["ids"], json!([]));
+  assert_eq!(context.ok("ord_galleries", json!([])), json!({"ids": [gallery.to_string()], "more": false, "page_index": 0}));
+
+  let d = context.ok("ord_details", json!([gallery.to_string()]));
+  assert_eq!(d, json!({"burn_metadata": null, "content_encoding": null, "delegate": picture.to_string(), "id": gallery.to_string(), "metadata": "63616263"}));
+  assert_eq!(context.ok("ord_details", json!([text.to_string()]))["delegate"], Value::Null);
+  // verbrannt: die Metadaten stehen im OP_RETURN, auf dem sie jetzt liegt
+  context.broadcast_to(&[(8, 1, 0, default())], &[(50 * COIN_VALUE, vec![0x6a, 4, 0x63, b'x', b'y', b'z'])]);
+  context.mine_blocks(1);
+  let d = context.ok("ord_details", json!([gallery.to_string()]));
+  assert_eq!((d["burn_metadata"].clone(), d["metadata"].clone()), (json!("6378797a"), json!("63616263")));
+  assert_eq!(code(context.q("ord_details", json!([format!("{}i0", "00".repeat(32))]))), -5);
+}
+
 /// Nur ord_*-Methoden
 #[test]
 fn not_an_ord_method() {
   let context = Context::builder().build();
   assert!(rpc::call(&context.ord, &context, "omni_getinfo", &[]).is_none());
-  assert_eq!(rpc::METHODS.len(), 18);
+  assert_eq!(rpc::METHODS.len(), 22);
 }
 
 // ------------------------------------------------------------------ Runen (Schritt 5c)
