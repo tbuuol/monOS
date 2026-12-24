@@ -20,13 +20,14 @@
 		# ? = nur wenn noch keiner gesetzt ist: /content/* setzt no-referrer (Betrachter-Ticket in der Adresse)
 		-Server
 	}
-	# Webseiten auf Namen zeigt die App "Browser" in ihrem Rahmen (siehe unten)
-	@framed not path /site/* /lib/*
+	# Webseiten auf Namen zeigt die App "Browser" in ihrem Rahmen (siehe unten); Inschriften des Ordinals-Explorers stecken
+	# auch ineinander, und ein Rahmen in der Sandbox hat keine Herkunft. Fuer /content/* gilt frame-ancestors der CSP
+	@framed not path /site/* /lib/* /ord-explorer/on/* /content/*
 	header @framed X-Frame-Options SAMEORIGIN
 }
 
 # Inhalte von der Kette, in der Sandbox; {args[0]} = wer sie einrahmen darf
-(inscribed) {
+(inscribed_rule) {
 	# Sicherheits-Fix 2026-12-20 (A-W02): eine Inschrift ist nie Skript der Arcade selbst. Laedt eine eigene Seite
 	# /content/ als Skript oder Worker (Sec-Fetch-Site same-origin/same-site), gibt es 403. Inschriften in ihren
 	# Sandbox-Iframes (eigener, undurchsichtiger Ursprung = cross-site) und Iframes selbst sind nicht betroffen.
@@ -35,12 +36,31 @@
 	header Content-Security-Policy "sandbox allow-scripts allow-pointer-lock; default-src 'self' https://liteworlds.quest data: blob:; script-src 'self' https://liteworlds.quest 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'self' https://liteworlds.quest 'unsafe-inline' data:; img-src 'self' https://liteworlds.quest data: blob:; media-src 'self' https://liteworlds.quest data: blob:; font-src 'self' https://liteworlds.quest data:; connect-src 'self' https://liteworlds.quest; frame-src 'self' https://liteworlds.quest; object-src 'none'; base-uri 'none'; form-action 'none'{args[0]}"
 	# Betrachter-Ticket (?v=) steht in der Adresse: nie als Referer hinaus, die Seite schickt es als Kopfzeile X-Arcade-Page (admin viewer.rs)
 	header Referrer-Policy no-referrer
+}
+
+(inscribed) {
+	import inscribed_rule {args[0]}
 	reverse_proxy 127.0.0.1:8098 {
 		header_down -Content-Security-Policy
 		header_down -Referrer-Policy
 	}
 }
 
+# Inschriften der Ordinals (ordexplorer, Nutzer 2026-12-24, auch HTML, das andere Inschriften nachlaedt): dieselbe Sandbox,
+# enger: laden duerfen sie nur von den drei Wegen, die Inschriften liefern, nicht vom Rest der Arcade. Einrahmen darf sie
+# jeder, denn sie stecken ineinander. {args[0]} am Anfang der Adresse heisst beim Dienst {args[1]}
+(ordcontent) {
+	@asscript expression `{http.request.header.Sec-Fetch-Site} in ["same-origin", "same-site"] && {http.request.header.Sec-Fetch-Dest} in ["script", "worker", "sharedworker", "serviceworker"]`
+	respond @asscript 403
+	header Content-Security-Policy "sandbox allow-scripts allow-pointer-lock; default-src https://liteworlds.quest/ord-explorer/on/ https://liteworlds.quest/content/ https://liteworlds.quest/r/ data: blob:; script-src https://liteworlds.quest/ord-explorer/on/ https://liteworlds.quest/content/ 'unsafe-inline' 'unsafe-eval' data: blob:; style-src https://liteworlds.quest/ord-explorer/on/ https://liteworlds.quest/content/ 'unsafe-inline' data:; object-src 'none'; base-uri 'none'; form-action 'none'"
+	# Ein PDF zeigt der Browser nur ohne Sandbox; sein Betrachter ist selbst abgeschlossen. Genau dieser Typ, mit nosniff
+	header {
+		match header Content-Type application/pdf
+		>Content-Security-Policy "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'"
+	}
+	uri replace {args[0]} {args[1]} 1
+	reverse_proxy 127.0.0.1:47750
+}
 
 # Die alte Omnilite-Wallet-Seite (liteworlds.quest -> Genesis.html + omniproxy) ist seit 2026-12-03 abgeschaltet;
 # Dateien bleiben in /state/web/sites/liteworlds.quest. Die Arcade-Dateien liegen weiter unter sites/arcade.liteworlds.quest.
@@ -74,7 +94,23 @@ liteworlds.quest {
 		reverse_proxy 127.0.0.1:8098
 	}
 	handle /content/* {
-		import inscribed "; frame-ancestors 'self' https://liteworlds.quest"
+		# <txid>i<n> ist eine Ordinals-Inschrift, wenn die Arcade sie nicht selbst kennt (tPEP, tARC): so laedt HTML aus dem
+		# Ordinals-Explorer seine Teile nach. Welche Kette, findet ordexplorer an der Kennung.
+		import inscribed_rule "; frame-ancestors 'self' https://liteworlds.quest"
+		reverse_proxy 127.0.0.1:8098 {
+			header_down -Content-Security-Policy
+			header_down -Referrer-Policy
+			@missing status 404
+			handle_response @missing {
+				@ordinal path_regexp ^/content/[0-9a-f]{64}i[0-9]+$
+				handle @ordinal {
+					import ordcontent /content/ /any/content/
+				}
+				handle {
+					copy_response
+				}
+			}
+		}
 	}
 	# Webseiten auf Namen (/site/<kette>/<name>/..., /lib/...: monos-admin sites.rs): dieselbe Sandbox, aber einrahmen darf
 	# sie auch die App "Browser". Die laeuft selbst in einer Sandbox und hat keine Herkunft, die man hier nennen koennte.
@@ -110,6 +146,23 @@ liteworlds.quest {
 	handle_path /omni-explorer/* {
 		root * /state/web/sites/omni-explorer
 		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		header Cache-Control no-cache
+		try_files {path} /index.html
+		file_server
+	}
+	# Ordinals-Explorer (Nutzer 2026-12-24): wie der Omni-Explorer, Fragen und Inhalte an ordexplorer (127.0.0.1:47750).
+	# blob: fuer die Bilder in 3D-Modellen (three.js); Rahmen nur fuer Inschriften in ihrer Sandbox
+	redir /ord-explorer /ord-explorer/ 308
+	handle /ord-explorer/api/* {
+		uri strip_prefix /ord-explorer
+		reverse_proxy 127.0.0.1:47750
+	}
+	handle /ord-explorer/on/* {
+		import ordcontent /ord-explorer/on/ /on/
+	}
+	handle_path /ord-explorer/* {
+		root * /state/web/sites/ord-explorer
+		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self' data: blob:; frame-src https://liteworlds.quest/ord-explorer/on/; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 		header Cache-Control no-cache
 		try_files {path} /index.html
 		file_server

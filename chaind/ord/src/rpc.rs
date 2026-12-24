@@ -23,6 +23,10 @@
 //! | ord_rare [after?] | /rare.txt, seitenweise zu 1000 (Schritt 7, Nutzer: Abweichung, ord gibt alles in einem Stueck) |
 //! | ord_address ["adresse"] | /address/{address} (Schritt 8; Daten: addr-Tabelle von chaind, A1) |
 //! | ord_outputs_address ["adresse", typ?, after?] | /outputs/{address}?type=, seitenweise zu 1000 (Schritt 8, A2) |
+//! | ord_collections [page?] | /collections/{page} (Explorer 2026-12-24) |
+//! | ord_galleries [page?] | /galleries/{page} (Explorer 2026-12-24) |
+//! | ord_media [before?] | eigene Methode: was ord auf seiner Startseite zeigt (nicht "hidden"), in Stuecken rueckwaerts |
+//! | ord_details [id] | eigene Methode: Felder der Seite /inscription, die in ord's JSON fehlen (Metadaten, Delegate, ...) |
 //!
 //! Abweichungen (Nutzer 2026-12-06): A Txs holt ord per txindex; hier aus dem Rohblock ueber den Ort `X`, den der Index
 //! fuer jede Tx mit neuen Inscriptions oder mit Ausgaengen, die Inscriptions tragen, fuehrt (auch nach dem Ausgeben).
@@ -38,7 +42,7 @@ use crate::index::entry::{key, unbound_outpoint, InscriptionEntry, OutPoint, Sat
 use crate::index::store::{Part, Store};
 use crate::index::OrdSink;
 use crate::inscriptions::inscription_id::{txid_from_hex, txid_hex, Txid};
-use crate::inscriptions::{Inscription, InscriptionId};
+use crate::inscriptions::{Inscription, InscriptionId, ParsedEnvelope};
 use crate::properties::{Properties, Trait};
 use crate::index::rune_entry::RuneEntry;
 use crate::runes::{Network, Pile, Rune, RuneId, SpacedRune, Terms};
@@ -64,6 +68,9 @@ const INTERNAL_ERROR: i64 = -32603;
 const PAGE_SIZE: usize = 100;
 /// ord_held: Ausgaenge je Aufruf
 const HELD_MAX: usize = 500;
+/// ord_media, je Aufruf hoechstens: so viele Eintraege durchsehen, so viele Bloecke dafuer lesen
+const MEDIA_SCAN: u32 = 100_000;
+const MEDIA_BLOCKS: usize = 40;
 
 /// ord_rare: seltene Sats je Aufruf (Abweichung: ord liefert /rare.txt in einem Stueck)
 const RARE_PAGE: usize = 1000;
@@ -118,6 +125,10 @@ pub const METHODS: &[&str] = &[
   "ord_rare",
   "ord_address",
   "ord_outputs_address",
+  "ord_collections",
+  "ord_galleries",
+  "ord_media",
+  "ord_details",
 ];
 
 /// Eine ord_*-Methode beantworten; None = keine ord-Methode
@@ -161,6 +172,26 @@ fn dispatch(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> 
     "ord_held" => {
       arity(p, 1, 1, "ord_held [\"txid:vout\",...]")?;
       q.held(&p[0])
+    }
+    "ord_collections" => {
+      arity(p, 0, 1, "ord_collections ( page )")?;
+      q.collections(page_u32(p.first())? as usize)
+    }
+    "ord_galleries" => {
+      arity(p, 0, 1, "ord_galleries ( page )")?;
+      q.galleries(page_u32(p.first())? as usize)
+    }
+    "ord_media" => {
+      arity(p, 0, 1, "ord_media ( before )")?;
+      let before = match p.first() {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(u32::try_from(get_usize(v, "before")?).map_err(|_| param("before out of range"))?),
+      };
+      q.media(before)
+    }
+    "ord_details" => {
+      arity(p, 1, 1, "ord_details \"id\"")?;
+      q.details(parse_id(get_str(&p[0])?)?)
     }
     "ord_content" => {
       arity(p, 1, 1, "ord_content \"id\"")?;
@@ -732,14 +763,7 @@ impl Q<'_> {
       Charm::Lost.set(&mut charms);
     }
 
-    let effective_mime_type = if let Some(delegate_id) = inscription.delegate() {
-      match self.get_inscription_by_id(delegate_id) {
-        Ok(Some(delegate)) => delegate.content_type().map(str::to_string),
-        _ => inscription.content_type().map(str::to_string),
-      }
-    } else {
-      inscription.content_type().map(str::to_string)
-    };
+    let effective_mime_type = self.effective_content_type(&inscription);
 
     Ok(json!({
       "address": output.as_ref().map(|o| address(self.chain.params(), &o.script_pubkey)).unwrap_or(Value::Null),
@@ -1060,6 +1084,153 @@ impl Q<'_> {
     let page_index = u32::try_from(page).map_err(|_| (MISC_ERROR, format!("page index {page} out of range")))?;
 
     Ok(json!({"ids": ids(&parents), "more": more, "page_index": page_index}))
+  }
+}
+
+// ------------------------------------------------------------------ Fuer den Explorer (Nutzer 2026-12-24)
+
+impl Q<'_> {
+  /// Eine Seite Inscriptions als Antwort: hoechstens PAGE_SIZE, dazu ob es weitere gibt
+  fn page_json(&self, r: &RoTxn, s: &Store, sequence_numbers: &[u32], page_index: usize) -> Result<Value, String> {
+    let more = sequence_numbers.len() > PAGE_SIZE;
+    let list = sequence_numbers
+      .iter()
+      .take(PAGE_SIZE)
+      .map(|n| self.sink.id_of(&entry_at(r, s, *n)?))
+      .collect::<Result<Vec<InscriptionId>, String>>()?;
+    Ok(json!({"ids": ids(&list), "more": more, "page_index": page_index}))
+  }
+
+  /// /collections/{page}: get_collections_paginated(100, page). ord geht die Multimap nach dem neuesten Kind rueckwaerts
+  /// durch, die Eltern desselben Kindes aber vorwaerts
+  fn collections(&self, page_index: usize) -> Res {
+    self
+      .sink
+      .read(|r, s| {
+        let mut rows = s
+          .prefix(r, &key::collection(0, 0)[..1])?
+          .iter()
+          .map(|(k, _)| Ok((be_u32(&k[1..5])?, be_u32(&k[5..9])?)))
+          .collect::<Result<Vec<(u32, u32)>, String>>()?;
+        rows.sort_by_key(|&(latest_child, parent)| (std::cmp::Reverse(latest_child), parent));
+        let page: Vec<u32> = rows.iter().skip(page_index.saturating_mul(PAGE_SIZE)).take(PAGE_SIZE + 1).map(|x| x.1).collect();
+        self.page_json(r, s, &page, page_index)
+      })
+      .map_err(internal)
+  }
+
+  /// /galleries/{page}: get_galleries_paginated(100, page)
+  fn galleries(&self, page_index: usize) -> Res {
+    self
+      .sink
+      .read(|r, s| {
+        let rows = s.prefix(r, &key::gallery(0)[..1])?;
+        let page = rows
+          .iter()
+          .rev()
+          .skip(page_index.saturating_mul(PAGE_SIZE))
+          .take(PAGE_SIZE + 1)
+          .map(|(k, _)| be_u32(&k[1..5]))
+          .collect::<Result<Vec<u32>, String>>()?;
+        self.page_json(r, s, &page, page_index)
+      })
+      .map_err(internal)
+  }
+
+  /// Was ord auf der Startseite zeigt (InscriptionEntry::hidden == false), neueste zuerst, vor der Sequenznummer `before`.
+  /// Ein Aufruf hoert nach MEDIA_SCAN Eintraegen oder MEDIA_BLOCKS Bloecken auf; weiter mit `next` als `before`, null am
+  /// Ende. "type" ist der Inhaltstyp, bei einem Delegate dessen Typ (effective_content_type wie in ord_inscription).
+  fn media(&self, before: Option<u32>) -> Res {
+    let (entries, next, newest) = self
+      .sink
+      .read(|r, s| {
+        let newest = s.prefix_rev(r, &key::entry(0)[..1], 1)?.first().map(|(k, _)| be_u32(&k[1..5])).transpose()?;
+        let top = match (before, newest) {
+          (_, None) => 0,
+          (Some(b), Some(n)) => b.min(n + 1),
+          (None, Some(n)) => n + 1,
+        };
+        let low = top.saturating_sub(MEDIA_SCAN);
+        let mut entries: Vec<InscriptionEntry> = Vec::new();
+        let (mut blocks, mut height, mut next) = (0, None, low);
+        if top > 0 {
+          s.visit(r, &key::entry(low), std::ops::Bound::Included(&key::entry(top - 1)), true, &mut |k, v| {
+            let sequence_number = be_u32(&k[1..5])?;
+            let e = InscriptionEntry::load(v).ok_or_else(|| format!("ord: Inscription {sequence_number} unlesbar"))?;
+            if !e.hidden {
+              if height != Some(e.height) {
+                if blocks == MEDIA_BLOCKS {
+                  next = sequence_number + 1;
+                  return Ok(false);
+                }
+                blocks += 1;
+                height = Some(e.height);
+              }
+              entries.push(e);
+            }
+            Ok(true)
+          })?;
+        }
+        Ok((entries, next, newest))
+      })
+      .map_err(internal)?;
+
+    let mut block: Option<(u32, Block)> = None;
+    let mut rows = Vec::with_capacity(entries.len());
+    for e in &entries {
+      if block.as_ref().map(|b| b.0) != Some(e.height) {
+        block = Some((e.height, self.chain.block(e.height).ok_or_else(|| internal(format!("ord: Block {} fehlt", e.height)))?));
+      }
+      let tx = block.as_ref().and_then(|b| b.1.txs.get(e.tx as usize)).ok_or_else(|| internal(format!("ord: Tx {}/{} fehlt", e.height, e.tx)))?;
+      let id = InscriptionId { txid: tx.txid.0, index: e.index };
+      let witnesses: Vec<&[Vec<u8>]> = tx.inputs.iter().map(|i| i.witness.as_slice()).collect();
+      let inscription = ParsedEnvelope::from_witnesses(&witnesses).into_iter().nth(e.index as usize).map(|x| x.payload);
+      let content_type = match &inscription {
+        Some(i) => self.effective_content_type(i),
+        None => None,
+      };
+      rows.push(json!({"id": id.to_string(), "number": e.inscription_number, "sequence": e.sequence_number, "height": e.height,
+        "timestamp": e.timestamp, "type": content_type}));
+    }
+    Ok(json!({"rows": rows, "next": if next > 0 { json!(next) } else { Value::Null }, "newest": newest}))
+  }
+
+  /// Der Inhaltstyp, bei einem Delegate der des Delegates (api::Inscription effective_content_type)
+  fn effective_content_type(&self, inscription: &Inscription) -> Option<String> {
+    if let Some(delegate_id) = inscription.delegate() {
+      if let Ok(Some(delegate)) = self.get_inscription_by_id(delegate_id) {
+        return delegate.content_type().map(str::to_string);
+      }
+    }
+    inscription.content_type().map(str::to_string)
+  }
+
+  /// Was ord auf /inscription zeigt, aber nicht in seinem JSON hat. Metadaten als CBOR in hex (wie /r/metadata); die beim
+  /// Verbrennen stehen im OP_RETURN, auf dem die Inscription liegt (InscriptionHtml::burn_metadata).
+  fn details(&self, id: InscriptionId) -> Res {
+    let Some(inscription) = self.get_inscription_by_id(id)? else {
+      return Err(not_found(format!("inscription {id}")));
+    };
+    let satpoint = self.sink.get_inscription_satpoint_by_id(id).map_err(internal)?;
+    let output = match satpoint {
+      Some(s) if s.outpoint != unbound_outpoint() && s.outpoint != OutPoint::null() => {
+        self.transaction(&s.outpoint)?.and_then(|(tx, _)| tx.outputs.into_iter().nth(s.outpoint.vout as usize))
+      }
+      _ => None,
+    };
+    let burn_metadata = output.filter(|o| o.script_pubkey.first() == Some(&0x6a)).and_then(|o| {
+      match crate::script::instructions(&o.script_pubkey).nth(1)?.ok()? {
+        crate::script::Instruction::PushBytes(b) => Some(hex(b)),
+        _ => None,
+      }
+    });
+    Ok(json!({
+      "burn_metadata": burn_metadata,
+      "content_encoding": inscription.content_encoding.as_deref().map(|e| String::from_utf8_lossy(e).into_owned()),
+      "delegate": inscription.delegate().map(|d| d.to_string()),
+      "id": id.to_string(),
+      "metadata": inscription.metadata.as_deref().map(hex),
+    }))
   }
 }
 

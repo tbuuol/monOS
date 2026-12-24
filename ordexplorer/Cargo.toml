@@ -1,0 +1,22 @@
+[package]
+name = "ordexplorer"
+version = "0.1.0"
+edition = "2021"
+description = "monOS: der Ordinals-Explorer unter liteworlds.quest/ord-explorer, gelesen aus den eigenen Knoten"
+license = "MIT"
+publish = false
+
+[dependencies]
+# arbitrary_precision: Runen-Mengen sind u128
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+# gepackte Inschriften (content-encoding br), derselbe Entpacker wie in chaind-ord
+brotli-decompressor = "=6.0.1"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

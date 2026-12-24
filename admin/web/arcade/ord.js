@@ -31,6 +31,9 @@ const st = {
 const e = (v) => X.esc(v);
 const api = (op, body) => X.api(`/api/ord/${op}`, { chain: X.chain(), ...body });
 const SUBS = [['insc', 'Inscriptions'], ['tok', 'Tokens'], ['runes', 'Runes'], ['names', 'Names']];
+// Unser Ordinals-Explorer (2026-12-24) zeigt nur diese Ketten; auf den anderen (tPEP, tARC) bleibt es beim Text
+const XPL = { ltc: '', ltctest: '/tltc', btctest: '/tbtc' };
+const xa = (path, html) => (X.chain() in XPL ? `<a href="${e(`/ord-explorer${XPL[X.chain()]}/${path}`)}" target="_blank" rel="noopener">${html}</a>` : html);
 const previews = new Map();   // id -> Promise der Vorschau (je Kette)
 
 function segwitAddr() { return (X.cw()?.addresses || []).find((a) => a.type === 'native') || null; }
@@ -112,7 +115,7 @@ function drawInsc(body, d) {
       <div class="dprev" data-p="${e(i.id)}"><span class="muted small">${e(i.content_type || '?')}</span></div>
       <div class="small"><b>#${e(i.number)}</b>${i.name ? ` · ${e(typeof i.name === 'string' ? i.name : i.name.name || '')}` : ''}${i.map ? ` · ${e(d.map_suffix.slice(1))}` : ''}</div>
       <div class="muted small">Block ${e(i.height)}</div></div>`).join('')}</div>
-    <p class="muted small">${d.total} inscription${d.total === 1 ? '' : 's'} on ${e(d.address)}${d.more ? ` (the first ${list.length} shown)` : ''}.</p>`;
+    <p class="muted small">${d.total} inscription${d.total === 1 ? '' : 's'} on ${xa(`address/${encodeURIComponent(d.address)}`, e(d.address))}${d.more ? ` (the first ${list.length} shown)` : ''}.</p>`;
   body.querySelectorAll('.dcard').forEach((c) => {
     const open = () => { st.detail = c.dataset.id; drawInsc(body, d); };
     c.onclick = open; c.onkeydown = (ev) => { if (ev.key === 'Enter') open(); };
@@ -125,11 +128,11 @@ function drawDetail(body, d, id) {
   if (!i) { st.detail = null; return drawInsc(body, d); }
   body.innerHTML = `<div class="row"><button type="button" class="link dback">← All inscriptions</button></div>
     <div class="dbig" data-p="${e(id)}"><p class="muted">Loading …</p></div>
-    <dl class="kv"><dt>Number</dt><dd>#${e(i.number)}</dd><dt>ID</dt><dd class="mono brk">${e(id)}</dd>
-    <dt>Type</dt><dd>${e(i.content_type || '?')}${i.delegate ? ' · delegate' : i.content_length != null ? ` · ${e(i.content_length)} bytes` : ''}</dd>${i.rune ? `<dt>Rune</dt><dd>${e(i.rune)}</dd>` : ''}
-    <dt>Block</dt><dd>${e(i.height)}</dd><dt>Location</dt><dd class="mono brk">${e(i.satpoint || '')}</dd>
+    <dl class="kv"><dt>Number</dt><dd>#${e(i.number)}</dd><dt>ID</dt><dd class="mono brk">${xa(`inscription/${id}`, e(id))}</dd>
+    <dt>Type</dt><dd>${e(i.content_type || '?')}${i.delegate ? ' · delegate' : i.content_length != null ? ` · ${e(i.content_length)} bytes` : ''}</dd>${i.rune ? `<dt>Rune</dt><dd>${xa(`rune/${encodeURIComponent(i.rune)}`, e(i.rune))}</dd>` : ''}
+    <dt>Block</dt><dd>${xa(`block/${encodeURIComponent(i.height)}`, e(i.height))}</dd><dt>Location</dt><dd class="mono brk">${e(i.satpoint || '')}</dd>
     ${i.name ? `<dt>Name</dt><dd>${e(typeof i.name === 'string' ? i.name : i.name.name || '')}</dd>` : ''}</dl>
-    <div class="row"><button type="button" class="alt dsend">Send this inscription …</button></div>`;
+    <div class="row"><button type="button" class="alt dsend">Send this inscription …</button>${X.chain() in XPL ? xa(`inscription/${id}`, 'Open in the explorer') : ''}</div>`;
   body.querySelector('.dback').onclick = () => { st.detail = null; drawInsc(body, d); };
   body.querySelector('.dsend').onclick = () => { act.k = 'send'; act.sendId = id; actionsPane(act.el); act.el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' }); };
   preview(body.querySelector('.dbig'), id, true);
@@ -172,7 +175,7 @@ function drawTokens(body, d) {
   body.innerHTML = `<div class="list log">${list.map((t) => {
     const dec = t.ticker_decimals;
     const trans = BigInt(t.balance || '0') - BigInt(t.available_balance || '0');
-    return `<div class="li"><div><b>${e(t.tick)}</b></div><div class="small">Available <b>${e(amt(t.available_balance, dec))}</b>${trans > 0n ? ` · transferable ${e(amt(trans.toString(), dec))}` : ''}${t.prog_balance && t.prog_balance !== '0' ? ` · in BRC2.0 ${e(amt(t.prog_balance, dec))}` : ''}</div></div>`;
+    return `<div class="li"><div><b>${xa(`token/${encodeURIComponent(t.tick)}`, e(t.tick))}</b></div><div class="small">Available <b>${e(amt(t.available_balance, dec))}</b>${trans > 0n ? ` · transferable ${e(amt(trans.toString(), dec))}` : ''}${t.prog_balance && t.prog_balance !== '0' ? ` · in BRC2.0 ${e(amt(t.prog_balance, dec))}` : ''}</div></div>`;
   }).join('')}</div><p class="muted small">${e(d.token_name)}: available = can be inscribed as a transfer; transferable = waiting in transfer inscriptions.</p>`;
 }
 
@@ -180,7 +183,7 @@ function drawRunes(body, d) {
   const list = d.runes || [];
   if (!list.length) { body.innerHTML = '<div class="empty"><p>No runes on this address yet.</p></div>'; return; }
   const pics = d.rune_pictures || {};   // rune -> inscription of its etching (its picture, or its name as text)
-  body.innerHTML = `<div class="list log">${list.map((r) => `<div class="li"><div class="picrow">${pics[r[0]] ? `<div class="drpic sm" data-pic="${e(pics[r[0]])}"></div>` : ''}<b>${e(r[0])}</b></div><div class="small">${e(r[1])} ${e(r[2] || '')}</div></div>`).join('')}</div>`;
+  body.innerHTML = `<div class="list log">${list.map((r) => `<div class="li"><div class="picrow">${pics[r[0]] ? `<div class="drpic sm" data-pic="${e(pics[r[0]])}"></div>` : ''}<b>${xa(`rune/${encodeURIComponent(r[0])}`, e(r[0]))}</b></div><div class="small">${e(r[1])} ${e(r[2] || '')}</div></div>`).join('')}</div>`;
   body.querySelectorAll('[data-pic]').forEach((p) => preview(p, p.dataset.pic, false));
 }
 
@@ -192,8 +195,8 @@ function drawNames(body, d) {
   // the index gives the claimed block as litemap_number (for .bitmap too), not as a name
   const h = (m) => String(m.claim?.litemap_number ?? m.claim?.bitmap_number ?? '');
   const suffix = d.map_suffix || '.litemap';
-  body.innerHTML = `<div class="list log">${names.map((n) => `<div class="li"><div><b>${e(nm(n.name))}</b></div><div class="muted small mono brk">${e(n.inscription_id)}</div></div>`).join('')}
-    ${maps.map((m) => `<div class="li"><div class="picrow">${/^\d+$/.test(h(m)) ? `<div class="drpic sm bmap" data-h="${e(h(m))}"></div>` : ''}<b>${e(h(m) ? `${h(m)}${suffix}` : '?')}</b></div><div class="muted small mono brk">${e(m.inscription_id)}</div></div>`).join('')}</div>`;
+  body.innerHTML = `<div class="list log">${names.map((n) => `<div class="li"><div><b>${xa(`inscription/${encodeURIComponent(n.inscription_id)}`, e(nm(n.name)))}</b></div><div class="muted small mono brk">${e(n.inscription_id)}</div></div>`).join('')}
+    ${maps.map((m) => `<div class="li"><div class="picrow">${/^\d+$/.test(h(m)) ? `<div class="drpic sm bmap" data-h="${e(h(m))}"></div>` : ''}<b>${/^\d+$/.test(h(m)) ? xa(`map/${h(m)}`, e(`${h(m)}${suffix}`)) : '?'}</b></div><div class="muted small mono brk">${e(m.inscription_id)}</div></div>`).join('')}</div>`;
   // the block pictures one after the other (each is a block read on the box)
   (async () => { for (const el of body.querySelectorAll('.bmap')) await blockPicture(el, el.dataset.h).catch(() => {}); })();
 }

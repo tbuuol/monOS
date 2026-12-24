@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" data-theme="atlantis">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Explorer for Ordinals on Litecoin: inscriptions, collections, runes, LTC-20 tokens, names and litemaps.">
+<title>Ordinals Explorer</title>
+<link rel="stylesheet" href="/omni-explorer/explorer.css?v=1">
+<link rel="stylesheet" href="/ord-explorer/ord.css?v=2">
+<script src="/theme.js?v=9"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/ord-explorer/"><svg class="emblem" viewBox="-50 -50 100 100" aria-hidden="true"><g fill="none" stroke="currentColor"><circle r="46" stroke-width="1.5" stroke-dasharray="3 5"/><circle r="35" stroke-width="3"/><circle r="22" stroke-width="2"/></g><circle r="10" fill="currentColor"/></svg><span><b>Ordinals <em>Explorer</em></b><small id="chainname">Litecoin</small></span></a>
+  <form id="search" role="search"><input id="q" type="search" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="200" placeholder="Inscription, number, address, rune, token, name or block" aria-label="Search"><button type="submit">Search</button></form>
+  <div class="nets" id="nets" role="group" aria-label="Chain"></div>
+</header>
+<div class="navrow"><nav class="nav" id="nav" aria-label="Pages"></nav><button type="button" class="alt" id="pics" aria-pressed="false">Show pictures</button></div>
+<main id="main"><p class="muted">Loading …</p></main>
+<footer class="foot"><span id="tip"></span><span>Read only · from this box's own index</span><span><a href="/ord-explorer/status" id="statuslink">Status</a> · <a href="/omni-explorer/">Omni Explorer</a> · <a href="/">LiteWorldsQuest Arcade</a></span>
+  <span class="switch" role="group" aria-label="Theme"><button type="button" data-t="atlantis" aria-pressed="true">Atlantis</button><button type="button" data-t="oasis" aria-pressed="false">Oasis</button></span></footer>
+<script type="module" src="/ord-explorer/explorer.js?v=2"></script>
+</body>
+</html>
