@@ -1,4 +1,4 @@
-// Token (OmniLite, nur Litecoin-Testnet): zweiter Reiter "Tokens" in der Muenzliste von tLTC.
+// Token (OmniLite auf tLTC und seit 2026-12-24 Litecoin main, Omni Core auf tBTC): zweiter Reiter "Omnilayer" in der Muenzliste.
 // Umbau 2026-12-06 (vom User abgenommenes Design): token-zentriert und einfacher.
 //   Adresse: genau die im Konto (links) gewaehlte; Omni kennt nur Legacy und P2SH – bei Native SegWit ein Hinweis mit
 //     Knopf "Switch to Nested SegWit" (schaltet das Konto um, alles zeichnet neu).
@@ -15,17 +15,20 @@ export function setup(helpers) { X = helpers; }
 // Omnilayer auf tLTC und tBTC (Nutzer 2026-12-11): die Kette kommt aus dem Konto (X.chain()). Die Texte sind fuer tLTC
 // geschrieben; auf tBTC tauscht loc() Einheit, Name der Implementierung und Kette aus (die Saetze, die nur
 // fuer Litecoin galten, sind seit 2026-12-16 weg: Testnet-Regel, auf beiden Testnets keine Exodus-Adresse mehr).
+// Litecoin main (Nutzer 2026-12-24, Plan omni-ltcmain-plan-2026-12-22.md): genau wie OmniLite 0.18.1, also mit Exodus (die
+// Ausgabe steht hier fest, die Seite prueft sie), echtem Geld (main: rote Karte vor jeder Signatur) und nur Warnungen, wo
+// OmniLite dort anders ist als auf tLTC - keine eigenen Sperren.
 const SITES = {
-  ltctest: { unit: 'tLTC', engine: 'OmniLite', chain: 'Litecoin testnet' },
-  btctest: { unit: 'tBTC', engine: 'Omni Core', chain: 'Bitcoin testnet4' },
+  ltc: { unit: 'LTC', coin: 'LTC', engine: 'OmniLite', chain: 'Litecoin', main: true, exodus: { script: '76a9145c0bc5abc545e8c7387934507bcd20ea0fcb2ff288ac', sats: 5460 } },
+  ltctest: { unit: 'tLTC', coin: 'LTC', engine: 'OmniLite', chain: 'Litecoin testnet' },
+  btctest: { unit: 'tBTC', coin: 'BTC', engine: 'Omni Core', chain: 'Bitcoin testnet4' },
 };
 let NET = 'ltctest';
 const site = () => SITES[NET] || SITES.ltctest;
 function loc(s) {
   if (NET === 'ltctest' || typeof s !== 'string') return s;
   const t = site();
-
-  return s.replace(/Litecoin testnet/g, t.chain).replace(/OmniLite/g, t.engine).replace(/\btLTC\b/g, t.unit).replace(/\bLTC\b/g, t.unit.slice(1));
+  return s.replace(/Litecoin testnet/g, t.chain).replace(/OmniLite/g, t.engine).replace(/\btLTC\b/g, t.unit).replace(/\bLTC\b/g, t.coin);
 }
 // alles, was in den Reiter und die Aktionen-Box gezeichnet wird, laeuft durch loc() (Textknoten und Platzhalter)
 function locTree(root) {
@@ -42,6 +45,16 @@ function watch(el) {
   watched.add(el);
   new MutationObserver((ms) => { for (const m of ms) m.addedNodes.forEach((n) => (n.nodeType === 3 ? (n.nodeValue = loc(n.nodeValue)) : locTree(n))); })
     .observe(el, { childList: true, subtree: true });
+}
+const realMoney = () => (site().main ? `REAL MONEY on ${site().chain}. What is sent cannot be undone – check everything carefully.` : '');
+/** Litecoin main: rote Karte vor den Signaturen, die nicht direkt aus dem Formular kommen (automatische DEx-Zahlung,
+ *  Class-B-Rueckholung). Eigenes Feld ueber der Seite: das Formular kann inzwischen neu gezeichnet sein. Testnetze: true */
+async function askMain(title, lines, ok) {
+  if (!site().main) return true;
+  const host = document.createElement('div');
+  host.className = 'box oask';
+  document.body.append(host);
+  try { return await X.confirmCard(host, title, lines, ok, realMoney()); } finally { host.remove(); }
 }
 /** Vor dem Zeichnen: die Kette des Kontos uebernehmen */
 function useChain(el) { NET = X.chain?.() || 'ltctest'; watch(el); }
@@ -68,6 +81,18 @@ let propsP = null;
 function props() {
   if (!propsP) propsP = q('omni_listproperties').then((l) => { st.plist = Array.isArray(l) ? l : []; return st.plist; }).catch((err) => { propsP = null; throw err; });
   return propsP;
+}
+
+// Litecoin main hat rund 4.500 Properties (2,7 MB): dort nie die ganze Liste, nur die Namen, die gebraucht werden
+const names = new Map();
+async function propName(id) {
+  const k = `${NET}:${Number(id)}`;
+  if (!names.has(k)) names.set(k, (await q('omni_getproperty', [Number(id)])).name || 'Property');
+  return names.get(k);
+}
+async function namesFor(ids) {
+  const left = [...new Set(ids.map(Number))];
+  await Promise.all([1, 2, 3, 4].map(async () => { while (left.length) await propName(left.pop()).catch(() => null); }));
 }
 
 // ------------------------------------------------------------------ Adresse: die des Kontos (nur Legacy / Nested SegWit)
@@ -308,13 +333,20 @@ const HELP = {
   grant: 'Creates new tokens of this managed property (“mint”) and gives them to you or another address. Only the issuer can do this.',
   revoke: 'Destroys tokens of this managed property from your own balance (“burn”). They are gone for good; the total supply shrinks.',
   issuer: 'Hands the issuer role of this token to another address. From then on only the new issuer can mint, burn, freeze or change issuer data.',
-  freezing: 'Freezing lets the issuer block single addresses from moving this token (useful e.g. for regulated tokens). Turning it on takes effect only after a waiting period; turning it off unfreezes all frozen addresses at once.',
+  freezing: 'Freezing lets the issuer block single addresses from moving this token (useful e.g. for regulated tokens). Turning it on takes effect with the block the transaction is in; turning it off unfreezes all frozen addresses at once.',
   freeze: 'Freeze blocks an address: it can no longer send this token until it is unfrozen. Unfreeze lifts the block. The amount field is required by OmniLite but ignored – freezing always applies to the whole balance of that address.',
   idata: 'Stores text on a range of NFTs as issuer data (e.g. serial number, link to an image). Only the issuer can set it; holders cannot change it.',
   close: 'Ends the crowdsale right now, before its deadline. Nobody can buy in afterwards; this cannot be undone.',
   sto: 'Send to owners (STO): distributes an amount of this token to all holders of a property, in proportion to their balance – like a dividend. OmniLite charges a small fee in OMNI/TOMNI per receiver; nobody holds OMNI on Litecoin testnet, so OmniLite refuses this here.',
   dexpay: 'Second step of a DEx purchase: pay the seller the tLTC for the tokens you accepted, within the payment window. If the window runs out, the reservation lapses.',
 };
+// Litecoin main: wo OmniLite dort anders ist als auf den Testnetzen (Feature 18 aus: tx.cpp 2269-2277)
+const ISSUERDATA_WARN = 'On Litecoin anyone can overwrite issuer data, not only the issuer – OmniLite does not check it there. Do not rely on it.';
+const HELP_MAIN = {
+  idata: 'Stores text on a range of NFTs as issuer data (e.g. serial number, link to an image).',
+  issuer: 'Hands the issuer role of this token to another address. From then on only the new issuer can mint, burn or freeze.',
+};
+const helpOf = (k) => (site().main && HELP_MAIN[k]) || HELP[k];
 const KIND_HELP = {
   fixed: 'Fixed supply: all tokens are created now and go to you. Nobody can create more later.',
   managed: 'Managed: starts with 0 tokens. As issuer you can mint (create) and burn (destroy) tokens at any time, and optionally freeze addresses.',
@@ -326,9 +358,10 @@ const DEXF = (o) => [F('amountforsale', 'Amount for sale', 'amt', { def: o?.amou
 // Mindestgebuehr eines Accepts nach vByte (User 2026-12-17): ein Accept von Legacy misst 254-255 vByte (tLTC, tBTC)
 const ACCEPT_VB = 255;
 export const acceptMinFee = (rate) => sat8(BigInt(Math.ceil(ACCEPT_VB * rate)));
-const DEXPAY_NOTE = 'A tLTC payment to the seller within the payment window, marked with an empty “omni” OP_RETURN so the Omni layer books it.';
+const dexpayNote = () => (site().exodus ? `An LTC payment to the seller within the payment window, marked with ${sat8(site().exodus.sats)} LTC to the Exodus address so the Omni layer books it. That small amount is gone.`
+  : 'A tLTC payment to the seller within the payment window, marked with an empty “omni” OP_RETURN so the Omni layer books it.');
 const ranges = (info) => info.ranges.map((r) => `#${r.tokenstart}–#${r.tokenend}`).join(', ');
-const offerLabel = (o) => `${(st.info?.id === Number(o.propertyid) ? st.info.p.name : (st.plist || []).find((x) => Number(x.propertyid) === Number(o.propertyid))?.name) || 'Property'} #${o.propertyid} · ${o.amountavailable} for ${o.litecoindesired} tLTC · ${String(o.seller).slice(0, 10)}…`;
+const offerLabel = (o) => `${(st.info?.id === Number(o.propertyid) ? st.info.p.name : names.get(`${NET}:${Number(o.propertyid)}`) || (st.plist || []).find((x) => Number(x.propertyid) === Number(o.propertyid))?.name) || 'Property'} #${o.propertyid} · ${o.amountavailable} for ${o.litecoindesired} tLTC · ${String(o.seller).slice(0, 10)}…`;
 
 /** Kaufen auf dem DEx: Angebote anderer (aus den Details, sonst alle frisch geladen) */
 function actBuy(addr, given) {
@@ -344,10 +377,25 @@ function actBuy(addr, given) {
   };
   a.f = [];
   if (given) setup(given);
-  else a.prep = async () => { const [list] = await Promise.all([q('omni_getactivedexsells').catch(() => []), props().catch(() => [])]); setup(Array.isArray(list) ? list : []); };
+  else a.prep = async () => {
+    const [l] = await Promise.all([q('omni_getactivedexsells').catch(() => []), site().main ? null : props().catch(() => [])]);
+    const list = Array.isArray(l) ? l : [];
+    if (site().main) await namesFor(list.map((o) => o.propertyid));
+    setup(list);
+  };
   a.onchange = (box, ev) => { if (ev.target.id === 'of-_offer') { const o = a.offers.find((x) => x.txid === ev.target.value); if (o) box.querySelector('#of-amount').value = o.amountavailable; } };
   a.map = (v) => { const o = a.offers.find((x) => x.txid === v._offer); if (!o) throw new Error('Please pick an offer.'); return { toaddress: o.seller, propertyid: Number(o.propertyid), amount: v.amount, override: !!v.override }; };
   return a;
+}
+
+/** Litecoin main: "Send all" bewegt bei NFTs nur das Guthaben, die Nummern bleiben beim Absender (OmniLite tx.cpp 1192-1241,
+ *  kein MoveNonFungibleTokens). Nur eine Warnung im Formular und auf der Karte, keine Sperre (Nutzer 2026-12-22). */
+function nftWarning(addr) {
+  return async function prep() {
+    const what = '“Send all” moves only their balance: the token numbers stay with this address, and balance and numbers no longer match. Use “Send NFTs” in the details of each NFT property instead.';
+    const held = await q('omni_getnonfungibletokens', [addr]).catch(() => null);
+    this.warn = !Array.isArray(held) ? `If this address holds NFTs: ${what}` : held.length ? `This address holds NFTs (${held.map((x) => `#${x.propertyid}`).join(', ')}). ${what}` : '';
+  };
 }
 
 /** Ohne gewaehlten Token */
@@ -363,7 +411,7 @@ function generalActions(addr) {
         F('amount', 'Number of tokens', 'amt', { show: (v) => K(v) === 'fixed' }),
         F('propertyiddesired', 'Desired property (same ecosystem)', 'prop', { show: (v) => K(v) === 'crowd', filter: (v, x) => isTestEco(x.propertyid) === (String(v.ecosystem) === '2') }),
         F('tokensperunit', 'Tokens per unit invested', 'amt', { show: (v) => K(v) === 'crowd' }),
-        F('deadline', 'Deadline', 'date', { show: (v) => K(v) === 'crowd', help: 'OmniLite compares the deadline with the block time, not the clock. Litecoin testnet block times often run hours ahead of real time, so pick a deadline well after the time of the latest block.' }),
+        F('deadline', 'Deadline', 'date', { show: (v) => K(v) === 'crowd', help: `OmniLite compares the deadline with the block time, not the clock.${site().main ? '' : ' Litecoin testnet block times often run hours ahead of real time, so pick a deadline well after the time of the latest block.'}` }),
         F('earlybonus', 'Early bird bonus (% per week, 0–255)', 'int', { def: '0', show: (v) => K(v) === 'crowd' }),
         F('issuerpercentage', 'Percentage for the issuer (0–255)', 'int', { def: '0', show: (v) => K(v) === 'crowd' }),
         F('_cnote', '', 'note', { show: (v) => K(v) === 'crowd', html: 'To take part in a crowdsale, others send the desired property to the issuer.' }),
@@ -375,7 +423,7 @@ function generalActions(addr) {
         out.previousid = 0;
         return out;
       } },
-    { k: 'sendall', t: 'Send all tokens', btns: [{ t: 'Next', fn: (v) => (v._funded ? 'funded_sendall' : 'sendall') }],
+    { k: 'sendall', t: 'Send all tokens', prep: site().main ? nftWarning(addr) : null, btns: [{ t: 'Next', fn: (v) => (v._funded ? 'funded_sendall' : 'sendall') }],
       f: [F('toaddress', 'To (legacy or P2SH address)', 'to'), F('ecosystem', 'All tokens of the ecosystem', 'eco'), FUNDED, FEEADDR, FUNDNOTE, NOFUND(REF)] },
     actBuy(addr, null),
     { k: 'anydata', t: 'Send data', btns: [{ t: 'Next', fn: 'anydata' }], f: [F('data', 'Data (hex)', 'hex'), F('toaddress', 'Receiver (optional)', 'to', { opt: true })] },
@@ -420,26 +468,27 @@ function tokenActions(info, addr) {
     if (managed) {
       const on = !!p.freezingenabled;
       A.push({ k: 'freezing', t: on ? 'Disable freezing' : 'Enable freezing', fixed, f: [],
-        note: on ? 'Freezing is enabled: you can freeze tokens of an address.' : 'Freezing is disabled. Once enabled, it takes effect after a waiting period of blocks (OmniLite rule).',
+        note: on ? 'Freezing is enabled: you can freeze tokens of an address.' : 'Freezing is disabled. Once the transaction that enables it is in a block, you can freeze addresses.',
         btns: [{ t: on ? 'Disable freezing' : 'Enable freezing', fn: on ? 'disablefreezing' : 'enablefreezing' }] });
       A.push({ k: 'freeze', t: 'Freeze / Unfreeze', fixed, f: [F('toaddress', 'Address', 'to'), F('amount', 'Amount', 'amt')],
         note: on ? '' : 'Freezing is not enabled for this token – enable it first, otherwise the transaction is invalid.',
         btns: [{ t: 'Freeze', fn: 'freeze', title: 'Freeze tokens of an address' }, { t: 'Unfreeze', fn: 'unfreeze', alt: true, title: 'Unfreeze tokens of an address' }] });
     }
     if (info.nft) {
-      A.push({ k: 'idata', t: 'Set issuer data', fixed: { ...fixed, issuer: true }, btns: [{ t: 'Next', fn: 'setnonfungibledata' }],
+      A.push({ k: 'idata', t: 'Set issuer data', warn: site().main ? ISSUERDATA_WARN : '', fixed: { ...fixed, issuer: true }, btns: [{ t: 'Next', fn: 'setnonfungibledata' }],
         f: [F('tokenstart', 'First token', 'int', { def: '1' }), F('tokenend', 'Last token', 'int', { def: p.totaltokens }), F('data', 'Data', 'text', { empty: true })] });
     }
     if (info.c?.active) A.push({ k: 'close', t: 'Close crowdsale', fixed, f: [], btns: [{ t: 'Close crowdsale', fn: 'closecrowdsale' }] });
   }
-  if (info.holder && !info.nft) {
+  // Litecoin main: STO kostet OMNI, davon gibt es dort 0 - nicht angeboten
+  if (info.holder && !info.nft && !site().main) {
     A.push({ k: 'sto', t: 'Send to owners', fixed, btns: [{ t: 'Next', fn: 'sto', title: 'Send to owners (STO)' }],
       f: [F('amount', 'Amount to distribute', 'amt'), F('distributionproperty', 'Distribute to holders of', 'prop', { opt: true, none: 'This token (default)' })] });
   }
   if (info.offers.some((o) => o.seller !== addr)) A.push(actBuy(addr, info.offers));
   if (info.accepts.length) {
     const pick = info.accepts.find((x) => x.seller === st.pre.seller) || info.accepts[0];
-    A.push({ k: 'dexpay', t: 'Pay for accept', note: DEXPAY_NOTE, btns: [{ t: 'Next', fn: 'dexpay', title: 'Pay for an accepted offer' }],
+    A.push({ k: 'dexpay', t: 'Pay for accept', note: dexpayNote(), btns: [{ t: 'Next', fn: 'dexpay', title: 'Pay for an accepted offer' }],
       f: [F('_seller', 'Seller', 'sel', { opts: info.accepts.map((x) => [x.seller, `${x.seller} · ${x.amount} tokens · ${x.blocksleft} blocks left`]), def: pick.seller }),
         F('amount', 'tLTC to pay', 'amt', { def: pick.amounttopay })],
       map: (v) => ({ toaddress: v._seller, propertyid: id, amount: v.amount }) });
@@ -491,7 +540,8 @@ function field(f, addr) {
     case 'note': h = `<p class="muted small">${e(f.html)}</p>`; break;
     case 'eco': h = `${lbl}<select id="${id}">${opt(2, 'Test ecosystem (2)')}${opt(1, 'Main ecosystem (1)')}</select>${help}`; break;
     case 'sel': h = `${lbl}<select id="${id}">${f.opts.map(([k, t]) => opt(k, t)).join('')}</select>${help}`; break;
-    case 'prop': h = `${lbl}<select id="${id}"><option value="">${e(f.none || 'Loading …')}</option></select>${help}`; break;
+    case 'prop': if (site().main) { h = `${lbl}<div class="inrow"><input id="${id}" class="opid" inputmode="numeric" autocapitalize="none" spellcheck="false" placeholder="Property ID"><span class="muted small opname"></span></div>${help}`; break; }
+      h = `${lbl}<select id="${id}"><option value="">${e(f.none || 'Loading …')}</option></select>${help}`; break;
     case 'bool': h = `<label class="ocheck"><input type="checkbox" id="${id}"${f.def ? ' checked' : ''}> ${e(f.label)}</label>${help}`; break;
     case 'fee': h = `${lbl}<select id="${id}">${addrs().filter((a) => a.address !== addr).map((a) => `<option value="${e(a.address)}">${e(W.TYPE_NAMES[a.type])} · ${e(a.address)}${a.confirmed != null ? ` · ${(Number(a.confirmed) / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 })} tLTC` : ''}</option>`).join('')}</select>${help}`; break;
     case 'date': h = `${lbl}<input id="${id}" type="datetime-local">${help}`; break;
@@ -508,7 +558,7 @@ function raw(box, act) {
   return v;
 }
 function fillProps(box, act, v) {
-  if (!st.plist) return;
+  if (!st.plist || site().main) return;
   for (const f of act.f.filter((x) => x.kind === 'prop')) {
     const el = box.querySelector(`#of-${f.k}`);
     if (!el) continue;
@@ -538,7 +588,7 @@ async function drawForm(host, addr, act) {
   st.pre = {};
   const tokLine = st.detail && st.info ? `<p class="muted small">${e(act.t)} · <b>${e(st.info.p.name || 'Property')}</b> <span class="mono">#${e(st.detail)}</span> from your ${e(W.TYPE_NAMES[tokenType()])} address <span class="mono brk">${e(addr)}</span></p>`
     : `<p class="muted small">From your ${e(W.TYPE_NAMES[tokenType()])} address <span class="mono brk">${e(addr)}</span></p>`;
-  const help = HELP[act.k] ? `<p class="ohelp">${e(HELP[act.k])}</p>` : '';
+  const help = `${helpOf(act.k) ? `<p class="ohelp">${e(helpOf(act.k))}</p>` : ''}${act.warn ? `<p class="warnline">${e(act.warn)}</p>` : ''}`;
   if (act.empty) { host.innerHTML = `<div class="obox">${tokLine}${help}${act.note ? `<p class="muted small">${e(act.note)}</p>` : ''}<p class="muted">${e(act.empty)}</p></div>`; return; }
   const main = act.f.filter((f) => !f.more), more = act.f.filter((f) => f.more);
   host.innerHTML = `<div class="obox">${tokLine}${help}${act.note ? `<p class="muted small">${act.note.includes('<') ? act.note : e(act.note)}</p>` : ''}
@@ -551,7 +601,18 @@ async function drawForm(host, addr, act) {
   const change = (ev) => { if (act.onchange) act.onchange(box, ev); sync(box, act); };
   box.addEventListener('change', change);
   sync(box, act);
-  if (act.f.some((f) => f.kind === 'prop')) props().then(() => { if (box.isConnected) sync(box, act); }).catch(() => { /* Auswahl bleibt leer */ });
+  // Litecoin main: die ID eintippen, der Name erscheint daneben
+  box.querySelectorAll('.opid').forEach((i) => {
+    const out = i.parentElement.querySelector('.opname');
+    i.oninput = async () => {
+      const v = i.value.trim();
+      out.textContent = '';
+      if (!/^\d+$/.test(v)) return;
+      const n = await propName(v).catch((err) => err.message);
+      if (i.value.trim() === v) out.textContent = n;
+    };
+  });
+  if (!site().main && act.f.some((f) => f.kind === 'prop')) props().then(() => { if (box.isConnected) sync(box, act); }).catch(() => { /* Auswahl bleibt leer */ });
   let min = 1;
   X.api(`/api/feehint?chain=${NET}`).then((h) => {
     const fe = box.querySelector('#ofee');
@@ -633,12 +694,16 @@ async function submit(box, addr, act, b, minRate) {
     const lines = [['Function', `${title} (type ${d.type_int ?? '?'})`], ...offer.lines, ['From', `${offer.from} (${W.TYPE_NAMES[offer.kind] || offer.kind})`],
       ['Dry run', d.valid ? `valid – ${d.type || ''}` : 'not checked'], ['Size', `${signed.vsize} vByte${eff > signed.vsize ? ` – counted as ${eff} vByte for the fee (each multisig output counts 400: signature operations)` : ''}`],
       ['Fee', `${(offer.tx.fee / 1e8).toFixed(8)} tLTC (${(offer.tx.fee / eff).toFixed(2)} sat/vByte${offer.min_fee ? `, offer minimum ${(offer.min_fee / 1e8).toFixed(8)}` : ''})`],
-      ['tLTC leaving your addresses', `${(Math.max(0, spent) / 1e8).toFixed(8)} tLTC (fee + reference output${offer.tx.classb ? ' + multisig outputs' : ''})`],
+      ['tLTC leaving your addresses', `${(Math.max(0, spent) / 1e8).toFixed(8)} tLTC (${fn === 'dexpay' ? 'price + fee' : 'fee + reference output'}${offer.tx.classb ? ' + multisig outputs' : ''}${exodusOut(offer.tx) ? ' + Exodus output' : ''})`],
+      ...(act.warn ? [['Careful', act.warn]] : []),
       ...(offer.tx.classb ? [['Multisig outputs', `${multisigSum(offer.tx)} tLTC – reclaimed right after sending (a second transaction, ${NET === 'btctest' ? '0.2' : '1'} sat/vByte)`]] : []),
-      ...(auto ? [['Then automatically', `pays at most ${sat8(auto.max)} tLTC to ${auto.seller} as soon as the reservation is in a block (a second transaction, ${rate} sat/vByte, within ${auto.window} blocks). Keep this page open and unlocked – otherwise use “Pay …” in the token details.`]] : [])];
+      ...(auto ? [['Then automatically', `${site().main ? 'asks you to pay' : 'pays'} at most ${sat8(auto.max)} tLTC to ${auto.seller} as soon as the reservation is in a block (a second transaction, ${rate} sat/vByte, within ${auto.window} blocks). Keep this page open and unlocked – otherwise use “Pay …” in the token details.`]] : [])];
     if (offer.tx.classb && notes.list().length >= NOTES_MAX) throw new Error(`You have ${NOTES_MAX} Class B transactions whose multisig outputs are not reclaimed yet – reclaim them first (Tools → Reclaim multisig outputs).`);
-    if (!await X.confirmCard(box, `${title}?`, lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
+    if (!await X.confirmCard(box, `${title}?`, lines, 'Sign and send', offer.testnet ? '' : realMoney())) { X.msg(box, 'Cancelled.', 'muted'); return; }
+    // die Karte kann lange offen gewesen sein: eine Zahlung fuer eine abgelaufene Reservierung waere verloren
+    const owed = fn === 'dexpay' ? await stillOwed(addr, params.toaddress, params.propertyid, units8(params.amount)) : null;
     const r = await X.api('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: NET });
+    if (owed) paid.add(owed);
     if (r.reclaim_note) notes.add(r.reclaim_note);
     res.innerHTML = `<p class="msg ok">Sent – waiting for the next block. ${txa(r.txid)}</p>`;
     X.toast(`${title}: sent (${String(r.txid).slice(0, 12)}…) – waiting for the next block.`);
@@ -652,7 +717,7 @@ async function submit(box, addr, act, b, minRate) {
       }
     }
     if (auto) autoPay(r.txid, addr, auto, rate, res);
-  } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btns.forEach((x) => { x.disabled = false; }); }
+  } catch (err) { X.msg(box, err.message); X.toast(loc(err.message), 'err'); } finally { X.setBusy(false); btns.forEach((x) => { x.disabled = false; }); }
 }
 
 
@@ -692,8 +757,27 @@ async function autoPayPlan(params) {
   return { seller: o.seller, propertyid: Number(o.propertyid), max: payCap(o, params.amount, !!p.divisible), window: Number(o.timelimit) };
 }
 
+// Reservierungen, die diese Seite schon bezahlt hat (Zahlung noch nicht im Block): keine zweite Zahlung fuer dieselbe
+const paid = new Set();
+/** Steht die Reservierung noch offen und kostet sie mindestens `toPay`? -> ihr Schluessel fuer `paid` */
+async function stillOwed(addr, seller, propertyid, toPay) {
+  const list = await q('omni_getactivedexsells');
+  const o = (Array.isArray(list) ? list : []).find((x) => x.seller === seller && Number(x.propertyid) === Number(propertyid));
+  const acc = (o?.accepts || []).find((x) => x.buyer === addr);
+  if (!acc || units8(acc.amounttopay) < toPay) throw new Error('The reservation is no longer open (paid, lapsed or cancelled) – nothing paid.');
+  const key = [NET, addr, seller, propertyid, acc.block].join(':');
+  if (paid.has(key)) throw new Error('This page already paid for this reservation – waiting for the next block, nothing paid again.');
+  return key;
+}
+/** Die Exodus-Ausgabe (nur Litecoin main): genau eine, genau 5460 - sonst null */
+function exodusOut(tx) {
+  const x = site().exodus, l = x ? tx.outputs.filter((o) => o.script === x.script) : [];
+  return l.length === 1 && l[0].value === x.sats ? l[0] : null;
+}
+
 /** Prueft die Zahlung der Box: der Trockenlauf kauft beim genannten Verkaeufer genau den offenen Betrag, und von unseren
- *  Adressen geht nicht mehr weg als dieser Betrag plus die Gebuehr zum gewaehlten Satz (kein Ausgang an Fremde sonst). */
+ *  Adressen geht nicht mehr weg als dieser Betrag plus die Gebuehr zum gewaehlten Satz (kein Ausgang an Fremde sonst); auf
+ *  Litecoin main dazu genau die Exodus-Ausgabe. */
 export function checkDexPay(offer, signed, plan, toPay, rate) {
   const d = offer.decoded || {};
   if (d.valid !== true || !(d.purchases || []).some((x) => x.referenceaddress === plan.seller && units8(x.amountpaid) === toPay && Number(x.propertyid) === plan.propertyid)) {
@@ -705,7 +789,8 @@ export function checkDexPay(offer, signed, plan, toPay, rate) {
   const out = BigInt(tx.inputs.reduce((a, i) => a + i.amount, 0) - tx.outputs.filter((o) => own.has(o.script)).reduce((a, o) => a + o.value, 0));
   const eff = Math.max(signed.vsize, tx.sigop_vsize || 0);
   const feeCap = BigInt(Math.ceil(eff * rate) + 1);
-  if (BigInt(tx.fee) > feeCap || out > toPay + feeCap) throw new Error('The payment would take more from your addresses than the price and the fee – nothing paid.');
+  if (site().exodus && !exodusOut(tx)) throw new Error('The payment has no correct Exodus output – nothing paid.');
+  if (BigInt(tx.fee) > feeCap || out > toPay + feeCap + BigInt(site().exodus?.sats || 0)) throw new Error('The payment would take more from your addresses than the price and the fee – nothing paid.');
 }
 
 /** Nach dem Senden des Accepts: alle 30 s nachsehen; steht er gueltig im Block und ist die Reservierung offen, bauen,
@@ -714,11 +799,13 @@ async function autoPay(acceptTxid, addr, plan, rate, res) {
   const line = document.createElement('p');
   line.className = 'msg wait';
   res.append(line);
-  const say = (text, cls = 'wait', html = '') => { line.className = `msg ${cls}`; line.innerHTML = `${e(text)}${html}`; if (cls !== 'wait') X.toast(text, cls === 'ok' ? undefined : 'err'); };
-  say(`Waiting for the reservation to be in a block – then the page pays at most ${sat8(plan.max)} tLTC to ${plan.seller}.`);
+  const say = (text, cls = 'wait', html = '') => { line.className = `msg ${cls}`; line.innerHTML = `${e(text)}${html}`; if (cls !== 'wait') X.toast(loc(text), cls === 'ok' ? undefined : 'err'); };
+  say(`Waiting for the reservation to be in a block – then the page ${site().main ? 'asks you to pay' : 'pays'} at most ${sat8(plan.max)} tLTC to ${plan.seller}.`);
   let errors = 0;
+  const net = NET;
   for (let n = 0; n < 480; n++) {
     await new Promise((r) => setTimeout(r, 30000));
+    if (X.chain?.() !== net || NET !== net) continue;   // gerade eine andere Kette offen: warten, bis er zurueck ist
     try {
       const t = await q('omni_gettransaction', [acceptTxid]).catch(() => null);
       if (!t || !t.confirmations) continue;
@@ -730,7 +817,8 @@ async function autoPay(acceptTxid, addr, plan, rate, res) {
       const toPay = units8(acc.amounttopay);
       if (toPay > plan.max) return say(`The seller now wants ${sat8(toPay)} tLTC, more than the ${sat8(plan.max)} you confirmed – nothing paid. Use “Pay …” in the token details if you still want it.`, 'err');
       if (!X.acct()) return say('The page was locked – nothing paid. Unlock and use “Pay …” in the token details.', 'err');
-      say(`Reservation in block ${t.block} – paying ${sat8(toPay)} tLTC …`);
+      await stillOwed(addr, plan.seller, plan.propertyid, toPay);
+      say(`Reservation in block ${t.block} – ${site().main ? `please confirm the payment of ${sat8(toPay)} tLTC` : `paying ${sat8(toPay)} tLTC …`}`);
       const keys = myKeys();
       const req = { fn: 'dexpay', fromaddress: addr, toaddress: plan.seller, propertyid: plan.propertyid, amount: acc.amounttopay, pubkey: keys[addr].key.pub, chain: NET };
       let fee = 0, offer, signed;
@@ -742,8 +830,12 @@ async function autoPay(acceptTxid, addr, plan, rate, res) {
         fee = want;
       }
       checkDexPay(offer, signed, plan, toPay, rate);
+      if (!await askMain('Pay for your DEx reservation?', [...offer.lines, ['From', addr], ['Fee', `${sat8(offer.tx.fee)} ${site().unit}`]], 'Sign and send')) return say('Cancelled – nothing paid. Use “Pay …” in the token details within the payment window.', 'err');
+      if (!X.acct() || NET !== net) return say('The page was locked or shows another chain – nothing paid. Use “Pay …” in the token details.', 'err');
+      const owed = await stillOwed(addr, plan.seller, plan.propertyid, toPay);
       const r = await X.api('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: NET });
-      return say(`Paid automatically: ${sat8(toPay)} tLTC to ${plan.seller} – the tokens arrive with the next block. `, 'ok', txa(r.txid));
+      paid.add(owed);
+      return say(`${site().main ? 'Paid' : 'Paid automatically'}: ${sat8(toPay)} tLTC to ${plan.seller} – the tokens arrive with the next block. `, 'ok', txa(r.txid));
     } catch (err) {
       // Netz/Box kurz weg: weiter versuchen; was die Pruefung ablehnt, bleibt abgelehnt
       if (/nothing paid|locked/.test(err.message) || ++errors >= 5) return say(`${err.message}${/nothing paid/.test(err.message) ? '' : ' – nothing paid. Use “Pay …” in the token details.'}`, 'err');
@@ -797,6 +889,7 @@ async function reclaimOne(txid, keys) {
   }
   if (!o) throw last || new Error('No legacy or P2SH address of this account can reclaim it.');
   const s = checkReclaim(o, txid, keys);
+  if (!await askMain('Reclaim the multisig outputs?', [['Transaction', txid], ['Back to your address', `${sat8(s.value)} ${site().unit} to ${o.tx.inputs[0].address}`], ['Fee', `${sat8(o.tx.inputs.reduce((a, i) => a + i.amount, 0) - s.value)} ${site().unit}`]], 'Sign and send')) throw new Error('Cancelled – not reclaimed yet.');
   let r;
   try { r = await X.api('/api/omni/send', { offer: o.offer, hex: s.hex, chain: NET }); } catch (err) { if (err.status === 410) notes.drop(String(txid).toLowerCase()); throw err; }
   notes.drop(String(txid).toLowerCase());
@@ -857,7 +950,7 @@ const TOOLS = [
 
 function drawTools(body) {
   const tool = TOOLS.find((x) => x.k === st.tool) || TOOLS[0];
-  body.innerHTML = `<label for="otool">Tool</label><select id="otool">${TOOLS.map((x) => `<option value="${x.k}"${x.k === tool.k ? ' selected' : ''}>${e(x.t)}</option>`).join('')}</select>${tool.h ? `<p class="ohelp">${e(tool.h)}</p>` : ''}
+  body.innerHTML = `<label for="otool">Tool</label><select id="otool">${TOOLS.map((x) => `<option value="${x.k}"${x.k === tool.k ? ' selected' : ''}>${e(x.t)}</option>`).join('')}</select>${tool.h ? `<p class="ohelp">${e(tool.h)}</p>` : ''}${tool.k === 'nftdata' && site().main ? `<p class="warnline">${e(ISSUERDATA_WARN)}</p>` : ''}
     ${tool.p.map(([kind, label, def], i) => kind === 'bool' ? `<label class="ocheck"><input type="checkbox" id="ot-${i}"> ${e(label)}</label>`
       : `<label for="ot-${i}">${e(label)}</label>${kind === 'hex' ? `<textarea id="ot-${i}" rows="4" spellcheck="false"></textarea>` : `<input id="ot-${i}" autocapitalize="none" spellcheck="false" value="${e(def || '')}">`}`).join('')}
     ${tool.own ? '' : `<div class="row"><button type="button" id="otgo">Show</button></div><p class="muted small">OmniLite: <span class="mono">${e(tool.m)}</span></p>`}<pre class="opre" id="otout"></pre>`;

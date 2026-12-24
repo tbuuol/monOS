@@ -1,4 +1,5 @@
-//! OmniLite auf der Arcade-Seite, NUR Litecoin-Testnet (tLTC). Plan /state/log/omni-ui-plan-2026-12-06.md (v3,
+//! Omni auf der Arcade-Seite: tLTC, tBTC und seit 2026-12-24 Litecoin main (OmniLite 0.18.1 genau wie im Original, Plan
+//! /state/log/omni-ltcmain-plan-2026-12-22.md). Zuerst nur tLTC: Plan /state/log/omni-ui-plan-2026-12-06.md (v3,
 //! freigegeben 2026-12-06: "alle OmniLite-Funktionen auf der Website").
 //!
 //! chaind (ltc-Modul) beantwortet am Share-Port von ltctest die Lese-Methoden von OmniLite (gleiche Namen, Parameter und
@@ -32,6 +33,9 @@
 //!     je OmniGetDustThreshold), Referenz, Wechselgeld]. Gleich danach baut die Box aus der txid die Rueckholung (eine
 //!     2. Transaktion: alle Multisig-Ausgaenge zurueck an den Absender, tBTC 0.2 sat/vB, tLTC 1 lit/vB); die txid bleibt
 //!     als Notiz im Browser (Plan 2026-12-16, die Box speichert nichts), bis zurueckgeholt ist (Knopf "Reclaim", kein automatisches Neusenden).
+//! Litecoin main (Site.exodus gesetzt): dort gilt die Regel des Originals, die Marke ist eine Ausgabe an die Exodus-Adresse
+//! (OmniGetDustThreshold = 5460, sind weg). DEx-Zahlung: [Exodus, Verkaeufer, Wechselgeld]; Class B: [Exodus, Multisig ...,
+//! Referenz, Wechselgeld] (Exodus zaehlt nie als Referenz, seine Stelle ist gleich). Class C ist ueberall gleich, ohne Exodus.
 //!   * Staub: OmniGetDustThreshold = GetDustThreshold(minRelayTxFee 1000 sat/kB) x 30 bei OmniLite (P2PKH 5460, P2SH
 //!     5400, 1-aus-2 6840, 1-aus-3 7860), x 3 bei Omni Core (tBTC: 546, 540, 684, 786).
 //!   * Multisig-Ausgaenge stehen in keinem Adress-Index (getaddresscoins): die Muenzauswahl nimmt sie nie.
@@ -39,7 +43,7 @@
 //!     omni_senddexaccept: mindestens die "minimumfee" des Angebots (WalletTxBuilder min_fee).
 
 use super::*;
-use arcade_chain::params::{ChainParams, BITCOIN_TEST4, LITECOIN_TEST};
+use arcade_chain::params::{ChainParams, BITCOIN_TEST4, LITECOIN_MAIN, LITECOIN_TEST};
 
 /// One Omni network the page serves (user 2026-12-11: Omnilayer also on tBTC)
 pub struct Site {
@@ -57,16 +61,22 @@ pub struct Site {
     pub reclaim_rate: u64,
     pub hrp: &'static str,
     pub params: &'static ChainParams,
+    /// Exodus address (P2PKH) that marks DEx payments and Class B; None = testnet marker rule (empty OP_RETURN "omni")
+    pub exodus: Option<&'static str>,
 }
+
+/// OmniLite on Litecoin main, exactly like OmniLite 0.18.1 (chaind OMNILITE_LTC: marker_rules off)
+pub const LTC: Site = Site { net: "ltc", unit: "LTC", coin: "LTC", engine: "OmniLite",
+    freedex: true, dust_factor: 30, reclaim_rate: 1000, hrp: "ltc1", params: &LITECOIN_MAIN, exodus: Some("LTceXoduS2cetpWJSe47M25i5oKjEccN1h") };
 
 /// OmniLite on Litecoin testnet (FREEDEX_FEATURE_BLOCK = 0; testnet marker rule, no Exodus)
 pub const LTCTEST: Site = Site { net: "ltctest", unit: "tLTC", coin: "LTC", engine: "OmniLite",
-    freedex: true, dust_factor: 30, reclaim_rate: 1000, hrp: "tltc1", params: &LITECOIN_TEST };
+    freedex: true, dust_factor: 30, reclaim_rate: 1000, hrp: "tltc1", params: &LITECOIN_TEST, exodus: None };
 /// Our open Omni on Bitcoin testnet4 (chaind OMNI_BTCTEST4: Omni Core rules, from block 164,000; FreeDex from block 0 like tLTC (user 2026-12-17);
 /// testnet marker rule, no Exodus)
 pub const BTCTEST: Site = Site { net: "btctest", unit: "tBTC", coin: "BTC", engine: "Omni Core",
-    freedex: true, dust_factor: 3, reclaim_rate: 200, hrp: "tb1", params: &BITCOIN_TEST4 };
-pub const SITES: &[&Site] = &[&LTCTEST, &BTCTEST];
+    freedex: true, dust_factor: 3, reclaim_rate: 200, hrp: "tb1", params: &BITCOIN_TEST4, exodus: None };
+pub const SITES: &[&Site] = &[&LTC, &LTCTEST, &BTCTEST];
 
 thread_local! {
     static SITE: std::cell::Cell<&'static Site> = const { std::cell::Cell::new(&LTCTEST) };
@@ -112,7 +122,7 @@ pub const FUNCTIONS: &[(&str, u64)] = &[
 // ------------------------------------------------------------------ Zugang zu chaind (in Tests ein Stellvertreter)
 
 pub trait Node {
-    /// JSON-RPC am Share-Port von ltctest
+    /// JSON-RPC am Share-Port der Kette
     fn call(&self, method: &str, params: Value) -> Result<Value, String>;
     /// unverbrauchte Muenzen einer Adresse (wie /api/coins: txid, vout, sats, confirmations, height, coinbase)
     fn coins(&self, address: &str) -> Result<Vec<Value>, String>;
@@ -248,7 +258,7 @@ fn chain() -> &'static ChainParams {
     site().params
 }
 
-/// ParseAddress: eine gueltige Adresse auf tLTC (jeder Typ, wie DecodeDestination) -> (Adresse, Skript)
+/// ParseAddress: eine gueltige Adresse der Kette (jeder Typ, wie DecodeDestination) -> (Adresse, Skript)
 fn parse_address(s: &str) -> Result<(String, Vec<u8>), String> {
     let s = s.trim();
     let script = crate::wallets::script_to(chain(), s).map_err(|_| "Invalid address".to_string())?;
@@ -566,6 +576,24 @@ pub fn marker_script() -> Vec<u8> {
     class_c_script(&[])
 }
 
+/// Die Ausgabe, die eine DEx-Zahlung oder Class B kennzeichnet: Exodus (LTC main, wie im Original) oder der leere Marker
+pub fn mark_output() -> Result<(u64, Vec<u8>), String> {
+    match site().exodus {
+        Some(a) => {
+            let (_, script) = parse_address(a)?;
+            Ok((omni_dust(&script), script))
+        }
+        None => Ok((0, marker_script())),
+    }
+}
+
+/// Zeile der Bestaetigungskarte: was die Exodus-Ausgabe kostet (nur wo es Exodus gibt)
+fn exodus_line() -> Option<(String, String)> {
+    let a = site().exodus?;
+    let (sats, _) = mark_output().ok()?;
+    Some(("Exodus output".into(), format!("{} {} to {a} – marks the transaction for {}, this amount is gone", format_mp(sats as i64, true), site().unit, site().engine)))
+}
+
 /// OmniCore_Encode_ClassB: Pakete [Folgenummer, 30 Bytes], verschleiert mit der SHA256-Kette der Absender-Adresse, je
 /// ein gueltiger Schein-Schluessel; je hoechstens zwei in einem 1-aus-n-Multisig mit dem Schluessel des Absenders zuerst
 pub fn class_b_scripts(from: &str, pubkey: &[u8], payload: &[u8]) -> Result<Vec<Vec<u8>>, String> {
@@ -718,12 +746,11 @@ pub fn assemble(spec: &Spec, sender_coins: &[Coin], fee_coins: &[Coin], fee: u64
         Layout::Builder | Layout::DexPay { .. } | Layout::ClassB => {
             let mut outputs: Vec<(u64, Vec<u8>)> = Vec::new();
             if let Layout::DexPay { seller_script, amount } = &spec.layout {
-                // Testnet-Regel: der leere Marker statt Exodus
-                outputs.push((0, marker_script()));
+                outputs.push(mark_output()?);
                 outputs.push((*amount, seller_script.clone()));
             } else {
                 if spec.layout == Layout::ClassB {
-                    outputs.push((0, marker_script()));
+                    outputs.push(mark_output()?);
                     for s in class_b_scripts(&spec.from, &spec.pubkey, &spec.payload)? {
                         outputs.push((omni_dust(&s), s));
                     }
@@ -1261,7 +1288,7 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
             spec.lines = vec![("Action".into(), ["", "new offer", "update offer", "cancel offer"][action as usize].into()), ("Property".into(), pid_line(&ctx, id))];
             if action <= 2 {
                 spec.lines.extend([("For sale".to_string(), format_mp(for_sale, div)), ("Desired".into(), format!("{} {}", format_mp(desired, true), site().unit)),
-                    ("Payment window".into(), format!("{window} blocks")), ("Minimum accept fee".into(), format!("{} tLTC", format_mp(min_fee, true)))]);
+                    ("Payment window".into(), format!("{window} blocks")), ("Minimum accept fee".into(), format!("{} {}", format_mp(min_fee, true), site().unit))]);
             }
         }
         "dexaccept" => {
@@ -1313,6 +1340,7 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
             spec.layout = Layout::DexPay { seller_script, amount: amount as u64 };
             spec.lines = vec![("Seller".into(), seller), ("Property".into(), pid_line(&ctx, id)), ("Pays".into(), format!("{} {}", format_mp(amount, true), site().unit)),
                 ("For".into(), format!("{tokens} tokens (accepted, {} blocks left)", accept["blocksleft"]))];
+            spec.lines.extend(exodus_line());
         }
         _ => return Err(format!("unknown function {f}")),
     }
@@ -1328,6 +1356,7 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
         spec.pubkey = pubkey;
         spec.layout = Layout::ClassB;
         spec.lines.push(("Encoding".into(), "Class B (multisig) – the box reclaims the multisig outputs right after sending".into()));
+        spec.lines.extend(exodus_line());
     }
     Ok(spec)
 }
@@ -1435,7 +1464,7 @@ fn api_on(app: &App, account: &str, method: &str, op: &str, body: &Value) -> Res
             let (spec, draft, decoded) = build(&node, body).map_err(|e| (400, e))?;
             let tx = tx_json(&draft, &spec);
             let id = crate::wallets::store_offer(app, site().net, &tx, account);
-            Ok(json!({"offer": id, "tx": tx, "fn": spec.function, "from": spec.from, "kind": tx["kind"], "unit": site().unit, "testnet": true,
+            Ok(json!({"offer": id, "tx": tx, "fn": spec.function, "from": spec.from, "kind": tx["kind"], "unit": site().unit, "testnet": crate::wallets::is_testnet(site().net),
                 "decoded": decoded, "payload": hex::encode(&spec.payload), "lines": spec.lines.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
                 "min_fee": spec.min_fee, "min_rate": crate::wallets::min_rate(site().net)}))
         }
@@ -2161,6 +2190,59 @@ mod tests {
         assert_eq!(decode(&parse(&d), &buyer.1).map(|x| x.2), Some(vec![]));
     }
 
+    /// Litecoin main: DEx-Zahlung und Class B byte-genau, mit Exodus statt Marker; Class C ohne Exodus
+    #[test]
+    fn ltc_main_layouts() {
+        let exodus = (5_460u64, hex::decode("76a9145c0bc5abc545e8c7387934507bcd20ea0fcb2ff288ac").unwrap());
+        with_site("ltc", || {
+            let main = |h: &[u8]| (b58check(48, h), [&[0x76, 0xa9, 0x14][..], h, &[0x88, 0xac]].concat());
+            // DEx-Zahlung: [Exodus 5460, Verkaeufer, Wechselgeld an den Kaeufer]
+            let (seller, buyer) = (main(&[28; 20]), main(&[29; 20]));
+            let offer = json!({"propertyid": 5, "seller": seller.0, "accepts": [{"buyer": buyer.0, "amount": "3", "amounttopay": "0.03000000", "blocksleft": 9}]});
+            let mut m = mock_with(&[(&buyer, &[5_000_000])]).on("omni_getproperty", property(false, true, false, "x")).on("omni_getactivedexsells", json!([offer]));
+            m.dryrun = Box::new(|_| Ok(json!({"valid": true, "type": "DEx Purchase", "purchases": [{"amountpaid": "0.03000000"}]})));
+            let b = json!({"fn": "dexpay", "fromaddress": buyer.0, "toaddress": seller.0, "propertyid": 5, "amount": "0.03", "fee": 700});
+            let (spec, d, _) = build(&m, &b).unwrap();
+            assert_eq!(d.outputs, vec![exodus.clone(), (3_000_000, seller.1.clone()), (5_000_000 - 5_460 - 3_000_000 - 700, buyer.1.clone())]);
+            assert_eq!(d.fee, 700);
+            assert_eq!(spec.lines.iter().filter(|l| l.0 == "Exodus output").count(), 1);
+            assert_eq!(tx_json(&d, &spec)["chain"], "ltc");
+            // Class B: [Exodus 5460, Multisig ..., Referenz, Wechselgeld]
+            let sk = k256::SecretKey::from_slice(&[0x11; 32]).unwrap();
+            let pk = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&sk.public_key(), true).as_bytes().to_vec();
+            let (from, to) = (main(&crate::hash160(&pk)), main(&[41; 20]));
+            let m = mock_with(&[(&from, &[2_000_000])]).on("omni_createpayload_anydata", json!(hex::encode([7u8; 100])));
+            let b = json!({"fn": "anydata", "fromaddress": from.0, "data": "00", "toaddress": to.0, "pubkey": hex::encode(&pk)});
+            let spec = plan(&m, &b).unwrap();
+            assert_eq!(spec.layout, Layout::ClassB);
+            assert_eq!(spec.lines.iter().filter(|l| l.0 == "Exodus output").count(), 1);
+            let d = assemble(&spec, &spendable(&m, &from.0, &from.1).unwrap(), &[], 1000).unwrap();
+            let ms = class_b_scripts(&from.0, &pk, &[7u8; 100]).unwrap();
+            let mut want = vec![exodus.clone()];
+            want.extend(ms.iter().map(|s| (7_860, s.clone())));
+            want.push((5_460, to.1.clone()));
+            want.push((2_000_000 - 5_460 - 2 * 7_860 - 5_460 - 1000, from.1.clone()));
+            assert_eq!(d.outputs.len(), 5);
+            // der letzte Byte der Schein-Schluessel ist zufaellig wie im Original: nur Betrag und Laenge der Multisig vergleichen
+            for (i, (got, w)) in d.outputs.iter().zip(&want).enumerate() {
+                assert_eq!((got.0, got.1.len()), (w.0, w.1.len()), "output {i}");
+                if !(1..=2).contains(&i) {
+                    assert_eq!(got.1, w.1, "output {i}");
+                }
+            }
+            let outs: Vec<(u64, &[u8])> = d.outputs.iter().map(|o| (o.0, o.1.as_slice())).collect();
+            assert_eq!(&crate::msgs::decode_class_b(&from.0, &outs).unwrap()[..100], &[7u8; 100]);
+            // Class C: wie ueberall, kein Exodus
+            let m = mock_with(&[(&from, &[2_000_000])]);
+            let spec = plan(&m, &json!({"fn": "anydata", "fromaddress": from.0, "data": "00", "toaddress": to.0})).unwrap();
+            assert_eq!(spec.layout, Layout::Builder);
+            assert!(!spec.lines.iter().any(|l| l.0 == "Exodus output"));
+            let d = assemble(&spec, &spendable(&m, &from.0, &from.1).unwrap(), &[], 1000).unwrap();
+            assert_eq!(d.outputs[..2], [(0, class_c_script(b"anydata")), (5_460, to.1.clone())]);
+        })
+        .unwrap();
+    }
+
     /// Class B (User 2026-12-16): Nutzlast > Class-C-Grenze -> [Marker, Multisig (Absender-Schluessel zuerst), Referenz,
     /// Wechselgeld]; die Pakete lesen sich wie bei OmniLite zurueck; ohne passenden Schluessel kein Angebot
     #[test]
@@ -2335,5 +2417,26 @@ mod site_tests {
         assert!(with_site("btctest", || parse_address("QeVAq4mudsSSvyM6mBkd7cUuPsgBBrLq83")).unwrap().is_err(), "a tLTC address is no tBTC address");
         assert_eq!(site().net, "ltctest");
         assert!(with_site("kot", || ()).is_none());
+    }
+
+    /// Litecoin main (Nutzer 2026-12-24): die Marke ist die Exodus-Ausgabe des Originals (omnicore.cpp 649: 76a9145c0b...88ac,
+    /// 5460), die Testnetze behalten den leeren Marker
+    #[test]
+    fn ltc_main_site_marks_with_exodus() {
+        with_site("ltc", || {
+            assert_eq!((site().unit, site().coin, site().engine, site().freedex, site().dust_factor, site().reclaim_rate), ("LTC", "LTC", "OmniLite", true, 30, 1000));
+            let (v, s) = mark_output().unwrap();
+            assert_eq!((v, hex::encode(s)), (5_460, "76a9145c0bc5abc545e8c7387934507bcd20ea0fcb2ff288ac".to_string()));
+            assert!(exodus_line().unwrap().1.starts_with("0.00005460 LTC to LTceXoduS2cetpWJSe47M25i5oKjEccN1h"));
+            assert!(parse_address("QeVAq4mudsSSvyM6mBkd7cUuPsgBBrLq83").is_err(), "a tLTC address is no LTC address");
+        })
+        .unwrap();
+        for net in ["ltctest", "btctest"] {
+            with_site(net, || {
+                assert_eq!(mark_output().unwrap(), (0, marker_script()));
+                assert!(exodus_line().is_none());
+            })
+            .unwrap();
+        }
     }
 }

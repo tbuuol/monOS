@@ -8,7 +8,7 @@
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
 import * as C from './crypto.js?v=15';
 import * as W from './wallet.js?v=13';
-import * as O from './omni.js?v=15';
+import * as O from './omni.js?v=17';
 import * as S from './swap.js?v=4';
 import * as D from './ord.js?v=15';
 import * as U from './upload.js?v=11';
@@ -703,10 +703,10 @@ const isAccount = () => false;   // seit S4: das Kotia-Konto ist eine Kette wie 
 let accMode = null;       // mit welcher Ansicht walletArea zuletzt gebaut hat (Konto oder Muenzen)
 
 // Reiter der Muenzliste auf den Testnetzen mit Ord/Omni (Nutzer 2026-12-11): "Coins | Omnilayer | Ordinals".
-// Omnilayer = omni.js (tLTC und tBTC), Ordinals = ord.js. Die Box rechts folgt dem Reiter: Send / Omni actions / Ord actions.
-const hasTokens = () => curChain === 'ltctest' || curChain === 'btctest';
-// Ordinals: dazu Litecoin main (Nutzer 2026-12-20; Omnilite auf LTC main erst nach eigenem Plan: Exodus-Regeln)
-const hasOrd = () => hasTokens() || curChain === 'ltc';
+// Omnilayer = omni.js (tLTC, tBTC und seit 2026-12-24 Litecoin main), Ordinals = ord.js. Die Box rechts folgt dem Reiter: Send / Omni actions / Ord actions.
+const hasTokens = () => ['ltc', 'ltctest', 'btctest'].includes(curChain);
+// Ordinals: auf denselben Ketten (Litecoin main seit 2026-12-20)
+const hasOrd = () => hasTokens();
 // MoonBrix-Reiter: Kotia (2026-12-19), Litecoin Testnet4 + Litecoin (Nutzer 2026-12-20: fuer alle, folgt der Wallet-Kette)
 const hasMb = () => !isArc() && (curChain === ACC || curChain === 'ltctest' || curChain === 'ltc');
 // mit MWEB gewaehlt keine Protokoll-Reiter (Omni/Ord/MoonBrix leben auf den normalen Adressen)
