@@ -22,7 +22,7 @@ pub const NET: &str = "kot";
 /// Die Lese-Methoden, die die Seite fragen darf (alle nur lesend; mb_outputs fragt nur die Box selbst)
 pub const READ: &[&str] = &[
     "mb_status", "mb_tld", "mb_tlds", "mb_ip", "mb_owner", "mb_files", "mb_inscription", "mb_property", "mb_balances", "mb_messages",
-    "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events", "mb_apps",
+    "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events", "mb_apps", "mb_waiting",
 ];
 
 fn port() -> Result<&'static str, String> {

@@ -8,7 +8,7 @@
 import * as C from './crypto.js?v=15';
 import * as W from './wallet.js?v=13';
 import * as M from './arcmsg.js?v=3';
-import * as G from './arcgroups.js?v=2';
+import * as G from './arcgroups.js?v=3';
 
 export const NET = 'arctest';
 export const NAME = 'ARCADE';
@@ -147,7 +147,7 @@ export function firstSteps() {
 }
 
 // ------------------------------------------------------------------ Messenger (arcade-v1)
-const fresh = () => ({ next: '', rev: '', keys: [], book: null, sent: [], unseen: new Set(), first: true, rest: null, contacts: [], cwait: new Map() });
+const fresh = () => ({ next: '', rev: '', keys: [], book: null, sent: [], unseen: new Set(), told: new Set(), first: true, rest: null, contacts: [], cwait: new Map() });
 let S = fresh();           // alles nur in diesem Tab
 let conv = null;           // Schluessel (hex) des Gegenuebers, "g:" + Gruppe, oder null = Inbox
 let makeGroup = false;     // die Mitte zeigt das Formular fuer eine neue Gruppe
@@ -197,15 +197,37 @@ async function fetchNew() {
     r = await get('msgs', { after: s.next, rev: s.rev });
     if (s !== S) return 0;   // inzwischen abgemeldet
     if (r.keys) { s.keys = r.keys; s.rev = r.rev; }
-    const had = new Set(s.book.groups().map((g) => g.root)), got = s.book.add(r.items);
-    if (!s.first) {
-      const fresh = [...got.filter((e) => e.sender !== mk().pubkey).map((e) => e.id), ...s.book.groups().filter((g) => !had.has(g.root) && g.creator !== mk().pubkey).map((g) => `g:${g.root}`)];
-      n += fresh.length; fresh.forEach((id) => s.unseen.add(id));
-    }
+    const had = roots(s), got = s.book.add(r.items);
+    n += news(s, had, got);
     s.next = r.next;
   } while (r.more);
+  const w = await waits(s);
+  if (s !== S) return 0;
   s.first = false;
-  return n;
+  return n + w.n;
+}
+const roots = (s) => new Set(s.book.groups().map((g) => g.root));
+/** Zahl der neuen fuer uns; jede zaehlt einmal, auch wenn sie erst wartet und dann in einem Block steht */
+function news(s, had, got) {
+  const ids = [...got.filter((e) => e.sender !== mk().pubkey).map((e) => e.id), ...s.book.groups().filter((g) => !had.has(g.root) && g.creator !== mk().pubkey).map((g) => `g:${g.root}`)].filter((id) => !s.told.has(id));
+  ids.forEach((id) => { s.told.add(id); if (!s.first) s.unseen.add(id); });
+  return s.first ? 0 : ids.length;
+}
+/** Was im Mempool wartet (Nutzer 2026-12-24): die Box gibt jedem dieselbe Liste. Ohne Antwort bleibt alles, wie es ist */
+async function waits(s) {
+  let r;
+  try { r = await get('waiting'); } catch { return { n: 0 }; }
+  if (s !== S) return { n: 0 };
+  const had = roots(s), w = s.book.waiting(r.items);
+  return { n: news(s, had, w.fresh), gone: w.gone, changed: w.changed };
+}
+/** Bei offenem Messenger alle paar Sekunden: nur das Wartende; ist etwas davon weg, gleich nach dem Block sehen */
+export async function quick() {
+  if (polling || S.first || !S.book) return;
+  const w = await waits(S);
+  const n = w.n + (w.gone ? await poll().catch(() => 0) : 0);
+  if (n) X.arrived(n);
+  if ($('#arclist') && (n || w.changed || w.gone)) showList();
 }
 /** Vom Takt der Seite: neue melden, Liste nachziehen */
 export async function tick() {
@@ -282,7 +304,8 @@ async function send(box) {
   if (!toKey && !to) return X.msg(box, 'To whom? Please enter an @name.');
   if (!body) return X.msg(box, 'Please write a message.');
   if (isGroup(toKey)) {
-    if (await groupSay(box, group(toKey.slice(2)), body)) { $('#tx').value = draft.tx = ''; X.toast('Sent – arrives with the next block.'); }
+    const ids = await groupSay(box, group(toKey.slice(2)), body);
+    if (ids) { $('#tx').value = draft.tx = ''; X.toast(ids.length > 1 ? 'Sent – arrives with the next block.' : 'Sent.'); }
     return showList();
   }
   X.msg(box, 'Encrypting …', 'wait');
@@ -311,7 +334,7 @@ async function send(box) {
   S.sent.push({ id: (self ? ids[0] : ids[theirs.length]) || ids[0], peer: p.pubkey, text: body });
   $('#tx').value = draft.tx = '';
   X.msg(box, '', 'muted');
-  X.toast(`Sent to ${who} – arrives with the next block.`);
+  X.toast(`Sent to ${who}${theirs.length > 1 ? ' – arrives with the next block' : ''}.`);   // eine lange liest der andere erst aus den Bloecken
   composeNew = false; conv = p.pubkey; $('#to').value = draft.to = '';
   showList();
 }

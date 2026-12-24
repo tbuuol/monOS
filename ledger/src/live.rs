@@ -10,7 +10,7 @@ use arcade_chain::tx::OutPoint;
 use arcade_chain::{Hash256, Tx};
 use arcade_ledger::engine;
 use arcade_ledger::extract::{class_b_marker, detect_class, extract, ArcadeTx, Prevout};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::sync::Led;
 
@@ -19,6 +19,15 @@ const POOL_FRESH: Duration = Duration::from_secs(3);
 const POOL_MOST: usize = 5_000;
 /// gemerkte Zeiten und Fundstellen
 const KNOWN_MOST: usize = 200_000;
+
+/// So viele wartende Nachrichten je Antwort (die neuesten)
+const MSGS_MOST: usize = 500;
+
+/// Die arcm-Bytes einer privaten Nachricht, die in einer Transaktion steht
+fn single(payload: &[u8]) -> Option<&[u8]> {
+    let a = arcade_ledger::messages::arcm_of(payload)?;
+    (arcade_msg::envelope::Header::parse(a)?.0.kind == arcade_msg::envelope::SINGLE).then_some(a)
+}
 
 struct Waiting {
     tx: Tx,
@@ -145,6 +154,16 @@ impl Led {
         self.with_pool(|p| p.order.iter().filter_map(|i| Some((Hash256(*i), p.txs[i].ours.clone()??))).collect())
     }
 
+    /// Private Nachrichten im Mempool (Nutzer 2026-12-24), wie arcade-v1 msgsvc.rs nur die aus EINER Transaktion: die
+    /// Teile einer langen kommen mit den Bloecken. {txid, from, payload} wie die Zeilen von msg.v1.cand, neueste zuletzt
+    pub fn waiting_messages(&self) -> Vec<Value> {
+        let mut v: Vec<Value> = self.waiting().iter().filter_map(|(id, atx)| {
+            Some(json!({"txid": id.to_hex(), "from": atx.sender, "payload": hex::encode(single(&atx.payload)?)}))
+        }).collect();
+        v.drain(..v.len().saturating_sub(MSGS_MOST));
+        v
+    }
+
     pub fn is_waiting(&self, id: &Hash256) -> bool {
         self.with_pool(|p| p.txs.contains_key(&id.0))
     }
@@ -212,5 +231,20 @@ impl Led {
 
     pub fn place(&self, id: &Hash256) -> Result<Option<u32>, String> {
         Ok(self.places(&[*id])?[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::single;
+
+    #[test]
+    fn only_messages_of_one_transaction_wait_in_sight() {
+        let any = |arcm: &[u8]| [&[0, 0, 0, 200][..], b"arcm", arcm].concat();
+        assert!(single(&any(&[1, 1, 0, 2, 9, 9])).is_some_and(|a| a == [&b"arcm"[..], &[1, 1, 0, 2, 9, 9]].concat()));
+        for other in [2u8, 3, 4, 6] {
+            assert!(single(&any(&[1, other, 0, 2, 9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])).is_none(), "{other}");
+        }
+        assert!(single(b"").is_none() && single(&[0, 0, 0, 0, b'a', b'r', b'c', b'm', 1, 1, 0, 0]).is_none());
     }
 }

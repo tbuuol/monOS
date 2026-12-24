@@ -115,6 +115,7 @@ impl ChainRpc for KotRpc {
             "getaddresscoins" => Some(self.address_coins(p)),
             "getstakinginfo" => Some(Ok(stake::stakinginfo(&self.view, &self.idx, Some(&self.stake)))),
             "getrawtransaction" => Some(chaind_core::txindex::getrawtransaction(&self.view, Some(&self.tx), p)),
+            "mb_waiting" => Some(chaind_moonbrix::hook::waiting(&self.view, &self.tx, self.mb.as_ref()?, p).map_err(|e| (-8, e))),
             m if m.starts_with("mb_") => chaind_moonbrix::rpc::call_on(self.mb.as_ref()?, method, p).map(|r| r.map_err(|e| (-8, e))),
             _ => self.wallet.as_ref().and_then(|w| wallet::call(&self.view, &self.idx, w, method, p)),
         }
@@ -128,7 +129,7 @@ impl ChainRpc for KotRpc {
         static WITH_MB: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
         match self.mb {
             None => &["getaddresscoins", "getrawtransaction"],
-            Some(_) => WITH_MB.get_or_init(|| [&["getaddresscoins", "getrawtransaction"][..], chaind_moonbrix::rpc::METHODS].concat()),
+            Some(_) => WITH_MB.get_or_init(|| [&["getaddresscoins", "getrawtransaction", "mb_waiting"][..], chaind_moonbrix::rpc::METHODS].concat()),
         }
     }
 }

@@ -41,6 +41,28 @@ fn ip_of(st: &Store, r: &RoTxn, tld: &str, x: &str) -> Result<Option<[u8; 4]>, S
     Ok(st.t.get(r, &key(b'N', &[tld.as_bytes(), n.as_bytes()])).map_err(e)?.and_then(|v| v.try_into().ok()))
 }
 
+/// IPs a question may name at once
+const IPS_MOST: usize = 500;
+
+type Ips = Vec<(String, [u8; 4])>;
+
+/// [[tld, ip or name], ..]: the IPs, and those of them that are given out
+pub fn ips(st: &Store, list: Option<&Value>) -> Result<(Ips, Ips), String> {
+    let list = list.and_then(Value::as_array).filter(|l| l.len() <= IPS_MOST).ok_or(format!("parameter 1: a list of [tld, ip or name], at most {IPS_MOST}"))?;
+    let r = st.env.read_txn().map_err(e)?;
+    let (mut all, mut there) = (Vec::new(), Vec::new());
+    for x in list {
+        let x = x.as_array().ok_or("parameter 1: a list of [tld, ip or name]")?;
+        let t = tld_name(s(x, 0, "tld")?).ok_or("not a TLD name")?;
+        let Some(ip) = ip_of(st, &r, &t, s(x, 1, "ip or name")?)? else { continue };
+        if st.t.get(&r, &key(b'I', &[t.as_bytes(), &ip])).map_err(e)?.is_some() {
+            there.push((t.clone(), ip));
+        }
+        all.push((t, ip));
+    }
+    Ok((all, there))
+}
+
 pub fn call(st: &Store, method: &str, p: &[Value]) -> Option<Out> {
     let r = match st.env.read_txn() {
         Ok(r) => r,

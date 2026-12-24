@@ -1011,7 +1011,7 @@ async function allowed(kind) {
 async function arcMod() {
   if (!AR) {
     AR = (async () => {
-      const m = await import('../arc.js?v=6');
+      const m = await import('../arc.js?v=7');
       arcMe = await get('/api/arc/me');
       const call = async (url, body) => {
         const res = await fetch(url, body === undefined ? { cache: 'no-store', credentials: 'same-origin' }

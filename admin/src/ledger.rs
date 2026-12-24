@@ -238,6 +238,15 @@ pub fn rows_after(net: &str, table: &str, after: &str, limit: usize) -> Result<V
     Ok(list.into_iter().filter_map(|mut r| Some((r[0].as_str()?.to_string(), r[1].take()))).collect())
 }
 
+/// Private Nachrichten im Mempool, noch in keinem Block: {txid, from, payload} (arcledger live.rs)
+pub fn waiting(net: &str) -> Result<Vec<Value>, String> {
+    let (code, mut v) = ask(net, "/waiting", &[])?;
+    match v["items"].take() {
+        Value::Array(a) if code == 200 => Ok(a),
+        _ => Err(v["error"].as_str().unwrap_or(DOWN).to_string()),
+    }
+}
+
 /// Eine ganze Tabelle (kleine Tabellen: Namen, Profile)
 pub fn rows(net: &str, table: &str) -> Result<Vec<(String, Value)>, String> {
     const STEP: usize = 5_000;
