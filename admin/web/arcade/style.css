@@ -598,6 +598,8 @@ h4.oh { font-size:.85rem; margin-top:14px; color:var(--muted); text-transform:up
 .onlymob { display:none; }
 @media (max-width:700px), (orientation:portrait) { .onlymob { display:inline-block; } }
 .ohelp { margin:.4em 0 .8em; padding:8px 10px; background:rgba(var(--acc-rgb), .06); border-left:2px solid var(--acc); line-height:1.45; }
+.oask { position:fixed; z-index:58; left:50%; top:12vh; transform:translateX(-50%); width:min(560px, calc(100vw - 28px)); max-height:76vh; overflow-y:auto; background:var(--bg1); box-shadow:0 12px 40px rgba(0,0,0,.6); }
+.oask .kv span { overflow-wrap:anywhere; } .opname { align-self:center; }
 
 /* Atomic Swaps (swap.js): Knopf + laufende Swaps in der Account-Box, Maske ueber der ganzen Seite */
 .swapsec { margin-top:14px; padding-top:10px; border-top:1px solid var(--edge-soft); }
