@@ -7,19 +7,20 @@
 // das Wichtigste in die Mitte; eigene Bestaetigungs-Karte, Meldungen oben rechts, Werteleiste ueberall, Statuslaempchen,
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
 import * as C from './crypto.js?v=15';
-import * as W from './wallet.js?v=13';
-import * as O from './omni.js?v=19';
-import * as S from './swap.js?v=4';
-import * as D from './ord.js?v=16';
-import * as U from './upload.js?v=12';
-import * as MT from './mbtools.js?v=14';
+import * as W from './wallet.js?v=14';
+import * as O from './omni.js?v=20';
+import * as S from './swap.js?v=5';
+import * as D from './ord.js?v=17';
+import * as U from './upload.js?v=13';
+import * as MT from './mbtools.js?v=15';
 import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=2';
 import * as N from './notify.js?v=3';
-import * as MBL from './mbltc.js?v=14';
+import * as MBL from './mbltc.js?v=15';
 import * as MW from './mweb.js?v=10';
 import * as OT from './ordtx.js?v=2';
 import * as RI from './rings.js?v=1';
+import * as OA from './oldaddr.js?v=1';
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 C.setHome(HOME);
@@ -141,7 +142,7 @@ function layerWire() {
 async function loadArc(m) {
   if (!isArc()) return m;
   if (!A) {
-    const a = await import('./arc.js?v=7');
+    const a = await import('./arc.js?v=8');
     a.setup({ api, esc, pep, msg, toast, confirmCard, copy, loadParams, layout, showPanel, stats, P, me: () => me, acct: () => acct,
       setBusy: (on) => { busyNow = on; }, reload: () => home(), opened: () => store.get('arcade-recent-apps', []).length > 0,
       arrived: (n) => { if (area() !== 'msgs') { unread += n; navMenu(area()); } toast(n === 1 ? 'New message' : `${n} new messages`); },
@@ -832,7 +833,7 @@ function walletArea() {
       <label id="chainlbl">Chain</label><div id="chainsel" class="csel"></div>
       <div class="chips" id="types"></div>
       <div id="kbody"></div><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
-    <div id="faucet"></div><div id="names"></div><div id="steps"></div>`;
+    <div id="oldbox"></div><div id="faucet"></div><div id="names"></div><div id="steps"></div>`;
   P.M.innerHTML = `<div class="box">${hasTabs() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button>${hasTokens() ? '<button type="button" data-t="tokens">Omnilayer</button>' : ''}${hasOrd() ? '<button type="button" data-t="ord">Ordinals</button>' : ''}${hasMb() ? '<button type="button" data-t="mb">MoonBrix</button>' : ''}</div>` : ''}
       <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coins"><p class="muted">Loading …</p></div>
       <p class="muted small" id="coinsnote">The unspent coins of the selected address. History and collection exist only for the account address so far.</p></div>
@@ -846,6 +847,7 @@ function walletArea() {
   sendFormChain();
   loadCoins();
   if (hasTabs()) coinTabs();
+  oldBox();
 
   firstSteps();
   swapSection();
@@ -858,6 +860,14 @@ function walletArea() {
   faucetBox();
   actCard();
   ltcActCard();
+}
+
+// Coins von den alten Arcade-Adressen (oldaddr.js, Nutzer 2026-12-25): der Kasten erscheint nur, wenn dort etwas liegt
+function oldBox() {
+  OA.setup({ api, esc, pep, msg, toast, confirmCard, unlock, txLink, acct: () => acct, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; },
+    changed: () => { setTimeout(() => { if (area() === 'wallet' && !busyNow) loadWallets(); }, 5000); } });
+  OA.draw();
+  OA.look();
 }
 
 // Wallet nach einem neuen Block auffrischen, ohne die Bereiche neu aufzubauen: Konto, Verlauf/Sammlung bzw. Muenzen und die
@@ -1118,6 +1128,7 @@ async function loadWallets() {
   if (curChain !== ACC && wallets.wallets?.length && !cw()) return walletArea();
   drawChainSelect();
   drawTypes();
+  if (acct) OA.look();
   // erst jetzt ist das Konto offen (direkt nach der Anmeldung): Names-Box und erste Schritte standen noch auf "unlock"
   if (accOpen() !== open) { namesBox(); firstSteps(); }
   if (!isAccount()) {

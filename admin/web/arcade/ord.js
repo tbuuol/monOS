@@ -6,7 +6,7 @@
 //   Rechts: "Ord actions".
 // Vorschau: Text als Text, Bilder nur als <img> aus einer data:-URL (dort laufen keine Skripte), alles andere als Download.
 
-import * as W from './wallet.js?v=13';
+import * as W from './wallet.js?v=14';
 import * as T from './ordtx.js?v=2';
 import * as C from './crypto.js?v=15';
 import * as M from './blockmap.js?v=1';
@@ -314,7 +314,8 @@ export function parentTag(id) {
 }
 const parentLine = (o, parent, coin) => (parent ? [['Parent', `${parent} – goes along and comes straight back (${coin(o.reveal.inputs[1].amount)})`]] : []);
 /** Dasselbe fuer jeden Umschlag, den der Taproot-Schluessel des Kontos signiert (z. B. MoonBrix, upload.js) */
-export function checkAndSignCommit(o, k, commit, withParent = false) {
+// (`dest`: Skript einer eigenen alten Arcade-Adresse, auf die der Reveal geht, oldaddr.js)
+export function checkAndSignCommit(o, k, commit, withParent = false, dest = k.segScript) {
   const spk = T.hex(commit.scriptPubKey);
   const c = o.commit, r = o.reveal;
   const asTx = (t) => ({ version: t.version, locktime: t.locktime, inputs: t.inputs.map((i) => ({ txid: i.txid, vout: i.vout, sequence: i.sequence })), outputs: t.outputs.map((x) => ({ value: x.value, script: T.unhex(x.script) })) });
@@ -331,7 +332,7 @@ export function checkAndSignCommit(o, k, commit, withParent = false) {
     if (r.inputs[0].amount !== c.outputs[0].value || r.inputs[0].script !== spk) throw new Error('The reveal input does not match the commit – nothing signed.');
     commitSigned = W.signMeasured(c, k.seg, 'native');
   }
-  if (r.outputs.length !== (withParent ? 2 : 1) || r.outputs[0].script !== k.segScript) throw new Error('The reveal does not go to your SegWit address – nothing signed.');
+  if (r.outputs.length !== (withParent ? 2 : 1) || r.outputs[0].script !== dest) throw new Error('The reveal does not go to your address – nothing signed.');
   if (withParent) {
     // the parent's coin: on the own SegWit address, back to it with its full value (the fee comes from the commit)
     const pi = r.inputs[1], po = r.outputs[1];

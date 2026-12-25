@@ -633,6 +633,21 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     Err((c, e)) => bad(c, e),
                 };
             }
+            // Coins von den alten Arcade-Adressen umziehen (oldaddr.rs, Nutzer 2026-12-25); gesendet wird ueber /api/chainsend
+            if let ("POST", Some(op)) = (r.method, path.strip_prefix("/api/old/")) {
+                if !p.limit(&format!("old:{pk}"), 600, 3600) {
+                    return bad(429, "too many requests");
+                }
+                let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                return match match op {
+                    "find" => crate::oldaddr::find(r.body),
+                    "offer" => crate::oldaddr::offer(app, &addr, r.body),
+                    _ => return bad(404, "unknown"),
+                } {
+                    Ok(v) => ok(v),
+                    Err(e) => bad(400, e),
+                };
+            }
             // OmniLite auf Litecoin-Testnet (omni.rs): Lesen, Token der Wallet, Angebote fuer alle Sende-Funktionen;
             // gesendet wird ueber /api/chainsend (dieselbe Pruefung: genau das Angebot)
             if let Some(op) = path.strip_prefix("/api/omni/") {

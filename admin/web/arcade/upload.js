@@ -7,9 +7,9 @@
 // Noch nicht: Dateien ueber mehrere Transaktionen (Teile 14 + Metadateien 15); eine Datei muss in eine Transaktion
 // passen. Senden ueber das Mesh fuer Ketten ohne eigenen Knoten (hier laufen alle drei selbst).
 import * as C from './crypto.js?v=15';
-import * as W from './wallet.js?v=13';
+import * as W from './wallet.js?v=14';
 import * as T from './ordtx.js?v=2';
-import * as D from './ord.js?v=16';
+import * as D from './ord.js?v=17';
 import * as MB from './moonbrix.js?v=2';
 
 let X = null;

@@ -178,7 +178,7 @@ fn own_script(p: &ChainParams, kind: &str, address: &str) -> Option<Vec<u8>> {
 // ------------------------------------------------------------------ Ketten und ihre Quellen
 
 #[derive(Clone, Copy, PartialEq)]
-enum Src {
+pub(crate) enum Src {
     Own(&'static str),
     Borrowed,
 }
@@ -187,7 +187,7 @@ pub(crate) fn borrow_on(net: &str) -> bool {
     crate::borrow::status()["chains"].as_array().is_some_and(|a| a.iter().any(|c| c["net"] == net && c["borrow"] == true))
 }
 
-fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
+pub(crate) fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
     let p = params(net).ok_or("unknown chain")?;
     if let Some(port) = own_port(net) {
         return Ok((p, Src::Own(port)));
@@ -670,7 +670,7 @@ pub fn fee_hint(net: &str) -> Value {
 }
 
 /// Der Typ einer Adresse an ihrem Skript
-fn kind_of(s: &[u8]) -> Option<&'static str> {
+pub(crate) fn kind_of(s: &[u8]) -> Option<&'static str> {
     if s.len() == 25 && s[0] == 0x76 {
         Some("legacy")
     } else if s.len() == 23 && s[0] == 0xa9 {
@@ -704,6 +704,41 @@ pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, Stri
                 return Err(e.status);
             }
             Ok(lent_coins(&e))
+        }
+    }
+}
+
+/// Die Coins mehrerer Adressen in einer Frage, je mit "address" (alte Arcade-Adressen, oldaddr.rs; auch Taproot, das hier
+/// sonst nicht gefuehrt wird). "held" wie coins_on; "immature": noch nicht ausgebbar (gemint)
+pub(crate) fn coins_at(net: &str, addresses: &[String]) -> Result<Vec<Value>, String> {
+    let (p, src) = chain_of(net)?;
+    match src {
+        Src::Own(_) if net == crate::arc::NET => Err("not kept for this chain".into()),
+        Src::Own(port) => {
+            match own_stage(net, port)? {
+                Err((h, tip)) if tip.saturating_sub(h) > SEND_LAG => return Err("The index of this chain is still building.".into()),
+                _ => {}
+            }
+            let r = share_rpc(port, "getaddresscoins", json!([addresses]))?;
+            let mut list = r["coins"].as_array().cloned().ok_or("the index did not answer")?;
+            for c in &mut list {
+                if c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100 {
+                    c["immature"] = json!(true);
+                }
+                if c["pegout"] == true {
+                    c["pegout_maturity"] = json!(pegout_maturity_of(p));
+                }
+            }
+            crate::ordguard::mark(net, &mut list, &|calls| share_batch(port, calls));
+            Ok(list)
+        }
+        Src::Borrowed => {
+            let per = crate::lent::coins(net, addresses).ok_or(READING)?;
+            Ok(addresses.iter().zip(per).flat_map(|(a, cs)| cs.into_iter().map(move |c| (a, c)))
+                .filter(|(_, c)| !crate::lent::leaving(net, &c.txid, c.vout))
+                .map(|(a, c)| json!({"address": a, "txid": c.txid, "vout": c.vout, "sats": c.sats, "height": c.height, "confirmations": c.confirmations,
+                    "coinbase": c.coinbase, "immature": c.coinbase && c.confirmations < u64::from(p.coinbase_maturity)}))
+                .collect())
         }
     }
 }
