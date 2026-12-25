@@ -2,10 +2,12 @@
 # Startskript von lentd (geliehene Ketten mit eigenem Index, Plan Eigene Knoten Schritt 4) fuer /etc/init.d/S66lentd
 # (ueber node-supervise). Laeuft im Vordergrund; 3 = Programm oder Daten fehlen. Kerne 0-2 (taskset 7) und nice 10 wie
 # arcnode. Nutzer 1033, Gruppe 1001 (fuer /run/meshd/ext.sock und /state/arcade/borrow.json, die Schalter des
-# Betreibers). Daten: /state/lentd/data (NVMe; nur Coins + TX, keine Bloecke), aus dem Mesh neu herstellbar.
+# Betreibers). Daten: seit 2026-12-24 auf der Index-SSD (/media/index/lentd; nur Coins + TX, keine Bloecke), aus dem
+# Mesh neu herstellbar. Fehlt die SSD: 3, dann fragt die Arcade wie frueher direkt die Teiler.
 # LENTD_NETS: welche Ketten (Name im Mesh: main = Pepecoin, dgb = DigiByte, doge = Dogecoin).
 # Argumente von node-supervise (-printtoconsole=0) werden ignoriert.
 D=/state/lentd
-[ -x $D/bin/lentd ] && [ -d $D/data ] || exit 3
+I=/media/index/lentd
+[ -x $D/bin/lentd ] && [ -d $I ] || exit 3
 ulimit -n 8192 2>/dev/null
-exec nice -n 10 taskset 7 /usr/lib/monos/runas 1033 1001 env LENTD_DIR=$D/data LENTD_NETS=main,dgb,doge $D/bin/lentd >> $D/lentd.log 2>&1
+exec nice -n 10 taskset 7 /usr/lib/monos/runas 1033 1001 env LENTD_DIR=$I LENTD_NETS=main,dgb,doge $D/bin/lentd >> $D/lentd.log 2>&1
