@@ -179,9 +179,12 @@ impl Mempool {
 
     /// The MWEB index took blocks: what they confirm (kernels) leaves, and what spends the same MWEB outputs.
     pub fn mweb_confirmed(&mut self, kernels: &[[u8; 32]], spent: &[[u8; 32]]) {
-        let gone: HashSet<Hash256> =
-            kernels.iter().filter_map(|k| self.mw_kernels.get(k)).chain(spent.iter().filter_map(|o| self.mw_spent.get(o))).copied().collect();
-        for id in gone {
+        let done: HashSet<Hash256> = kernels.iter().filter_map(|k| self.mw_kernels.get(k)).copied().collect();
+        for id in done {
+            self.take_out(&id);
+        }
+        let void: HashSet<Hash256> = spent.iter().filter_map(|o| self.mw_spent.get(o)).copied().collect();
+        for id in void {
             self.remove(&id);
         }
     }
@@ -200,26 +203,33 @@ impl Mempool {
         self.spent_by.get(k).copied()
     }
 
+    /// Take one transaction out, only itself: a block has it. What spends its outputs stays, they are coins of the
+    /// chain now (user 2026-12-25: until then the children went too, and our miner never saw them again).
+    fn take_out(&mut self, txid: &Hash256) -> Option<MemTx> {
+        let t = self.txs.remove(txid)?;
+        for i in &t.tx.inputs {
+            self.spent_by.remove(&outkey(&i.prevout.txid, i.prevout.vout));
+        }
+        if let Some(m) = &t.mweb {
+            for k in &m.kernels {
+                self.mw_kernels.remove(k);
+            }
+            for o in &m.spent {
+                self.mw_spent.remove(o);
+            }
+            for o in &m.outputs {
+                self.mw_outputs.remove(o);
+            }
+        }
+        self.order.retain(|x| x != txid);
+        self.bytes = self.bytes.saturating_sub(t.tx.raw.len() as u64);
+        self.pool.give_back(&self.chain, t.tx.raw.len() as u64);
+        Some(t)
+    }
+
+    /// A transaction that is void: whatever spent its outputs goes too
     fn remove(&mut self, txid: &Hash256) {
-        if let Some(t) = self.txs.remove(txid) {
-            for i in &t.tx.inputs {
-                self.spent_by.remove(&outkey(&i.prevout.txid, i.prevout.vout));
-            }
-            if let Some(m) = &t.mweb {
-                for k in &m.kernels {
-                    self.mw_kernels.remove(k);
-                }
-                for o in &m.spent {
-                    self.mw_spent.remove(o);
-                }
-                for o in &m.outputs {
-                    self.mw_outputs.remove(o);
-                }
-            }
-            self.order.retain(|x| x != txid);
-            self.bytes = self.bytes.saturating_sub(t.tx.raw.len() as u64);
-            self.pool.give_back(&self.chain, t.tx.raw.len() as u64);
-            // whatever spent its outputs goes too
+        if let Some(t) = self.take_out(txid) {
             for v in 0..t.tx.outputs.len() as u32 {
                 if let Some(child) = self.spent_by.get(&outkey(txid, v)).copied() {
                     self.remove(&child);
@@ -228,10 +238,11 @@ impl Mempool {
         }
     }
 
-    /// A block came: its transactions are confirmed, and what spends the same coins as they do is void.
+    /// A block came: its transactions are confirmed (what builds on them stays), and what spends the same coins as they
+    /// do is void.
     pub fn block_connected(&mut self, txs: &[Tx]) {
         for t in txs {
-            self.remove(&t.txid);
+            self.take_out(&t.txid);
             if !t.is_coinbase() {
                 for i in &t.inputs {
                     if let Some(c) = self.spent_by.get(&outkey(&i.prevout.txid, i.prevout.vout)).copied() {
@@ -545,12 +556,21 @@ mod tests {
         assert_eq!(mp.accept(p, &other, &coins).unwrap_err(), "txn-mempool-conflict");
         // a child of the unconfirmed one is fine
         let child = tx(&[(id, 0)], &[(8_000_000, vec![0x51])]);
-        assert!(mp.accept(p, &child, &coins).is_ok());
-        // a block confirms the parent: both leave (the child spends what the block made, it is not void: but it is
-        // checked again only when it comes again; chaind 0.1 dropped it too)
+        let idc = mp.accept(p, &child, &coins).unwrap();
+        // a block confirms the parent: it leaves, the child stays and still marks its coin as spent
         let t = Tx::parse(&raw).unwrap();
         mp.block_connected(&[t]);
-        assert!(!mp.txs.contains_key(&id));
+        assert!(!mp.txs.contains_key(&id) && mp.txs.contains_key(&idc));
+        assert_eq!((mp.order.clone(), mp.bytes), (vec![idc], child.len() as u64));
+        assert_eq!(mp.spends(&outkey(&id, 0)), Some(idc));
+        // the next block has the child
+        mp.block_connected(&[Tx::parse(&child).unwrap()]);
+        assert!(mp.txs.is_empty() && mp.order.is_empty() && mp.bytes == 0);
+        // a block has another spend of the same coin: the mempool's one is void, and its child with it
+        mp.accept(p, &raw, &coins).unwrap();
+        mp.accept(p, &child, &coins).unwrap();
+        mp.block_connected(&[Tx::parse(&other).unwrap()]);
+        assert!(mp.txs.is_empty() && mp.bytes == 0);
     }
 
     /// The fee counts the signature operations as Core does: two bare 1-of-3 multisig outputs (Omni Class B) count
