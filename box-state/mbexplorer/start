@@ -1,0 +1,8 @@
+#!/bin/sh
+# Startskript von mbexplorer (MoonBrix-Explorer unter liteworlds.quest/moonbrix-explorer, Nutzer 2026-12-25) fuer
+# /etc/init.d/S66mbexplorer (ueber node-supervise). Laeuft im Vordergrund; 3 = Programm oder Daten fehlen. Kerne 0-2
+# (taskset 7) und nice 10 wie arcledger. Eigener Nutzer 1036: braucht nur 127.0.0.1 (Lese-Ports von chaind) und sein
+# Verzeichnis. Argumente von node-supervise (-printtoconsole=0) werden ignoriert. Daten: aus dem MoonBrix-Index neu lesbar.
+D=/state/mbexplorer
+[ -x $D/bin/mbexplorer ] && [ -d $D/data ] || exit 3
+exec nice -n 10 taskset 7 /usr/lib/monos/runas 1036 1036 env MBEXPLORER_DIR=$D/data $D/bin/mbexplorer >> $D/mbexplorer.log 2>&1

@@ -12,7 +12,7 @@ import * as O from './omni.js?v=20';
 import * as S from './swap.js?v=5';
 import * as D from './ord.js?v=17';
 import * as U from './upload.js?v=15';
-import * as MT from './mbtools.js?v=18';
+import * as MT from './mbtools.js?v=19';
 import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=4';
 import * as N from './notify.js?v=3';
@@ -282,7 +282,7 @@ function layout(active, names, first = 'M') {
 // das Menue haengt am body (der Kopf ist ein Glas-Panel mit clip-path, das schnitte es ab) und schliesst bei Klick
 // daneben, Escape oder Auswahl
 // Die Explorer (User 2026-12-24) sind eigene, oeffentliche Seiten: neuer Tab, denn Neuladen sperrt das Konto
-const EXPLORERS = [['/omni-explorer/', 'Omni Explorer'], ['/ord-explorer/', 'Ordinals Explorer']];
+const EXPLORERS = [['/omni-explorer/', 'Omni Explorer'], ['/ord-explorer/', 'Ordinals Explorer'], ['/moonbrix-explorer/', 'MoonBrix Explorer']];
 function navMenu(active) {
   const items = me ? areas() : [['apps', 'Apps'], ['in', 'Sign in']];
   const cur = items.find(([k]) => k === active) || items[0];

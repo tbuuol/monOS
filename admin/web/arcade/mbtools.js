@@ -10,13 +10,13 @@
 
 import * as U from './upload.js?v=15';
 import * as T from './ordtx.js?v=2';
-import * as K from './mbtoken.js?v=1';
+import * as K from './mbtoken.js?v=2';
 
 let X = null;
 export function setup(ctx) {
   X = ctx;
   // Token, NFTs und DEX (mbtoken.js) mit den Helfern von hier
-  K.setup(ctx, { net, kot, unit, name: () => NETS[net()], mb, on, myAddr, target, toScript, send, sendOn, field, btn, val, showInscription });
+  K.setup(ctx, { net, kot, unit, name: () => NETS[net()], mb, on, myAddr, target, toScript, send, sendOn, field, btn, val, showInscription, xa });
 }
 
 /** Die MoonBrix-Kette der Werkzeuge: die Wallet-Kette, wenn MoonBrix dort laeuft, sonst Kotia */
@@ -45,6 +45,11 @@ let selTld = PUBLIC_TLD;
 let selIp = '';   // "tld ip" fuer Files
 
 const e = (s) => X.esc(s);
+// Der MoonBrix-Explorer der Box (Nutzer 2026-12-25): Namen, Token, Adressen und Transaktionen, in einem neuen Tab (die Wallet bleibt offen)
+const XPL = { kot: '', ltctest: '/tltc', ltc: '/ltc', btctest: '/tbtc', btc: '/btc' };
+const xa = (path, html) => `<a href="${e(`/moonbrix-explorer${XPL[net()]}/${path}`)}" target="_blank" rel="noopener">${html}</a>`;
+/** Eine IP als Verweis: `x` = {ip, tld} */
+const xip = (x, html) => xa(`ip/${x.ip}.${x.tld}`, html);
 const mb = (m, p = []) => on(net(), m, p);
 const on = (n, m, p = []) => X.mb(m, p, n === 'kot' ? undefined : n);
 const ipNum = (s) => s.split('.').reduce((a, x) => a * 256 + Number(x), 0);
@@ -224,7 +229,7 @@ async function names(v, act) {
   const m = await mb('mb_owner', [myAddr()]) || {};
   const ips = m.ips || [], now = claiming();
   v.innerHTML = `<h2>Your names <span class="hx">${e(NETS[net()])}</span></h2>${m.shown ? `<p class="name">${e(m.shown)}</p><p class="muted small">Shown name: the IP you have held the longest.</p>` : '<p class="muted">No IP yet.</p>'}
-    ${ips.length ? `<table class="tbl"><tr><th>Name</th><th>IP</th></tr>${ips.map((x) => `<tr><td><b>${e(x.name ? `${x.name}.${x.tld}` : '–')}</b></td><td class="mono">${e(x.ip)}.${e(x.tld)}</td></tr>`).join('')}</table>` : ''}`;
+    ${ips.length ? `<table class="tbl"><tr><th>Name</th><th>IP</th></tr>${ips.map((x) => `<tr><td><b>${x.name ? xip(x, e(`${x.name}.${x.tld}`)) : '–'}</b></td><td class="mono">${xip(x, `${e(x.ip)}.${e(x.tld)}`)}</td></tr>`).join('')}</table>` : ''}`;
   const own = ips.map((x) => `<option value="${e(x.tld)} ${e(x.ip)}">${e(x.name ? `${x.name}.${x.tld}` : `${x.ip}.${x.tld}`)}</option>`).join('');
   act.innerHTML = `<div class="box" id="mbn1"><h2>Get a name</h2><p class="muted small">Just your name: a free IP on .${PUBLIC_TLD} is claimed for you and named – two transactions, one confirmation, the same block.</p>
       <div class="inrow"><input id="nn" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="your name"><span class="muted">.${PUBLIC_TLD}</span></div>
@@ -283,12 +288,12 @@ async function tlds(v, act) {
   const t = all.length ? await mb('mb_tld', [selTld]) : null;
   v.innerHTML = `<h2>TLDs <span class="hx">${all.length}</span></h2>
     ${all.length ? `<div class="chips">${all.map((x) => `<button type="button" data-t="${e(x.tld)}" class="${x.tld === selTld ? 'on' : ''}">.${e(x.tld)}</button>`).join('')}</div>` : '<p class="muted">No TLD yet.</p>'}
-    ${t ? `<div class="kv"><span>Owner</span><span class="mono brk">${e(t.owner)}${t.owner === me ? ' (you)' : ''}</span>
+    ${t ? `<div class="kv"><span>TLD</span><span>${xa(`tld/${t.tld}`, `.${e(t.tld)}`)}</span><span>Owner</span><span class="mono brk">${xa(`address/${t.owner}`, e(t.owner))}${t.owner === me ? ' (you)' : ''}</span>
       <span>Who may claim</span><span>${t.mode === 0 ? 'only who is on the list (white list)' : 'everyone not on the list (black list)'}</span>
       <span>IPs per address</span><span>${e(t.limit)}${t.limit === 0 ? ' (closed for others)' : ''}</span>
       <span>List</span><span class="mono brk">${(t.list || []).map(e).join('<br>') || '(empty)'}</span>
       <span>IPs</span><span>${(t.ips || []).length}</span>${t.message ? `<span>Message</span><span>${e(t.message)}</span>` : ''}</div>
-      ${(t.ips || []).length ? `<table class="tbl"><tr><th>IP</th><th>Name</th><th>Owner</th></tr>${t.ips.slice(0, 200).map((x) => `<tr><td class="mono">${e(x.ip)}</td><td>${e(x.name || '')}</td><td class="mono small">${e(x.owner)}</td></tr>`).join('')}</table>` : ''}` : ''}`;
+      ${(t.ips || []).length ? `<table class="tbl"><tr><th>IP</th><th>Name</th><th>Owner</th></tr>${t.ips.slice(0, 200).map((x) => `<tr><td class="mono">${xip({ ip: x.ip, tld: t.tld }, e(x.ip))}</td><td>${e(x.name || '')}</td><td class="mono small">${xa(`address/${x.owner}`, e(x.owner))}</td></tr>`).join('')}</table>` : ''}` : ''}`;
   v.querySelectorAll('[data-t]').forEach((b) => { b.onclick = () => { selTld = b.dataset.t; tlds(v, act); }; });
   const prices = st?.activation?.prices || [];
   const priceOf = (s) => { const p = prices.filter((x) => x[0] <= s.length).sort((a, b) => b[0] - a[0])[0]; return p ? p[1] : null; };
@@ -370,7 +375,7 @@ async function showInscription(el, id) {
     box.append(p);
   } else box.innerHTML = `<p class="muted">${e(d.mime)} cannot be shown here.</p>`;
   el.innerHTML = `<div class="kv"><b>Name</b><span>${e(d.name || '–')}</span><b>Type</b><span>${e(d.mime)}</span><b>Size</b><span>${e(Number(d.size).toLocaleString('en-GB'))} bytes</span>
-    <b>Id</b><span class="mono brk small">${e(id)}</span></div><p class="small"><a href="${url}" download="${e(d.name || id)}">Download</a></p>`;
+    <b>Id</b><span class="mono brk small">${xa(`inscription/${id}`, e(id))}</span></div><p class="small"><a href="${url}" download="${e(d.name || id)}">Download</a></p>`;
   el.prepend(box);
   return true;
 }
@@ -447,7 +452,7 @@ async function apps(v, act) {
   const mine = await mb('mb_owner', [myAddr()]);
   const lists = await Promise.all((mine?.ips || []).map((x) => mb('mb_apps', [x.tld, x.ip]).catch(() => [])));
   const all = lists.flat();
-  v.innerHTML = `<h2>Your apps on ${e(NETS[net()])}</h2>${all.length ? `<table class="tbl"><tr><th>Name</th><th>On</th><th>Version</th></tr>${all.map((a) => `<tr><td><b>${e(a.name)}</b></td><td class="mono">${e(a.ip)}.${e(a.tld)}</td><td>${e(a.version || '')}</td></tr>`).join('')}</table>` : '<p class="muted">No app yet.</p>'}
+  v.innerHTML = `<h2>Your apps on ${e(NETS[net()])}</h2>${all.length ? `<table class="tbl"><tr><th>Name</th><th>On</th><th>Version</th></tr>${all.map((a) => `<tr><td><b>${e(a.name)}</b></td><td class="mono">${xip(a, `${e(a.ip)}.${e(a.tld)}`)}</td><td>${e(a.version || '')}</td></tr>`).join('')}</table>` : '<p class="muted">No app yet.</p>'}
 `;
   act.innerHTML = '<div class="box" id="mba1"></div>';
   X.uploadDraw(act.querySelector('#mba1'), net());
@@ -459,7 +464,7 @@ async function proto(v, act) {
   const a = st?.activation;
   v.innerHTML = `<h2>MoonBrix on ${e(NETS[net()])}</h2>${a ? `<div class="kv"><span>Active since</span><span>block ${e(a.h)}</span><span>Protocol owner</span><span class="mono brk">${e(a.owner)}</span>
     <span>Fee address</span><span class="mono brk">${e(a.fee)}</span>${(a.prices || []).map(([l, p], i, arr) => `<span>${i + 1 < arr.length ? `${l}–${arr[i + 1][0] - 1} characters` : `from ${l} characters`}</span><span>${coin(p)} ${unit()}</span>`).join('')}
-    ${a.message ? `<span>Message</span><span>${e(a.message)}</span>` : ''}<span>Activation</span><span class="mono brk">${e(a.txid)}</span></div>` : '<p class="muted">Not activated yet (see the top of the wallet).</p>'}
+    ${a.message ? `<span>Message</span><span>${e(a.message)}</span>` : ''}<span>Activation</span><span class="mono brk">${xa(`tx/${a.txid}`, e(a.txid))}</span></div>` : '<p class="muted">Not activated yet (see the top of the wallet).</p>'}
     <p class="muted small">${e(NETS[net()])}: up to ${e(st?.build?.opreturn_max)} bytes per OP_RETURN, ${e(st?.build?.opreturn_count)} per transaction${st?.build?.taproot ? ', larger commands in a Taproot envelope' : ''}. Height ${e(st?.height)}.</p>`;
   act.innerHTML = a && a.owner === myAddr() ? `<div class="box" id="mbp1"><h2>Change the fees</h2>${X.feeFields(a.fee, a.prices, unit())}${btn('feego', 'Set fees', 'alt')}</div>` : '<div class="box"><p class="muted">Only the protocol owner changes the fees.</p></div>';
   const b = act.querySelector('#mbp1');

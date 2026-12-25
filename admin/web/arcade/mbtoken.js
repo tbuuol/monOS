@@ -16,6 +16,7 @@ const NFT = 4, WINDOW = 42, PAGE = 50;
 const e = (s) => X.esc(s);
 const TICKER = /^[A-Z0-9]{3,5}$/;
 const short = (a) => `${String(a).slice(0, 10)}…${String(a).slice(-6)}`;
+const xt = (t, html) => H.xa(`token/${t}`, html), xw = (a, html) => H.xa(`address/${a}`, html);   // in den Explorer
 const at = (box, sel) => box.querySelector(sel);
 const ids = (f, t) => (Number(f) === Number(t) ? `#${f}` : `#${f}–#${t}`);
 const price = (v) => `${MB.amount(v, 8)} ${H.unit()}`;
@@ -45,7 +46,7 @@ export async function tokens(v, act) {
   const me = H.myAddr();
   const [bal, mine] = await Promise.all([H.mb('mb_balances', [me]), H.mb('mb_owner', [me])]);
   const own = (bal || []).filter((b) => b.kind !== NFT), props = await myProps(mine);
-  v.innerHTML = `<h2>Your tokens</h2>${own.length ? table(['Ticker', 'Name', 'Free', 'On the DEX', 'Reserved'], own.map((b) => `<tr><td><b>${e(b.ticker)}</b></td><td>${e(b.name)}</td>
+  v.innerHTML = `<h2>Your tokens</h2>${own.length ? table(['Ticker', 'Name', 'Free', 'On the DEX', 'Reserved'], own.map((b) => `<tr><td><b>${xt(b.ticker, e(b.ticker))}</b></td><td>${e(b.name)}</td>
       ${['free', 'offered', 'reserved'].map((k) => `<td>${e(MB.amount(b[k], b.decimals))}</td>`).join('')}</tr>`)) : '<p class="muted">No tokens on this address.</p>'}
     <p class="muted small">Free: yours to use. On the DEX: offered for sale. Reserved: a buyer took them and has yet to pay. Only free tokens can be sent.</p>
     <h2>All tokens <span class="hx">${e(H.name())}</span></h2><div id="mball"></div><div id="mbprop"></div>`;
@@ -117,12 +118,12 @@ async function allTokens(el, detail) {
 }
 
 async function propCard(el, p) {
-  el.innerHTML = `<h2>${e(p.ticker)} <span class="hx">${e(p.name)}</span></h2><div class="kv"><b>Kind</b><span>${e(kindName(p.kind))}</span><b>${p.kind === NFT ? 'Minted' : 'Total'}</b><span>${e(MB.amount(p.total, p.decimals))}</span>
-    <b>On</b><span class="mono">${e(p.ip)}.${e(p.tld)}</span><b>Owner</b><span class="mono brk">${e(p.owner || '–')}</span><b>Created</b><span>block ${e(p.h)}</span></div><h3>Holders</h3><div class="mbh"></div>`;
+  el.innerHTML = `<h2>${xt(p.ticker, e(p.ticker))} <span class="hx">${e(p.name)}</span></h2><div class="kv"><b>Kind</b><span>${e(kindName(p.kind))}</span><b>${p.kind === NFT ? 'Minted' : 'Total'}</b><span>${e(MB.amount(p.total, p.decimals))}</span>
+    <b>On</b><span class="mono">${H.xa(`ip/${p.ip}.${p.tld}`, `${e(p.ip)}.${e(p.tld)}`)}</span><b>Owner</b><span class="mono brk">${p.owner ? xw(p.owner, e(p.owner)) : '–'}</span><b>Created</b><span>block ${e(p.h)}</span></div><h3>Holders</h3><div class="mbh"></div>`;
   el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   const me = H.myAddr();
   await paged(at(el, '.mbh'), (last) => H.mb('mb_holders', [p.ticker, last?.address ?? null, PAGE]),
-    (l) => (l.length ? table(['Address', 'Free', 'On the DEX', 'Reserved'], l.map((x) => `<tr><td class="mono small">${e(x.address)}${x.address === me ? ' (you)' : ''}</td>${['free', 'offered', 'reserved'].map((k) => `<td>${e(MB.amount(x[k], p.decimals))}</td>`).join('')}</tr>`))
+    (l) => (l.length ? table(['Address', 'Free', 'On the DEX', 'Reserved'], l.map((x) => `<tr><td class="mono small">${xw(x.address, e(x.address))}${x.address === me ? ' (you)' : ''}</td>${['free', 'offered', 'reserved'].map((k) => `<td>${e(MB.amount(x[k], p.decimals))}</td>`).join('')}</tr>`))
       : '<p class="muted">Nobody holds any.</p>'));
 }
 
@@ -166,7 +167,7 @@ async function nftCard(el, ticker, id) {
   if (nftAt !== `${ticker} ${id}` || !el.isConnected) return;
   if (!n) { el.innerHTML = `<p class="msg err">There is no ${e(ticker)} #${e(id)}.</p>`; return; }
   const me = H.myAddr(), state = { free: '', offered: 'offered on the DEX', reserved: 'sold on the DEX, waiting for the payment' }[n.state];
-  el.innerHTML = `<h2>${e(ticker)} <span class="hx">#${e(id)}</span></h2><div class="kv"><b>Held by</b><span class="mono brk">${e(n.holder)}${n.holder === me ? ' (you)' : ''}</span>${state ? `<b>State</b><span>${state}</span>` : ''}
+  el.innerHTML = `<h2>${H.xa(`nft/${ticker}/${id}`, e(ticker))} <span class="hx">#${e(id)}</span></h2><div class="kv"><b>Held by</b><span class="mono brk">${xw(n.holder, e(n.holder))}${n.holder === me ? ' (you)' : ''}</span>${state ? `<b>State</b><span>${state}</span>` : ''}
     <b>Minted</b><span>block ${e(n.h)}</span></div>
     ${[['grant', 'Grant data', 'set at the mint, for ever'], ['issuer', 'Issuer data', 'set by the owner of the property'], ['holder', 'Holder data', 'set by whoever holds the NFT']].map(([k, t, who]) => `<h3>${t} <span class="muted small">${who}</span></h3><div data-f="${k}"></div>`).join('')}`;
   for (const k of ['grant', 'issuer', 'holder']) { const x = at(el, `[data-f="${k}"]`); showField(x, n.data[k]).catch((err) => { x.innerHTML = `<p class="msg err">${e(err.message)}</p>`; }); }
@@ -325,14 +326,14 @@ export async function dex(v, act) {
   const waits = [...watching].filter(([id, w]) => w.net === net && !t.buys.some((a) => a.id === id));
   v.innerHTML = `<h2>DEX <span class="hx">${e(H.name())}</span></h2>
     ${t.buys.length || waits.length ? `<h3>You are buying</h3>${table(['What', 'Price', 'To pay within', ''], [
-      ...t.buys.map((a) => `<tr><td><b>${e(what(a))}</b></td><td>${e(price(a.price))}</td><td>${leftText(a)}</td><td>${paid.has(a.id) ? '<span class="muted small">paid, waiting for the block</span>' : `<button type="button" data-pay="${e(a.id)}" ${left(a) < 1 ? 'disabled' : ''}>Pay</button>`}</td></tr>`),
+      ...t.buys.map((a) => `<tr><td><b>${H.xa(`tx/${a.id}`, e(what(a)))}</b></td><td>${e(price(a.price))}</td><td>${leftText(a)}</td><td>${paid.has(a.id) ? '<span class="muted small">paid, waiting for the block</span>' : `<button type="button" data-pay="${e(a.id)}" ${left(a) < 1 ? 'disabled' : ''}>Pay</button>`}</td></tr>`),
       ...waits.map(([, w]) => `<tr><td colspan="4" class="muted small">A reservation is ${e(w.text)}.</td></tr>`)])}` : ''}
-    ${t.sells.length ? `<h3>Reserved by buyers</h3>${table(['What', 'Price', 'Paid within', 'Buyer'], t.sells.map((a) => `<tr><td><b>${e(what(a))}</b></td><td>${e(price(a.price))}</td><td>${leftText(a)}</td><td class="mono small">${e(short(a.buyer))}</td></tr>`))}` : ''}
-    ${t.offers.length ? `<h3>Your offers</h3>${table(['What', 'Left', 'Price for all', 'Each', ''], t.offers.map((o) => `<tr><td><b>${e(what(o))}</b></td><td>${e(MB.amount(o.left, o.decimals))}</td><td>${e(price(o.price))}</td><td>${e(each(o))}</td><td><button type="button" class="alt" data-off="${e(o.id)}">Take back</button></td></tr>`))}` : ''}
+    ${t.sells.length ? `<h3>Reserved by buyers</h3>${table(['What', 'Price', 'Paid within', 'Buyer'], t.sells.map((a) => `<tr><td><b>${H.xa(`tx/${a.id}`, e(what(a)))}</b></td><td>${e(price(a.price))}</td><td>${leftText(a)}</td><td class="mono small">${xw(a.buyer, e(short(a.buyer)))}</td></tr>`))}` : ''}
+    ${t.offers.length ? `<h3>Your offers</h3>${table(['What', 'Left', 'Price for all', 'Each', ''], t.offers.map((o) => `<tr><td><b>${H.xa(`tx/${o.id}`, e(what(o)))}</b></td><td>${e(MB.amount(o.left, o.decimals))}</td><td>${e(price(o.price))}</td><td>${e(each(o))}</td><td><button type="button" class="alt" data-off="${e(o.id)}">Take back</button></td></tr>`))}` : ''}
     <h3>All offers</h3><div class="inrow"><input id="dq" autocomplete="off" spellcheck="false" maxlength="5" placeholder="ticker, empty = all" value="${e(dexTic)}"><button type="button" class="alt" id="dqgo">Show</button></div><div id="dexall"></div>`;
   const all = at(v, '#dexall'), dq = at(v, '#dq');
   const load = () => paged(all, (last) => H.mb('mb_offers', [dexTic || null, last?.id ?? null, PAGE]),
-    (l) => (l.length ? table(['For sale', 'Left', 'Price for all', 'Each', 'Pay within', ''], l.map((o) => `<tr><td><b>${e(what(o))}</b><br><span class="muted small">${e(o.name || '')}</span></td><td>${e(MB.amount(o.left, o.decimals))}</td><td>${e(price(o.price))}</td><td>${e(each(o))}</td><td>${e(o.window)} blocks</td>
+    (l) => (l.length ? table(['For sale', 'Left', 'Price for all', 'Each', 'Pay within', ''], l.map((o) => `<tr><td><b>${H.xa(`tx/${o.id}`, e(what(o)))}</b><br><span class="muted small">${e(o.name || '')}</span></td><td>${e(MB.amount(o.left, o.decimals))}</td><td>${e(price(o.price))}</td><td>${e(each(o))}</td><td>${e(o.window)} blocks</td>
         <td>${o.seller === me ? '<span class="muted small">yours</span>' : o.left === '0' ? '<span class="muted small">reserved</span>' : `<button type="button" data-buy="${e(o.id)}">Buy</button>`}</td></tr>`)) : '<p class="muted">Nothing for sale.</p>'),
     (_, l) => all.querySelectorAll('[data-buy]').forEach((b) => { b.onclick = () => buyBox(act, l.find((o) => o.id === b.dataset.buy)); }))
     .catch((err) => X.msg(all, err.message));
@@ -389,7 +390,7 @@ export async function dex(v, act) {
 /** Kaufen: annehmen (33), danach bezahlt die Seite von selbst, sobald die Annahme im Block steht */
 function buyBox(act, o) {
   const el = at(act, '#dexbuy'), nft = o.from != null, net = H.net(), me = H.myAddr();
-  el.innerHTML = `<div class="box" id="mbd2"><h2>Buy <span class="hx">${e(o.ticker)}</span></h2><div class="kv"><b>For sale</b><span>${e(nft ? what(o) : `${MB.amount(o.left, o.decimals)} ${o.ticker}`)}</span><b>${nft ? 'Price' : 'Each'}</b><span>${e(nft ? price(o.price) : each(o))}</span><b>Seller</b><span class="mono brk">${e(o.seller)}</span></div>
+  el.innerHTML = `<div class="box" id="mbd2"><h2>Buy <span class="hx">${e(o.ticker)}</span></h2><div class="kv"><b>For sale</b><span>${e(nft ? what(o) : `${MB.amount(o.left, o.decimals)} ${o.ticker}`)}</span><b>${nft ? 'Price' : 'Each'}</b><span>${e(nft ? price(o.price) : each(o))}</span><b>Seller</b><span class="mono brk">${xw(o.seller, e(o.seller))}</span></div>
     ${nft ? '' : H.field('ba', 'Amount', `inputmode="decimal" value="${e(MB.amount(o.left, o.decimals))}"`)}<p class="muted" id="bp"></p><div class="row"><button type="button" id="bgo">Buy</button><button type="button" class="alt" id="bno">Close</button></div>
     <p class="muted small">Two steps, one confirmation: first a reservation, then the payment. This page pays by itself as soon as the reservation is in a block, so keep it open and unlocked. You have ${e(o.window)} blocks to pay.</p></div>`;
   const box = at(el, '#mbd2'), left = BigInt(o.left);
