@@ -1239,14 +1239,16 @@ function sendFormChain() {
   $('#cam').oninput = () => { d.amount = $('#cam').value; };
   if ($('#cto').value) checkCto();
   let min = 1;
+  // nur das eigene Feld fuellen: nach einem schnellen Kettenwechsel steht hier schon das der naechsten Kette
+  const feeIn = $('#cfee');
   api(`/api/feehint?chain=${encodeURIComponent(curChain)}`).then((h) => {
-    if (!$('#cfee')) return;
+    if (!feeIn.isConnected) return;
     min = h.min || 1;
     if (!$('#cfee').value) $('#cfee').value = String(min);
     const sug = h.suggest;
     $('#cfeehint').textContent = `At least ${String(min)} sat/vByte.${h.note ? ` ${h.note}` : ''}${sug && sug > min ? ` Suggested: ${String(sug)} sat/vByte.` : ''}`;
     if (sug && sug > min) { $('#cfeeuse').classList.remove('hidden'); $('#cfeeuse').onclick = () => { $('#cfee').value = String(sug); }; }
-  }).catch(() => { if ($('#cfeehint')) $('#cfeehint').textContent = 'No fee level – the minimum fee of the chain applies.'; });
+  }).catch(() => { if (feeIn.isConnected) $('#cfeehint').textContent = 'No fee level – the minimum fee of the chain applies.'; });
   $('#call').onclick = () => {
     all = !all;
     $('#call').classList.toggle('on', all);
@@ -1363,14 +1365,16 @@ function sendFormMw(el) {
   let toTimer = null;
   $('#mto').oninput = () => { clearTimeout(toTimer); toTimer = setTimeout(checkTo, 350); };
   let min = 1;
+  // nur das eigene Feld fuellen: nach einem schnellen Kettenwechsel steht hier schon das der naechsten Kette
+  const feeIn = $('#mfee');
   api(`/api/feehint?chain=${encodeURIComponent(curChain)}`).then((h) => {
-    if (!$('#mfee')) return;
+    if (!feeIn.isConnected) return;
     min = h.min || 1;
     if (!$('#mfee').value) $('#mfee').value = String(min);
     const sug = h.suggest;
     $('#mfeehint').textContent = `At least ${String(min)} sat/vByte.${sug && sug > min ? ` Suggested: ${String(sug)} sat/vByte.` : ''}`;
     if (sug && sug > min) { $('#mfeeuse').classList.remove('hidden'); $('#mfeeuse').onclick = () => { $('#mfee').value = String(sug); }; }
-  }).catch(() => { if ($('#mfeehint')) $('#mfeehint').textContent = 'No fee level – the minimum fee of the chain applies.'; });
+  }).catch(() => { if (feeIn.isConnected) $('#mfeehint').textContent = 'No fee level – the minimum fee of the chain applies.'; });
   $('#mall').onclick = () => {
     all = !all;
     $('#mall').classList.toggle('on', all);
