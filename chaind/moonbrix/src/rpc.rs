@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn outputs_follow_the_conf() {
-        let small = hex(&crate::cmd::Cmd::TldGive { tld: "moon".into() }.encode());
+        let small = hex(&crate::cmd::Cmd::ListClear { tld: "moon".into() }.encode());
         let big = hex(&crate::cmd::Cmd::Inscribe { mime: "text/plain".into(), name: "a".into(), data: vec![7; 500] }.encode());
         let kot = Build { taproot: false, opreturn_max: 80, opreturn_count: 1, tx_max: 100_000 };
         assert_eq!(outputs(&kot, &[json!(small)]).unwrap()["via"], "opreturn");

@@ -87,10 +87,10 @@ fn payload_of(hex_s: &str) -> Result<Vec<u8>, String> {
     Ok(p)
 }
 
-/// Das Angebot fuer einen MoonBrix-Befehl: `b` = {"payload": hex, "target": Adresse?, "pay": [{"to", "value"}],
-/// "fee": sat}. Absender ist immer die Kotia-Adresse des Kontos (P2PKH; P2PK zaehlt in MoonBrix nicht, Spec 2.3).
+/// Das Angebot fuer einen MoonBrix-Befehl: `b` = {"payload": hex, "pay": [{"to", "value"}], "fee": sat}. Wen ein Befehl
+/// meint, steht in ihm selbst (Nutzer 2026-12-25): eine Transaktion an sich selbst, ausser den Zahlungen. Absender
+/// ist immer die Kotia-Adresse des Kontos (P2PKH; P2PK zaehlt in MoonBrix nicht, Spec 2.3).
 pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
-    let from = crate::home::home_address(account).ok_or("this account has no Kotia address")?;
     let payload = payload_of(b["payload"].as_str().unwrap_or(""))?;
     let fee = b["fee"].as_u64().unwrap_or(0);
     // wohin die Nutzlast gehoert, nach den Bau-Werten von chaind kotia (chain.conf moonbrix_*)
@@ -99,14 +99,6 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         return Err("This command needs Taproot, which Kotia does not have.".into());
     }
     let mut outputs: Vec<Value> = placed["scripts"].as_array().cloned().unwrap_or_default().into_iter().map(|s| json!({"value": 0, "script": s})).collect();
-    if let Some(t) = b["target"].as_str().filter(|t| !t.trim().is_empty()) {
-        let t = t.trim();
-        if crate::home::same_key(t, &from) {
-            return Err("The target is your own address.".into());
-        }
-        let s = crate::home::script_of(t).ok_or("The target is not a Kotia address.")?;
-        outputs.push(json!({"value": crate::wallets::dust_hex(NET, &s), "script": s}));
-    }
     for p in b["pay"].as_array().cloned().unwrap_or_default() {
         let to = p["to"].as_str().unwrap_or("");
         let v = p["value"].as_u64().ok_or("pay: value missing")?;

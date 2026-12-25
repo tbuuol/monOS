@@ -23,7 +23,7 @@
 
 use crate::cmd::{hash_of, id_hex, Cmd, Id, Prices, Proof};
 use crate::store::{key, St};
-use crate::wire::ip_text;
+use crate::wire::{ip_text, Addr};
 use crate::Net;
 use serde_json::{json, Value};
 
@@ -50,9 +50,14 @@ pub struct Ctx<'c> {
 }
 
 impl Ctx<'_> {
-    /// The first output paying an address other than the sender's
-    pub fn target(&self) -> Option<&str> {
-        self.outs.iter().filter_map(|(a, _)| a.as_deref()).find(|a| *a != self.sender)
+    /// The address a command means (its field `to`), as this chain writes it: one the chain has, and not the sender's own.
+    /// The outputs never count here (user 2026-12-25).
+    pub fn target(&self, to: &Addr) -> Result<String, String> {
+        let (_, a) = chaind_core::addr::address_of(self.net.params(), &to.script()).ok_or("the chain has no such address")?;
+        if a == self.sender {
+            return Err("the target is the sender".into());
+        }
+        Ok(a)
     }
 
     /// What the transaction pays to `addr`
@@ -73,7 +78,7 @@ pub fn apply(st: &mut St, c: &Ctx, cmd: &Cmd) -> Result<Rej, String> {
         Cmd::Activate { text, genesis, fee_addr, prices, mono, message } => activate(st, c, text, genesis, fee_addr, prices, mono.as_ref(), message)?,
         Cmd::SetFees { fee_addr, prices } => set_fees(st, c, fee_addr, prices)?,
         Cmd::TldClaim { tld, mode, message } => tld_claim(st, c, tld, *mode, message)?,
-        Cmd::TldGive { tld } => tld_give(st, c, tld)?,
+        Cmd::TldGive { tld, to } => tld_give(st, c, tld, to)?,
         Cmd::ListMode { tld, mode } => with_tld(st, c, tld, |t, _| {
             if *mode > 1 {
                 return no("list mode is 0 (white) or 1 (black)");
@@ -81,8 +86,8 @@ pub fn apply(st: &mut St, c: &Ctx, cmd: &Cmd) -> Result<Rej, String> {
             t["mode"] = json!(mode);
             Ok(())
         })?,
-        Cmd::ListAdd { tld } => {
-            let Some(to) = c.target().map(str::to_string) else { return Ok(no("no target")) };
+        Cmd::ListAdd { tld, to } => {
+            let to = match c.target(to) { Ok(a) => a, Err(why) => return Ok(Err(why)) };
             with_tld(st, c, tld, |t, _| {
                 let list = t["list"].as_array_mut().expect("list");
                 if list.iter().any(|a| a == to.as_str()) {
@@ -92,8 +97,8 @@ pub fn apply(st: &mut St, c: &Ctx, cmd: &Cmd) -> Result<Rej, String> {
                 Ok(())
             })?
         }
-        Cmd::ListRemove { tld } => {
-            let Some(to) = c.target().map(str::to_string) else { return Ok(no("no target")) };
+        Cmd::ListRemove { tld, to } => {
+            let to = match c.target(to) { Ok(a) => a, Err(why) => return Ok(Err(why)) };
             with_tld(st, c, tld, |t, _| {
                 let list = t["list"].as_array_mut().expect("list");
                 let n = list.len();
@@ -110,7 +115,7 @@ pub fn apply(st: &mut St, c: &Ctx, cmd: &Cmd) -> Result<Rej, String> {
             Ok(())
         })?,
         Cmd::IpClaim { tld, ip } => ip_claim(st, c, tld, *ip)?,
-        Cmd::IpGive { tld, ip } => ip_give(st, c, tld, *ip)?,
+        Cmd::IpGive { tld, ip, to } => ip_give(st, c, tld, *ip, to)?,
         Cmd::IpName { tld, ip, name } => ip_name(st, c, tld, *ip, name)?,
         Cmd::MsgKey { tld, ip, key: k } => {
             if !key_ok(k) {
@@ -134,7 +139,7 @@ pub fn apply(st: &mut St, c: &Ctx, cmd: &Cmd) -> Result<Rej, String> {
         Cmd::File { tld, ip, path, id } => file(st, c, tld, *ip, path, id)?,
         Cmd::FileDelete { tld, ip, path } => file_delete(st, c, tld, *ip, path)?,
         Cmd::PropCreate { tld, ip, kind, name, ticker, supply } => prop_create(st, c, tld, *ip, *kind, name, ticker, *supply)?,
-        Cmd::TokenSend { ticker, amount } => token_send(st, c, ticker, *amount)?,
+        Cmd::TokenSend { ticker, amount, to } => token_send(st, c, ticker, *amount, to)?,
         Cmd::Mint { ticker, amount } => mint(st, c, ticker, *amount)?,
         Cmd::Message { tld, ip, cipher } => message(st, c, tld, *ip, cipher)?,
         Cmd::Wallets { set, proofs } => wallets(st, c, *set, proofs)?,
@@ -273,8 +278,8 @@ fn tld_claim(st: &mut St, c: &Ctx, tld: &str, mode: u8, message: &str) -> Out {
     Ok(Ok(()))
 }
 
-fn tld_give(st: &mut St, c: &Ctx, tld: &str) -> Out {
-    let Some(to) = c.target().map(str::to_string) else { return Ok(no("no target")) };
+fn tld_give(st: &mut St, c: &Ctx, tld: &str, to: &Addr) -> Out {
+    let to = match c.target(to) { Ok(a) => a, Err(why) => return Ok(Err(why)) };
     with_tld(st, c, tld, |t, _| {
         t["owner"] = json!(to);
         Ok(())
@@ -349,8 +354,8 @@ fn with_ip(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4], f: impl FnOnce(&mut Val
     Ok(Ok(()))
 }
 
-fn ip_give(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4]) -> Out {
-    let Some(to) = c.target().map(str::to_string) else { return Ok(no("no target")) };
+fn ip_give(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4], to: &Addr) -> Out {
+    let to = match c.target(to) { Ok(a) => a, Err(why) => return Ok(Err(why)) };
     let Some(t) = tld_name(tld) else { return Ok(no("no such TLD")) };
     let r = with_ip(st, c, tld, ip, |v| {
         v["owner"] = json!(to);
@@ -587,8 +592,8 @@ fn prop_create(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4], kind: u8, name: &st
     Ok(Ok(()))
 }
 
-fn token_send(st: &mut St, c: &Ctx, ticker: &str, amount: u64) -> Out {
-    let Some(to) = c.target().map(str::to_string) else { return Ok(no("no target")) };
+fn token_send(st: &mut St, c: &Ctx, ticker: &str, amount: u64, to: &Addr) -> Out {
+    let to = match c.target(to) { Ok(a) => a, Err(why) => return Ok(Err(why)) };
     let tic = ticker.to_ascii_uppercase();
     if !st.has(&key(b'R', &[tic.as_bytes()]))? {
         return Ok(no("no such property"));
@@ -850,4 +855,30 @@ fn swap_cancel(st: &mut St, c: &Ctx, offer: &Id) -> Out {
     st.jput(&sk, &o)?;
     st.del(&key(b'Y', &[c.sender.as_bytes()]))?;
     Ok(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_is_an_address_of_the_chain_and_not_the_sender() {
+        let all = [Addr::P2pkh([1; 20]), Addr::P2sh([2; 20]), Addr::P2wpkh([3; 20]), Addr::P2wsh([4; 32]), Addr::P2tr([5; 32])];
+        for (net, has) in [("kot", 2), ("ltc", 5), ("ltctest", 5), ("btc", 5), ("btctest", 5)] {
+            let net = crate::net_of(net).unwrap();
+            let text = |a: &Addr| chaind_core::addr::address_of(net.params(), &a.script()).map(|x| x.1);
+            let ctx = |sender: &str| Ctx { net, h: 1, pos: 0, time: 0, txid: [0; 32], sender: sender.into(), outs: vec![], mono_ok: &|| false };
+            for (i, a) in all.iter().enumerate() {
+                let got = ctx("someone").target(a);
+                if i < has {
+                    let t = text(a).unwrap();
+                    assert_eq!(chaind_core::addr::script_of(net.params(), &t).unwrap(), a.script());
+                    assert_eq!(got.unwrap(), t);
+                    assert_eq!(ctx(&t).target(a).unwrap_err(), "the target is the sender");
+                } else {
+                    assert_eq!(got.unwrap_err(), "the chain has no such address");
+                }
+            }
+        }
+    }
 }

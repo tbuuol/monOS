@@ -561,7 +561,7 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
 /// `parent`: eine eigene, noch unbestaetigte MoonBrix-Transaktion; ihr Wechselgeld an die Adresse ist der erste Eingang ->
 /// dieser Befehl steht im Block zwingend danach (Name-Claim: IP claimen + benennen im selben Block, wie auf Kotia;
 /// Nutzer 2026-12-20). Nur ueber OP_RETURN.
-pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8], target: Option<&str>, pay: &[(String, u64)], parent: Option<&str>, rate: f64) -> Result<Value, String> {
+pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8], pay: &[(String, u64)], parent: Option<&str>, rate: f64) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
     let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
     let mine = crate::wallets::script_to(p, &address)?;
@@ -572,16 +572,6 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
     let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
     let placed = node.call("mb_outputs", json!([hex::encode(payload), x]))?;
     let dust = crate::wallets::dust_hex(n.net, &mine);
-    let target = match target.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => {
-            let s = crate::wallets::script_to(p, t).map_err(|_| format!("{t} is no {} address", n.unit))?;
-            if s == mine {
-                return Err("The target is your own address.".into());
-            }
-            Some(s)
-        }
-        None => None,
-    };
     let mut pays = Vec::new();
     for (to, v) in pay {
         let s = crate::wallets::script_to(p, to.trim()).map_err(|_| format!("{to} is no {} address", n.unit))?;
@@ -592,8 +582,8 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
         pays.push((s, *v));
     }
     if placed["via"] == "taproot" {
-        if target.is_some() || !pays.is_empty() || parent.is_some() {
-            return Err("This command is too large for an OP_RETURN here and a Taproot envelope has no target or payment: shorten it (e.g. the message).".into());
+        if !pays.is_empty() || parent.is_some() {
+            return Err("This command is too large for an OP_RETURN here and a Taproot envelope has no payment: shorten it (e.g. the message).".into());
         }
         let leaf = hex::decode(placed["leaf"].as_str().unwrap_or("")).map_err(|_| "leaf")?;
         // the leaf must be the one the account's key signs: <x> OP_CHECKSIG ...
@@ -608,11 +598,6 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
     let mut outputs: Vec<Value> = scripts.iter().map(|s| json!({"value": 0, "script": s})).collect();
     let mut wu: u64 = scripts.iter().map(|s| out_wu(s.len() / 2)).sum();
     let mut spend = 0;
-    if let Some(t) = target {
-        wu += out_wu(t.len() / 2);
-        spend = crate::wallets::dust_hex(n.net, &t);
-        outputs.push(json!({"value": spend, "script": t}));
-    }
     for (s, v) in &pays {
         wu += out_wu(s.len() / 2);
         spend += v;
@@ -1680,7 +1665,7 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
         ("POST", "mb") => {
             let payload = hex::decode(body["payload"].as_str().unwrap_or("").trim()).map_err(|_| (400, "payload: hex".to_string()))?;
             let pay: Vec<(String, u64)> = body["pay"].as_array().map(|l| l.iter().filter_map(|p| Some((p["to"].as_str()?.to_string(), p["value"].as_u64()?))).collect()).unwrap_or_default();
-            let mut v = mb_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), &payload, body["target"].as_str(), &pay, body["parent"].as_str(), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
+            let mut v = mb_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), &payload, &pay, body["parent"].as_str(), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
             if v["via"] == "opreturn" {
                 v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
                 return Ok(v);
@@ -2342,32 +2327,31 @@ mod tests {
         // fits an OP_RETURN: one transaction, OP_RETURN first, change back
         let mut o = m.clone();
         o.insert("mb_outputs".into(), json!({"via": "opreturn", "scripts": ["6a094d4203046d6f6f6e"]}));
-        let v = mb_offer(&Fake(o.clone()), n, a, x, payload, None, &[], None, 2.0).unwrap();
+        let v = mb_offer(&Fake(o.clone()), n, a, x, payload, &[], None, 2.0).unwrap();
         assert_eq!(v["via"], "opreturn");
         assert_eq!(v["tx"]["outputs"][0], json!({"value": 0, "script": "6a094d4203046d6f6f6e"}));
         assert_eq!(v["tx"]["outputs"][1]["script"], mine);
-        let t = mb_offer(&Fake(o.clone()), n, a, x, payload, Some("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"), &[], None, 2.0).unwrap();
-        assert_eq!(t["tx"]["outputs"][1]["value"].as_u64(), Some(330)); // P2WSH auf tBTC: echte Staubgrenze (Bitcoin Core v32.1)
+        assert_eq!(v["tx"]["outputs"].as_array().unwrap().len(), 2, "a transaction to oneself");
         // Zahlung (TLD-Claim): eigener Ausgang mit genau dem Betrag; unter der Staubgrenze abgelehnt
         let to = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7".to_string();
-        let pv = mb_offer(&Fake(o.clone()), n, a, x, payload, None, &[(to.clone(), 5_000)], None, 2.0).unwrap();
+        let pv = mb_offer(&Fake(o.clone()), n, a, x, payload, &[(to.clone(), 5_000)], None, 2.0).unwrap();
         assert_eq!(pv["tx"]["outputs"][1]["value"].as_u64(), Some(5_000));
-        assert!(mb_offer(&Fake(o.clone()), n, a, x, payload, None, &[(to.clone(), 329)], None, 2.0).unwrap_err().contains("dust"));
+        assert!(mb_offer(&Fake(o.clone()), n, a, x, payload, &[(to.clone(), 329)], None, 2.0).unwrap_err().contains("dust"));
         // parent (Name-Claim im selben Block): das unbestaetigte Wechselgeld des Claims ist Eingang 0
         let pt = "7a".repeat(32);
         let raw = format!(concat!("02000000", "01{}00000000", "00ffffffff", "01a086010000000000", "16{}", "00000000"), "11".repeat(32), mine);
         let mut q = o.clone();
         q.insert("getrawtransaction".into(), json!({"height": null, "hex": raw}));
-        let pv = mb_offer(&Fake(q), n, a, x, payload, None, &[], Some(&pt), 2.0).unwrap();
+        let pv = mb_offer(&Fake(q), n, a, x, payload, &[], Some(&pt), 2.0).unwrap();
         assert_eq!(pv["tx"]["inputs"][0]["txid"], pt);
         assert_eq!(pv["tx"]["inputs"][0]["amount"].as_u64(), Some(100_000));
         assert_eq!(pv["tx"]["inputs"].as_array().unwrap().len(), 1);
-        assert!(mb_offer(&Fake(o), n, a, x, b"XX", None, &[], None, 2.0).is_err());
+        assert!(mb_offer(&Fake(o), n, a, x, b"XX", &[], None, 2.0).is_err());
         // too large: Taproot commit + reveal with the leaf chaind built for this key
         let leaf = format!("20{x}ac0063024d42{}68", "0a".repeat(1));
         let mut t = m.clone();
         t.insert("mb_outputs".into(), json!({"via": "taproot", "leaf": leaf}));
-        let v = mb_offer(&Fake(t.clone()), n, a, x, payload, None, &[], None, 2.0).unwrap();
+        let v = mb_offer(&Fake(t.clone()), n, a, x, payload, &[], None, 2.0).unwrap();
         assert_eq!((v["via"].as_str(), v["phase"].as_str()), (Some("taproot"), Some("commit")));
         let (spk, _) = commit_of(&hex::decode(x).unwrap().try_into().unwrap(), &hex::decode(&leaf).unwrap()).unwrap();
         assert_eq!(v["commit"]["outputs"][0]["script"], hex::encode(spk));
@@ -2376,10 +2360,9 @@ mod tests {
         // a leaf without this key is refused
         let mut w = m.clone();
         w.insert("mb_outputs".into(), json!({"via": "taproot", "leaf": "0063024d42010a6851"}));
-        assert!(mb_offer(&Fake(w), n, a, x, payload, None, &[], None, 2.0).unwrap_err().contains("key"));
-        // Taproot has no target and no payment
-        assert!(mb_offer(&Fake(t.clone()), n, a, x, payload, None, &[("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7".to_string(), 5_000)], None, 2.0).is_err());
-        assert!(mb_offer(&Fake(t), n, a, x, payload, Some("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"), &[], None, 2.0).is_err());
+        assert!(mb_offer(&Fake(w), n, a, x, payload, &[], None, 2.0).unwrap_err().contains("key"));
+        // Taproot has no payment
+        assert!(mb_offer(&Fake(t.clone()), n, a, x, payload, &[("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7".to_string(), 5_000)], None, 2.0).is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 // transaction before signing. Activation (0) and fees (1) are not here: the owner sends those himself.
 //
 // Field forms: str = varint length + UTF-8, var = LEB128 (7 bits, low first), ip = 4 bytes, id = 32 bytes in the order a
-// txid is shown, key = 33 bytes (compressed).
+// txid is shown, key = 33 bytes (compressed), addr = kind of address + its hash (Addr in wire.rs).
 
 const te = new TextEncoder();
 export const MARKER = te.encode('MB');
@@ -14,6 +14,8 @@ export const APP_RIGHTS = [[1, 'wallet'], [2, 'multiplayer'], [4, 'media'], [8, 
 
 /** Wallet proof magic (spec 10) */
 export const WALLET_MAGIC = 'MoonBrix Signed Message:\n';
+
+const ADDR = [/^76a914([0-9a-f]{40})88ac$/, /^a914([0-9a-f]{40})87$/, /^0014([0-9a-f]{40})$/, /^0020([0-9a-f]{64})$/, /^5120([0-9a-f]{64})$/];
 
 class Wr {
   constructor() { this.b = []; }
@@ -29,6 +31,12 @@ class Wr {
     if (len !== undefined && u.length !== len) throw new Error(`expected ${len} bytes, got ${u.length}`);
     for (const x of u) this.b.push(x);
     return this;
+  }
+  /** `addr`, from the output script (hex) that pays the address: 0 P2PKH, 1 P2SH, 2 P2WPKH, 3 P2WSH, 4 P2TR */
+  addr(script) {
+    const s = String(script || '');
+    for (const [kind, form] of ADDR.entries()) { const m = form.exec(s); if (m) return this.u8(kind).raw(unhex(m[1])); }
+    throw new Error('this kind of address cannot receive in MoonBrix');
   }
   done() { return Uint8Array.from(this.b); }
 }
@@ -53,8 +61,8 @@ const OPS = {
   msgKey: 12, inscribe: 13, part: 14, meta: 15, folder: 16, file: 17, fileDelete: 18, propCreate: 19, tokenSend: 20, mint: 21,
   message: 22, wallets: 23, swapOffer: 24, swapTake: 25, swapCancel: 26, app: 27,
 };
-/** Commands with a target (an output to another address), as cmd.rs needs_target */
-export const NEEDS_TARGET = new Set(['tldGive', 'listAdd', 'listRemove', 'ipGive', 'tokenSend']);
+// The address a command means is its last field `to` (user 2026-12-25), here as its output script (hex): every command is a
+// transaction to oneself, no coins go to the other address.
 
 function putPrices(w, p) {
   if (!p.length || p.some(([l], i) => l < 1 || (i && l <= p[i - 1][0]))) throw new Error('prices: at least one, lengths from 1 and rising');
@@ -70,10 +78,12 @@ export function encode(c) {
     case 'activate': w.str(c.text).raw(id(c.genesis), 32).str(c.fee); putPrices(w, c.prices); if (c.mono) w.raw(id(c.mono), 32); w.raw(new TextEncoder().encode(c.message ?? '')); break;
     case 'setFees': w.str(c.fee); putPrices(w, c.prices); break;
     case 'tldClaim': w.str(c.tld).u8(c.mode).str(c.message ?? ''); break;
-    case 'tldGive': case 'listAdd': case 'listRemove': case 'listClear': w.str(c.tld); break;
+    case 'tldGive': case 'listAdd': case 'listRemove': w.str(c.tld).addr(c.to); break;
+    case 'listClear': w.str(c.tld); break;
     case 'listMode': w.str(c.tld).u8(c.mode); break;
     case 'ipLimit': w.str(c.tld).var(c.limit); break;
-    case 'ipClaim': case 'ipGive': w.str(c.tld).raw(ip(c.ip)); break;
+    case 'ipClaim': w.str(c.tld).raw(ip(c.ip)); break;
+    case 'ipGive': w.str(c.tld).raw(ip(c.ip)).addr(c.to); break;
     case 'ipName': w.str(c.tld).raw(ip(c.ip)).str(c.name); break;
     case 'msgKey': w.str(c.tld).raw(ip(c.ip)).raw(c.key, 33); break;
     case 'inscribe': w.str(c.mime).str(c.name ?? '').raw(c.data); break;
@@ -90,7 +100,8 @@ export function encode(c) {
       w.str(c.tld).raw(ip(c.ip)).u8(c.kind).str(c.name).str(c.ticker);
       if (c.kind === 0 || c.kind === 2) w.var(c.supply);
       break;
-    case 'tokenSend': case 'mint': w.str(c.ticker).var(c.amount); break;
+    case 'tokenSend': w.str(c.ticker).var(c.amount).addr(c.to); break;
+    case 'mint': w.str(c.ticker).var(c.amount); break;
     case 'message': w.str(c.tld).raw(ip(c.ip)).raw(c.cipher); break;
     case 'wallets':
       w.var(c.set);

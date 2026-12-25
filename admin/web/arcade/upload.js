@@ -10,7 +10,7 @@ import * as C from './crypto.js?v=15';
 import * as W from './wallet.js?v=14';
 import * as T from './ordtx.js?v=2';
 import * as D from './ord.js?v=17';
-import * as MB from './moonbrix.js?v=2';
+import * as MB from './moonbrix.js?v=3';
 
 let X = null;
 export function setup(ctx) { X = ctx; }
@@ -42,36 +42,38 @@ function mbCommit(priv, payload) {
 }
 
 /** Einen MoonBrix-Befehl auf `net` senden -> txid des Befehls (auf Taproot: des Reveals) oder null (abgebrochen).
- *  `opts.target`: Adresse, die der Befehl meint (ein Ausgang mit Staub); `opts.pay`: [{to, value}] Zahlungen in derselben
- *  Transaktion (TLD-Claim). Beides nur ueber OP_RETURN (Nutzer 2026-12-20: MoonBrix-Werkzeuge auf tLTC/LTC).
+ *  `opts.pay`: [{to, value}] Zahlungen in derselben Transaktion (TLD-Claim), nur ueber OP_RETURN (Nutzer 2026-12-20). Sonst
+ *  geht nichts an andere: wen der Befehl meint, steht in ihm selbst (Feld `to`, Nutzer 2026-12-25).
  *  `opts.parent`: eigene unbestaetigte Transaktion, deren Wechselgeld diese ausgibt (steht im Block danach; Name-Claim wie
  *  auf Kotia); `opts.ask === false`: der Nutzer hat diesen Schritt schon mit dem vorigen bestaetigt. */
 export async function sendCmd(net, box, cmd, what, lines, opts = {}) {
-  const target = opts.target || '', pay = opts.pay || [], parent = opts.parent || '', ask = opts.ask !== false;
-  if (net === 'kot') { const r = await X.mbSend(box, cmd, { what, lines, target, pay, parent, ask }); return r && r.txid; }
-  const k = keysOf(net), payload = MB.encode(cmd);
+  const pay = opts.pay || [], parent = opts.parent || '', ask = opts.ask !== false;
+  if (net === 'kot') { const r = await X.mbSend(box, cmd, { what, lines, pay, parent, ask }); return r && r.txid; }
+  const k = keysOf(net);
+  if (cmd.to && cmd.to === k.segScript) throw new Error('This is your own address.');
+  const payload = MB.encode(cmd);
   const h = await X.api(`/api/feehint?chain=${net}`).catch(() => ({}));
   const rate = h.min || 1;
   const o = await X.api('/api/ord/mb', { chain: net, address: k.segAddr, x: C.bytesToHex(T.xonly(k.tap.priv).x), payload: MB.hex(payload), rate,
-    ...(target ? { target } : {}), ...(pay.length ? { pay } : {}), ...(parent ? { parent } : {}) });
+    ...(pay.length ? { pay } : {}), ...(parent ? { parent } : {}) });
   const unit = cpOf(net)?.unit || net, coin = (v) => `${(v / 1e8).toFixed(8)} ${unit}`;
   if (o.via === 'opreturn') {
     const tx = o.tx, ret = tx.outputs.filter((x) => x.script.startsWith('6a')), own = k.segScript;
     if (tx.inputs.some((i) => i.script !== own)) throw new Error('The box offered coins that are not on your SegWit address – nothing signed.');
     if (ret.some((x) => x.value !== 0) || !MB.carries(ret.map((x) => x.script), payload)) throw new Error('The offer does not carry exactly your command – nothing signed.');
-    // ausser OP_RETURN und Wechselgeld genau: das Ziel, dann jede Zahlung mit ihrem Betrag (wie mbCheck auf Kotia);
+    // ausser OP_RETURN und Wechselgeld genau: jede Zahlung mit ihrem Betrag (wie mbCheck auf Kotia);
     // eine Zahlung an die eigene Adresse ist von Wechselgeld nicht zu trennen -> die eigenen Ausgaben tragen sie mit
     const sc = (a) => T.scriptOf(cpOf(net), a);
     const toSelf = pay.filter((p) => sc(p.to) === own).reduce((a, p) => a + p.value, 0);
     if (toSelf && tx.outputs.filter((x) => x.script === own).reduce((a, x) => a + x.value, 0) < toSelf) throw new Error('The offer does not pay the fee to your own address – nothing signed.');
-    const want = [...(target ? [[sc(target), null]] : []), ...pay.filter((p) => sc(p.to) !== own).map((p) => [sc(p.to), p.value])];
+    const want = pay.filter((p) => sc(p.to) !== own).map((p) => [sc(p.to), p.value]);
     const rest = tx.outputs.filter((x) => !x.script.startsWith('6a') && x.script !== own);
-    if (rest.length !== want.length || rest.some((x, i) => x.script !== want[i][0] || (want[i][1] != null && x.value !== want[i][1]))) throw new Error('The offer pays someone else – nothing signed.');
+    if (rest.length !== want.length || rest.some((x, i) => x.script !== want[i][0] || x.value !== want[i][1])) throw new Error('The offer pays someone else – nothing signed.');
     const s = W.signMeasured(tx, k.seg, 'native');
     if (ask && !await X.confirmCard(box, what, [...lines, ['Chain', cpOf(net)?.name || net], ['Fee', coin(tx.fee)]], 'Sign and send')) return null;
     return (await X.api('/api/ord/send', { chain: net, offer: o.offer, hex: s.hex })).txid;
   }
-  if (target || pay.length || parent) throw new Error('This command is too large for an OP_RETURN here – shorten it (e.g. the message).');
+  if (pay.length || parent) throw new Error('This command is too large for an OP_RETURN here – shorten it (e.g. the message).');
   const s = D.checkAndSignCommit(o, k, mbCommit(k.tap.priv, payload));
   const fee = (o.commit ? o.commit.fee : 0) + o.reveal.fee;
   if (!await X.confirmCard(box, what, [...lines, ['Chain', `${cpOf(net)?.name || net} (Taproot, commit + reveal)`], ['Fees', coin(fee)], ['Output', `${coin(o.postage)} stays yours`]], 'Sign and send')) return null;

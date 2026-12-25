@@ -168,10 +168,6 @@ pub fn connect(s: &Store, w: &mut RwTxn, net: &'static Net, look: &dyn Lookup, h
         let outs: Vec<(Option<String>, u64)> = tx.outputs.iter().map(|o| (addr(net, &o.script_pubkey), o.value)).collect();
         let mono = || mono_ok(look);
         let ctx = Ctx { net, h, pos, time, txid, sender: sender.clone(), outs, mono_ok: &mono };
-        if cmd.needs_target() && ctx.target().is_none() {
-            event(&mut st, op, &sender, Err("no target".into()))?;
-            continue;
-        }
         let r = rules::apply(&mut st, &ctx, &cmd)?;
         event(&mut st, op, &sender, r)?;
     }
@@ -313,7 +309,7 @@ mod tests {
             tx(2, 90, msg("moon", [10, 0, 0, 2], vec![8; 60])), // another IP
             tx(3, 90, msg("moon", ip, vec![])),                   // empty
             tx(4, 91, msg("moon", ip, vec![9; 60])),              // its coin is not known here
-            tx(5, 90, cmd(Cmd::TldGive { tld: "moon".into() })),  // another command
+            tx(5, 90, cmd(Cmd::ListClear { tld: "moon".into() })),  // another command
             tx(6, 90, vec![pay.clone()]),
         ];
         let look = Known(vec![tx(90, 0, vec![pay.clone()])]);
