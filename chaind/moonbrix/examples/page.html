@@ -1,0 +1,33 @@
+<!doctype html><html><head><meta charset="utf-8"><title>MoonBrix page test</title><link rel="stylesheet" href="style.css"></head>
+<body><div style="display:grid;grid-template-columns:1.6fr 1fr;gap:16px;padding:16px;max-width:1500px"><div class="box" id="view"></div><div class="box"><h2>Actions</h2><div id="mbtact"></div></div></div>
+<script type="module">
+// Stand-ins for app.js: three accounts, no keys, every command goes to the small chain (page.rs)
+import * as MT from '/mbtools.js?v=17';
+import * as MB from '/moonbrix.js?v=4';
+import * as C from '/crypto.js?v=15';
+const accounts = ACCOUNTS;
+const post = async (path, b) => { const r = await fetch(path, { method: 'POST', body: JSON.stringify(b) }); const j = await r.json(); if (j.error) { const e = new Error(j.error); e.status = r.status; throw e; } return j.result; };
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const T = window.T = { me: accounts[0], toasts: [], sent: [], locked: false, accounts, post };
+const msg = (el, text, cls = 'err') => { const m = el.querySelector(':scope > .msg') || el.appendChild(document.createElement('p')); m.className = `msg ${cls}`; m.textContent = text; };
+const confirmCard = (box, title, lines, ok) => new Promise((done) => {
+  const d = document.createElement('div'); d.className = 'ask confirm';
+  d.innerHTML = `<p class="askt">${esc(title)}</p><div class="kv">${lines.map(([k, v]) => `<b>${esc(k)}</b><span>${esc(v)}</span>`).join('')}</div><div class="row"><button type="button" class="yes">${esc(ok || 'Send')}</button><button type="button" class="alt no">Cancel</button></div>`;
+  box.prepend(d); d.querySelector('.yes').onclick = () => { d.remove(); done(true); }; d.querySelector('.no').onclick = () => { d.remove(); done(false); };
+});
+const p2pkhScript = (a) => MB.p2pkh(C.sha256, a, 0x6f);
+const mbSend = async (box, c, { pay = [], what = '', lines = [], ask = true } = {}) => {
+  if (c.to && c.to === p2pkhScript(T.me)) throw new Error('This is your own address.');
+  const payload = MB.hex(MB.encode(c));
+  if (ask && !await confirmCard(box, what, lines)) return null;
+  const r = await post('/send', { from: T.me, payload, pay }); T.sent.push([c.cmd, r.txid, pay]); return r;
+};
+const api = async (path, b) => { if (path === '/api/mb') return { result: await post('/mb', b) }; if (path.startsWith('/api/feehint')) return { min: 10 }; if (path.startsWith('/api/dust')) return { dust: 1000 }; if (path === '/api/mbsplit') return { ready: true, gone: [] }; throw new Error(`no ${path} here`); };
+MT.setup({ mb: (method, params) => post('/mb', { method, params }), mbSend, named() {}, esc, msg, toast: (t, k) => T.toasts.push([k || 'ok', t]), pep: (v) => MB.amount(v, 8), HU: 'KOT', me: () => ({ address: T.me }),
+  kotAddress: async (t) => { const m = /^(.+)\.([a-z0-9-]+)$/.exec(t); if (!m) { p2pkhScript(t); return t; } const ip = await post('/mb', { method: 'mb_ip', params: [m[2], m[1]] }); if (!ip) throw new Error(`${t} is not claimed`); return ip.owner; },
+  p2pkhScript, feeFields: () => '', readFees() {}, priceLines: () => [], dustFor: async () => 1000, checkDust() {}, ACC: 'kot', api, confirmCard, unlock: async () => !T.locked, loadParams: async () => {}, localId: () => T.me,
+  acct: () => (T.locked ? null : { address: T.me, pub: '02'.padEnd(66, '1'), login: { pubkey: T.me } }), chainParams: () => ({ chains: [] }), chain: () => 'kot', uploadDraw() {} });
+T.draw = () => MT.draw(document.querySelector('#view'), document.querySelector('#mbtact'));
+T.as = (n) => { T.me = accounts[n]; T.draw(); };
+T.draw();
+</script></body></html>

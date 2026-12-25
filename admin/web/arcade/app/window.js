@@ -8,6 +8,7 @@
 //   realtime arcade.realtime: Raeume mit Spielern aller Arcades (Gast oder @name), schnelle Spur (WebRTC, sonst ueber die Arcades), Anklingeln; Kamera, Mikrofon und Bildschirm (media.js)
 //   contacts, groups  Adressbuch und private Gruppen (ARCADE): je Fenster einmal fragen, geoeffnet nur hier
 //   svc, llm, node, apps, theme, owner, files, folder  Dienste anderer Arcades und der Rest (doors.js)
+//   moonbrix arcade.moonbrix: Token und NFTs des Spielers auf Kotia lesen (Wallet-Zugriff), senden nur mit Karte je Vorgang
 //   swap     arcade.swap.trade: Tausch zwischen zwei @name-Spielern im selben Raum, eine Transaktion (trade.rs)
 import { makeMedia } from './media.js?v=1';
 import { makeDoors } from './doors.js?v=1';
@@ -1519,9 +1520,71 @@ const doors = makeDoors({
   },
 });
 
+// ------------------------------------------------------------------ MoonBrix (Plan 2026-12-25, Paket 7)
+// Token und NFTs des Spielers auf Kotia. Lesen braucht den Wallet-Zugriff, jedes Senden seine eigene Karte. Den Befehl
+// kodiert dieses Fenster selbst; vor dem Signieren prueft es, dass die Transaktion genau ihn traegt und sonst nichts an andere zahlt.
+const mbRead = (method, params) => post('/api/mb', { method, params }).then((r) => r.result);
+async function moonbrixDoor(m) {
+  if (ownNet()) throw new Error('arcade.moonbrix is for apps on MoonBrix chains');
+  const ticker = String(m.ticker || '').toUpperCase(), int = (v, what) => { const n = Number(v); if (!Number.isSafeInteger(n) || n < 1) throw new Error(`${what}: a whole number from 1`); return n; };
+  if (['nft', 'property', 'send', 'sendNfts'].includes(m.op) && !/^[A-Z0-9]{3,5}$/.test(ticker)) throw new Error('ticker: 3-5 letters or digits');
+  if (m.op === 'nft') return mbRead('mb_nft', [ticker, int(m.id, 'id')]);
+  if (m.op === 'property') return mbRead('mb_property', [ticker]);
+  if (!['tokens', 'nfts', 'send', 'sendNfts'].includes(m.op)) throw new Error('moonbrix ops are tokens, nfts, nft, property, send and sendNfts');
+  await withWallet();
+  const me = account.address;
+  if (m.op === 'tokens') return (await mbRead('mb_balances', [me])).filter((b) => b.kind !== 4);
+  if (m.op === 'nfts') {
+    const after = Array.isArray(m.after) ? [String(m.after[0]), int(m.after[1], 'after')] : null;
+    return (await mbRead('mb_nfts', [me, ticker || null, after, 500])).map(({ ticker: t, from, to, state }) => ({ ticker: t, from, to, state }));
+  }
+  if (sendBusy) throw new Error('busy: another question is open in this window');
+  sendBusy = true;
+  try { return await moonbrixSend(m, ticker, int); } finally { sendBusy = false; }
+}
+async function moonbrixSend(m, ticker, int) {
+  const MB = await import('../moonbrix.js?v=4');
+  const name = (appInfo && appInfo.name) || 'This app', p = await mbRead('mb_property', [ticker]);
+  if (!p) throw new Error(`there is no ${ticker}`);
+  const to = String(m.to || '').trim();
+  let addr = to;
+  if (/\./.test(to)) { const r = await get(`/api/payto?chain=kot&to=${encodeURIComponent(to)}`); if (r.error) throw new Error(r.error); addr = r.address || ''; }
+  let cmd, what;
+  if (m.op === 'send') {
+    if (p.kind === 4) throw new Error(`${ticker} is an NFT property: use sendNfts`);
+    if (!/^\d{1,20}$/.test(String(m.amount)) || BigInt(m.amount) < 1n) throw new Error('amount: a whole number of the smallest unit');
+    cmd = { cmd: 'tokenSend', ticker, amount: BigInt(m.amount) }; what = `${MB.amount(m.amount, p.decimals)} ${ticker} (${p.name})`;
+  } else {
+    const from = int(m.from, 'from'), last = m.to_id == null ? from : int(m.to_id, 'to_id');
+    if (p.kind !== 4 || last < from) throw new Error(p.kind !== 4 ? `${ticker} is no NFT property: use send` : 'to_id is before from');
+    cmd = { cmd: 'nftSend', ticker, from, last }; what = `${ticker} ${from === last ? `#${from}` : `#${from} to #${last} (${last - from + 1} NFTs)`}`;
+  }
+  C = C || await loadC();
+  const target = MB.p2pkh(C.sha256, addr, HOMEP.pkh);
+  const a = acct || await keyCard(`${name} wants to send your ${p.kind === 4 ? 'NFTs' : 'tokens'}`, [what, `To: ${to}${addr === to ? '' : ` (${addr})`}`, 'Unlock your words to see the exact fee. Nothing is sent yet.'], 'Unlock', 'No');
+  if (!a) throw new Error('declined');
+  const own = `76a914${C.bytesToHex(C.hash160(C.hexToBytes(a.pub)))}88ac`;
+  if (target === own) throw new Error('that is your own address');
+  const payload = MB.encode({ ...cmd, to: target }), rate = (await get('/api/feehint?chain=kot').catch(() => ({}))).min || 10;
+  let fee = 0, o, hex;
+  for (let n = 0; n < 5; n++) {
+    o = await post('/api/mbtx', { payload: MB.hex(payload), pay: [], fee });
+    const ret = o.tx.outputs.filter((x) => x.script.startsWith('6a'));
+    if (o.tx.chain !== 'kot' || o.tx.inputs.some((i) => i.script !== own) || ret.some((x) => x.value !== 0) || !MB.carries(ret.map((x) => x.script), payload)
+      || o.tx.outputs.some((x) => !x.script.startsWith('6a') && x.script !== own)) throw new Error('The box offered another transaction. Nothing signed.');
+    hex = C.signTx(o.tx, a);
+    const want = Math.ceil((hex.length / 2) * rate) + 1;
+    if (fee >= want) break;
+    fee = want;
+  }
+  if (!await card(`${name} wants to send your ${p.kind === 4 ? 'NFTs' : 'tokens'}`, [what, `To: ${to}${addr === to ? '' : ` (${addr})`}`, `Fee: ${pep(o.tx.fee)} KOT. This cannot be taken back.`], 'Send now', 'No')) throw new Error('declined');
+  return { txid: (await post('/api/chainsend', { offer: o.offer, hex })).txid };
+}
+
 async function answer(m) {
   if (Object.hasOwn(doors, m.arcade)) return doors[m.arcade](m);
   if (m.arcade === 'swap') return swapDoor(m);
+  if (m.arcade === 'moonbrix') return { result: await moonbrixDoor(m) };
   if (m.arcade === 'storage') return storage(m);
   if (m.arcade === 'claim') return claimDoor(m);
   if (m.arcade === 'seed') return seedDoor(m);

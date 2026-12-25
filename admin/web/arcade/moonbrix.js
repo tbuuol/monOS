@@ -60,6 +60,7 @@ const OPS = {
   activate: 0, setFees: 1, tldClaim: 2, tldGive: 3, listMode: 4, listAdd: 5, listRemove: 6, listClear: 7, ipLimit: 8, ipClaim: 9, ipGive: 10, ipName: 11,
   msgKey: 12, inscribe: 13, part: 14, meta: 15, folder: 16, file: 17, fileDelete: 18, propCreate: 19, tokenSend: 20, mint: 21,
   message: 22, wallets: 23, swapOffer: 24, swapTake: 25, swapCancel: 26, app: 27,
+  nftMint: 28, nftSend: 29, nftData: 30, sell: 31, sellCancel: 32, accept: 33, pay: 34, folderDelete: 35, move: 36,
 };
 // The address a command means is its last field `to` (user 2026-12-25), here as its output script (hex): every command is a
 // transaction to oneself, no coins go to the other address.
@@ -115,9 +116,55 @@ export function encode(c) {
       w.str(c.tld).raw(ip(c.ip)).str(c.name).str(c.about ?? '').str(c.version ?? '').str(c.genre ?? '').str(c.players ?? '')
         .raw(id(c.play), 32).raw(id(c.cover), 32).raw(id(c.icon), 32).var(c.rights ?? 0);
       break;
+    // NFTs and DEX (user 2026-12-25). Amounts and prices in the smallest unit; `nfts` [from, to] instead of `amount`
+    case 'nftMint': w.str(c.ticker).str(c.grant ?? ''); break;
+    case 'nftSend': w.str(c.ticker).var(c.from).var(c.last).addr(c.to); break;
+    case 'nftData': w.str(c.ticker).var(c.id).u8(c.field).str(c.text ?? ''); break;
+    case 'sell':
+      w.raw(id(c.replaces), 32).str(c.ticker).u8(c.nfts ? 1 : 0);
+      if (c.nfts) w.var(c.nfts[0]).var(c.nfts[1]); else w.var(c.amount);
+      w.var(c.price).u8(c.window);
+      break;
+    case 'sellCancel': w.raw(id(c.offer), 32); break;
+    case 'accept': w.raw(id(c.offer), 32).var(c.amount); break;
+    case 'pay': w.raw(id(c.accept), 32); break;
+    case 'folderDelete': w.str(c.tld).raw(ip(c.ip)).str(c.path); break;
+    case 'move': w.str(c.tld).raw(ip(c.ip)).str(c.path).str(c.dest); break;
   }
   return w.done();
 }
+
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+/** The output script (hex) of a P2PKH address with the version byte `pkh`; anything else throws */
+export function p2pkh(sha256, addr, pkh) {
+  const bad = () => new Error(`${addr} is not a Kotia address`);
+  let n = 0n;
+  for (const ch of String(addr)) { const v = B58.indexOf(ch); if (v < 0) throw bad(); n = n * 58n + BigInt(v); }
+  const h = n.toString(16).padStart(50, '0');
+  if (h.length !== 50) throw bad();
+  const b = unhex(h);
+  if (b[0] !== pkh || hex(sha256(sha256(b.subarray(0, 21))).subarray(0, 4)) !== h.slice(42)) throw bad();
+  return `76a914${h.slice(2, 42)}88ac`;
+}
+
+/** "1.5" with `dec` places -> the smallest units as BigInt (user 2026-12-25: divisible 1 = 0.00000001, else 1 = 1) */
+export function units(text, dec) {
+  const m = /^(\d+)(?:[.,](\d+))?$/.exec(String(text ?? '').trim());
+  if (!m) throw new Error('Please enter an amount.');
+  const f = m[2] ?? '';
+  if (f.length > dec) throw new Error(dec ? `At most ${dec} places after the point.` : 'Whole pieces only: this token cannot be divided.');
+  const v = BigInt(m[1]) * 10n ** BigInt(dec) + BigInt((f + '0'.repeat(dec)).slice(0, dec) || '0');
+  if (v < 1n || v > 0xffffffffffffffffn) throw new Error(v < 1n ? 'The amount must be more than 0.' : 'This amount is too large.');
+  return v;
+}
+/** Smallest units (text, number, BigInt) -> "1.5" */
+export function amount(v, dec) {
+  const n = BigInt(v), one = 10n ** BigInt(dec);
+  const f = dec ? String(n % one).padStart(dec, '0').replace(/0+$/, '') : '';
+  return `${n / one}${f ? `.${f}` : ''}`;
+}
+/** Price of `got` out of an offer of `whole` for `price`: rounded up, exactly as chaind (dex.rs) */
+export const priceOf = (got, price, whole) => (BigInt(got) * BigInt(price) + BigInt(whole) - 1n) / BigInt(whole);
 
 /** Rights names -> bits */
 export const rightsBits = (names) => APP_RIGHTS.filter(([, n]) => names.includes(n)).reduce((a, [b]) => a | b, 0);

@@ -4,19 +4,18 @@
 // dann die App selbst (Befehl 27) auf einer eigenen IP derselben Kette. Die App gehoert der IP; gleicher Name auf
 // derselben IP = neue Version, die alte verschwindet (keine alten Versionen).
 //
-// Noch nicht: Dateien ueber mehrere Transaktionen (Teile 14 + Metadateien 15); eine Datei muss in eine Transaktion
-// passen. Senden ueber das Mesh fuer Ketten ohne eigenen Knoten (hier laufen alle drei selbst).
+// Grosse Dateien (Plan 2026-12-25, Paket 5): putFile teilt sie auf - eine Transaktion teilt die Coins auf, dann je Teil ein
+// Befehl 14, zuletzt der Kopf (15). Senden ueber das Mesh fuer Ketten ohne eigenen Knoten (hier laufen alle drei selbst).
 import * as C from './crypto.js?v=15';
 import * as W from './wallet.js?v=14';
 import * as T from './ordtx.js?v=2';
 import * as D from './ord.js?v=17';
-import * as MB from './moonbrix.js?v=3';
+import * as MB from './moonbrix.js?v=4';
 
 let X = null;
 export function setup(ctx) { X = ctx; }
 
-export const CHAINS = [['kot', 'Kotia'], ['ltctest', 'Litecoin Testnet'], ['btctest', 'Bitcoin Testnet'], ['ltc', 'Litecoin']];
-const KOT_MAX = 15000 * 6 - 200;   // was ein Inscribe-Befehl auf Kotia hoechstens traegt (Rand fuer Typ/Name/Pushes)
+export const CHAINS = [['kot', 'Kotia'], ['ltctest', 'Litecoin Testnet'], ['btctest', 'Bitcoin Testnet'], ['ltc', 'Litecoin'], ['btc', 'Bitcoin']];
 
 const cpOf = (net) => (X.chainParams()?.chains || []).find((c) => c.chain === net) || null;
 /** Absender auf der Kette: Kotia = das Konto, sonst die Native-SegWit-Adresse (wie Ordinals) */
@@ -76,7 +75,7 @@ export async function sendCmd(net, box, cmd, what, lines, opts = {}) {
   if (pay.length || parent) throw new Error('This command is too large for an OP_RETURN here – shorten it (e.g. the message).');
   const s = D.checkAndSignCommit(o, k, mbCommit(k.tap.priv, payload));
   const fee = (o.commit ? o.commit.fee : 0) + o.reveal.fee;
-  if (!await X.confirmCard(box, what, [...lines, ['Chain', `${cpOf(net)?.name || net} (Taproot, commit + reveal)`], ['Fees', coin(fee)], ['Output', `${coin(o.postage)} stays yours`]], 'Sign and send')) return null;
+  if (ask && !await X.confirmCard(box, what, [...lines, ['Chain', `${cpOf(net)?.name || net} (Taproot, commit + reveal)`], ['Fees', coin(fee)], ['Output', `${coin(o.postage)} stays yours`]], 'Sign and send')) return null;
   if (o.phase === 'commit') await X.api('/api/ord/send', { chain: net, offer: o.commit_offer, hex: s.commit.hex });
   return (await X.api('/api/ord/send', { chain: net, offer: o.reveal_offer, hex: s.reveal.hex })).txid;
 }
@@ -91,6 +90,151 @@ async function waitFor(net, box, label, check) {
   throw new Error(`${label} is still not in a block after an hour – try again later; the files already sent stay valid.`);
 }
 const mb = (net, method, params) => X.api('/api/mb', { method, params, net }).then((r) => r.result);
+
+// ------------------------------------------------------------------ Dateien, auch grosse
+const PART = (net) => (net === 'kot' ? 89000 : 99000);   // so viele Bytes traegt eine Transaktion (6 x 15.000 bzw. moonbrix_tx_max)
+const MOST = 100;                                          // Teile je Datei (mbx.rs SPLIT_MOST)
+export const fileMax = (net) => PART(net) * MOST;
+const num = (n) => n.toLocaleString('en-GB');
+const sleep = (s) => new Promise((r) => { setTimeout(r, s * 1000); });
+const shaOf = (d) => C.bytesToHex(C.sha256(d));
+
+// Angefangene grosse Dateien, damit nach einer Unterbrechung nichts doppelt bezahlt wird: nur Kette, Pruefsumme und
+// txids der Teile (alles oeffentlich), nie die Datei, eine Adresse oder ein Schluessel.
+const begun = {
+  key: () => `arcade-mbfile:${C.bytesToHex(C.sha256(new TextEncoder().encode(`arcade-local:${X.acct().login.pubkey}`))).slice(0, 24)}`,
+  all() { try { return JSON.parse(localStorage.getItem(begun.key()) || '[]'); } catch { return []; } },
+  find: (net, sha) => begun.all().find((x) => x.net === net && x.sha === sha && x.part === PART(net)),
+  put(rec) { begun.save([rec, ...begun.all().filter((x) => x.net !== rec.net || x.sha !== rec.sha)].slice(0, 10)); },
+  drop(rec) { begun.save(begun.all().filter((x) => x.net !== rec.net || x.sha !== rec.sha)); },
+  save(l) { try { localStorage.setItem(begun.key(), JSON.stringify(l)); } catch { /* egal */ } },
+};
+
+/** Was ein Teil kostet: {fee, value: so gross muss sein Coin sein} */
+function partCost(net, k, bytes, rate, dust) {
+  const payload = bytes + 3;
+  if (net === 'kot') {
+    // 6 OP_RETURN, ebenso viele eigene Ausgaben (Relay-Regel, mbx.rs), Wechselgeld
+    const fee = Math.ceil((160 + payload + 6 * 15 + 7 * 34) * rate) + 10;
+    return { fee, value: fee + 7 * dust };
+  }
+  const script = MB.envelope(T.xonly(k.tap.priv).x, new Uint8Array(payload)).length;
+  const fee = Math.ceil((153 + (330 + 110 + script) / 4 + 2) * rate) + 2;
+  return { fee, value: fee + 10000 + dust };
+}
+
+/** Eine Aufteilung der Coins senden oder auf sie warten; fertig, wenn `n` Coins zu `value` bestaetigt sind */
+async function coinsFor(net, box, k, rec, n, value, rate) {
+  let again = !!rec.split;   // gleich nach dem Block kennt der Index die neuen Coins noch nicht: erst noch einmal fragen
+  for (let turn = 0; turn < 480; turn++) {
+    let o, hex, fee = 0;
+    if (net === 'kot') {
+      const own = `76a914${C.bytesToHex(C.hash160(C.hexToBytes(X.acct().pub)))}88ac`;
+      for (let i = 0; i < 5; i++) {
+        o = await X.api('/api/mbsplit', { n, value, old: rec.split, fee });
+        if (!o.tx) break;
+        checkSplit(o.tx, own);
+        hex = C.signTx(o.tx, X.acct());
+        const want = Math.ceil((hex.length / 2) * rate) + 1;
+        if (fee >= want) break;
+        fee = want;
+      }
+    } else {
+      o = await X.api('/api/ord/mbsplit', { chain: net, address: k.segAddr, n, value, old: rec.split, rate });
+      if (o.tx) { checkSplit(o.tx, k.segScript); hex = W.signMeasured(o.tx, k.seg, 'native').hex; }
+    }
+    if (o.ready) return;
+    if (o.tx && again) again = false;
+    else if (o.tx) {
+      again = true;
+      const r = await X.api(net === 'kot' ? '/api/chainsend' : '/api/ord/send', { chain: net, offer: o.offer, hex });
+      rec.split = r.txid; begun.put(rec);
+    }
+    X.msg(box, `Step 1 of 3: your coins are being split into ${n} pieces, waiting for the next block … (${Math.floor(turn / 4)} min)`, 'wait');
+    await sleep(15);
+  }
+  throw new Error('The coins are still not in a block after two hours.');
+}
+function checkSplit(tx, own) {
+  if (tx.inputs.some((i) => i.script !== own) || tx.outputs.some((x) => x.script !== own)) throw new Error('The offer moves coins somewhere else than to yourself – nothing signed.');
+}
+
+/** Eine Datei einschreiben -> ihre id (txid) oder null (abgebrochen). Passt sie in eine Transaktion, ist es genau eine */
+export async function putFile(net, box, f, what) {
+  const P = PART(net), n = Math.ceil(f.data.length / P);
+  if (!f.data.length) throw new Error(`${f.name} is empty.`);
+  if (n > MOST) throw new Error(`${f.name}: ${num(f.data.length)} bytes – at most ${num(fileMax(net))} are possible.`);
+  if (n === 1) return sendCmd(net, box, { cmd: 'inscribe', mime: f.mime, name: f.name, data: f.data }, what, [['File', `${f.name} (${f.mime}, ${num(f.data.length)} bytes)`]]);
+  const k = keysOf(net), sha = shaOf(f.data), parts = Array.from({ length: n }, (_, i) => f.data.subarray(i * P, (i + 1) * P)), hashes = parts.map(shaOf);
+  const old = begun.find(net, sha), rec = old || { net, sha, part: P, split: '', parts: Array(n).fill(null) };
+  /** Welche Teile stehen schon in einem Block: derselbe Inhalt, vom selben Absender (sonst gilt der Kopf nicht) */
+  const there = async () => {
+    const at = rec.parts.map((t, i) => [t, i]).filter(([t]) => t), ok = Array(n).fill(false);
+    const l = at.length ? await mb(net, 'mb_parts', [at.map(([t]) => t)]) : [];
+    at.forEach(([, i], j) => { ok[i] = !!l[j] && l[j].sha === hashes[i] && l[j].sender === k.addr; });
+    return ok;
+  };
+  const h = await X.api(`/api/feehint?chain=${net}`).catch(() => ({})), rate = h.min || (net === 'kot' ? 10 : 1);
+  const d = await X.api(`/api/dust?chain=${net}&address=${encodeURIComponent(k.addr)}`);
+  if (!Number.isFinite(d.dust)) throw new Error('The dust limit of the chain is not readable.');
+  let ok = await there();
+  const cost = partCost(net, k, P, rate, d.dust), open = rec.parts.filter((t) => !t).length, unit = net === 'kot' ? 'KOT' : cpOf(net)?.unit || net;
+  const all = open * cost.fee + Math.ceil((200 + 34 * open + 300 + 32 * n) * rate), coin = (v) => `${(v / 1e8).toFixed(8).replace(/\.?0+$/, '')} ${unit}`;
+  if (!await X.confirmCard(box, what, [['File', `${f.name} (${f.mime}, ${num(f.data.length)} bytes)`],
+    ['How', `${n} parts, each its own transaction, then one that ties them together: at least 4 blocks`],
+    ...(open < n ? [['Continues', `${n - open} of ${n} parts were sent before and are not paid again`]] : []),
+    ['Chain', net === 'kot' ? 'Kotia' : cpOf(net)?.name || net], ['Fees in all', `about ${coin(all)}`],
+    ...(net === 'kot' ? [] : [['Outputs', `${coin(10000 * (open + 1))} stay yours`]])], open < n ? 'Continue' : 'Send all')) return null;
+  begun.put(rec);
+  try {
+    for (let round = 0; !ok.every(Boolean); round++) {
+      if (round > 5) throw new Error('Some parts do not get into a block.');
+      // gesendete, die weder im Mempool noch in einem gelesenen Block stehen, noch einmal
+      const sent = rec.parts.filter((t, i) => t && !ok[i]);
+      if (sent.length) {
+        const { gone } = await X.api(net === 'kot' ? '/api/mbsplit' : '/api/ord/mbsplit', { chain: net, sent });
+        if (gone.length) {
+          for (let t = 0; t < 40; t++) { const st = await mb(net, 'mb_status', []); if (st.tip != null && st.height >= st.tip) break; await sleep(15); }
+          ok = await there();
+          rec.parts = rec.parts.map((t, i) => (gone.includes(t) && !ok[i] ? null : t));
+        }
+      }
+      const need = rec.parts.map((t, i) => (t ? -1 : i)).filter((i) => i >= 0);
+      if (need.length) {
+        await coinsFor(net, box, k, rec, need.length, cost.value, rate);
+        for (const [j, i] of need.entries()) {
+          X.msg(box, `Step 2 of 3: sending part ${j + 1} of ${need.length} …`, 'wait');
+          rec.parts[i] = await sendPart(net, box, parts[i]);
+          begun.put(rec);
+        }
+      }
+      for (let t = 0; t < 120; t++) {
+        ok = await there();
+        if (ok.every(Boolean)) break;
+        X.msg(box, `Step 2 of 3: ${ok.filter(Boolean).length} of ${n} parts are in a block … (${Math.floor(t / 4)} min)`, 'wait');
+        await sleep(15);
+      }
+    }
+    X.msg(box, 'Step 3 of 3: tying the parts together …', 'wait');
+    const id = await sendCmd(net, box, { cmd: 'meta', head: { mime: f.mime, name: f.name, sha: C.hexToBytes(sha) }, parts: rec.parts }, what, [], { ask: false });
+    await waitFor(net, box, f.name, async () => !!(await mb(net, 'mb_inscription', [id, false])));
+    begun.drop(rec);
+    X.msg(box, `${f.name} is on the chain.`, 'ok');
+    return id;
+  } catch (e) { throw new Error(`${e.message} Nothing is lost: pick the same file again to continue where it stopped.`); }
+}
+async function sendPart(net, box, data) {
+  for (let t = 0; ; t++) {
+    try {
+      const id = await sendCmd(net, box, { cmd: 'part', data }, '', [], { ask: false });
+      if (!id) throw new Error('The page is locked.');
+      return id;
+    } catch (e) {   // ein Commit fuer genau diesen Teil steht noch im Mempool (Unterbrechung zwischen Commit und Reveal)
+      if (t > 60 || !/waits for its block/.test(e.message)) throw e;
+      await sleep(30);
+    }
+  }
+}
 
 /** Die Maske "Publish an app" in `el` */
 export async function draw(el, pick) {
@@ -107,7 +251,7 @@ export async function draw(el, pick) {
     <label for="upic">Icon (image, optional)</label><input id="upic" type="file" accept="image/*">
     <p class="muted small">Asks for</p><div class="chips">${rights}</div>
     <div class="row"><button type="button" id="upgo">Publish</button></div>
-    <p class="muted small">Each file is one transaction in its own block, then the app itself: a few blocks in all. Keep this tab open.</p></div>`;
+    <p class="muted small">Each file goes into its own block, then the app itself: a few blocks in all. Files over ${num(PART(pick || 'kot'))} bytes are split into parts and take longer. Keep this tab open.</p></div>`;
   const ipSel = el.querySelector('#upip'), chainSel = el.querySelector('#upc');
   const loadIps = async () => {
     const net = chainSel.value;
@@ -139,16 +283,15 @@ async function publish(box) {
   if (!play) throw new Error('Pick the play page (an HTML file).');
   const cover = await fileBytes(q('#upcv')), icon = await fileBytes(q('#upic'));
   for (const f of [cover, icon]) if (f && !f.mime.startsWith('image/')) throw new Error(`${f.name} is not an image.`);
-  for (const f of [play, cover, icon]) if (f && net === 'kot' && f.data.length > KOT_MAX) throw new Error(`${f.name}: ${f.data.length.toLocaleString('en-GB')} bytes – on Kotia one file can have at most about ${KOT_MAX.toLocaleString('en-GB')} bytes for now.`);
+  for (const f of [play, cover, icon]) if (f && f.data.length > fileMax(net)) throw new Error(`${f.name}: ${num(f.data.length)} bytes – at most ${num(fileMax(net))} are possible.`);
   if (!await X.unlock(box, 'To publish I need your password (it signs):')) return;
   const ids = {};
   for (const [k, f] of [['play', play], ['cover', cover], ['icon', icon]]) {
     if (!f) continue;
-    const id = await sendCmd(net, box, { cmd: 'inscribe', mime: f.mime, name: f.name, data: f.data }, `Inscribe ${k === 'play' ? 'the play page' : `the ${k}`}?`,
-      [['File', `${f.name} (${f.mime}, ${f.data.length.toLocaleString('en-GB')} bytes)`]]);
+    const id = await putFile(net, box, f, `Inscribe ${k === 'play' ? 'the play page' : `the ${k}`}?`);
     if (!id) { X.msg(box, 'Cancelled.', 'muted'); return; }
     ids[k] = id;
-    await waitFor(net, box, f.name, async () => !!(await mb(net, 'mb_inscription', [id])));
+    await waitFor(net, box, f.name, async () => !!(await mb(net, 'mb_inscription', [id, false])));
   }
   const rightsList = [...box.querySelectorAll('[data-r]')].filter((c) => c.checked).map((c) => c.dataset.r);
   const cmd = { cmd: 'app', tld, ip, name, about: q('#upa').value.trim(), version: q('#upv').value.trim(), genre: q('#upg').value.trim(), players: q('#upp').value.trim(),

@@ -23,6 +23,7 @@ pub const NET: &str = "kot";
 pub const READ: &[&str] = &[
     "mb_status", "mb_tld", "mb_tlds", "mb_ip", "mb_owner", "mb_files", "mb_inscription", "mb_property", "mb_balances", "mb_messages",
     "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events", "mb_apps", "mb_waiting",
+    "mb_properties", "mb_holders", "mb_nft", "mb_nfts", "mb_offers", "mb_offer", "mb_trades", "mb_parts",
 ];
 
 fn port() -> Result<&'static str, String> {
@@ -36,7 +37,8 @@ pub fn call(method: &str, params: Value) -> Result<Value, String> {
 
 /// Die Ketten mit MoonBrix in dieser Reihenfolge (Apps: Kotia zuerst; Upload nur hierhin, Nutzer 2026-12-19 H1)
 // "ltc" = Litecoin main (Nutzer 2026-12-20: MoonBrix-Index auf ltcmain, Aktivierung sendet er selbst)
-pub const NETS: [&str; 4] = [NET, "ltctest", "btctest", "ltc"];
+// "btc" (Nutzer 2026-12-25): bis zur Aktivierung zeigt die Seite Karte und Reiter nur seinem Konto
+pub const NETS: [&str; 5] = [NET, "ltctest", "btctest", "ltc", "btc"];
 
 /// Eine mb_*-Methode von chaind auf `net` (eine der NETS, eigener Knoten)
 pub fn call_on(net: &str, method: &str, params: Value) -> Result<Value, String> {
@@ -124,6 +126,70 @@ pub fn fund(app: &App, account: &str, outputs: Vec<Value>, fee: u64) -> Result<V
     fund_after(app, account, outputs, fee, None)
 }
 
+/// Die Kotia-Coins einer Adresse, die ein Befehl ausgeben darf: bestaetigt (oder `also`), reif, nicht gesperrt
+fn usable(app: &App, from: &str, also: &dyn Fn(&Value) -> bool) -> Result<Vec<Value>, String> {
+    let mut coins = crate::wallets::coins_on(app, NET, from)?;
+    coins.retain(|c| (c["confirmations"].as_u64().unwrap_or(0) > 0 || also(c)) && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
+        && !crate::wallets::blocked(c));
+    Ok(coins)
+}
+
+/// So viele Teile hat eine grosse Datei hoechstens in einem Rutsch (so viele Coins teilt eine Transaktion auf)
+pub const SPLIT_MOST: u64 = 100;
+
+/// Was eine Aufteilung will: (Zahl der Coins, Wert je Coin)
+pub fn split_of(b: &Value) -> Result<(u64, u64), String> {
+    let n = b["n"].as_u64().filter(|n| (1..=SPLIT_MOST).contains(n)).ok_or(format!("n: 1 to {SPLIT_MOST}"))?;
+    let v = b["value"].as_u64().filter(|v| (1_000..=100_000_000_000).contains(v)).ok_or("value: missing or out of range")?;
+    Ok((n, v))
+}
+
+/// Steht die eigene Transaktion `old` noch im Mempool?
+pub fn waiting(old: Option<&str>, call: &dyn Fn(&str, Value) -> Result<Value, String>) -> bool {
+    old.filter(|t| t.len() == 64 && t.bytes().all(|c| c.is_ascii_hexdigit()))
+        .is_some_and(|t| call("getrawtransaction", json!([t, 1])).is_ok_and(|r| r["height"].is_null()))
+}
+
+/// {"sent": [txid, ..]}: welche davon nicht (mehr) im Mempool stehen -> {"gone": [..]}. Bestaetigte zaehlen auch dazu: ob
+/// ein Teil im Block steht, sagt der Seite mb_parts
+pub fn gone(sent: &Value, call: &dyn Fn(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
+    let l: Vec<&str> = sent.as_array().map(|l| l.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if l.len() as u64 > SPLIT_MOST || l.iter().any(|t| t.len() != 64 || !t.bytes().all(|c| c.is_ascii_hexdigit())) {
+        return Err(format!("sent: at most {SPLIT_MOST} txids"));
+    }
+    let mut gone = Vec::new();
+    for t in l {
+        // nur die klare Antwort "steht nicht im Mempool" zaehlt, kein Ausfall des Knotens
+        match call("getrawtransaction", json!([t, 1])) {
+            Err(e) if e.contains("No such") => gone.push(t),
+            Err(e) => return Err(e),
+            Ok(r) if !r["height"].is_null() => gone.push(t),
+            Ok(_) => {}
+        }
+    }
+    Ok(json!({"gone": gone}))
+}
+
+/// Grosse Dateien (Plan 2026-12-25, Paket 5): jeder Teil ist eine eigene Transaktion und braucht einen eigenen
+/// bestaetigten Coin. `b` = {"n", "value", "old": txid der vorigen Aufteilung, "fee"} -> {"ready": true} (genug Coins
+/// da) | {"wait": true} (die vorige wartet auf ihren Block) | ein Angebot: n Coins zu `value` an die eigene Adresse
+pub fn split(app: &App, account: &str, b: &Value) -> Result<Value, String> {
+    if b["sent"].is_array() {
+        return gone(&b["sent"], &|m, p| call(m, p));
+    }
+    let (n, value) = split_of(b)?;
+    let from = crate::home::home_address(account).ok_or("this account has no Kotia address")?;
+    let coins = usable(app, &from, &|_| false)?;
+    if coins.iter().filter(|c| c["sats"].as_u64().unwrap_or(0) >= value).count() as u64 >= n {
+        return Ok(json!({"ready": true}));
+    }
+    if waiting(b["old"].as_str(), &|m, p| call(m, p)) {
+        return Ok(json!({"wait": true}));
+    }
+    let mine = crate::home::script_of(&from).ok_or("this account has no Kotia address")?;
+    fund(app, account, vec![json!({"value": value, "script": mine}); n as usize], b["fee"].as_u64().unwrap_or(0))
+}
+
 /// Wie fund; mit `parent` zuerst (und als einzige unbestaetigte) die Ausgaben dieser Transaktion an das Konto
 pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, parent: Option<&str>) -> Result<Value, String> {
     let h = crate::home::home();
@@ -140,10 +206,8 @@ pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, p
         }
     }
     let need: u64 = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum();
-    let mut coins = crate::wallets::coins_on(app, NET, &from)?;
     let from_parent = |c: &Value| parent.is_some_and(|p| c["txid"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(p)));
-    coins.retain(|c| (c["confirmations"].as_u64().unwrap_or(0) > 0 || from_parent(c)) && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
-        && !crate::wallets::blocked(c));
+    let mut coins = usable(app, &from, &from_parent)?;
     if parent.is_some() && !coins.iter().any(from_parent) {
         return Err("The first transaction is not in the mempool (yet): its change cannot be spent.".into());
     }
@@ -178,6 +242,20 @@ mod tests {
     fn a_parent_must_be_a_full_txid() {
         let ok = |p: &str| p.len() == 64 && p.bytes().all(|c| c.is_ascii_hexdigit());
         assert!(ok(&"ab".repeat(32)) && !ok("ab") && !ok(&"zz".repeat(32)));
+    }
+
+    #[test]
+    fn a_split_names_how_many_and_how_much() {
+        assert_eq!(split_of(&json!({"n": 3, "value": 5_000})).unwrap(), (3, 5_000));
+        assert!(split_of(&json!({"n": 0, "value": 5_000})).is_err() && split_of(&json!({"n": 101, "value": 5_000})).is_err());
+        assert!(split_of(&json!({"n": 3, "value": 10})).is_err() && split_of(&json!({"n": 3})).is_err());
+        let t = "ab".repeat(32);
+        assert!(waiting(Some(&t), &|_, _| Ok(json!({"height": null}))) && !waiting(Some(&t), &|_, _| Ok(json!({"height": 5}))));
+        let ask = |e: &'static str| gone(&json!([t]), &move |_, _| Err(e.into()));
+        assert_eq!(ask("No such mempool transaction ab nor in that block").unwrap(), json!({"gone": [t]}));
+        assert!(ask("the node does not answer").is_err() && gone(&json!(["x"]), &|_, _| Ok(json!({}))).is_err());
+        assert_eq!(gone(&json!([t]), &|_, _| Ok(json!({"height": null}))).unwrap(), json!({"gone": []}));
+        assert!(!waiting(Some(&t), &|_, _| Err("unknown".into())) && !waiting(None, &|_, _| Ok(json!({}))));
     }
 
     #[test]

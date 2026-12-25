@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 pub const METHODS: &[&str] = &[
     "mb_status", "mb_tld", "mb_tlds", "mb_ip", "mb_owner", "mb_files", "mb_inscription", "mb_property", "mb_balances", "mb_messages",
     "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events", "mb_apps", "mb_outputs",
-    "mb_properties", "mb_holders", "mb_nft", "mb_nfts", "mb_offers", "mb_offer", "mb_trades",
+    "mb_properties", "mb_holders", "mb_nft", "mb_nfts", "mb_offers", "mb_offer", "mb_trades", "mb_parts",
 ];
 
 type Out = Result<Value, String>;
@@ -401,6 +401,18 @@ pub fn call(st: &Store, method: &str, p: &[Value]) -> Option<Out> {
                 };
                 let (buys, sells): (Vec<Value>, Vec<Value>) = list(b'v', &dex::accept_key)?.into_iter().partition(|x| x["buyer"] == a);
                 Ok(json!({"address": a, "height": st.done(&r)?.0, "offers": list(b's', &dex::offer_key)?, "buys": buys, "sells": sells}))
+            }
+            "mb_parts" => {
+                // [[part id, ..]] (at most 100): sender, size and SHA-256 of each part, null where there is none
+                use sha2::{Digest, Sha256};
+                let list = p.first().and_then(Value::as_array).filter(|l| l.len() <= 100).ok_or("parameter 1: a list of at most 100 part ids")?;
+                let mut out = Vec::new();
+                for x in list {
+                    let id = x.as_str().and_then(id_from_hex).ok_or("not a transaction id")?;
+                    let raw = st.t.get(&r, &key(b'P', &[&id])).map_err(e)?;
+                    out.push(raw.as_deref().and_then(part_of).map_or(Value::Null, |(who, data)| json!({"sender": who, "size": data.len(), "sha": hex(&Sha256::digest(data))})));
+                }
+                Ok(json!(out))
             }
             "mb_apps" => {
                 // all apps, or those of one IP: [tld, ip or name]

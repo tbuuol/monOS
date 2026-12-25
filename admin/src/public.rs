@@ -759,13 +759,14 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                         Err(e) => bad(400, e),
                     }
                 }
-                // ... und ein vom Browser kodierter Befehl als Angebot (gesendet ueber /api/chainsend)
-                ("POST", "/api/mbtx") => {
+                // ... ein vom Browser kodierter Befehl als Angebot (gesendet ueber /api/chainsend) und die Coins fuer die
+                // Teile einer grossen Datei (mbx::split)
+                ("POST", "/api/mbtx" | "/api/mbsplit") => {
                     if !p.limit(&format!("mbtx:{pk}"), 600, 3600) {
                         return bad(429, "too many requests");
                     }
                     let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
-                    match crate::mbx::offer(app, &addr, r.body) {
+                    match if path == "/api/mbtx" { crate::mbx::offer(app, &addr, r.body) } else { crate::mbx::split(app, &addr, r.body) } {
                         Ok(v) => ok(v),
                         Err(e) => bad(400, e),
                     }
@@ -819,8 +820,10 @@ const PUBLIC_WORKERS: usize = 8;
 fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http::Request) {
     {
         let mut body = String::new();
-        // Ord: a file up to ~397,000 bytes (base64) and its reveal (hex) fit in 1 MiB (ord.rs); everything else 160 KiB
-        let limit = if req.url().starts_with("/api/ord/") { 1024 * 1024 } else { 160 * 1024 };
+        // Ord: a file up to ~397,000 bytes (base64) and its reveal (hex) fit in 1 MiB (ord.rs); a MoonBrix command on Kotia
+        // up to 90,000 bytes (hex) and its transaction too (2026-12-25: files over 80,000 bytes failed); everything else 160 KiB
+        let big = ["/api/ord/", "/api/mbtx", "/api/chainsend"].iter().any(|p| req.url().starts_with(p));
+        let limit = if big { 1024 * 1024 } else { 160 * 1024 };
         let _ = req.as_reader().take(limit).read_to_string(&mut body);
         let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         let hdr = |name: &'static str| {
