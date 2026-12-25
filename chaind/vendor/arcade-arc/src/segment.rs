@@ -31,7 +31,7 @@ pub const FAMILY_ORD: u8 = 1;
 /// The families (2 to 8: the other indexes in the same layout, arcade_chaindb::journal: ledger,
 /// profiles, messages, names, tokens, maps, tags; 12 dogefeed from rules version 4) the catalog
 /// lists. Which of them it takes at a height: [`family_at`].
-pub const FAMILIES: &[u8] = &[FAMILY_BLOCKS, FAMILY_ORD, 2, 3, 4, 5, 6, 7, 8, FAMILY_COINS, FAMILY_BLOBS, FAMILY_DOGEFEED, FAMILY_BLOBS_TEMP, FAMILY_DUNES];
+pub const FAMILIES: &[u8] = &[FAMILY_BLOCKS, FAMILY_ORD, 2, 3, 4, 5, 6, 7, 8, FAMILY_COINS, FAMILY_BLOBS, FAMILY_DOGEFEED, FAMILY_BLOBS_TEMP, FAMILY_DUNES, FAMILY_HDPLAY];
 /// The coins each block spends (Martin 2026-11-12): with the blocks, everything the coin tables and the address index
 /// are rebuilt from. Per height: u32 count, then per input of every transaction but the coinbase, in block order: the
 /// coin's txid (32), vout (u32), value (u64), the height it was made at (u32), 1 if a coinbase made it else 0, its
@@ -56,6 +56,11 @@ pub const FAMILY_BLOBS_TEMP: u8 = 13;
 /// from rules version [`params::RULES_DUNES`] (10, with arc roots: [`params::dunes_listed`]); before that an
 /// arcade seals and keeps them, and the catalog refuses them as an unknown family.
 pub const FAMILY_DUNES: u8 = 14;
+/// HDPlay's journals (arcade_chaindb::journal::HDPLAY, docs/HDPLAY.md): the ord rider kept with the maps index, in the
+/// same layout as ord's, from HDPlay's own start block (empty records before it). Listed from rules version
+/// [`params::RULES_HDPLAY`] ([`params::hdplay_listed`]); before that an arcade seals and keeps them, and the catalog
+/// refuses them as an unknown family, as dunes before version 10.
+pub const FAMILY_HDPLAY: u8 = 15;
 
 /// Whether the catalog takes entries of `family` in the ARCADE block at `height`: one of [`FAMILIES`], and dogefeed
 /// only from rules version 4 ([`params::rules_v4`]), Temporary blobs only from rules version 5 ([`params::rules_v5`]);
@@ -63,6 +68,17 @@ pub const FAMILY_DUNES: u8 = 14;
 pub fn family_at(net: &params::Net, family: u8, height: u64) -> bool {
     FAMILIES.contains(&family) && (family != FAMILY_DOGEFEED || params::rules_v4(net, height)) && (family != FAMILY_BLOBS_TEMP || params::rules_v5(net, height))
         && (family != FAMILY_DUNES || params::dunes_listed(net, height))
+        && (family != FAMILY_HDPLAY || params::hdplay_listed(net, height))
+}
+
+/// Whether an ord segment of `chain` ending at `last` reaches the height its rows are packed from
+/// ([`arcade_chain::params::ord_packs_from`]) while the ARCADE block at `height` is still below the rules version they
+/// are listed from ([`arcade_chain::params::ord_packs_rules`]). An arcade with packs neither offers nor attests such a
+/// segment; the catalog still takes one from a release that knows no packs there (catalog::Catalog, `offer`).
+pub fn ord_rows_wait(net: &params::Net, chain: &str, family: u8, last: u64, height: u64) -> bool {
+    family == FAMILY_ORD
+        && arcade_chain::params::ord_packs_from(chain).is_some_and(|h| last >= h as u64)
+        && net.rules_at(height) < arcade_chain::params::ord_packs_rules(chain)
 }
 
 /// Is `chain` (V1.0's key) merge-mined: may its blocks carry AuxPoW (`Format::auxpow`)? Only these have a canonical
@@ -312,7 +328,7 @@ mod tests {
     use super::*;
 
     /// Dunes segments come with rules version 10 (the testnet from 15,000), not with version 9 (ord packs, testnet from
-    /// 13,000); mainnet lists none.
+    /// 13,000); mainnet from block 0.
     #[test]
     fn dunes_are_listed_with_arc_roots_not_with_ord_packs() {
         let (v9, v10) = (params::RULES_V9_HEIGHT, params::RULES_V10_HEIGHT);
@@ -322,8 +338,9 @@ mod tests {
         for h in [v10, v10 + 1, u64::MAX] {
             assert!(family_at(&params::TESTNET, FAMILY_DUNES, h), "dunes not listed at {h}");
         }
+        // Mainnet runs version 10 from block 0: dunes listed from the start.
         for h in [0, v9, v10, u64::MAX] {
-            assert!(!family_at(&params::MAINNET, FAMILY_DUNES, h), "dunes listed on mainnet at {h}");
+            assert!(family_at(&params::MAINNET, FAMILY_DUNES, h), "dunes not listed on mainnet at {h}");
         }
         assert!(family_at(&params::TESTNET, FAMILY_ORD, v9));
     }
@@ -563,7 +580,8 @@ mod tests {
         assert!(!canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, v10 - 1));
         assert!(canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, v10) && canonical_at(&params::TESTNET, "doge", FAMILY_BLOCKS, u64::MAX));
         assert!(!canonical_at(&params::TESTNET, "ltc", FAMILY_BLOCKS, u64::MAX) && !canonical_at(&params::TESTNET, "doge", FAMILY_ORD, u64::MAX));
-        assert!([0, v10, u64::MAX].iter().all(|h| !canonical_at(&params::MAINNET, "doge", FAMILY_BLOCKS, *h)));
+        // Mainnet runs version 10 from block 0: merge-mined blocks are listed in canonical form from the start.
+        assert!([0, v10, u64::MAX].iter().all(|h| canonical_at(&params::MAINNET, "doge", FAMILY_BLOCKS, *h)));
     }
 
     #[test]

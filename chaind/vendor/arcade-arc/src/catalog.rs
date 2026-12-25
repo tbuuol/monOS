@@ -118,6 +118,8 @@ fn line_of(e: &CatalogEntry) -> Line {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Op {
     Offered(Hash),
+    /// `id` was offered again from rules version 12; the candidate it took the place of ([`before_packs`]).
+    Renewed(Hash, Candidate),
     Attested(Hash),
     /// `id` took its span; `dropped` is every entry that was offered for it, `id`'s too; `replaced` the listing it
     /// superseded there (rules version 10).
@@ -152,6 +154,16 @@ pub struct Catalog {
     /// Listings another entry of the same heights took the place of (rules version 10): the one that did, and the
     /// superseded listing's own entry (a batch committed before still proves its replica against it, registry::proof_item).
     superseded: HashMap<Hash, (Hash, CatalogEntry)>,
+}
+
+/// Whether `e`, offered or confirmed in the block at `made`, is an ord entry that reaches its chain's pack height from
+/// before the rules version its packed rows are listed from ([`arcade_chain::params::ord_packs_rules`]), read at
+/// `height`, where that version is in force: its rows may be one for each inscription, which no arcade with packs can
+/// make or check. It can't be confirmed any more, and a listing of it gives way to an entry offered since. Only on the
+/// chains rules version 12 schedules packs on: Dogecoin's, from version 9, were judged without this and still are.
+fn before_packs(net: &Net, e: &CatalogEntry, made: u64, height: u64) -> bool {
+    arcade_chain::params::ord_packs_rules(&e.chain) == 12
+        && segment::ord_rows_wait(net, &e.chain, e.family, e.last, made) && !segment::ord_rows_wait(net, &e.chain, e.family, e.last, height)
 }
 
 fn no(what: &'static str) -> BlockError {
@@ -227,9 +239,11 @@ impl Catalog {
 
     /// Whether `old`, listed, may be superseded at `height` by an entry of the same heights whose root is `canon`ical
     /// (rules version 10): a raw-form listing of a merge-mined chain's blocks with no registered replica, by its
-    /// canonical form ([`Catalog::raw_unheld`]); or an orphaned listing ([`Catalog::orphaned`]), by any other entry.
+    /// canonical form ([`Catalog::raw_unheld`]); an orphaned listing ([`Catalog::orphaned`]), by any other entry; or,
+    /// from rules version 12, an ord listing from before its chain's packed rows were listed ([`before_packs`]), held
+    /// or not: arcades with packs can't hold or check its rows.
     fn supersedable(&self, old: &Listed, canon: bool, height: u64, weights: &impl Weights) -> bool {
-        self.raw_unheld(old, canon, height, weights) || self.orphaned(old, height, weights)
+        self.raw_unheld(old, canon, height, weights) || before_packs(&self.net, &old.entry, old.height, height) || self.orphaned(old, height, weights)
     }
 
     /// A raw-form listing of a merge-mined chain's blocks no one holds, and a canonical entry for it (rules version 10).
@@ -275,9 +289,10 @@ impl Catalog {
     }
 
     /// A candidate in the raw form of a merge-mined chain's blocks once their canonical form applies (rules version
-    /// 10): it can't be confirmed, and its keys don't stand behind it.
-    fn stale(&self, c: &Candidate, height: u64) -> bool {
-        !c.canon && segment::canonical_at(&self.net, &c.entry.chain, c.entry.family, height)
+    /// 10), or an ord one from before its chain's packed rows were listed ([`before_packs`]): it can't be confirmed, and
+    /// its keys don't stand behind it.
+    pub fn stale(&self, c: &Candidate, height: u64) -> bool {
+        !c.canon && segment::canonical_at(&self.net, &c.entry.chain, c.entry.family, height) || before_packs(&self.net, &c.entry, c.at[0], height)
     }
 
     /// Take in a block's catalog entries and attestations, in the block's order. Other items
@@ -324,9 +339,14 @@ impl Catalog {
         if !segment::family_at(&self.net, e.family, height) {
             return Err(no("catalog entry: no such family"));
         }
-        // Packed ord rows (arcade_ledger::ordpack) are listed from rules version 9 only (params::rules_v9).
+        // Packed ord rows (arcade_ledger::ordpack) of Dogecoin are listed from rules version 9 only (params::rules_v9).
+        // The chains whose packs came with version 12 are NOT refused before it: releases that don't know version 12
+        // take such an entry (rows one for each inscription, as they make them), so refusing it here would split the
+        // chain between releases. What was offered or listed that way gives way from version 12 instead
+        // ([`before_packs`]), and this release's own packed rows aren't offered earlier (segment::ord_rows_wait).
         if e.family == segment::FAMILY_ORD
             && !params::rules_v9(&self.net, height)
+            && arcade_chain::params::ord_packs_rules(&e.chain) == 9
             && arcade_chain::params::ord_packs_from(&e.chain).is_some_and(|h| e.last >= h as u64)
         {
             return Err(no("catalog entry: packed ord rows are listed from rules version 9"));
@@ -358,7 +378,11 @@ impl Catalog {
         if self.removed.contains(&id) {
             return Err(no("catalog entry: proved wrong before"));
         }
-        if self.waiting.contains_key(&id) {
+        // One offered before its chain's packed rows were listed can't be confirmed any more ([`before_packs`]); the
+        // same bytes offered again from then on start afresh. (A segment's id doesn't name its poster: without this,
+        // anyone could offer the right packed rows early and keep them from ever being listed.)
+        let renewed = self.waiting.get(&id).is_some_and(|c| before_packs(&self.net, &c.entry, c.at[0], height));
+        if self.waiting.contains_key(&id) && !renewed {
             return Err(no("catalog entry: offered already"));
         }
         if self.listed.contains_key(&id) || self.superseded.contains_key(&id) {
@@ -370,8 +394,11 @@ impl Catalog {
         if self.stands(&line, e.first, &e.poster, height) {
             return Err(no("catalog entry: its poster stands behind another for these heights"));
         }
-        self.waiting.insert(id, Candidate { entry: e.clone(), behind: vec![e.poster], canon, at: vec![height] });
-        undo.0.push(Op::Offered(id));
+        let was = self.waiting.insert(id, Candidate { entry: e.clone(), behind: vec![e.poster], canon, at: vec![height] });
+        undo.0.push(match was {
+            Some(old) => Op::Renewed(id, old),
+            None => Op::Offered(id),
+        });
         self.settle(&id, height, weights, undo);
         Ok(())
     }
@@ -409,8 +436,9 @@ impl Catalog {
         if old.as_ref().is_some_and(|old| old.entry.last != c.entry.last || !self.supersedable(old, c.canon, height, weights)) {
             return;
         }
-        // Replacing an orphaned listing (not a raw merge-mined one by its canonical form): recent backers only, two or more.
-        let recent_only = old.as_ref().is_some_and(|old| !self.raw_unheld(old, c.canon, height, weights));
+        // Replacing an orphaned listing (not a raw merge-mined one by its canonical form, nor one from before packs, whose
+        // rivals were all offered since): recent backers only, two or more.
+        let recent_only = old.as_ref().is_some_and(|old| !self.raw_unheld(old, c.canon, height, weights) && !before_packs(&self.net, &old.entry, old.height, height));
         let behind = self.counted(c, recent_only, height, weights);
         let half = behind * 2 > weights.total();
         let light = !half && light_family(&self.net, c.entry.family, height) && behind * 10 > weights.total();
@@ -493,6 +521,9 @@ impl Catalog {
             match op {
                 Op::Offered(id) => {
                     self.waiting.remove(&id);
+                }
+                Op::Renewed(id, old) => {
+                    self.waiting.insert(id, old);
                 }
                 Op::Attested(id) => {
                     let c = self.waiting.get_mut(&id).expect("it waited");
@@ -725,12 +756,12 @@ pub(crate) mod tests {
         let mut c = Catalog::new(NET4, FULL);
         c.apply(&[Item::CatalogEntry(b)], 10, &over).unwrap();
         assert!(c.get(&bid).is_some_and(|l| l.light));
-        // Which families a tenth lists, by version; mainnet has no version 4, so its index families need half.
+        // Which families a tenth lists, by version; mainnet runs version 4 from block 0, so a tenth lists them all there.
         for f in segment::FAMILIES.iter().copied() {
             let raw = f == segment::FAMILY_BLOCKS || f == segment::FAMILY_COINS;
             assert_eq!(light_family(&NET4, f, 9), raw);
             assert!(light_family(&NET4, f, 10));
-            assert!((0..1_000_000).step_by(997).all(|h| !light_family(&MAINNET, f, h) || raw));
+            assert!((0..1_000_000).step_by(997).all(|h| light_family(&MAINNET, f, h)));
         }
     }
 
@@ -795,8 +826,9 @@ pub(crate) mod tests {
         for at in [params::RULES_V7_HEIGHT, v9 - 1, v9, v9 + 1] {
             assert_eq!(offer(&below, at), Ok(()), "at block {at}");
         }
-        // A chain without packs, and another family of Dogecoin's, are not this rule's business at any height.
-        let mut pep = entry_on(&TESTNET, &secret(1), "pep", 0, last_plain + 1, just_full(last_plain + 2), 1);
+        // A chain without packs (Kotia has no ord index), and another family of Dogecoin's, are not this rule's business
+        // at any height.
+        let mut pep = entry_on(&TESTNET, &secret(1), "kot", 0, last_plain + 1, just_full(last_plain + 2), 1);
         pep.family = segment::FAMILY_ORD;
         pep.sig = block::sign(&secret(1), &pep.message(&TESTNET));
         let blocks = entry_on(&TESTNET, &secret(1), "doge", 0, last_plain + 1, just_full(last_plain + 2), 1);
@@ -804,13 +836,148 @@ pub(crate) mod tests {
             assert_eq!(offer(&pep, at), Ok(()));
             assert_eq!(offer(&blocks, at), Ok(()));
         }
-        // Mainnet has no version 9: it lists no packed ord rows at any height.
+        // Mainnet runs version 9 from block 0 (with the testnet's other versions): it lists packed ord rows at every height.
         let mut main = entry_on(&MAINNET, &secret(1), "doge", 0, last_plain + 1, just_full(last_plain + 2), 1);
         main.family = segment::FAMILY_ORD;
         main.sig = block::sign(&secret(1), &main.message(&MAINNET));
         for at in [1, v9, params::MAINNET_V8_HEIGHT, params::MAINNET_V8_HEIGHT + 1_000_000] {
-            assert_eq!(Catalog::new(MAINNET, FULL).apply(&[Item::CatalogEntry(main.clone())], at, &held()).map(|_| ()), Err(packed()), "mainnet at block {at}");
+            assert_eq!(Catalog::new(MAINNET, FULL).apply(&[Item::CatalogEntry(main.clone())], at, &held()).map(|_| ()), Ok(()), "mainnet at block {at}");
         }
+    }
+
+    /// `who`'s ord entry for ranges `0..=to` of `chain`.
+    fn ord_entry(net: &Net, who: u8, chain: &str, to: u64, root: u8) -> CatalogEntry {
+        let mut e = entry_on(net, &secret(who), chain, 0, to, (to + 1) * RANGE * (segment::ROW + segment::least_unit(segment::FAMILY_ORD)) + FULL, root);
+        e.family = segment::FAMILY_ORD;
+        e.sig = block::sign(&secret(who), &e.message(net));
+        e
+    }
+
+    /// Releases that don't know rules version 12 take an ord entry of any chain but
+    /// Dogecoin's at every testnet height, so this one must too, or a block with one splits the chain by release. Only
+    /// what this arcade offers and attests itself waits for block 25,000.
+    #[test]
+    fn an_ord_entry_older_releases_take_is_taken_below_rules_version_12_too() {
+        let v12 = params::RULES_V12_HEIGHT;
+        assert_eq!(v12, 25_000);
+        let offer = |net: Net, e: &CatalogEntry, at: u64| Catalog::new(net, FULL).apply(&[Item::CatalogEntry(e.clone())], at, &held()).map(|_| ());
+        for chain in ["ltc", "btc", "jkc", "ltctest", "pep", "dgb", "dgbtest", "flop", "wjk"] {
+            let h = arcade_chain::params::ord_packs_from(chain).unwrap_or_else(|| panic!("{chain} has packs")) as u64;
+            assert_eq!(h % RANGE, 0, "{chain}: a whole segment either way");
+            assert_eq!(arcade_chain::params::ord_packs_rules(chain), 12, "{chain}");
+            let reaching = ord_entry(&TESTNET, 1, chain, h / RANGE, 1);
+            let below = ord_entry(&TESTNET, 1, chain, h / RANGE - 1, 1);
+            for at in [params::RULES_V9_HEIGHT, params::RULES_V11_HEIGHT, v12 - 1, v12, v12 + 1, 1_000_000] {
+                assert_eq!(offer(TESTNET, &reaching, at), Ok(()), "{chain} at block {at}");
+                assert_eq!(offer(TESTNET, &below, at), Ok(()), "{chain} below its pack height at block {at}");
+                // What this arcade offers itself: packed rows from version 12 only.
+                assert_eq!(segment::ord_rows_wait(&TESTNET, chain, segment::FAMILY_ORD, reaching.last, at), at < v12, "{chain} at block {at}");
+                assert!(!segment::ord_rows_wait(&TESTNET, chain, segment::FAMILY_ORD, below.last, at));
+                assert!(!segment::ord_rows_wait(&TESTNET, chain, segment::FAMILY_BLOCKS, reaching.last, at));
+            }
+        }
+        // Dogecoin's packs came with version 9 and stay with it: refused below it, as in every release.
+        assert_eq!(arcade_chain::params::ord_packs_rules("doge"), 9);
+        let doge = ord_entry(&TESTNET, 1, "doge", arcade_chain::params::ord_packs_from("doge").unwrap() as u64 / RANGE, 1);
+        assert_eq!(offer(TESTNET, &doge, params::RULES_V9_HEIGHT - 1), Err(no("catalog entry: packed ord rows are listed from rules version 9")));
+        assert_eq!(offer(TESTNET, &doge, params::RULES_V9_HEIGHT), Ok(()));
+        // Mainnet has no version 12: nothing is refused that older releases take, and this arcade offers none.
+        let main = ord_entry(&MAINNET, 1, "ltc", arcade_chain::params::ord_packs_from("ltc").unwrap() as u64 / RANGE, 1);
+        assert_eq!(offer(MAINNET, &main, 1), Ok(()));
+        assert!(segment::ord_rows_wait(&MAINNET, "ltc", segment::FAMILY_ORD, main.last, u64::MAX));
+    }
+
+    /// Weights with every segment held by one replica that isn't its poster's.
+    struct HeldAll(Held);
+
+    impl Weights for HeldAll {
+        fn weight(&self, key: &Key) -> u64 {
+            self.0.weight(key)
+        }
+        fn total(&self) -> u128 {
+            self.0.total()
+        }
+        fn holders(&self, _: &Hash) -> u64 {
+            1
+        }
+    }
+
+    /// An ord listing from before its chain's packed rows were listed gives way from rules version 12 on to an entry of
+    /// its heights offered since, held or not; one that only waited can't be confirmed any more. Taking the blocks back
+    /// brings every state back.
+    #[test]
+    fn from_rules_version_12_ord_rows_from_before_packs_give_way() {
+        let (net, v12) = (TESTNET, params::RULES_V12_HEIGHT);
+        let w = HeldAll(held());
+        let to = arcade_chain::params::ord_packs_from("ltc").unwrap() as u64 / RANGE;
+        let old = ord_entry(&net, 3, "ltc", to, 1);
+        let old_id = old.segment(&net);
+        let new = ord_entry(&net, 2, "ltc", to, 2);
+        let new_id = new.segment(&net);
+
+        // Listed below version 12 (30 of 100 behind it): nothing takes its place there.
+        let mut c = Catalog::new(net, FULL);
+        c.apply(&[Item::CatalogEntry(old.clone())], v12 - 2, &w).unwrap();
+        assert!(c.get(&old_id).is_some());
+        assert!(!c.may_supersede(&old_id, v12 - 1, &w));
+        assert_eq!(c.clone().apply(&[Item::CatalogEntry(new.clone())], v12 - 1, &w), Err(no("catalog entry: not the next segment of its chain")));
+        // From version 12 an entry of the same heights does, though someone holds the old one.
+        assert!(c.may_supersede(&old_id, v12, &w));
+        let before = c.clone();
+        let u = c.apply(&[Item::CatalogEntry(new.clone())], v12, &w).unwrap();
+        assert_eq!(u.superseded(), vec![old_id]);
+        assert_eq!((c.superseded_by(&old_id), c.get(&new_id).map(|l| l.height)), (Some(new_id), Some(v12)));
+        assert_eq!(c.next("ltc", segment::FAMILY_ORD), (to + 1) * RANGE);
+        // A listing made from version 12 on stays.
+        assert!(!c.may_supersede(&new_id, v12 + 1, &w));
+        c.undo(u);
+        assert_eq!(c, before);
+        // Dogecoin's rows are packed from rules version 9: a listing from before it isn't touched, by any version.
+        let early = TESTNET.rules.iter().find(|r| r.0 == 9).unwrap().1 - 1;
+        let doge = ord_entry(&net, 3, "doge", arcade_chain::params::ord_packs_from("doge").unwrap() as u64 / RANGE, 1);
+        assert!(segment::ord_rows_wait(&net, "doge", segment::FAMILY_ORD, doge.last, early));
+        assert!([early + 1, v12 - 1, v12].iter().all(|h| !before_packs(&net, &doge, early, *h)));
+        assert!(before_packs(&net, &old, early, v12));
+        // One that ends below the pack height stays as well, and so does another family's.
+        let below = ord_entry(&net, 3, "ltc", to - 1, 1);
+        let blocks = entry_on(&net, &secret(3), "ltc", 0, to, just_full(to + 1), 1);
+        let mut c = Catalog::new(net, FULL);
+        c.apply(&[Item::CatalogEntry(below.clone()), Item::CatalogEntry(blocks.clone())], v12 - 2, &w).unwrap();
+        assert!(!c.may_supersede(&below.segment(&net), v12, &w) && !c.may_supersede(&blocks.segment(&net), v12, &w));
+
+        // One that only waits (10 of 100): from version 12 attestations don't confirm it, and its backers may stand
+        // behind another entry.
+        let waits = ord_entry(&net, 1, "ltc", to, 1);
+        let mut c = Catalog::new(net, FULL);
+        c.apply(&[Item::CatalogEntry(waits)], v12 - 1, &w).unwrap();
+        let before = c.clone();
+        let u = c.apply(&[Item::Attest(attest_on(&net, &secret(4), old_id))], v12, &w).unwrap();
+        assert!(c.get(&old_id).is_none() && c.waiting(&old_id).is_some());
+        let u2 = c.apply(&[Item::CatalogEntry(ord_entry(&net, 4, "ltc", to, 2))], v12 + 1, &w).unwrap();
+        assert!(c.get(&new_id).is_some() && c.waiting(&old_id).is_none());
+        c.undo(u2);
+        c.undo(u);
+        assert_eq!(c, before);
+
+        // The right packed rows offered early by someone don't keep them out: offered again, they start afresh, with
+        // none of the keys behind them from before.
+        let mut c = Catalog::new(net, FULL);
+        c.apply(&[Item::CatalogEntry(ord_entry(&net, 1, "ltc", to, 2))], v12 - 1, &w).unwrap();
+        let before = c.clone();
+        assert_eq!(c.clone().apply(&[Item::CatalogEntry(new.clone())], v12 - 1, &w), Err(no("catalog entry: offered already")));
+        let u = c.apply(&[Item::CatalogEntry(new.clone())], v12, &w).unwrap();
+        assert_eq!(c.get(&new_id).map(|l| l.entry.poster), Some(key(2)));
+        c.undo(u);
+        assert_eq!(c, before);
+        let few = HeldAll(Held(vec![(key(1), 60), (key(2), 5), (key(3), 35)]));
+        let mut c = Catalog::new(net, FULL);
+        c.apply(&[Item::CatalogEntry(ord_entry(&net, 2, "ltc", to, 2))], v12 - 1, &few).unwrap();
+        let before = c.clone();
+        let u = c.apply(&[Item::CatalogEntry(new.clone())], v12, &few).unwrap();
+        assert_eq!(c.waiting(&new_id).map(|x| (x.behind.clone(), x.at.clone())), Some((vec![key(2)], vec![v12])), "5 of 100: it waits, afresh");
+        assert_eq!(c.clone().apply(&[Item::CatalogEntry(new)], v12 + 1, &few), Err(no("catalog entry: offered already")));
+        c.undo(u);
+        assert_eq!(c, before);
     }
 
     #[test]
@@ -831,11 +998,11 @@ pub(crate) mod tests {
             }
             r
         };
-        // Below version 4 (and on mainnet, which has none): refused as an unknown family is (13 is one).
+        // Below version 4: refused as an unknown family is (13 is one). Mainnet runs version 4 from block 0: taken.
         let d = of(&NET4, segment::FAMILY_DOGEFEED);
         assert_eq!(offer(&mut Catalog::new(NET4, FULL), &d, 9), Err(unknown()));
         assert_eq!(offer(&mut Catalog::new(NET4, FULL), &of(&NET4, 13), 9), Err(unknown()));
-        assert_eq!(offer(&mut Catalog::new(MAINNET, FULL), &of(&MAINNET, segment::FAMILY_DOGEFEED), 500_000), Err(unknown()));
+        assert_ne!(offer(&mut Catalog::new(MAINNET, FULL), &of(&MAINNET, segment::FAMILY_DOGEFEED), 500_000), Err(unknown()));
         assert!(Catalog::new(NET4, FULL).list_at_genesis(&[d.clone()]).is_err(), "nor in block 0's list");
         // From version 4: taken as any family; an unknown family and collections (11, kept, not listed) still aren't.
         let mut c = Catalog::new(NET4, FULL);

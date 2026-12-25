@@ -95,6 +95,11 @@ pub struct Net {
     pub wif_version: u8,
     /// Mixed into every hash and signature, so nothing made for one network is valid on the other.
     pub tag: &'static [u8],
+    /// Mixed into a segment's place ([`crate::block::slot`]), the mask every sealed leaf is made from, and nothing
+    /// else. The same on the testnet and mainnet ([`SEAL_TAG`]), so a sealed copy made on the testnet is a replica on
+    /// mainnet as it stands: no arcade seals again for mainnet's genesis list. Catalog entries, segment ids, commits,
+    /// proofs, openings and signatures all stay under `tag`, so nothing made on one network counts as an act on the other.
+    pub seal_tag: &'static [u8],
     /// Block 0's time (seconds since 1970, UTC). `None` until the testnet's date is set.
     pub genesis_time: Option<u64>,
     /// The listed chains (§2.3), by V1.0's keys: only their segments can be in the catalog. Consensus reads them at a
@@ -135,8 +140,9 @@ pub const BLOB_TEMPORARY: u64 = 90 * 24 * 3600;
 /// [`rules_v5`]. Version 6 (Martin 2026-11-19): see [`rules_v6`]. Version 7 (OP_SIZE): see [`rules_v7`]. Version 8 (work stamps): see
 /// [`rules_v8`]. Version 9 (ord packs): see [`rules_v9`]. Version 10 (arc roots: canonical roots for merge-mined blocks,
 /// orphan listings replaced, docs/ARC-ROOTS.md; and the dunes family listed, [`RULES_DUNES`]): see [`rules_v10`].
-/// Version 11 (an audit pick of a superseded replica goes with it): see [`rules_v11`].
-pub const RULES_KNOWN: u32 = 11;
+/// Version 11 (an audit pick of a superseded replica goes with it): see [`rules_v11`]. Version 12 (ord packs on every
+/// chain): see [`rules_v12`].
+pub const RULES_KNOWN: u32 = 12;
 
 /// The testnet height rules version 6 starts at (CONSENSUS: set in the release that ships it, ahead of the tip; this is
 /// a placeholder until then). [`TESTNET`]'s schedule reads it.
@@ -170,6 +176,13 @@ pub const RULES_V10_HEIGHT: u64 = 15_000;
 /// in the release that ships it). An arcade that doesn't know version 11 (before v0.1.227) stops at this block. Not
 /// next to an epoch's end. [`TESTNET`]'s schedule reads it; nothing else names the number. Mainnet: no version 11.
 pub const RULES_V11_HEIGHT: u64 = 16_700;
+
+/// The testnet height rules version 12 (ord packs on every chain, [`rules_v12`]) starts at (CONSENSUS): set ahead of
+/// the tip, which was 22,028 on 2026-12-23 (about five days of blocks ahead). The release that ships it must be out well
+/// before this height: an arcade that doesn't know version 12 stops at this block. Not next to an epoch's end.
+/// [`TESTNET`]'s schedule reads it; nothing else names the number. Mainnet: not scheduled here (a mainnet that starts
+/// at a later version starts at 12).
+pub const RULES_V12_HEIGHT: u64 = 25_000;
 
 /// Whether rules version 4 applies to the block at `height` (testnet only so far; the height is set in the release
 /// that ships it, about a day ahead): Shibacoin, Bellscoin, Luckycoin and Junkcoin listed and the
@@ -220,7 +233,7 @@ pub fn rules_v8(net: &Net, height: u64) -> bool {
 /// only. Their rows are in a form releases before this one can't read (they would take a pack's anchor row for an
 /// inscription), and a release that doesn't know version 9 stops at its first block, so none of them ever takes such
 /// a segment. It does not switch on version 8 (work stamps: [`rules_v8`] needs 8 in the schedule itself). The testnet:
-/// from [`RULES_V9_HEIGHT`]. Mainnet: not scheduled, so no packed ord segment is listed there.
+/// from [`RULES_V9_HEIGHT`]. Mainnet: from block 0.
 pub fn rules_v9(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= 9
 }
@@ -229,7 +242,7 @@ pub fn rules_v9(net: &Net, height: u64) -> bool {
 /// blocks segments offered from here have a canonical root (each block's AuxPoW left out, crate::segment::canonical_unit),
 /// a raw-form one of those with no registered replica may be superseded by its canonical form, and a listing no one
 /// but its poster has held for [`Net::orphan_periods`] audit periods may be replaced (crate::catalog). The catalog takes
-/// the dunes family from it too ([`dunes_listed`]). The testnet: from [`RULES_V10_HEIGHT`]. Mainnet: not scheduled.
+/// the dunes family from it too ([`dunes_listed`]). The testnet: from [`RULES_V10_HEIGHT`]. Mainnet: from block 0.
 pub fn rules_v10(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= 10
 }
@@ -238,9 +251,19 @@ pub fn rules_v10(net: &Net, height: u64) -> bool {
 /// (rules version 10), the audit picks of the replicas that go with it go too (crate::registry), instead of staying
 /// to be missed and costing their owner the whole period at its turn (the_wizard, testnet block 15,796). Replicas
 /// removed by a fraud proof or an unanswered reveal demand keep their picks. The testnet: from [`RULES_V11_HEIGHT`].
-/// Mainnet: not scheduled.
+/// Mainnet: from block 0.
 pub fn rules_v11(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= 11
+}
+
+/// Whether rules version 12 applies to the block at `height` (ord packs on every chain, arcade_ledger::ordpack): ord
+/// segments of the chains `arcade_chain::params::ORD_PACKS_FROM` lists with Dogecoin (Litecoin, Bitcoin, Junkcoin,
+/// Pepecoin, DigiByte, the others and their testnets), from their pack heights, are listed from here
+/// (`arcade_chain::params::ord_packs_rules`). Before it an arcade with packs offers none (`segment::ord_rows_wait`), but
+/// the catalog still takes the entry of a release that knows no packs there, as that release does; from here such a
+/// listing gives way to one offered since. The testnet: from [`RULES_V12_HEIGHT`]. Mainnet: not scheduled.
+pub fn rules_v12(net: &Net, height: u64) -> bool {
+    net.rules_at(height) >= 12
 }
 
 /// Audit periods a listing must go without a registered replica (other than its poster's) before another entry for
@@ -261,6 +284,16 @@ pub const RULES_DUNES: u32 = 10;
 /// mainnet not yet.
 pub fn dunes_listed(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= RULES_DUNES
+}
+
+/// The rules version from which the catalog takes HDPlay's journals (docs/HDPLAY.md, segment::FAMILY_HDPLAY): a
+/// proposal, the first version no other proposal takes (12 is ord packs on every chain, #209; 13 is #215's); no network
+/// schedules it yet, so they are sealed and kept, not paid.
+pub const RULES_HDPLAY: u32 = 14;
+
+/// Whether the catalog takes HDPlay segments at `height` ([`RULES_HDPLAY`]): only where a network schedules it.
+pub fn hdplay_listed(net: &Net, height: u64) -> bool {
+    net.rules_at(height) >= RULES_HDPLAY
 }
 
 /// The mainnet height rules version 8 starts at (CONSENSUS): ten years of 150-second blocks after genesis (10 ×
@@ -342,9 +375,11 @@ pub const PROTOCOL: u32 = 1;
 pub const MIN_PROTOCOL: u32 = 1;
 
 impl Net {
-    /// The rules version a block at `height` carries.
+    /// The rules version a block at `height` carries: the highest one scheduled at or below it. Versions never go
+    /// down, so an entry for 8 after a higher version (mainnet's work stamps, a time capsule after version 11 from
+    /// block 0) only switches work stamps on ([`rules_v8`]); for a schedule that rises it is its last entry, as before.
     pub fn rules_at(&self, height: u64) -> u32 {
-        self.rules.iter().rev().find(|(_, from)| *from <= height).map_or(1, |(v, _)| *v)
+        self.rules.iter().filter(|(_, from)| *from <= height).map(|(v, _)| *v).max().unwrap_or(1)
     }
 
     /// The listed chains (§2.3) for the block at `height`: `listed`, and `listed_v4` where [`rules_v4`] holds. A catalog
@@ -360,6 +395,10 @@ impl Net {
     }
 }
 
+/// The seal domain the testnet and mainnet share ([`Net::seal_tag`]): the testnet's own tag, so every replica already
+/// sealed on the testnet keeps its mask.
+pub const SEAL_TAG: &[u8] = b"ARCADE/arctest";
+
 pub const MAINNET: Net = Net {
     key: "arc",
     chain_no: 1000,
@@ -367,6 +406,7 @@ pub const MAINNET: Net = Net {
     p2sh_version: 0x1c,
     wif_version: 0x97,
     tag: b"ARCADE/arc",
+    seal_tag: SEAL_TAG,
     // 2027-01-01 00:00:00 UTC.
     genesis_time: Some(1_798_761_600),
     listed: &["arc", "pep", "peptest", "doge", "dgb", "flop", "wjk", "kot", "ltc", "btc"],
@@ -374,8 +414,13 @@ pub const MAINNET: Net = Net {
     // testnet only, and mainnet has no version 4 height).
     listed_v4: &[],
     block_seconds: BLOCK_SECONDS,
-    // Version 8 (work stamps) from [`MAINNET_V8_HEIGHT`], about ten years in (§14.27).
-    rules: &[(2, 0), (8, MAINNET_V8_HEIGHT)],
+    // Every version the testnet runs, from block 0 (SadFrog 2026-12-20: "add all rules from testnets versions onto
+    // mainnet from block 0"): time keepers (2), blobs (3), #6/#10/#11/#14/#20 (4, with mainnet's draw weight wait kept,
+    // [`draw_weight_wait`]), fog storage (5), the Permanent floor and upgrades (6), OP_SIZE (7), ord packs (9), arc roots
+    // and dunes (10), a superseded replica's picks (11). Version 8 (work stamps) stays a time capsule from
+    // [`MAINNET_V8_HEIGHT`], about ten years in (§14.27): it switches stamps on there and the version stays 11
+    // ([`Net::rules_at`]).
+    rules: &[(11, 0), (8, MAINNET_V8_HEIGHT)],
     audit_period: AUDIT_PERIOD_BLOCKS,
     blob_window: BLOB_WINDOW,
     blob_temporary: BLOB_TEMPORARY,
@@ -389,6 +434,7 @@ pub const TESTNET: Net = Net {
     p2sh_version: 0x57,
     wif_version: 0xd3,
     tag: b"ARCADE/arctest",
+    seal_tag: SEAL_TAG,
     genesis_time: None,
     // The main network's, and the other test chains: small, so cheap to try things on.
     listed: &["arctest", "pep", "peptest", "doge", "dgb", "dgbtest", "flop", "wjk", "kot", "ltc", "ltctest", "btc"],
@@ -405,8 +451,8 @@ pub const TESTNET: Net = Net {
     // and older arcades would read it as an update to make.
     // Version 9 (ord packs in the catalog) from [`RULES_V9_HEIGHT`]: the schedule goes from 7 straight to 9. Version 10
     // (arc roots and the dunes family) from [`RULES_V10_HEIGHT`]. Version 11 (a superseded replica's audit picks go
-    // with it) from [`RULES_V11_HEIGHT`].
-    rules: &[(3, 0), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT), (9, RULES_V9_HEIGHT), (10, RULES_V10_HEIGHT), (11, RULES_V11_HEIGHT)],
+    // with it) from [`RULES_V11_HEIGHT`]. Version 12 (ord packs on every chain) from [`RULES_V12_HEIGHT`].
+    rules: &[(3, 0), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT), (9, RULES_V9_HEIGHT), (10, RULES_V10_HEIGHT), (11, RULES_V11_HEIGHT), (12, RULES_V12_HEIGHT)],
     audit_period: AUDIT_PERIOD_BLOCKS,
     blob_window: BLOB_WINDOW,
     blob_temporary: BLOB_TEMPORARY,
@@ -455,13 +501,15 @@ mod tests {
         // Version 6 on the testnet from its constant, after version 5.
         assert_eq!(TESTNET.rules_at(RULES_V6_HEIGHT - 1), 5);
         assert!(!rules_v6(&TESTNET, RULES_V6_HEIGHT - 1) && rules_v6(&TESTNET, RULES_V6_HEIGHT));
-        // Mainnet: none of them until version 8's height, ten years in (rules versions add up, §14.27).
-        assert!(!rules_v6(&MAINNET, MAINNET_V8_HEIGHT - 1) && rules_v6(&MAINNET, MAINNET_V8_HEIGHT));
+        // Mainnet: every version up to 11 from block 0, work stamps only from version 8's own height (§14.27), and the
+        // version never drops back to 8 there.
+        assert!(rules_v6(&MAINNET, 0) && rules_v11(&MAINNET, 0) && !rules_v8(&MAINNET, MAINNET_V8_HEIGHT - 1) && rules_v8(&MAINNET, MAINNET_V8_HEIGHT));
+        assert_eq!((MAINNET.rules_at(0), MAINNET.rules_at(MAINNET_V8_HEIGHT), MAINNET.rules_at(u64::MAX)), (11, 11, 11));
         // Version 7 after version 6, at a height not next to an epoch's end.
         assert!(RULES_V6_HEIGHT < RULES_V7_HEIGHT && !(80..100).contains(&(RULES_V7_HEIGHT % 100)));
         assert_eq!(TESTNET.rules_at(RULES_V7_HEIGHT - 1), 6);
         assert!(!rules_v7(&TESTNET, RULES_V7_HEIGHT - 1) && rules_v7(&TESTNET, RULES_V7_HEIGHT));
-        assert!(!rules_v7(&MAINNET, MAINNET_V8_HEIGHT - 1));
+        assert!(rules_v7(&MAINNET, 0));
         // Version 9 (ord packs) doesn't switch on version 8 (work stamps): only a schedule's own 8 does.
         let v9 = Net { rules: &[(3, 0), (4, 1_000), (7, 2_000), (9, 3_000)], ..TESTNET };
         assert!(rules_v9(&v9, 3_000) && !rules_v8(&v9, 3_000) && !rules_v8(&v9, 1_000_000));
@@ -469,7 +517,11 @@ mod tests {
         assert!(rules_v8(&v8_9, 2_000) && rules_v8(&v8_9, 3_000) && !rules_v9(&v8_9, 2_999));
         // The testnet's own schedule: 9 from its constant, straight after 7, and never 8 (work stamps are not
         // scheduled there); the versions before keep their heights.
-        assert_eq!(TESTNET.rules, &[(3, 0), (4, 1_000), (5, 2_150), (6, 2_725), (7, 4_247), (9, 13_000), (10, 15_000), (11, RULES_V11_HEIGHT)]);
+        assert_eq!(TESTNET.rules, &[(3, 0), (4, 1_000), (5, 2_150), (6, 2_725), (7, 4_247), (9, 13_000), (10, 15_000), (11, RULES_V11_HEIGHT), (12, RULES_V12_HEIGHT)]);
+        // Version 12 (ord packs on every chain) after 11, at a height not next to an epoch's end.
+        assert!(RULES_V11_HEIGHT < RULES_V12_HEIGHT && !(80..100).contains(&(RULES_V12_HEIGHT % 100)));
+        assert_eq!((TESTNET.rules_at(RULES_V12_HEIGHT - 1), TESTNET.rules_at(RULES_V12_HEIGHT)), (11, 12));
+        assert!(!rules_v12(&TESTNET, RULES_V12_HEIGHT - 1) && rules_v12(&TESTNET, RULES_V12_HEIGHT) && !rules_v12(&MAINNET, u64::MAX));
         assert_eq!(RULES_V9_HEIGHT, 13_000);
         assert!(RULES_V7_HEIGHT < RULES_V9_HEIGHT && !(80..100).contains(&(RULES_V9_HEIGHT % 100)));
         assert_eq!((TESTNET.rules_at(RULES_V9_HEIGHT - 1), TESTNET.rules_at(RULES_V9_HEIGHT), TESTNET.rules_at(RULES_V10_HEIGHT - 1)), (7, 9, 9));
@@ -481,9 +533,9 @@ mod tests {
         // Version 11 (a superseded replica's picks go with it) from its constant, straight after 10; not next to an
         // epoch's end; never on mainnet.
         assert!(RULES_V10_HEIGHT < RULES_V11_HEIGHT && !(80..100).contains(&(RULES_V11_HEIGHT % 100)));
-        assert_eq!((TESTNET.rules_at(RULES_V11_HEIGHT), TESTNET.rules_at(u64::MAX)), (11, 11));
+        assert_eq!((TESTNET.rules_at(RULES_V11_HEIGHT), TESTNET.rules_at(RULES_V12_HEIGHT - 1), TESTNET.rules_at(u64::MAX)), (11, 11, 12));
         assert!(!rules_v11(&TESTNET, RULES_V11_HEIGHT - 1) && rules_v11(&TESTNET, RULES_V11_HEIGHT) && rules_v10(&TESTNET, RULES_V11_HEIGHT));
-        assert!([0, RULES_V11_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX].iter().all(|h| !rules_v11(&MAINNET, *h)));
+        assert!([0, RULES_V11_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX].iter().all(|h| rules_v11(&MAINNET, *h)));
         assert!(!rules_v10(&TESTNET, RULES_V10_HEIGHT - 1) && rules_v10(&TESTNET, RULES_V10_HEIGHT) && rules_v10(&TESTNET, u64::MAX));
         assert!(!dunes_listed(&TESTNET, RULES_V10_HEIGHT - 1) && dunes_listed(&TESTNET, RULES_V10_HEIGHT) && dunes_listed(&TESTNET, u64::MAX));
         assert!(rules_v9(&TESTNET, RULES_V10_HEIGHT) && rules_v9(&TESTNET, RULES_V10_HEIGHT - 1));
@@ -494,14 +546,19 @@ mod tests {
         }
         assert!(rules_v4(&TESTNET, 1_000) && !rules_v4(&TESTNET, 999) && rules_v5(&TESTNET, 2_150) && !rules_v5(&TESTNET, 2_149));
         assert!([rules_v4, rules_v5, rules_v6, rules_v7].iter().all(|f| f(&TESTNET, RULES_V9_HEIGHT) && f(&TESTNET, RULES_V9_HEIGHT - 1)));
-        // Mainnet's schedule is as it was: no version 9 or 10 at any height, work stamps from their own height only.
-        assert_eq!(MAINNET.rules, &[(2, 0), (8, MAINNET_V8_HEIGHT)]);
-        assert!([0, RULES_V9_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX].iter().all(|h| !rules_v9(&MAINNET, *h)));
-        assert!([0, RULES_V10_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX].iter().all(|h| !rules_v10(&MAINNET, *h) && !dunes_listed(&MAINNET, *h)));
-        // Every version scheduled on the real networks is one this arcade knows.
+        // Mainnet's schedule: the testnet's versions from block 0, work stamps from their own height only.
+        assert_eq!(MAINNET.rules, &[(11, 0), (8, MAINNET_V8_HEIGHT)]);
+        assert!([0, RULES_V9_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX].iter().all(|h| rules_v9(&MAINNET, *h)));
+        assert!([0, RULES_V10_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX].iter().all(|h| rules_v10(&MAINNET, *h) && dunes_listed(&MAINNET, *h)));
+        assert_eq!(rules_v4_from(&MAINNET), Some(0));
+        // Mainnet keeps the 200-block draw weight wait whatever its version (§6.3).
+        assert_eq!(draw_weight_wait(&MAINNET, 0), DRAW_WEIGHT_WAIT);
+        // Every version scheduled on the real networks is one this arcade knows; the testnet's rise, and mainnet's
+        // only entry out of order is work stamps' time capsule.
         for n in [MAINNET, TESTNET] {
             assert!(n.rules.iter().all(|(v, _)| *v <= RULES_KNOWN));
-            assert!(n.rules.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1));
+            let rising: Vec<_> = n.rules.iter().filter(|(v, _)| *v != 8 || n.key == "arctest").collect();
+            assert!(rising.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1));
         }
     }
 

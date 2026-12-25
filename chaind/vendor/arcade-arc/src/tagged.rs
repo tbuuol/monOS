@@ -10,9 +10,13 @@ use crate::params::Net;
 use sha2::{Digest, Sha256};
 
 fn prefix(net: &Net, label: &str) -> Vec<u8> {
+    prefix_under(net.tag, label)
+}
+
+fn prefix_under(tag: &[u8], label: &str) -> Vec<u8> {
     debug_assert!(!label.as_bytes().contains(&0));
-    let mut m = Vec::with_capacity(net.tag.len() + label.len() + 2);
-    m.extend_from_slice(net.tag);
+    let mut m = Vec::with_capacity(tag.len() + label.len() + 2);
+    m.extend_from_slice(tag);
     m.push(b'/');
     m.extend_from_slice(label.as_bytes());
     m.push(0);
@@ -22,6 +26,16 @@ fn prefix(net: &Net, label: &str) -> Vec<u8> {
 pub fn hash(net: &Net, label: &str, parts: &[&[u8]]) -> Hash {
     let mut h = Sha256::new();
     h.update(prefix(net, label));
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize().into()
+}
+
+/// [`hash`] under a tag other than the network's: only [`crate::block::slot`], under [`Net::seal_tag`].
+pub fn hash_under(tag: &[u8], label: &str, parts: &[&[u8]]) -> Hash {
+    let mut h = Sha256::new();
+    h.update(prefix_under(tag, label));
     for p in parts {
         h.update(p);
     }

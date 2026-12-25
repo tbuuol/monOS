@@ -1789,12 +1789,39 @@ pub fn by_net(net: &str) -> Option<&'static ChainParams> {
 /// CONSENSUS: the height (of that chain) each chain's ord index records packs from, by chain key (crate docs of
 /// `arcade_ledger::ordpack`, which reads it as `PACKS_FROM`). Here so the ARCADE network's catalog rules
 /// (`arcade_arc`) and the ord index name the same heights.
-/// (Taken from arcade-v1 44c31fae for arcade-arc rules version 9.)
-pub const ORD_PACKS_FROM: &[(&str, u32)] = &[("doge", 5_780_000)];
+/// (Taken from arcade-v1 f4b40ecc for arcade-arc rules version 12. Only the rules read it here: monOS' own ord index
+/// keeps the list it was built with, ledger/vendor/arcade-ledger/src/ordpack.rs.)
+pub const ORD_PACKS_FROM: &[(&str, u32)] = &[
+    ("doge", 5_780_000),
+    // Bitcoin-kind and Dogecoin's testnet: from the start of their ord index.
+    ("ltc", 2_420_000),
+    ("ltctest", 2_740_000),
+    ("btc", 760_000),
+    ("btctest", 160_000),
+    ("jkc", 1_150_000),
+    ("dogetest", 68_100_000),
+    // The rest: ahead of the tip (2026-12-21: pep 1,344,603; peptest 1,601,119; dgb 24,777,730; dgbtest 833,860;
+    // flop 979,888; shic 1,007,874; wjk 266,168; 2026-12-23: lky 1,234,921).
+    ("pep", 1_370_000),
+    ("peptest", 1_630_000),
+    ("dgb", 24_860_000),
+    ("dgbtest", 920_000),
+    ("flop", 1_010_000),
+    ("shic", 1_030_000),
+    ("wjk", 290_000),
+    ("lky", 1_260_000),
+    ("bel", 1_400_000),
+];
 
 /// The height chain `key`'s ord index records packs from, if scheduled ([`ORD_PACKS_FROM`]).
 pub fn ord_packs_from(key: &str) -> Option<u32> {
     ORD_PACKS_FROM.iter().find(|(k, _)| *k == key).map(|(_, h)| *h)
+}
+
+/// CONSENSUS: the ARCADE rules version from which the catalog lists chain `key`'s packed ord segments (those from
+/// [`ord_packs_from`]): 9 for Dogecoin, 12 for every chain packs were scheduled on with it.
+pub fn ord_packs_rules(key: &str) -> u32 {
+    if key == "doge" { 9 } else { 12 }
 }
 
 /// A chain by its key, any capitalisation ("DOGE", "PEPtest"); the old mesh names

@@ -73,7 +73,10 @@ pub const PACK_MIN: usize = 1_000;
 /// `DDz1H7AcqPgmKzFEP3pBHW5b1GWuWEoAAP` (about 3.3 million inscriptions, about 995 MB of journal a
 /// move) makes ranges seal at 31 to 250+ GB (contributor's measurement, December 2026). A whole
 /// segment is either all per-inscription or all packed.
-pub const PACKS_FROM: &[(&str, u32)] = arcade_chain::params::ORD_PACKS_FROM;
+///
+/// (monOS: a list of its own, as it was before ARCADE rules version 12. That version's list packs every chain, for the
+/// catalog of sealed segments; monOS seals none, and its own index would change form in the middle.)
+pub const PACKS_FROM: &[(&str, u32)] = &[("doge", 5_780_000)];
 
 /// The `ord.v1.state` row that says this index recorded packs from the chain's height (its value: that height,
 /// u32 BE). It is written by the block at that height, so an index an older release carried past the height

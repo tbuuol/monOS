@@ -29,7 +29,7 @@ const NO_WORK_BITS: u32 = 0x207f_ffff;
 /// Made when the chain's service starts (block 0 comes from its settings) and kept for as
 /// long as the arcade runs.
 pub fn chain_params(net: &Net, genesis: &Hash256) -> &'static ChainParams {
-    let test = *net != params::MAINNET;
+    let test = net.tag != params::MAINNET.tag;
     Box::leak(Box::new(ChainParams {
         key: net.key,
         net: net.key,
