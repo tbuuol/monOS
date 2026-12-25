@@ -257,7 +257,7 @@ fn start_index_with(
     let mw = if mw { Some(chaind_mweb::open(&view)?) } else { None };
     // and the mempool takes MWEB transactions, checked against its coins (sending, user 2026-12-21)
     if let Some(m) = &mw {
-        view.mempool.lock().unwrap().set_mweb(m.clone());
+        view.mempool.lock().unwrap().set_mweb(m.store.clone());
     }
     // all open: now the threads
     if let Some((o, list)) = &omni {
