@@ -2,22 +2,28 @@
 //! its own catch-up (fresh table, reset, or a sink attached to an indexed chain).
 //!
 //! Way B (user 2026-12-15): the moves of a block are worked out here (chaind_ord::index::flow, as ord-metaprotocols),
-//! from the block, the amounts of the coins it spends and an occupancy of every inscription kept in this table
-//! (`O`, an output's entry goes when it is spent). Ord keeps no movement log any more (it was 145 GB on ltcmain);
+//! from the block, the amounts of the coins it spends and an occupancy kept in this table (`O`, an output's entry goes
+//! when it is spent). Since 2026-12-24 only of the inscriptions whose moves count (open transfers, waiting BRC2.0
+//! inscriptions, deploys of self-mint tokens): the table keeps the current state, no history. Ord keeps no movement log any more (it was 145 GB on ltcmain);
 //! with Ord's log switched on (tests, the cross-check) every block is compared with it.
 
 use crate::engine::{log_of, process_block, Extra};
 use crate::prog::{evm_height, BlockInfo, Prog};
-use crate::store::{key_occupied, Db, DONE, R};
+use crate::store::{key_occupied, Db, Plugin, DONE, R};
 
-/// Marks a table that keeps its own occupancy (way B); a table without it is from before
-const OCCUPANCY: &[u8] = b"occupancy-v1";
+/// Marks a table that keeps only the current state (2026-12-24)
+const LEAN: &[u8] = b"lean-v1";
+/// Its table is `<sink name>-lean`; one without it is from before, with the history
+pub const LEAN_TABLE: &str = "-lean";
 use crate::Config;
 use arcade_chain::Block;
 use chaind_core::mempool::Coin;
 use chaind_core::sink::{BlockSink, BlockSource};
+use chaind_ord::index::entry::{Move, MoveKind, OutPoint};
+use chaind_ord::index::updater::{parse_inscriptions, push_inscription};
 use chaind_ord::index::OrdSink;
 use chaind_core::kv::{Env, RoTxn, RwTxn};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -43,28 +49,52 @@ pub struct ProtocolsSink {
 /// The coins block `h` spends, per transaction (`[i]` = the inputs of tx i; the coinbase's empty)
 pub type SpentOf = Box<dyn Fn(&Block, u32) -> R<Vec<Vec<Coin>>> + Send + Sync>;
 
-/// The occupancy in the protocols' table (flow.rs reads and writes it in the block's write transaction)
-struct Occ<'a, 'b, 't> {
+/// The occupancy while a block runs: the table's, with every output of this block in memory (what is followed is known
+/// only after the protocols have read the block)
+struct Occ<'a, 'b> {
   db: &'a Db,
   w: &'a mut RwTxn<'b>,
-  _t: std::marker::PhantomData<&'t ()>,
+  new: HashMap<OutPoint, Vec<u8>>,
+  /// followed before this block, now moving
+  old: HashSet<u32>,
 }
 
-impl chaind_ord::index::flow::Occupancy for Occ<'_, '_, '_> {
-  fn take(&mut self, o: &chaind_ord::index::entry::OutPoint) -> R<Vec<u8>> {
+impl chaind_ord::index::flow::Occupancy for Occ<'_, '_> {
+  fn take(&mut self, o: &OutPoint) -> R<Vec<u8>> {
+    if let Some(v) = self.new.remove(o) {
+      return Ok(v);
+    }
     let k = key_occupied(&o.txid, o.vout);
     match self.db.get(self.w, &k)? {
       Some(v) => {
         self.db.del(self.w, &k)?;
+        self.old.extend(parse_inscriptions(&v)?.into_iter().map(|x| x.0));
         Ok(v)
       }
       None => Ok(Vec::new()),
     }
   }
 
-  fn put(&mut self, o: &chaind_ord::index::entry::OutPoint, entry: &[u8]) -> R<()> {
-    self.db.put(self.w, &key_occupied(&o.txid, o.vout), entry)
+  fn put(&mut self, o: &OutPoint, entry: &[u8]) -> R<()> {
+    self.new.insert(*o, entry.to_vec());
+    Ok(())
   }
+}
+
+/// A block's moves and what its outputs hold after it
+struct Flow {
+  moves: Vec<Move>,
+  new: HashMap<OutPoint, Vec<u8>>,
+  old: HashSet<u32>,
+}
+
+/// The part of an output's entry that is followed; None: nothing
+pub fn followed(entry: &[u8], is: &dyn Fn(u32) -> bool) -> R<Option<Vec<u8>>> {
+  let mut v = Vec::new();
+  for (seq, offset) in parse_inscriptions(entry)?.into_iter().filter(|x| is(x.0)) {
+    push_inscription(&mut v, seq, offset);
+  }
+  Ok((!v.is_empty()).then_some(v))
 }
 
 impl ProtocolsSink {
@@ -82,7 +112,7 @@ impl ProtocolsSink {
   /// Ord in parts (user 2026-12-13): only plugin `p`, in a table of its own (`protocols-<name>`, the chain's name of
   /// it: Plugin::table), with its own done height and catch-up, so each protocol is switched on by itself and builds
   /// by itself
-  pub fn with_plugin(mut self, p: crate::store::Plugin) -> ProtocolsSink {
+  pub fn with_plugin(mut self, p: Plugin) -> ProtocolsSink {
     self.cfg.only = Some(p);
     self.table = p.table(self.cfg.chain);
     self
@@ -149,7 +179,7 @@ impl ProtocolsSink {
     }
     let (_, db) = self.db()?;
     db.clear(w)?;
-    db.put(w, OCCUPANCY, &[1])?;
+    db.put(w, LEAN, &[1])?;
     Ok(true)
   }
 
@@ -255,7 +285,7 @@ impl ProtocolsSink {
     let (env, db) = self.db()?;
     let mut w = env.write_txn().map_err(|e| e.to_string())?;
     db.clear(&mut w)?;
-    db.put(&mut w, OCCUPANCY, &[1])?;
+    db.put(&mut w, LEAN, &[1])?;
     w.commit().map_err(|e| e.to_string())
   }
 
@@ -275,10 +305,10 @@ impl ProtocolsSink {
   }
 
   /// The moves of block `h` (way B): from Ord's first inscription height on; with Ord's log switched on, compared
-  fn moves(&self, w: &mut RwTxn, h: u32, b: &Block, spent: Option<&[Vec<Coin>]>) -> R<Vec<chaind_ord::index::entry::Move>> {
+  fn moves(&self, w: &mut RwTxn, h: u32, b: &Block, spent: Option<&[Vec<Coin>]>) -> R<Flow> {
     let heights = self.ord.heights();
     if h == 0 || h < heights.first_inscription {
-      return Ok(Vec::new());
+      return Ok(Flow { moves: Vec::new(), new: HashMap::new(), old: HashSet::new() });
     }
     let (_, db) = self.db()?;
     let (_, ord) = self.ord.db()?;
@@ -291,7 +321,7 @@ impl ProtocolsSink {
         &owned[..]
       }
     };
-    let moves = {
+    let flow = {
       let r: &RwTxn = w;
       let seq_of = |id: &chaind_ord::inscriptions::InscriptionId| -> R<Option<u32>> {
         let v = ord.get(r, &chaind_ord::index::entry::key::id(id))?;
@@ -310,16 +340,28 @@ impl ProtocolsSink {
         }
       }
       let lookup = move |id: &chaind_ord::inscriptions::InscriptionId| -> R<Option<u32>> { Ok(ids.get(id).copied()) };
-      let mut occ = Occ { db, w: &mut *w, _t: std::marker::PhantomData };
-      chaind_ord::index::flow::block_moves(b, h, heights, spent, &lookup, &mut occ)?
+      let mut occ = Occ { db, w: &mut *w, new: HashMap::new(), old: HashSet::new() };
+      let moves = chaind_ord::index::flow::block_moves(b, h, heights, spent, &lookup, &mut occ)?;
+      Flow { moves, new: occ.new, old: occ.old }
     };
     if self.ord.move_log() {
-      let logged = log_of(ord, w, h)?;
-      if !chaind_ord::index::flow::same_moves(&logged, &moves) {
-        return Err(format!("protocols: block {h}: the moves worked out differ from Ord's log: Ord {logged:?}, worked out {moves:?}"));
+      // Ord's log has every inscription; here those created in the block and the followed ones. Missing here may only be
+      // what does not count: no open transfer, no waiting BRC2.0 inscription
+      let mut logged = log_of(ord, w, h)?;
+      let here: HashSet<u32> = flow.moves.iter().map(|m| m.seq).collect();
+      if self.cfg.has(Plugin::Ltc20) {
+        for m in logged.iter().filter(|m| m.kind != MoveKind::Created && !here.contains(&m.seq)) {
+          if db.has(w, &crate::ltc20::key_reservation(m.seq))? || db.has(w, &crate::brc20::key_prog(m.seq))? {
+            return Err(format!("protocols: block {h}: the move of the open inscription {} was not seen", m.seq));
+          }
+        }
+      }
+      logged.retain(|m| m.kind == MoveKind::Created || here.contains(&m.seq));
+      if !chaind_ord::index::flow::same_moves(&logged, &flow.moves) {
+        return Err(format!("protocols: block {h}: the moves worked out differ from Ord's log: Ord {logged:?}, worked out {:?}", flow.moves));
       }
     }
-    Ok(moves)
+    Ok(flow)
   }
 
   fn process_(&self, w: &mut RwTxn, h: u32, block: Option<&Block>, blocks: Option<&dyn BlockSource>, spent: Option<&[Vec<Coin>]>) -> R<()> {
@@ -340,9 +382,9 @@ impl ProtocolsSink {
           Some(&owned)
         }
       };
-      let moves = match block {
+      let flow = match block {
         Some(b) => self.moves(w, h, b, spent)?,
-        None => Vec::new(),
+        None => Flow { moves: Vec::new(), new: HashMap::new(), old: HashSet::new() },
       };
       let info = match prog {
         Some(_) => Some(self.info(h, block)?),
@@ -355,7 +397,13 @@ impl ProtocolsSink {
         Ok(chaind_ord::inscriptions::inscription_id::txid_hex(&t))
       };
       let extra = Extra { prog, info, txid_at: Some(&txid_at) };
-      process_block(db, ord, w, &self.cfg, block, h, &moves, &extra)?;
+      let follow = process_block(db, ord, w, &self.cfg, block, h, &flow.moves, &extra)?;
+      let is = |seq: u32| follow.get(&seq).copied().unwrap_or_else(|| flow.old.contains(&seq));
+      for (o, entry) in &flow.new {
+        if let Some(v) = followed(entry, &is)? {
+          db.put(w, &key_occupied(&o.txid, o.vout), &v)?;
+        }
+      }
     }
     self.set_done(w, h)
   }
@@ -367,17 +415,16 @@ impl BlockSink for ProtocolsSink {
   }
 
   fn open(&self, env: &Env, w: &mut RwTxn) -> R<()> {
-    let db = Db::open(env, w, self.table)?;
-    // way B (2026-12-15): a table from before has blocks but no occupancy of its own; it cannot go on from there
-    match (db.get(w, DONE)?.is_some(), db.has(w, OCCUPANCY)?) {
-      (false, _) => db.put(w, OCCUPANCY, &[1])?,
-      (true, true) => {}
-      (true, false) => {
-        return Err(format!(
-          "{}: the table is from before the protocols kept their own occupancy (2026-12-15); reset it (and delete brc20prog with BRC2.0) to rebuild",
-          self.table
-        ))
+    let db = Db::open(env, w, &format!("{}{LEAN_TABLE}", self.table))?;
+    if db.get(w, DONE)?.is_none() {
+      // the table from before next to an empty new one: reading everything again takes days on Litecoin, so never by
+      // itself; examples/lean.rs turns the old one into the new one
+      if let Some(old) = Db::open_there(env, self.table) {
+        if old.get(w, DONE)?.is_some() {
+          return Err(format!("{}: the table is from before 2026-12-24 (with the history); convert it (tool `lean`) or drop it to build it anew", self.table));
+        }
       }
+      db.put(w, LEAN, &[1])?;
     }
     let _ = self.db.set((env.clone(), db));
     Ok(())

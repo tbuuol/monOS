@@ -411,9 +411,12 @@ impl Context {
     self.rpc(method, params).unwrap_or_else(|e| panic!("{method}: {e:?}"))
   }
 
-  /// The per-block hash record of a plugin
+  /// The hash record of a plugin after block h (the tip: only the last one is kept)
+  #[track_caller]
   pub fn hash(&self, p: Plugin, h: u32) -> BlockHash {
-    self.proto.read(|r, db| Ok(db.get(r, &p.key_hash(h))?.and_then(|v| BlockHash::load(&v)).unwrap())).unwrap()
+    let b = self.proto.read(|r, db| Ok(db.get(r, &p.key_hash())?.and_then(|v| BlockHash::load(&v)).unwrap())).unwrap();
+    assert_eq!(b.height, h, "only the last block's hash is kept");
+    b
   }
 
   /// The rows of a plugin in block h are exactly these
@@ -423,9 +426,9 @@ impl Context {
     assert_eq!((got.count as usize, got.block), (rows.len(), chaind_protocols::hash::rows_hash(rows)), "rows of {p:?} at {h}: expected {rows:?}");
   }
 
-  /// The table's content (without the occupancy marker a table carries from its creation on)
+  /// The table's content (without the marker a table carries from its creation on)
   pub fn dump(&self, sink: &ProtocolsSink) -> Vec<(Vec<u8>, Vec<u8>)> {
-    sink.read(|r, db| db.dump(r)).unwrap().into_iter().filter(|(k, _)| k.as_slice() != b"occupancy-v1").collect()
+    sink.read(|r, db| db.dump(r)).unwrap().into_iter().filter(|(k, _)| k.as_slice() != b"lean-v1").collect()
   }
 }
 

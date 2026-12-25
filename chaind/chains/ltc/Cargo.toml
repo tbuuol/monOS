@@ -21,3 +21,7 @@ serde_json = "1"
 [dev-dependencies]
 # only to read indexes of the LMDB versions, for comparing
 heed = "0.20"
+# the records of the protocols' tables with history (examples/lean.rs)
+serde = { version = "1", features = ["derive"] }
+# as chaind: musl's own allocator spends most of the time in the kernel with big blocks
+mimalloc = { version = "=0.1.52", default-features = false, features = ["override"] }

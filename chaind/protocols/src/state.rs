@@ -1,18 +1,13 @@
 //! Current-state ledger hashes (spec 7.2) and logical state hashes (spec 7.3).
 
-use crate::addr::{hex, is_boundary, is_unspendable};
+use crate::addr::hex;
 use crate::amount::scaled_u128;
 use crate::hash::{canonical_hash, rows_hash, utf16_cmp, StateStream};
 use crate::ltc20::{balance_load, Reservation, Token};
-use crate::names::{domain, Namespace, Registration};
-use crate::store::{u32_at, Db, Insc, Plugin, R};
+use crate::names::domain;
+use crate::place::Places;
+use crate::store::{seq_of, u32_at, Db, Plugin, R};
 use crate::Config;
-use arcade_chain::Block;
-use chaind_ord::index::entry::{key as ordkey, InscriptionEntry, Loc as OrdLoc, Statistic};
-use chaind_ord::index::store::Store as OrdStore;
-use chaind_ord::index::updater::parse_inscriptions;
-use chaind_ord::inscriptions::inscription_id::txid_hex;
-use chaind_ord::Charm;
 use chaind_core::kv::RoTxn;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -30,7 +25,6 @@ pub fn ruleset() -> &'static str {
     crate::Chain::Bitcoin => BTC_RULESET,
   }
 }
-pub const ENGINE_SCHEMA: &str = "opi-inscription-engine-v1";
 
 /// Plugin identities (spec 9.1): (kind, version, parameters, state schema). Bitcoin (user 2026-12-11): its own tag,
 /// ticker bytes, suffixes and Unicode 17 lowercasing (Litecoin unchanged)
@@ -106,35 +100,35 @@ pub fn tokens(r: &RoTxn, db: &Db) -> R<Vec<Token>> {
   Ok(out)
 }
 
-pub fn names(r: &RoTxn, db: &Db) -> R<Vec<Registration>> {
+/// Every name with its inscription's sequence number, by the number
+pub fn names(r: &RoTxn, db: &Db) -> R<Vec<(String, u32)>> {
   let mut out = Vec::new();
-  db.prefix(r, b"nR", &mut |_, v| {
-    out.push(serde_json::from_slice(v).map_err(|e| e.to_string())?);
+  db.prefix(r, b"nI", &mut |k, v| {
+    out.push((String::from_utf8_lossy(v).into_owned(), u32_at(k, 2)));
     Ok(true)
   })?;
   Ok(out)
 }
 
-pub fn claims(r: &RoTxn, db: &Db) -> R<Vec<Registration>> {
+/// Every claimed block with its inscription's sequence number, by the block
+pub fn claims(r: &RoTxn, db: &Db) -> R<Vec<(u32, u32)>> {
   let mut out = Vec::new();
-  db.prefix(r, b"mR", &mut |_, v| {
-    out.push(serde_json::from_slice(v).map_err(|e| e.to_string())?);
+  db.prefix(r, b"mR", &mut |k, v| {
+    out.push((u32_at(k, 2), seq_of(v)?));
     Ok(true)
   })?;
   Ok(out)
 }
 
-pub fn namespaces(r: &RoTxn, db: &Db) -> R<Vec<Namespace>> {
+/// Every namespace with its inscription's sequence number
+pub fn namespaces(r: &RoTxn, db: &Db) -> R<Vec<(String, u32)>> {
   let mut out = Vec::new();
   db.prefix(r, b"nS", &mut |_, v| {
-    out.push(serde_json::from_slice(v).map_err(|e| e.to_string())?);
+    let text = v.get(4..).ok_or("names: namespace unreadable")?;
+    out.push((String::from_utf8_lossy(text).into_owned(), seq_of(&v[..4])?));
     Ok(true)
   })?;
   Ok(out)
-}
-
-pub fn tracked(r: &RoTxn, db: &Db, seq: u32) -> R<Insc> {
-  db.get_json(r, &crate::store::key_tracked(seq))?.ok_or_else(|| format!("protocols: tracked inscription {seq} missing"))
 }
 
 /// Decimals of every token
@@ -189,21 +183,21 @@ pub fn prog_holders(r: &RoTxn, db: &Db, ticker: &str) -> R<u64> {
 }
 
 /// current_bitmaps_hash
-pub fn ledger_maps(r: &RoTxn, db: &Db) -> R<String> {
-  let mut c = claims(r, db)?;
-  c.sort_by_key(|x| x.claimed_height);
-  Ok(rows_hash(&c.iter().map(|x| format!("{};{}", x.claimed_height.unwrap_or(0), x.id)).collect::<Vec<_>>()))
+pub fn ledger_maps(r: &RoTxn, db: &Db, at: &mut Places) -> R<String> {
+  let c = claims(r, db)?;
+  let ids = at.ids(&c.iter().map(|x| x.1).collect::<Vec<_>>())?;
+  Ok(rows_hash(&c.iter().map(|(h, seq)| format!("{h};{}", ids[seq])).collect::<Vec<_>>()))
 }
 
 /// current_sns_names_hash
-pub fn ledger_names(r: &RoTxn, db: &Db) -> R<String> {
-  let mut n = names(r, db)?;
+pub fn ledger_names(r: &RoTxn, db: &Db, at: &mut Places) -> R<String> {
+  let mut n = at.registrations(names(r, db)?.into_iter().map(|(n, seq)| (n, None, seq)).collect())?;
   n.sort_by_key(|x| x.number);
   Ok(rows_hash(&n.iter().map(|x| format!("{};{};{};{}", x.name, domain(&x.name), x.id, x.number)).collect::<Vec<_>>()))
 }
 
 /// The records of a plugin's logical state, in hash order
-pub fn plugin_records(r: &RoTxn, db: &Db, p: Plugin) -> R<Vec<(String, Value)>> {
+pub fn plugin_records(r: &RoTxn, db: &Db, p: Plugin, at: &mut Places) -> R<Vec<(String, Value)>> {
   let mut out = Vec::new();
   match p {
     Plugin::Ltc20 => {
@@ -227,13 +221,11 @@ pub fn plugin_records(r: &RoTxn, db: &Db, p: Plugin) -> R<Vec<(String, Value)>> 
       let mut tr = Vec::new();
       db.prefix(r, b"tR", &mut |_, v| {
         let res: Reservation = serde_json::from_slice(v).map_err(|e| e.to_string())?;
-        if !res.settled {
-          tr.push((
-            format!("transfer/{}", res.insc.id),
-            json!({"ticker":res.ticker,"sender_script":res.sender,"amount":res.amount.to_string(),
-              "inscription":res.insc.projection(),"original_ticker":res.original}),
-          ));
-        }
+        tr.push((
+          format!("transfer/{}", res.insc.id),
+          json!({"ticker":res.ticker,"sender_script":res.sender,"amount":res.amount.to_string(),
+            "inscription":res.insc.projection(),"original_ticker":res.original}),
+        ));
         Ok(true)
       })?;
       tr.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -242,17 +234,17 @@ pub fn plugin_records(r: &RoTxn, db: &Db, p: Plugin) -> R<Vec<(String, Value)>> 
     Plugin::Names => {
       let mut n = Vec::new();
       let mut assets = Vec::new();
-      for reg in names(r, db)? {
-        let insc = tracked(r, db, reg.seq)?;
-        n.push((format!("name/{}", reg.name), json!({"name":reg.name,"claimed_height":null,"inscription":insc.projection()})));
-        assets.push((format!("asset/{}", reg.id), json!(format!("name/{}", reg.name))));
+      for (name, seq) in names(r, db)? {
+        let insc = at.insc(seq)?;
+        assets.push((format!("asset/{}", insc.id), json!(format!("name/{name}"))));
+        n.push((format!("name/{name}"), json!({"name":name,"claimed_height":null,"inscription":insc.projection()})));
       }
       n.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
       assets.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-      let mut ns: Vec<(String, Value)> = namespaces(r, db)?
-        .into_iter()
-        .map(|x| (format!("namespace/{}", x.namespace), json!({"namespace":x.namespace,"inscription_id":x.id,"inscription_number":x.number})))
-        .collect();
+      let mut ns = Vec::new();
+      for x in at.registrations(namespaces(r, db)?.into_iter().map(|(n, seq)| (n, None, seq)).collect())? {
+        ns.push((format!("namespace/{}", x.name), json!({"namespace":x.name,"inscription_id":x.id,"inscription_number":x.number})));
+      }
       ns.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
       out.extend(n);
       out.extend(assets);
@@ -261,11 +253,10 @@ pub fn plugin_records(r: &RoTxn, db: &Db, p: Plugin) -> R<Vec<(String, Value)>> 
     Plugin::Litemaps => {
       let mut c = Vec::new();
       let mut assets = Vec::new();
-      for reg in claims(r, db)? {
-        let insc = tracked(r, db, reg.seq)?;
-        let h = reg.claimed_height.unwrap_or(0);
-        c.push((format!("claim/{h}"), json!({"name":reg.name,"claimed_height":h,"inscription":insc.projection()})));
-        assets.push((format!("asset/{}", reg.id), json!(format!("claim/{h}"))));
+      for (h, seq) in claims(r, db)? {
+        let insc = at.insc(seq)?;
+        assets.push((format!("asset/{}", insc.id), json!(format!("claim/{h}"))));
+        c.push((format!("claim/{h}"), json!({"name":format!("{h}{}", crate::maps::suffix()),"claimed_height":h,"inscription":insc.projection()})));
       }
       c.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
       assets.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -277,123 +268,10 @@ pub fn plugin_records(r: &RoTxn, db: &Db, p: Plugin) -> R<Vec<(String, Value)>> 
 }
 
 /// (hash, record count) of a plugin
-pub fn plugin_hash(r: &RoTxn, db: &Db, cfg: &Config, p: Plugin) -> R<(String, u64)> {
+pub fn plugin_hash(r: &RoTxn, db: &Db, cfg: &Config, p: Plugin, at: &mut Places) -> R<(String, u64)> {
   let (_, _, params, schema) = identity(p, cfg);
   let mut s = StateStream::new(&context(cfg, p.id(), schema, params))?;
-  for (k, v) in plugin_records(r, db, p)? {
-    s.record(&k, &v)?;
-  }
-  let n = s.records();
-  Ok((s.finish(), n))
-}
-
-/// Blocks for the engine records (ids and output values from the raw blocks)
-pub struct Blocks<'a> {
-  get: &'a dyn Fn(u32) -> Option<Block>,
-  cache: HashMap<u32, Block>,
-}
-
-impl<'a> Blocks<'a> {
-  pub fn new(get: &'a dyn Fn(u32) -> Option<Block>) -> Self {
-    Blocks { get, cache: HashMap::new() }
-  }
-
-  fn block(&mut self, h: u32) -> R<&Block> {
-    if !self.cache.contains_key(&h) {
-      if self.cache.len() > 512 {
-        self.cache.clear();
-      }
-      let b = (self.get)(h).ok_or_else(|| format!("protocols: block {h} not readable"))?;
-      self.cache.insert(h, b);
-    }
-    Ok(&self.cache[&h])
-  }
-}
-
-fn entry(r: &RoTxn, ord: &OrdStore, seq: u32) -> R<InscriptionEntry> {
-  let v = ord.get(r, &ordkey::entry(seq))?.ok_or_else(|| format!("protocols: inscription {seq} missing"))?;
-  InscriptionEntry::load(&v).ok_or_else(|| format!("protocols: inscription {seq} unreadable"))
-}
-
-fn id_of(blocks: &mut Blocks, e: &InscriptionEntry) -> R<String> {
-  let b = blocks.block(e.height)?;
-  let tx = b.txs.get(e.tx as usize).ok_or("protocols: reveal tx missing")?;
-  Ok(format!("{}i{}", txid_hex(&tx.txid.0), e.index))
-}
-
-/// The engine record set (spec 7.3), from ord's tables; `anchor` = hash of the block before the start height
-pub fn engine_records(r: &RoTxn, db: &Db, ord: &OrdStore, cfg: &Config, blocks: &mut Blocks, anchor: &str) -> R<Vec<(String, Value)>> {
-  let mut out = vec![("anchor".to_string(), json!({"height": cfg.start.saturating_sub(1), "hash": anchor}))];
-  let stat = |s: Statistic| -> R<u64> {
-    Ok(ord.get(r, &ordkey::statistic(s))?.and_then(|v| v.as_slice().try_into().ok()).map(u64::from_be_bytes).unwrap_or(0))
-  };
-  let next_seq = match ord.prefix_rev(r, b"S", 1)?.into_iter().next() {
-    Some((k, _)) => u64::from(u32_at(&k, 1)) + 1,
-    None => 0,
-  };
-  out.push((
-    "counters".to_string(),
-    json!({"blessed": stat(Statistic::BlessedInscriptions)?.to_string(), "cursed": stat(Statistic::CursedInscriptions)?.to_string(),
-      "sequence": next_seq.to_string()}),
-  ));
-  // unspent outputs with inscriptions, in key order (txid internal bytes, vout big-endian)
-  for (k, v) in ord.prefix(r, b"U")? {
-    if k.len() != 37 || k[1..33].iter().all(|&b| b == 0) {
-      continue;
-    }
-    let txid_hexs = txid_hex(&k[1..33].try_into().unwrap());
-    let vout = u32_at(&k, 33);
-    let list = parse_inscriptions(&v)?;
-    let Some(&(first, _)) = list.first() else { continue };
-    let loc = ord.get(r, &ordkey::satpoint(first))?.and_then(|l| OrdLoc::load(&l)).ok_or("protocols: satpoint missing")?;
-    let Some((h, pos)) = loc.tx() else { continue };
-    let out_ = blocks.block(h)?.txs.get(pos as usize).and_then(|t| t.outputs.get(vout as usize)).cloned().ok_or("protocols: output missing")?;
-    if is_unspendable(&out_.script_pubkey) || is_boundary(&out_.script_pubkey) {
-      continue;
-    }
-    let mut ins = Vec::new();
-    for (seq, offset) in list {
-      let e = entry(r, ord, seq)?;
-      let id = id_of(blocks, &e)?;
-      let tracked = db.has(r, &crate::store::key_tracked(seq))?;
-      ins.push((
-        id.clone(),
-        json!({"id": id, "sequence": seq.to_string(), "number": e.inscription_number.to_string(), "offset": offset.to_string(),
-          "cursed": e.inscription_number < 0, "vindicated": Charm::Vindicated.is_set(e.charms), "tracked": tracked}),
-      ));
-    }
-    ins.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    out.push((
-      format!("output/{txid_hexs}/{vout}"),
-      json!({"value": out_.value.to_string(), "inscriptions": ins.into_iter().map(|x| x.1).collect::<Vec<_>>()}),
-    ));
-  }
-  let mut tr = Vec::new();
-  db.prefix(r, b"K", &mut |_, v| {
-    let i: Insc = serde_json::from_slice(v).map_err(|e| e.to_string())?;
-    tr.push((format!("inscription/{}", i.id), i.projection()));
-    Ok(true)
-  })?;
-  tr.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-  out.extend(tr);
-  let mut seqs = Vec::new();
-  db.prefix(r, b"F", &mut |k, _| {
-    seqs.push(u32_at(k, 1));
-    Ok(true)
-  })?;
-  let mut fl = Vec::new();
-  for seq in seqs {
-    let id = id_of(blocks, &entry(r, ord, seq)?)?;
-    fl.push((format!("opi_ordinal/{id}"), json!({"first_spend_pending": true})));
-  }
-  fl.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-  out.extend(fl);
-  Ok(out)
-}
-
-pub fn engine_hash(r: &RoTxn, db: &Db, ord: &OrdStore, cfg: &Config, blocks: &mut Blocks, anchor: &str) -> R<(String, u64)> {
-  let mut s = StateStream::new(&context(cfg, "engine", ENGINE_SCHEMA, json!({})))?;
-  for (k, v) in engine_records(r, db, ord, cfg, blocks, anchor)? {
+  for (k, v) in plugin_records(r, db, p, at)? {
     s.record(&k, &v)?;
   }
   let n = s.records();
@@ -408,12 +286,10 @@ pub struct Checkpoint {
   pub timestamp: u32,
 }
 
-/// The hash report (spec 7.3): `plugins` in id order; `engine` = (hash, records) when the engine is included
-pub fn report(cfg: &Config, cp: &Checkpoint, engine: Option<(String, u64)>, plugins: &[(Plugin, String, u64)]) -> R<Value> {
+/// The hash report (spec 7.3): `plugins` in id order. Without the engine's part (2026-12-24): it hashes every
+/// inscription's tracking state, which is not kept any more
+pub fn report(cfg: &Config, cp: &Checkpoint, plugins: &[(Plugin, String, u64)]) -> R<Value> {
   let mut s = StateStream::new(&context(cfg, "combined", "combined-state-v1", json!({})))?;
-  if let Some((h, _)) = &engine {
-    s.record("engine", &json!({"schema": ENGINE_SCHEMA, "hash": h}))?;
-  }
   let mut list = Vec::new();
   for (p, h, n) in plugins {
     let (_, version, params, schema) = identity(*p, cfg);
@@ -427,7 +303,7 @@ pub fn report(cfg: &Config, cp: &Checkpoint, engine: Option<(String, u64)>, plug
     "algorithm":"sha256","encoding":"ord-metaprotocol-state-v1","application_version":APP_VERSION,"index_ruleset":ruleset(),
     "context":{"chain":crate::chain().name(),"network":cfg.network_report,"start_height":cfg.start},
     "checkpoint":{"height":cp.height,"hash":cp.hash,"previous_hash":cp.previous_hash,"timestamp":cp.timestamp},
-    "engine": engine.map(|(h, n)| json!({"schema": ENGINE_SCHEMA, "hash": h, "records": n})),
+    "engine": null,
     "plugins": list, "state_hash": state_hash, "checkpoint_commitment": commitment,
   }))
 }

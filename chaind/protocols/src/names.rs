@@ -1,21 +1,19 @@
 //! .ltc names and SNS namespaces (spec 4): first registration wins, ownership follows the inscription. On Bitcoin
 //! SNS as OPI reads it (brc20-spec S1-S14, `opi_sns::parse`): every suffix, namespaces as one token, Unicode 17.
 
-use crate::addr::{hex, unhex, wallet};
-use crate::engine::{text_or_json, Created, Ctx, Moved};
+use crate::engine::{text_or_json, Created, Ctx};
 use crate::json::{json5, J5};
 use crate::store::{be32, k, ktext, Insc, Plugin, R};
 use crate::unicode::lower;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const P: Plugin = Plugin::Names;
 pub const SUFFIX: &str = ".ltc";
 pub const MAX_WORD: usize = 2048;
 
-/// A registration (names and maps): the key text, the claimed height (maps), the inscription's sequence number;
-/// its current place is the tracked record (`K`)
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// A registration (names and maps) as the queries show it: the table keeps only name or height and sequence number, the
+/// rest is Ord's (place.rs)
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registration {
   pub name: String,
   pub claimed_height: Option<u32>,
@@ -23,13 +21,6 @@ pub struct Registration {
   pub id: String,
   pub number: i32,
   pub height: u32,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct Namespace {
-  pub namespace: String,
-  pub id: String,
-  pub number: i32,
 }
 
 pub fn key_name(name: &str) -> Vec<u8> {
@@ -105,36 +96,6 @@ pub fn record(reg: &Registration, insc: &Insc) -> Value {
   json!({"name": reg.name, "claimed_height": reg.claimed_height, "inscription": insc.json()})
 }
 
-/// Participants of a names/maps activity entry
-pub fn parts(list: &[(&Option<String>, &str)]) -> (Vec<Value>, Vec<Vec<u8>>) {
-  let mut v: Vec<(String, Vec<&str>)> = Vec::new();
-  for (script, role) in list {
-    let Some(s) = script else { continue };
-    match v.iter_mut().find(|(x, _)| x == s) {
-      Some((_, roles)) => roles.push(role),
-      None => v.push((s.clone(), vec![role])),
-    }
-  }
-  v.sort_by(|a, b| a.0.cmp(&b.0));
-  let scripts = v.iter().filter_map(|(s, _)| unhex(s)).collect();
-  let parts = v
-    .into_iter()
-    .map(|(s, roles)| {
-      let address = unhex(&s).map(|b| wallet(&b)).unwrap_or_default();
-      json!({"pkscript": s, "address": address, "roles": roles, "available_delta": "0", "reserved_delta": "0"})
-    })
-    .collect();
-  (parts, scripts)
-}
-
-/// An activity entry of names or maps
-pub fn activity(ctx: &mut Ctx, p: Plugin, txid: &str, id: &str, action: &str, list: &[(&Option<String>, &str)], data: Value) -> R<()> {
-  let (parts, scripts) = parts(list);
-  let entry = json!({"protocol": p.id(), "transaction": txid, "inscription_id": id, "action": action,
-    "ticker": null, "amount": null, "decimals": null, "fee_refund": false, "participants": parts, "data": data});
-  ctx.activity(p, entry, &scripts, None)
-}
-
 pub fn created(ctx: &mut Ctx, ev: &Created) -> R<()> {
   if ev.cursed() || ev.unbound || !text_or_json(ev.content_type.as_deref()) {
     return Ok(());
@@ -156,37 +117,21 @@ pub fn created(ctx: &mut Ctx, ev: &Created) -> R<()> {
     if ctx.db.has(ctx.w, &key)? {
       return Ok(());
     }
-    let reg = Registration { name: name.clone(), claimed_height: None, seq: ev.insc.seq, id: ev.insc.id.clone(), number: ev.insc.number, height: ev.insc.height };
-    ctx.db.put_json(ctx.w, &key, &reg)?;
+    ctx.db.put(ctx.w, &key, &be32(ev.insc.seq))?;
     ctx.db.put(ctx.w, &key_asset(ev.insc.seq), name.as_bytes())?;
-    ctx.track(&ev.insc)?;
-    let row = format!("register;{};{name};{}", ev.insc.id, domain(&name));
-    let event = json!({"inscription_id": ev.insc.id, "inscription_number": ev.insc.number, "name": name, "claimed_height": null});
-    ctx.emit(P, row, &event, ev.insc.seq)?;
-    return activity(ctx, P, &ev.txid, &ev.insc.id, "register", &[(&ev.insc.owner, "receiver")], record(&reg, &ev.insc));
+    ctx.emit(P, format!("register;{};{name};{}", ev.insc.id, domain(&name)));
+    return Ok(());
   }
   if let Some(ns) = ns {
     let key = key_namespace(&ns);
     if ctx.db.has(ctx.w, &key)? {
       return Ok(());
     }
-    ctx.db.put_json(ctx.w, &key, &Namespace { namespace: ns.clone(), id: ev.insc.id.clone(), number: ev.insc.number })?;
-    let row = format!("ns_register;{};{ns}", ev.insc.id);
-    let event = json!({"namespace": ns, "inscription_id": ev.insc.id, "inscription_number": ev.insc.number});
-    ctx.emit(P, row, &event, ev.insc.seq)?;
-    let actor = ev.owner_or_destination().map(|s| hex(&s));
-    return activity(ctx, P, &ev.txid, &ev.insc.id, "namespace-register", &[(&actor, "actor")], event);
+    // the text behind its number: a key holds a long one only by its hash
+    ctx.db.put(ctx.w, &key, &[&be32(ev.insc.seq)[..], ns.as_bytes()].concat())?;
+    ctx.emit(P, format!("ns_register;{};{ns}", ev.insc.id));
   }
   Ok(())
-}
-
-/// A later event of a registered name inscription: the owner follows (no row; an activity "move")
-pub fn moved(ctx: &mut Ctx, ev: &Moved) -> R<()> {
-  let Some(name) = ctx.db.get(ctx.w, &key_asset(ev.before.seq))? else { return Ok(()) };
-  let name = String::from_utf8(name).map_err(|_| "names: name unreadable")?;
-  let reg: Registration = ctx.db.get_json(ctx.w, &key_name(&name))?.ok_or("names: registration missing")?;
-  let list = [(&ev.before.owner, "sender"), (&ev.after.owner, "receiver")];
-  activity(ctx, P, &ev.txid, &ev.before.id, "move", &list, record(&reg, &ev.after))
 }
 
 #[cfg(test)]

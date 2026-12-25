@@ -1,10 +1,11 @@
 //! LTC-20, .ltc names and .litemap on Litecoin mainnet inside chaind's index, as a BlockSink next to the Ordinals
 //! sink. Clean-room implementation of the functional specification /state/log/meta-spec-2026-12-07.md: the state is
-//! derived from the Ordinals movement log (`V`, one entry per creation, move and fee spend of an inscription), the
-//! inscription entries and the raw blocks (envelopes for content, output scripts for owners); no input values.
+//! derived from the moves of a block's inscriptions (worked out from the block and the amounts it spends), Ord's
+//! inscription entries and the raw blocks (envelopes for content, output scripts for owners). It is the current state
+//! only (user 2026-12-24): no history of moves, balances or events.
 //!
 //! Layout: `engine` maps the movement log of a block to the reference's events (spec 1.2, 1.3, 2), `ltc20`, `names`,
-//! `maps` are the three protocols (spec 3, 4, 5), `state` the hashes (spec 7), `rpc` the JSON-RPC methods (spec 6),
+//! `maps` are the three protocols (spec 3, 4, 5), `place` owner and place from Ord's tables, `state` the hashes (spec 7), `rpc` the JSON-RPC methods (spec 6),
 //! `sink` the BlockSink with its own catch-up.
 
 pub mod addr;
@@ -17,6 +18,7 @@ pub mod ltc20;
 pub mod maps;
 pub mod names;
 pub mod opi_sns;
+pub mod place;
 pub mod prog;
 pub mod rpc;
 pub mod sink;

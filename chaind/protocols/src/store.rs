@@ -1,22 +1,21 @@
-//! The table of the protocols (one table in the index's database, name = the sink's table name) and its keys.
+//! The table of the protocols (one per protocol in Ord's database, `<sink name>-lean`) and its keys.
+//!
+//! Only what counts now (user 2026-12-24: genesis and current state, no history, for every protocol): no row per move,
+//! per block or per change. Where an inscription is and who owns it stands in Ord's tables (place.rs reads it there).
 //!
 //! | key | value |
 //! |---|---|
 //! | `done` | last block processed (u32 BE) |
-//! | `K` seq | current state of a tracked inscription (`Insc`, JSON) |
-//! | `F` seq | "first spend pending" flag (spec 1.3) |
-//! | `X` seq | not followed any more (1 = landed on an MWEB boundary script, D2; 2 = D1 case) |
-//! | p `h` height | block event hash, cumulative hash, event count of plugin p (32 + 32 + 4 bytes) |
-//! | p `e` height idx | event JSON (spec 6.4) |
-//! | p `i` seq height idx | the events of an inscription |
-//! | p `a` height idx | activity entry (spec 6.6) |
-//! | p `A` len script height idx | activity by participant script |
+//! | `O` txid vout | the inscriptions on an output that this table follows (Ord's UTXO-entry format): open transfers, |
+//! | | BRC2.0 inscriptions not moved yet, deploys of self-mint tokens (parents of their mints); gone when spent |
+//! | p `h` | the last block's height, event hash, cumulative hash, event count of plugin p (4 + 32 + 32 + 4 bytes) |
 //! | `tT` tick | token | `tB` tick 0 script | balance (available, reserved u128 BE) |
-//! | `tW` len script tick | the tickers a script ever held | `tR` seq | transfer reservation |
-//! | `tn` len script seq / `tN` tick 0 seq | unsettled reservations by sender / by ticker |
-//! | `tH` len script tick 0 height | balance after the last change in that block |
-//! | `tY` tick 0 height idx | activity by ticker | `tX` txid | first inscription of a reveal with an LTC-20 event |
-//! | `nR` name / `nI` seq / `nS` namespace | names | `mR` height / `mI` seq | maps |
+//! | `tW` len script tick | the tickers a script ever held | `tR` seq | open transfer reservation |
+//! | `tn` len script seq / `tN` tick 0 seq | open reservations by sender / by ticker |
+//! | `ti` seq | what a valid inscription did: kind, amount, ticker (`Did`) |
+//! | `tP` id / `tG` seq / `tC` `tM` `tL` `tE` | BRC-20 on Bitcoin: predeploys, open BRC2.0 inscriptions, EVM (brc20.rs) |
+//! | `nR` name / `nS` namespace | sequence number of the first registration | `nI` seq | name |
+//! | `mR` height | sequence number of the first claim | `mI` seq | height |
 //!
 //! p = `m` (litemaps), `t` (ltc20), `n` (ltc_names). len = u16 BE length of the script.
 
@@ -42,6 +41,11 @@ pub struct Db {
 impl Db {
   pub fn open(env: &Env, w: &mut RwTxn, name: &str) -> R<Db> {
     Ok(Db { kv: env.create_table(w, name).map_err(e)? })
+  }
+
+  /// A table that is there (None: there is none)
+  pub fn open_there(env: &Env, name: &str) -> Option<Db> {
+    env.open_table(name).map(|kv| Db { kv })
   }
 
   /// Its table in the database (for a RAM layer of it alone)
@@ -283,20 +287,7 @@ impl Insc {
   }
 }
 
-pub fn key_tracked(seq: u32) -> Vec<u8> {
-  k(&[b"K", &be32(seq)])
-}
-
-pub fn key_flag(seq: u32) -> Vec<u8> {
-  k(&[b"F", &be32(seq)])
-}
-
-pub fn key_ignored(seq: u32) -> Vec<u8> {
-  k(&[b"X", &be32(seq)])
-}
-
-/// Way B (2026-12-15): the protocols' own occupancy, the inscriptions on an output (Ord's UTXO-entry format), as
-/// ord-metaprotocols keeps it; gone when the output is spent
+/// The table's own occupancy (way B, 2026-12-15), since 2026-12-24 only of the inscriptions it follows
 pub fn key_occupied(txid: &[u8; 32], vout: u32) -> Vec<u8> {
   k(&[b"O", txid, &be32(vout)])
 }
@@ -377,26 +368,16 @@ impl Plugin {
     v
   }
 
-  pub fn key_hash(self, h: u32) -> Vec<u8> {
-    self.key(b'h', &[&be32(h)])
-  }
-  pub fn key_event(self, h: u32, idx: u32) -> Vec<u8> {
-    self.key(b'e', &[&be32(h), &be32(idx)])
-  }
-  pub fn key_ins_event(self, seq: u32, h: u32, idx: u32) -> Vec<u8> {
-    self.key(b'i', &[&be32(seq), &be32(h), &be32(idx)])
-  }
-  pub fn key_activity(self, h: u32, idx: u32) -> Vec<u8> {
-    self.key(b'a', &[&be32(h), &be32(idx)])
-  }
-  pub fn key_activity_by(self, script: &[u8], h: u32, idx: u32) -> Vec<u8> {
-    self.key(b'A', &[&lscript(script), &be32(h), &be32(idx)])
+  /// The hash record of the last block (no history of them)
+  pub fn key_hash(self) -> Vec<u8> {
+    self.key(b'h', &[])
   }
 }
 
-/// The per-block hash record of a plugin
+/// The hash record of a plugin at the last block
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockHash {
+  pub height: u32,
   pub block: String,
   pub cumulative: String,
   pub count: u32,
@@ -404,23 +385,95 @@ pub struct BlockHash {
 
 impl BlockHash {
   pub fn store(&self) -> Vec<u8> {
-    let mut v = unhex(&self.block).unwrap_or_default();
+    let mut v = self.height.to_be_bytes().to_vec();
+    v.extend(unhex(&self.block).unwrap_or_default());
     v.extend(unhex(&self.cumulative).unwrap_or_default());
     v.extend(self.count.to_be_bytes());
     v
   }
 
   pub fn load(v: &[u8]) -> Option<BlockHash> {
-    if v.len() != 68 {
+    if v.len() != 72 {
       return None;
     }
-    Some(BlockHash { block: hex(&v[..32]), cumulative: hex(&v[32..64]), count: u32_at(v, 64) })
+    Some(BlockHash { height: u32_at(v, 0), block: hex(&v[4..36]), cumulative: hex(&v[36..68]), count: u32_at(v, 68) })
   }
+}
+
+/// What a valid token inscription did, short (`ti`): for its page. Whether a transfer is settled says its open
+/// reservation (`tR`, there or gone); a BRC2.0 inscription carries it here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Did {
+  pub kind: u8,
+  pub moved: bool,
+  /// token units; 0 = none
+  pub amount: u128,
+  /// the ticker as written; empty = none
+  pub original: String,
+}
+
+impl Did {
+  pub const DEPLOY: u8 = 1;
+  pub const MINT: u8 = 2;
+  pub const TRANSFER: u8 = 3;
+  pub const PREDEPLOY: u8 = 4;
+  pub const PROG_DEPLOY: u8 = 5;
+  pub const PROG_CALL: u8 = 6;
+  pub const PROG_TRANSACT: u8 = 7;
+  pub const PROG_WITHDRAW: u8 = 8;
+
+  pub fn new(kind: u8, amount: u128, original: &str) -> Did {
+    Did { kind, moved: false, amount, original: original.to_string() }
+  }
+
+  /// kind (the top bit: moved), length of the amount, the amount without leading zeros, the ticker
+  pub fn store(&self) -> Vec<u8> {
+    let a = self.amount.to_be_bytes();
+    let a = &a[a.iter().position(|&b| b != 0).unwrap_or(16)..];
+    let mut v = vec![self.kind | if self.moved { 0x80 } else { 0 }, a.len() as u8];
+    v.extend_from_slice(a);
+    v.extend_from_slice(self.original.as_bytes());
+    v
+  }
+
+  pub fn load(v: &[u8]) -> Option<Did> {
+    let n = usize::from(*v.get(1)?);
+    let a = v.get(2..2 + n).filter(|_| n <= 16)?;
+    let mut b = [0u8; 16];
+    b[16 - n..].copy_from_slice(a);
+    let original = String::from_utf8(v[2 + n..].to_vec()).ok()?;
+    Some(Did { kind: v[0] & 0x7f, moved: v[0] & 0x80 != 0, amount: u128::from_be_bytes(b), original })
+  }
+}
+
+pub fn key_did(seq: u32) -> Vec<u8> {
+  k(&[b"ti", &be32(seq)])
+}
+
+/// A sequence number as a value
+pub fn seq_of(v: &[u8]) -> R<u32> {
+  Ok(u32::from_be_bytes(v.try_into().map_err(|_| "protocols: sequence number unreadable")?))
 }
 
 impl Db {
   /// Number of entries for status reports (a large table: an estimate)
   pub fn rows(&self, r: &RoTxn) -> R<u64> {
     self.kv.rows(r).map_err(e)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn did_there_and_back() {
+    for (kind, moved, amount, t) in [(Did::DEPLOY, false, 0, "ordi"), (Did::MINT, false, 1, "ORDI"), (Did::PROG_WITHDRAW, true, u128::MAX, "a\u{212A}bc"), (Did::PROG_CALL, true, 0, "")] {
+      let d = Did { kind, moved, amount, original: t.to_string() };
+      assert_eq!(Did::load(&d.store()), Some(d));
+    }
+    assert_eq!(Did::new(Did::MINT, 1000, "test").store().len(), 2 + 2 + 4);
+    assert_eq!(Did::load(&[]), None);
+    assert_eq!(Did::load(&[1, 17]), None);
   }
 }
