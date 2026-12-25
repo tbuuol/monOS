@@ -1,6 +1,35 @@
 //! The field types of a MoonBrix payload (spec /state/log/moonbrix-spec.md §3): reading strictly (shortest numbers,
 //! valid UTF-8, nothing cut short) and writing the same bytes back.
 
+/// `addr` (spec §3, user 2026-12-25): the address a command means, as its kind (one byte) and its hash. The same bytes
+/// on every chain; the chain says which kinds it has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Addr {
+    /// 0
+    P2pkh([u8; 20]),
+    /// 1
+    P2sh([u8; 20]),
+    /// 2
+    P2wpkh([u8; 20]),
+    /// 3
+    P2wsh([u8; 32]),
+    /// 4
+    P2tr([u8; 32]),
+}
+
+impl Addr {
+    /// The output script that pays this address
+    pub fn script(&self) -> Vec<u8> {
+        match self {
+            Addr::P2pkh(h) => [&[0x76, 0xa9, 20][..], h, &[0x88, 0xac]].concat(),
+            Addr::P2sh(h) => [&[0xa9, 20][..], h, &[0x87]].concat(),
+            Addr::P2wpkh(h) => [&[0x00, 20][..], h].concat(),
+            Addr::P2wsh(h) => [&[0x00, 32][..], h].concat(),
+            Addr::P2tr(h) => [&[0x51, 32][..], h].concat(),
+        }
+    }
+}
+
 /// Reads fields from a payload, front to back
 pub struct Rd<'a> {
     b: &'a [u8],
@@ -68,6 +97,17 @@ impl<'a> Rd<'a> {
     pub fn arr<const N: usize>(&mut self) -> R<[u8; N]> {
         Ok(self.take(N)?.try_into().expect("N bytes"))
     }
+
+    pub fn addr(&mut self) -> R<Addr> {
+        Ok(match self.u8()? {
+            0 => Addr::P2pkh(self.arr()?),
+            1 => Addr::P2sh(self.arr()?),
+            2 => Addr::P2wpkh(self.arr()?),
+            3 => Addr::P2wsh(self.arr()?),
+            4 => Addr::P2tr(self.arr()?),
+            _ => return Err("unknown kind of address"),
+        })
+    }
 }
 
 /// Writes fields
@@ -102,6 +142,16 @@ impl Wr {
         self.0.extend_from_slice(b);
         self
     }
+
+    pub fn addr(&mut self, a: &Addr) -> &mut Self {
+        match a {
+            Addr::P2pkh(h) => self.u8(0).raw(h),
+            Addr::P2sh(h) => self.u8(1).raw(h),
+            Addr::P2wpkh(h) => self.u8(2).raw(h),
+            Addr::P2wsh(h) => self.u8(3).raw(h),
+            Addr::P2tr(h) => self.u8(4).raw(h),
+        }
+    }
 }
 
 /// `ip` as text: 19.55.66.132
@@ -117,6 +167,21 @@ pub fn ip_parse(s: &str) -> Option<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_round_trip_and_are_strict() {
+        for (kind, a) in [Addr::P2pkh([1; 20]), Addr::P2sh([2; 20]), Addr::P2wpkh([3; 20]), Addr::P2wsh([4; 32]), Addr::P2tr([5; 32])].into_iter().enumerate() {
+            let mut w = Wr::default();
+            w.addr(&a);
+            assert_eq!(w.0[0] as usize, kind);
+            let mut r = Rd::new(&w.0);
+            assert_eq!(r.addr().unwrap(), a);
+            assert!(r.done());
+            assert!(Rd::new(&w.0[..w.0.len() - 1]).addr().is_err(), "cut short");
+        }
+        assert!(Rd::new(&[&[5][..], &[0; 32]].concat()).addr().is_err(), "no such kind");
+        assert!(Rd::new(&[]).addr().is_err());
+    }
 
     #[test]
     fn var_round_trips_and_is_strict() {

@@ -181,6 +181,22 @@ fn outputs_address() {
   let any = outputs(Some("any"));
   assert_eq!(any.len(), 3);
   assert_eq!(any, outputs(None));
+
+  // the plain coin is spent by a waiting transaction: it leaves the list, the others stay (2026-12-25)
+  let change = context.broadcast_to(&[(h + 1, 1, 0, Witness::new())], &[(COIN_VALUE, script.clone()), (COIN_VALUE, context.script(false))]);
+  assert_eq!(code(context.q("ord_output", json!([op(&cardinal_send, 0)]))), -5);
+  assert!(outputs(Some("cardinal")).is_empty());
+  assert_eq!(outputs(Some("runic")), runic);
+  assert_eq!(outputs(Some("inscribed")), inscribed);
+  let mut rest = any.clone();
+  rest.retain(|o| o["outpoint"] != json!(op(&cardinal_send, 0)));
+  assert_eq!(outputs(None), rest);
+
+  // with the block its change is the plain coin
+  context.mine_blocks(1);
+  let cardinals = outputs(Some("cardinal"));
+  assert_eq!(cardinals.len(), 1);
+  assert_eq!(cardinals[0]["outpoint"], json!(op(&change, 0)));
 }
 
 /// A2: seitenweise zu 1000, in ord's Reihenfolge (txid, vout als LE-Bytes)

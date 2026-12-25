@@ -11,12 +11,12 @@ import * as W from './wallet.js?v=14';
 import * as O from './omni.js?v=20';
 import * as S from './swap.js?v=5';
 import * as D from './ord.js?v=17';
-import * as U from './upload.js?v=13';
-import * as MT from './mbtools.js?v=15';
+import * as U from './upload.js?v=14';
+import * as MT from './mbtools.js?v=16';
 import { qrSvg } from './qr.js?v=1';
-import * as MB from './moonbrix.js?v=2';
+import * as MB from './moonbrix.js?v=3';
 import * as N from './notify.js?v=3';
-import * as MBL from './mbltc.js?v=15';
+import * as MBL from './mbltc.js?v=16';
 import * as MW from './mweb.js?v=10';
 import * as OT from './ordtx.js?v=2';
 import * as RI from './rings.js?v=1';
@@ -775,7 +775,7 @@ let kotTab = store.get('arcade-kot-tab', 'coins');
 function mtSetup() {
   if (mtReady) return;
   mtReady = true;
-  MT.setup({ mb, mbSend, named: namedNow, esc, msg, toast, pep, HU, me: () => me, kotAddress, feeFields, readFees, priceLines, dustFor, checkDust, ACC,
+  MT.setup({ mb, mbSend, named: namedNow, esc, msg, toast, pep, HU, me: () => me, kotAddress, p2pkhScript, feeFields, readFees, priceLines, dustFor, checkDust, ACC,
     api, confirmCard, unlock, loadParams, acct: () => acct, chainParams: () => chainParams, chain: () => curChain,
     uploadDraw: async (el, pick) => { U.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, chainParams: () => chainParams }); try { await loadParams(); } catch (e) { return toast(e.message, 'err'); } U.draw(el, pick); } });
 }
@@ -1683,7 +1683,7 @@ async function kotAddress(to) {
   return r.address;
 }
 
-function mbCheck(offer, payload, target, pay) {
+function mbCheck(offer, payload, pay) {
   const tx = offer.tx, own = ownScript();
   if (tx.chain !== ACC) throw new Error('The offer is not on Kotia – nothing signed.');
   if (tx.inputs.some((i) => i.script !== own)) throw new Error('An input is not from your account – nothing signed.');
@@ -1695,23 +1695,25 @@ function mbCheck(offer, payload, target, pay) {
   // Ausgaben muessen zusammen mindestens den Betrag tragen
   const toSelf = pay.filter((p) => p2pkhScript(p.to) === own).reduce((a, p) => a + p.value, 0);
   if (toSelf && tx.outputs.filter((o) => o.script === own).reduce((a, o) => a + o.value, 0) < toSelf) throw new Error('The offer does not pay the fee to your own address – nothing signed.');
-  const want = [...(target ? [[p2pkhScript(target), null]] : []), ...pay.filter((p) => p2pkhScript(p.to) !== own).map((p) => [p2pkhScript(p.to), p.value])];
-  if (rest.length !== want.length || rest.some((o, i) => o.script !== want[i][0] || (want[i][1] != null && o.value !== want[i][1]))) throw new Error('The offer pays someone else – nothing signed.');
+  // sonst geht nichts an andere: wen der Befehl meint, steht in ihm selbst (Nutzer 2026-12-25)
+  const want = pay.filter((p) => p2pkhScript(p.to) !== own).map((p) => [p2pkhScript(p.to), p.value]);
+  if (rest.length !== want.length || rest.some((o, i) => o.script !== want[i][0] || o.value !== want[i][1])) throw new Error('The offer pays someone else – nothing signed.');
 }
 
 /** Einen MoonBrix-Befehl auf Kotia senden: bauen (Gebuehr in zwei Durchlaeufen), pruefen, bestaetigen, signieren, senden */
 // parent: eigene unbestaetigte Transaktion, deren Wechselgeld diese ausgibt (steht im Block danach); ask false: der
 // Nutzer hat diesen Schritt schon mit dem vorigen bestaetigt (Name-Claim, Nutzer 2026-12-19)
-async function mbSend(box, c, { target = '', pay = [], what = 'Send?', lines = [], parent = '', ask = true } = {}) {
+async function mbSend(box, c, { pay = [], what = 'Send?', lines = [], parent = '', ask = true } = {}) {
   if (!await unlock(box)) return null;
+  if (c.to && c.to === ownScript()) throw new Error('This is your own address.');
   const payload = MB.encode(c), ph = MB.hex(payload);
   msg(box, 'Building the transaction …', 'wait');
   const h = await api(`/api/feehint?chain=${ACC}`).catch(() => ({}));
   const rate = h.min || 10;
   let fee = 0, offer, hex;
   for (let n = 0; n < 5; n++) {
-    offer = await api('/api/mbtx', { payload: ph, target, pay, fee, ...(parent ? { parent } : {}) });
-    mbCheck(offer, payload, target, pay);
+    offer = await api('/api/mbtx', { payload: ph, pay, fee, ...(parent ? { parent } : {}) });
+    mbCheck(offer, payload, pay);
     hex = C.signTx(offer.tx, acct);
     const want = Math.ceil((hex.length / 2) * rate) + 1;
     if (fee >= want) break;
@@ -1945,7 +1947,7 @@ function ipNameAsk(box, x) {
 function ipGiveAsk(box, x) {
   askLine(box, `Give ${nameOf(x)} to (name.tld or Kotia address)`, 'name.tld or address', 'Next', async (v) => {
     const to = await kotAddress(v);
-    const r = await mbSend(box, { cmd: 'ipGive', tld: x.tld, ip: x.ip }, { target: to, what: `Give ${nameOf(x)} away?`,
+    const r = await mbSend(box, { cmd: 'ipGive', tld: x.tld, ip: x.ip, to: p2pkhScript(to) }, { what: `Give ${nameOf(x)} away?`,
       lines: [['To', v === to ? to : `${v} (${to})`], ['Goes along', 'its name, folders, files, apps and properties']] });
     if (r) toast(`${nameOf(x)} goes to ${v} with the next block.`);
   });

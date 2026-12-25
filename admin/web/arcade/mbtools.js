@@ -8,7 +8,7 @@
 // Einfacher Name (Nutzer 2026-12-19): Name eingeben -> auf der oeffentlichen TLD "lwq" die naechste freie IP
 // ab 1.0.0.1 claimen (9), nach dem Block der IP den Namen geben (11). Grenze 1 IP je Adresse (MoonBrix-Vorgabe).
 
-import * as U from './upload.js?v=13';
+import * as U from './upload.js?v=14';
 import * as T from './ordtx.js?v=2';
 
 let X = null;
@@ -64,6 +64,13 @@ async function target(raw) {
   return t;
 }
 
+/** Dasselbe Ziel als Skript: so steht es im Befehl (Feld `to`, Nutzer 2026-12-25) */
+async function toScript(addr) {
+  if (kot()) return X.p2pkhScript(addr);
+  await X.loadParams();
+  return T.scriptOf(cpOf(net()), addr);
+}
+
 /** tLTC/LTC: einen Befehl ohne Toast senden (zweiter Schritt des Name-Claims) -> {txid} oder null */
 async function sendRaw(box, c, opts) {
   await X.loadParams();
@@ -81,7 +88,7 @@ async function send(box, c, what, lines, opts = {}) {
       if (!await X.unlock(box)) return null;
       await X.loadParams();
       ready();
-      const txid = await U.sendCmd(net(), box, c, what, lines, { target: opts.target, pay: opts.pay });
+      const txid = await U.sendCmd(net(), box, c, what, lines, { pay: opts.pay });
       r = txid ? { txid } : null;
     }
     if (r) { X.toast(`${what.replace(/\?$/, '')} – sent, counts with the next block.`); }
@@ -245,7 +252,7 @@ async function names(v, act) {
       const { tld, ip } = cur();
       try {
         const to = await target(val(box, 'ipt'));
-        send(box, { cmd: 'ipGive', tld, ip }, `Give ${ip}.${tld} away?`, [['IP', `${ip}.${tld}`], ['To', to]], { target: to });
+        send(box, { cmd: 'ipGive', tld, ip, to: await toScript(to) }, `Give ${ip}.${tld} away?`, [['IP', `${ip}.${tld}`], ['To', to]]);
       } catch (err) { X.msg(box, err.message); }
     };
   }
@@ -311,13 +318,13 @@ async function tlds(v, act) {
       send(b2, { cmd: 'ipLimit', tld, limit: n }, `Set the IP limit of .${tld}?`, [['IPs per address', String(n)]]);
     };
     const listCmd = async (cmd, what) => {
-      try { const to = await target(val(b2, 'tla')); send(b2, { cmd, tld }, what, [['Address', to]], { target: to }); } catch (err) { X.msg(b2, err.message); }
+      try { const to = await target(val(b2, 'tla')); send(b2, { cmd, tld, to: await toScript(to) }, what, [['Address', to]]); } catch (err) { X.msg(b2, err.message); }
     };
     act.querySelector('#tlaadd').onclick = () => listCmd('listAdd', `Add to the list of .${tld}?`);
     act.querySelector('#tladel').onclick = () => listCmd('listRemove', `Remove from the list of .${tld}?`);
     act.querySelector('#tlaclr').onclick = () => send(b2, { cmd: 'listClear', tld }, `Clear the list of .${tld}?`, [['TLD', `.${tld}`]]);
     act.querySelector('#tgvgo').onclick = async () => {
-      try { const to = await target(val(b2, 'tgv')); send(b2, { cmd: 'tldGive', tld }, `Give .${tld} away?`, [['To', to]], { target: to }); } catch (err) { X.msg(b2, err.message); }
+      try { const to = await target(val(b2, 'tgv')); send(b2, { cmd: 'tldGive', tld, to: await toScript(to) }, `Give .${tld} away?`, [['To', to]]); } catch (err) { X.msg(b2, err.message); }
     };
   }
 }
@@ -340,7 +347,7 @@ async function tokens(v, act) {
     const box = act.querySelector('#mbk1');
     try {
       const ticker = val(box, 'kt').toUpperCase(), amount = amt(box, 'ka'), to = await target(val(box, 'kto'));
-      send(box, { cmd: 'tokenSend', ticker, amount }, `Send ${amount} ${ticker}?`, [['To', to]], { target: to });
+      send(box, { cmd: 'tokenSend', ticker, amount, to: await toScript(to) }, `Send ${amount} ${ticker}?`, [['To', to]]);
     } catch (err) { X.msg(box, err.message); }
   };
   if (own) act.querySelector('#cgo').onclick = () => {

@@ -13,6 +13,7 @@ use arcade_chain::params::BITCOIN_REGTEST;
 use arcade_chain::{Hash256, Header};
 use chaind_moonbrix::cmd::{id_hex, id_of, Cmd};
 use chaind_moonbrix::extract::{envelope_script, op_returns};
+use chaind_moonbrix::wire::Addr;
 use k256::ecdsa::signature::hazmat::PrehashSigner;
 use k256::ecdsa::{Signature, SigningKey};
 use k256::elliptic_curve::ops::Reduce;
@@ -425,17 +426,16 @@ fn main() {
         println!("chaind: an Block 104, MoonBrix laeuft");
 
         let coins = std::cell::RefCell::new(coins);
-        // eine Transaktion von `who`: OP_RETURN mit dem Befehl, dann (Ziel mit 546), Zahlungen, Wechselgeld an sich
-        let tx = |who: usize, cmd: &Cmd, to: Option<usize>, pay: &[(usize, u64)]| -> (Hash256, Hash256, Vec<u8>) {
+        // das Ziel eines Befehls: die Adresse steht im Befehl (Nutzer 2026-12-25)
+        let at = |k: usize| Addr::P2pkh(keys[k].hash);
+        // eine Transaktion von `who` an sich selbst: OP_RETURN mit dem Befehl, Zahlungen, Wechselgeld
+        let tx = |who: usize, cmd: &Cmd, pay: &[(usize, u64)]| -> (Hash256, Hash256, Vec<u8>) {
             let from = coins.borrow()[who].clone().unwrap();
             let mut outs: Vec<(u64, Vec<u8>)> = op_returns(&cmd.encode(), 80, 100).unwrap().into_iter().map(|s| (0, s)).collect();
-            if let Some(t) = to {
-                outs.push((546, p2pkh(&keys[t].hash)));
-            }
             for (k, v) in pay {
                 outs.push((*v, p2pkh(&keys[*k].hash)));
             }
-            let spent: u64 = FEE + to.map_or(0, |_| 546) + pay.iter().map(|p| p.1).sum::<u64>();
+            let spent: u64 = FEE + pay.iter().map(|p| p.1).sum::<u64>();
             let change = from.value - spent;
             outs.push((change, p2pkh(&keys[who].hash)));
             let (id, raw) = sign(&keys, &[from], &outs);
@@ -456,23 +456,23 @@ fn main() {
         // 105: B schickt einen Befehl vor der Aktivierung (zaehlt nicht), dann aktiviert A; 106: C versucht es noch einmal
         let prices = vec![(1u8, 50_000u64), (4, 20_000)];
         let act = |fee: usize, text: &str| Cmd::Activate { text: text.into(), genesis: id_of(&P.genesis_hash()), fee_addr: ad(fee), prices: prices.clone(), mono: None, message: "Mono was here".into() };
-        let early = tx(kb, &Cmd::TldClaim { tld: "early".into(), mode: 1, message: String::new() }, None, &[(kf, 50_000)]);
-        let wrong = tx(kd, &act(kd, "MoonBrix on Bitcoin activated"), None, &[]);
-        let a1 = tx(ka, &act(kf, "MoonBrix on Bitcoin Regtest activated"), None, &[]);
+        let early = tx(kb, &Cmd::TldClaim { tld: "early".into(), mode: 1, message: String::new() }, &[(kf, 50_000)]);
+        let wrong = tx(kd, &act(kd, "MoonBrix on Bitcoin activated"), &[]);
+        let a1 = tx(ka, &act(kf, "MoonBrix on Bitcoin Regtest activated"), &[]);
         let (h, _) = block(vec![early, wrong, a1.clone()], 105, next_time());
         let st = rpc("mb_status", json!([]));
         check("Aktivierung durch A", st["activation"]["owner"] == ad(ka) && st["activation"]["txid"] == a1.0.to_hex(), &st);
         let ev = events(h);
         check("vorher nichts gespeichert, falscher Text abgelehnt", ev.as_array().unwrap().len() == 2 && ev[0]["why"] == "not this chain's activation text" && ev[1]["ok"] == true && rpc("mb_tld", json!(["early"])).is_null(), &ev);
-        let a2 = tx(kc, &act(kc, "MoonBrix on Bitcoin Regtest activated"), None, &[]);
+        let a2 = tx(kc, &act(kc, "MoonBrix on Bitcoin Regtest activated"), &[]);
         let (h, _) = block(vec![a2], 106, next_time());
         let ev = events(h);
         check("zweite Aktivierung abgelehnt", ev[0]["ok"] == false && rpc("mb_status", json!([]))["activation"]["owner"] == ad(ka), &ev);
 
         // 107: B kauft "moon" (Schwarzliste), C will "moon" auch, B "x" ohne Gebuehr
-        let t1 = tx(kb, &Cmd::TldClaim { tld: "Moon".into(), mode: 1, message: "first".into() }, None, &[(kf, 20_000)]);
-        let t2 = tx(kc, &Cmd::TldClaim { tld: "moon".into(), mode: 0, message: String::new() }, None, &[(kf, 20_000)]);
-        let t3 = tx(kb, &Cmd::TldClaim { tld: "x".into(), mode: 0, message: String::new() }, None, &[(kf, 20_000)]);
+        let t1 = tx(kb, &Cmd::TldClaim { tld: "Moon".into(), mode: 1, message: "first".into() }, &[(kf, 20_000)]);
+        let t2 = tx(kc, &Cmd::TldClaim { tld: "moon".into(), mode: 0, message: String::new() }, &[(kf, 20_000)]);
+        let t3 = tx(kb, &Cmd::TldClaim { tld: "x".into(), mode: 0, message: String::new() }, &[(kf, 20_000)]);
         let (h, _) = block(vec![t1, t2, t3], 107, next_time());
         let ev = events(h);
         check("TLD moon an B, doppelt und zu billig abgelehnt", ev[0]["ok"] == true && ev[1]["why"] == "TLD is taken" && ev[2]["why"] == "fee not paid" && rpc("mb_tld", json!(["moon"]))["owner"] == ad(kb), &ev);
@@ -480,14 +480,14 @@ fn main() {
         // 108: C nimmt 1.2.3.4, dann noch 1.2.3.5 (Grenze 1); B nimmt 10.0.0.1 und 10.0.0.2 (eigene TLD); 0.0.0.0 geht nie
         let ip = |tld: &str, ip: [u8; 4]| Cmd::IpClaim { tld: tld.into(), ip };
         let txs = vec![
-            tx(kc, &ip("moon", [1, 2, 3, 4]), None, &[]),
-            tx(kb, &ip("moon", [10, 0, 0, 1]), None, &[]),
+            tx(kc, &ip("moon", [1, 2, 3, 4]), &[]),
+            tx(kb, &ip("moon", [10, 0, 0, 1]), &[]),
         ];
         block(txs, 108, next_time());
         let txs = vec![
-            tx(kc, &ip("moon", [1, 2, 3, 5]), None, &[]),
-            tx(kb, &ip("moon", [10, 0, 0, 2]), None, &[]),
-            tx(kb, &ip("moon", [0, 0, 0, 0]), None, &[]),
+            tx(kc, &ip("moon", [1, 2, 3, 5]), &[]),
+            tx(kb, &ip("moon", [10, 0, 0, 2]), &[]),
+            tx(kb, &ip("moon", [0, 0, 0, 0]), &[]),
         ];
         let (h, _) = block(txs, 109, next_time());
         let ev = events(h);
@@ -495,9 +495,9 @@ fn main() {
 
         // 110: B nennt 10.0.0.1 "home", C will "home" auch; B gibt 10.0.0.2 an D; B setzt D auf die Schwarzliste
         let txs = vec![
-            tx(kb, &Cmd::IpName { tld: "moon".into(), ip: [10, 0, 0, 1], name: "Home".into() }, None, &[]),
-            tx(kc, &Cmd::IpName { tld: "moon".into(), ip: [1, 2, 3, 4], name: "home".into() }, None, &[]),
-            tx(kb, &Cmd::IpGive { tld: "moon".into(), ip: [10, 0, 0, 2] }, Some(kd), &[]),
+            tx(kb, &Cmd::IpName { tld: "moon".into(), ip: [10, 0, 0, 1], name: "Home".into() }, &[]),
+            tx(kc, &Cmd::IpName { tld: "moon".into(), ip: [1, 2, 3, 4], name: "home".into() }, &[]),
+            tx(kb, &Cmd::IpGive { tld: "moon".into(), ip: [10, 0, 0, 2], to: at(kd) }, &[]),
         ];
         let (h, _) = block(txs, 110, next_time());
         let ev = events(h);
@@ -509,9 +509,9 @@ fn main() {
             d["ips"].as_array().map(Vec::len) == Some(1) && d["ips"][0]["ip"] == "10.0.0.2" && d["ips"][0]["since"][0] == 110 && d["shown"] == "10.0.0.2.moon", &d);
         let b = rpc("mb_owner", json!([ad(kb)]));
         check("B zeigt home.moon (10.0.0.1 seit 108)", b["shown"] == "home.moon" && b["ips"][0]["since"][0] == 108, &b);
-        let txs = vec![tx(kb, &Cmd::ListAdd { tld: "moon".into() }, Some(kd), &[])];
+        let txs = vec![tx(kb, &Cmd::ListAdd { tld: "moon".into(), to: at(kd) }, &[])];
         block(txs, 111, next_time());
-        let txs = vec![tx(kd, &ip("moon", [5, 5, 5, 5]), None, &[])];
+        let txs = vec![tx(kd, &ip("moon", [5, 5, 5, 5]), &[])];
         let (h, _) = block(txs, 112, next_time());
         let ev = events(h);
         check("D auf der Schwarzliste darf nicht", ev[0]["why"] == "the TLD's list does not allow this address", &ev);
@@ -542,15 +542,15 @@ fn main() {
 
         // 115-117: grosse Datei: drei Teile, eine Liste (hinten), der Kopf zuletzt
         let parts: Vec<Vec<u8>> = (0..3u8).map(|i| vec![i + 1; 60]).collect();
-        let pt: Vec<_> = parts.iter().map(|d| tx(kb, &Cmd::Part { data: d.clone() }, None, &[])).collect();
+        let pt: Vec<_> = parts.iter().map(|d| tx(kb, &Cmd::Part { data: d.clone() }, &[])).collect();
         let pid: Vec<[u8; 32]> = pt.iter().map(|t| id_of(&t.0)).collect();
         block(pt, 115, next_time());
-        let list = tx(kb, &Cmd::Meta { next: [0; 32], parts: vec![pid[2]], head: None }, None, &[]);
+        let list = tx(kb, &Cmd::Meta { next: [0; 32], parts: vec![pid[2]], head: None }, &[]);
         let list_id = id_of(&list.0);
         block(vec![list], 116, next_time());
         let sha: [u8; 32] = Sha256::digest(parts.concat()).into();
-        let head = tx(kb, &Cmd::Meta { next: list_id, parts: vec![pid[0], pid[1]], head: Some(("text/plain".into(), "big.txt".into(), sha)) }, None, &[]);
-        let bad = tx(kc, &Cmd::Meta { next: list_id, parts: vec![pid[0]], head: Some(("text/plain".into(), "steal.txt".into(), sha)) }, None, &[]);
+        let head = tx(kb, &Cmd::Meta { next: list_id, parts: vec![pid[0], pid[1]], head: Some(("text/plain".into(), "big.txt".into(), sha)) }, &[]);
+        let bad = tx(kc, &Cmd::Meta { next: list_id, parts: vec![pid[0]], head: Some(("text/plain".into(), "steal.txt".into(), sha)) }, &[]);
         let head_id = head.0;
         let (h, _) = block(vec![head, bad], 117, next_time());
         let ev = events(h);
@@ -563,25 +563,40 @@ fn main() {
             Some(i) => Cmd::File { tld: "moon".into(), ip: [10, 0, 0, 1], path: path.into(), id: id_of(&i) },
             None => Cmd::Folder { tld: "moon".into(), ip: [10, 0, 0, 1], path: path.into() },
         };
-        let txs = vec![tx(kb, &f("site", None), None, &[])];
+        let txs = vec![tx(kb, &f("site", None), &[])];
         block(txs, 118, next_time());
-        let txs = vec![tx(kb, &f("site/index.html", Some(reveal_id)), None, &[]), tx(kb, &f("nope/x", Some(head_id)), None, &[])];
+        let txs = vec![tx(kb, &f("site/index.html", Some(reveal_id)), &[]), tx(kb, &f("nope/x", Some(head_id)), &[])];
         let (h, _) = block(txs, 119, next_time());
-        let txs = vec![tx(kb, &f("site/big.txt", Some(head_id)), None, &[])];
+        let txs = vec![tx(kb, &f("site/big.txt", Some(head_id)), &[])];
         block(txs, 120, next_time());
         let files = rpc("mb_files", json!(["moon", "home"]));
         check("Ordner und Dateien", files.as_array().unwrap().len() == 3 && events(h)[1]["why"] == "the folder does not exist", &files);
 
         // 121: Property MBX (fest, 1000), B schickt C 100; C will minten
-        let txs = vec![tx(kb, &Cmd::PropCreate { tld: "moon".into(), ip: [10, 0, 0, 1], kind: 0, name: "MoonBrix".into(), ticker: "mbx".into(), supply: Some(1000) }, None, &[])];
+        let txs = vec![tx(kb, &Cmd::PropCreate { tld: "moon".into(), ip: [10, 0, 0, 1], kind: 0, name: "MoonBrix".into(), ticker: "mbx".into(), supply: Some(1000) }, &[])];
         block(txs, 121, next_time());
-        let txs = vec![tx(kb, &Cmd::TokenSend { ticker: "MBX".into(), amount: 100 }, Some(kc), &[]), tx(kc, &Cmd::Mint { ticker: "MBX".into(), amount: 5 }, None, &[])];
+        let txs = vec![tx(kb, &Cmd::TokenSend { ticker: "MBX".into(), amount: 100, to: at(kc) }, &[]), tx(kc, &Cmd::Mint { ticker: "MBX".into(), amount: 5 }, &[])];
         let (h, _) = block(txs, 122, next_time());
         let bc = rpc("mb_balances", json!([ad(kc)]));
         check("Token: 100 MBX bei C, Minten abgelehnt", bc == json!([{"ticker": "MBX", "balance": 100}]) && events(h)[1]["ok"] == false, &bc);
 
+        // 1221: das Ziel steht nur im Befehl: ein Ausgang an A aendert nichts (C bekommt), an sich selbst wird abgelehnt;
+        // eine Taproot-Adresse als Ziel geht
+        let tr = Addr::P2tr([7; 32]);
+        let txs = vec![
+            tx(kb, &Cmd::TokenSend { ticker: "MBX".into(), amount: 5, to: at(kc) }, &[(ka, 546)]),
+            tx(kb, &Cmd::TokenSend { ticker: "MBX".into(), amount: 5, to: at(kb) }, &[(kc, 546)]),
+            tx(kc, &Cmd::TokenSend { ticker: "MBX".into(), amount: 3, to: tr.clone() }, &[]),
+            tx(kc, &Cmd::TokenSend { ticker: "MBX".into(), amount: 2, to: at(kb) }, &[]),
+        ];
+        let (h, _) = block(txs, 1221, next_time());
+        let ev = events(h);
+        let of = |a: String| rpc("mb_balances", json!([a]));
+        check("Ziel nur aus dem Befehl", ev[0]["ok"] == true && ev[1]["why"] == "the target is the sender" && ev[2]["ok"] == true && ev[3]["ok"] == true
+            && of(ad(ka)) == json!([]) && of(ad(kc)) == json!([{"ticker": "MBX", "balance": 100}]) && of(addr(&tr.script())) == json!([{"ticker": "MBX", "balance": 3}]), &ev);
+
         // 123: Nachricht von C an home.moon; der Schluessel dafuer ist der, den B zuletzt gezeigt hat
-        let txs = vec![tx(kc, &Cmd::Message { tld: "moon".into(), ip: [10, 0, 0, 1], cipher: vec![0xab; 80] }, None, &[])];
+        let txs = vec![tx(kc, &Cmd::Message { tld: "moon".into(), ip: [10, 0, 0, 1], cipher: vec![0xab; 80] }, &[])];
         block(txs, 123, next_time());
         let msgs = rpc("mb_messages", json!(["moon", "home"]));
         let mk = rpc("mb_msgkey", json!(["moon", "home"]));
@@ -596,22 +611,22 @@ fn main() {
         s65[1..].copy_from_slice(&sig.to_bytes());
         let mut bad65 = s65;
         bad65[10] ^= 1;
-        let txs = vec![tx(kb, &Cmd::Wallets { set: 1, proofs: vec![("btcregtest".into(), ad(kb), s65)] }, None, &[])];
+        let txs = vec![tx(kb, &Cmd::Wallets { set: 1, proofs: vec![("btcregtest".into(), ad(kb), s65)] }, &[])];
         block(txs, 124, next_time());
-        let txs = vec![tx(kb, &Cmd::Wallets { set: 2, proofs: vec![("btcregtest".into(), ad(kb), bad65)] }, None, &[])];
+        let txs = vec![tx(kb, &Cmd::Wallets { set: 2, proofs: vec![("btcregtest".into(), ad(kb), bad65)] }, &[])];
         let (h, _) = block(txs, 125, next_time());
         let w = rpc("mb_wallets", json!([ad(kb)]));
         check("Wallet-Beweis gilt, falscher abgelehnt", w["set"] == 1 && events(h)[0]["why"] == "wallet proof 1 does not hold", &w);
 
         // 126: Swap: B bietet an, A (ohne IP) darf nicht, C nimmt
         let k33: [u8; 33] = keys[kb].pubkey.clone().try_into().unwrap();
-        let offer = tx(kb, &Cmd::SwapOffer { x: 2, n: 1000, y: 5, m: 2000, dmin: 4, key: k33, exp: 200 }, None, &[]);
-        let a_offer = tx(ka, &Cmd::SwapOffer { x: 2, n: 1, y: 5, m: 1, dmin: 4, key: k33, exp: 200 }, None, &[]);
+        let offer = tx(kb, &Cmd::SwapOffer { x: 2, n: 1000, y: 5, m: 2000, dmin: 4, key: k33, exp: 200 }, &[]);
+        let a_offer = tx(ka, &Cmd::SwapOffer { x: 2, n: 1, y: 5, m: 1, dmin: 4, key: k33, exp: 200 }, &[]);
         let offer_id = id_of(&offer.0);
         let (h, _) = block(vec![offer, a_offer], 126, next_time());
         check("Angebot nur mit IP", events(h)[1]["why"] == "a swap offer needs an IP", &events(h));
         let kc33: [u8; 33] = keys[kc].pubkey.clone().try_into().unwrap();
-        let txs = vec![tx(kc, &Cmd::SwapTake { offer: offer_id, h: [9; 32], d: 6, key: kc33, lock: [8; 32], vout: 0, t: now as u64 }, None, &[])];
+        let txs = vec![tx(kc, &Cmd::SwapTake { offer: offer_id, h: [9; 32], d: 6, key: kc33, lock: [8; 32], vout: 0, t: now as u64 }, &[])];
         block(txs, 127, next_time());
         let sw = rpc("mb_swaps", json!([]));
         check("Swap angenommen", sw[0]["state"] == "taken" && sw[0]["id"] == id_hex(&offer_id), &sw);
@@ -622,25 +637,25 @@ fn main() {
             players: "1".into(), play: id_of(&play), cover, icon: [0; 32], rights: 1 | 2,
         };
         let txs = vec![
-            tx(kb, &app("Moon Run", "1.0", reveal_id, id_of(&head_id)), None, &[]),
-            tx(kb, &app("Moon Run", "1.0", reveal_id, [0; 32]), None, &[]),
-            tx(ka, &app("Fremd", "1.0", reveal_id, [0; 32]), None, &[]),
-            tx(kb, &Cmd::PropCreate { tld: "moon".into(), ip: [10, 0, 0, 1], kind: 1, name: "Mono".into(), ticker: "mono".into(), supply: None }, None, &[]),
+            tx(kb, &app("Moon Run", "1.0", reveal_id, id_of(&head_id)), &[]),
+            tx(kb, &app("Moon Run", "1.0", reveal_id, [0; 32]), &[]),
+            tx(ka, &app("Fremd", "1.0", reveal_id, [0; 32]), &[]),
+            tx(kb, &Cmd::PropCreate { tld: "moon".into(), ip: [10, 0, 0, 1], kind: 1, name: "Mono".into(), ticker: "mono".into(), supply: None }, &[]),
         ];
         let (h, _) = block(txs, 1271, next_time());
         let ev = events(h);
         check("App: Cover muss ein Bild sein, nur der IP-Besitzer", ev[0]["why"] == "the cover is not an image" && ev[1]["ok"] == true && ev[2]["why"] == "the sender does not own the IP", &ev);
-        let txs = vec![tx(kb, &app("moon run", "1.1", reveal_id, [0; 32]), None, &[]), tx(kb, &Cmd::Mint { ticker: "MONO".into(), amount: 7 }, None, &[])];
+        let txs = vec![tx(kb, &app("moon run", "1.1", reveal_id, [0; 32]), &[]), tx(kb, &Cmd::Mint { ticker: "MONO".into(), amount: 7 }, &[])];
         block(txs, 1272, next_time());
         let apps = rpc("mb_apps", json!(["moon", "home"]));
         check("neue Version ersetzt die alte ganz", apps.as_array().map(Vec::len) == Some(1) && apps[0]["version"] == "1.1" && apps[0]["rights"] == json!(["wallet", "multiplayer"]) && apps[0]["owner"] == ad(kb), &apps);
         // B gibt 10.0.0.1 an C: Property und App gehen mit
-        let txs = vec![tx(kb, &Cmd::IpGive { tld: "moon".into(), ip: [10, 0, 0, 1] }, Some(kc), &[])];
+        let txs = vec![tx(kb, &Cmd::IpGive { tld: "moon".into(), ip: [10, 0, 0, 1], to: at(kc) }, &[])];
         block(txs, 1273, next_time());
         let txs = vec![
-            tx(kb, &Cmd::Mint { ticker: "MONO".into(), amount: 1 }, None, &[]),
-            tx(kc, &Cmd::Mint { ticker: "MONO".into(), amount: 3 }, None, &[]),
-            tx(kc, &app("Moon Run", "2.0", reveal_id, [0; 32]), None, &[]),
+            tx(kb, &Cmd::Mint { ticker: "MONO".into(), amount: 1 }, &[]),
+            tx(kc, &Cmd::Mint { ticker: "MONO".into(), amount: 3 }, &[]),
+            tx(kc, &app("Moon Run", "2.0", reveal_id, [0; 32]), &[]),
         ];
         let (h, _) = block(txs, 1274, next_time());
         let ev = events(h);
@@ -654,7 +669,7 @@ fn main() {
         // 128: Reorg: B schickt D 50 MBX, der Block verschwindet (zwei andere an seiner Stelle)
         let fork = node.lock().unwrap().height();
         let snapshot = coins.borrow().clone();
-        let txs = vec![tx(kb, &Cmd::TokenSend { ticker: "MBX".into(), amount: 50 }, Some(kd), &[])];
+        let txs = vec![tx(kb, &Cmd::TokenSend { ticker: "MBX".into(), amount: 50, to: at(kd) }, &[])];
         block(txs, 128, next_time());
         check("vor der Reorg: D hat 50", rpc("mb_balances", json!([ad(kd)])) == json!([{"ticker": "MBX", "balance": 50}]), &Value::Null);
         *coins.borrow_mut() = snapshot;
@@ -667,7 +682,7 @@ fn main() {
         let (_, _) = block(vec![], 9129, next_time() + 1);
         let bd = rpc("mb_balances", json!([ad(kd)]));
         let bb = rpc("mb_balances", json!([ad(kb)]));
-        check("nach der Reorg: D hat nichts, B wieder 900 MBX (und seine 7 MONO)", bd == json!([]) && bb == json!([{"ticker": "MBX", "balance": 900}, {"ticker": "MONO", "balance": 7}]), &bb);
+        check("nach der Reorg: D hat nichts, B wieder 897 MBX (und seine 7 MONO)", bd == json!([]) && bb == json!([{"ticker": "MBX", "balance": 897}, {"ticker": "MONO", "balance": 7}]), &bb);
     }));
     let _ = child.kill();
     let _ = child.wait();

@@ -1,7 +1,7 @@
 //! The commands (spec §4–§11): one per transaction, numbered 0..=26 without gaps, the number a `var` right after the
 //! marker "MB". `parse` is strict: a field cut short, a byte too many or a bad number rejects the command.
 
-use crate::wire::{Rd, Wr, R};
+use crate::wire::{Addr, Rd, Wr, R};
 
 /// The marker every payload starts with
 pub const MARKER: [u8; 2] = *b"MB";
@@ -38,17 +38,18 @@ pub enum Cmd {
     Activate { text: String, genesis: Id, fee_addr: String, prices: Prices, mono: Option<Id>, message: String },
     /// 1
     SetFees { fee_addr: String, prices: Prices },
-    /// 2..=8
+    /// 2..=8. `to`: the address the command means, always its last field (user 2026-12-25: in the data, so that every
+    /// command is a transaction to oneself; outputs never name a target)
     TldClaim { tld: String, mode: u8, message: String },
-    TldGive { tld: String },
+    TldGive { tld: String, to: Addr },
     ListMode { tld: String, mode: u8 },
-    ListAdd { tld: String },
-    ListRemove { tld: String },
+    ListAdd { tld: String, to: Addr },
+    ListRemove { tld: String, to: Addr },
     ListClear { tld: String },
     IpLimit { tld: String, limit: u64 },
     /// 9..=12
     IpClaim { tld: String, ip: [u8; 4] },
-    IpGive { tld: String, ip: [u8; 4] },
+    IpGive { tld: String, ip: [u8; 4], to: Addr },
     IpName { tld: String, ip: [u8; 4], name: String },
     MsgKey { tld: String, ip: [u8; 4], key: [u8; 33] },
     /// 13..=15
@@ -62,7 +63,7 @@ pub enum Cmd {
     FileDelete { tld: String, ip: [u8; 4], path: String },
     /// 19..=21; supply only for a fixed kind (0, 2)
     PropCreate { tld: String, ip: [u8; 4], kind: u8, name: String, ticker: String, supply: Option<u64> },
-    TokenSend { ticker: String, amount: u64 },
+    TokenSend { ticker: String, amount: u64, to: Addr },
     Mint { ticker: String, amount: u64 },
     /// 22
     Message { tld: String, ip: [u8; 4], cipher: Vec<u8> },
@@ -118,11 +119,6 @@ impl Cmd {
         }
     }
 
-    /// Whether the command needs a target (an output to another address)
-    pub fn needs_target(&self) -> bool {
-        matches!(self, Cmd::TldGive { .. } | Cmd::ListAdd { .. } | Cmd::ListRemove { .. } | Cmd::IpGive { .. } | Cmd::TokenSend { .. })
-    }
-
     /// A payload (with the marker) as a command. `mono_ref`: the chain's activation carries the reference to the
     /// first activation (Kotia).
     pub fn parse(payload: &[u8], mono_ref: bool) -> R<Cmd> {
@@ -144,14 +140,14 @@ impl Cmd {
             }
             1 => Cmd::SetFees { fee_addr: r.str()?, prices: prices(&mut r)? },
             2 => Cmd::TldClaim { tld: r.str()?, mode: r.u8()?, message: r.str()? },
-            3 => Cmd::TldGive { tld: r.str()? },
+            3 => Cmd::TldGive { tld: r.str()?, to: r.addr()? },
             4 => Cmd::ListMode { tld: r.str()?, mode: r.u8()? },
-            5 => Cmd::ListAdd { tld: r.str()? },
-            6 => Cmd::ListRemove { tld: r.str()? },
+            5 => Cmd::ListAdd { tld: r.str()?, to: r.addr()? },
+            6 => Cmd::ListRemove { tld: r.str()?, to: r.addr()? },
             7 => Cmd::ListClear { tld: r.str()? },
             8 => Cmd::IpLimit { tld: r.str()?, limit: r.var()? },
             9 => Cmd::IpClaim { tld: r.str()?, ip: ip(&mut r)? },
-            10 => Cmd::IpGive { tld: r.str()?, ip: ip(&mut r)? },
+            10 => Cmd::IpGive { tld: r.str()?, ip: ip(&mut r)?, to: r.addr()? },
             11 => Cmd::IpName { tld: r.str()?, ip: ip(&mut r)?, name: r.str()? },
             12 => Cmd::MsgKey { tld: r.str()?, ip: ip(&mut r)?, key: r.arr()? },
             13 => {
@@ -185,7 +181,7 @@ impl Cmd {
                 let supply = if kind == 0 || kind == 2 { Some(r.var()?) } else { None };
                 Cmd::PropCreate { tld, ip, kind, name, ticker, supply }
             }
-            20 => Cmd::TokenSend { ticker: r.str()?, amount: r.var()? },
+            20 => Cmd::TokenSend { ticker: r.str()?, amount: r.var()?, to: r.addr()? },
             21 => Cmd::Mint { ticker: r.str()?, amount: r.var()? },
             22 => {
                 let (tld, ip) = (r.str()?, ip(&mut r)?);
@@ -240,7 +236,10 @@ impl Cmd {
             TldClaim { tld, mode, message } => {
                 w.str(tld).u8(*mode).str(message);
             }
-            TldGive { tld } | ListAdd { tld } | ListRemove { tld } | ListClear { tld } => {
+            TldGive { tld, to } | ListAdd { tld, to } | ListRemove { tld, to } => {
+                w.str(tld).addr(to);
+            }
+            ListClear { tld } => {
                 w.str(tld);
             }
             ListMode { tld, mode } => {
@@ -249,8 +248,11 @@ impl Cmd {
             IpLimit { tld, limit } => {
                 w.str(tld).var(*limit);
             }
-            IpClaim { tld, ip } | IpGive { tld, ip } => {
+            IpClaim { tld, ip } => {
                 w.str(tld).raw(ip);
+            }
+            IpGive { tld, ip, to } => {
+                w.str(tld).raw(ip).addr(to);
             }
             IpName { tld, ip, name } => {
                 w.str(tld).raw(ip).str(name);
@@ -285,7 +287,10 @@ impl Cmd {
                     w.var(*s);
                 }
             }
-            TokenSend { ticker, amount } | Mint { ticker, amount } => {
+            TokenSend { ticker, amount, to } => {
+                w.str(ticker).var(*amount).addr(to);
+            }
+            Mint { ticker, amount } => {
                 w.str(ticker).var(*amount);
             }
             Message { tld, ip, cipher } => {
@@ -344,14 +349,14 @@ mod tests {
             Activate { text: "MoonBrix on Kotia activated".into(), genesis: [1; 32], fee_addr: "Kabc".into(), prices: vec![(1, 10), (7, 1)], mono: Some([2; 32]), message: "hi".into() },
             SetFees { fee_addr: "Kxyz".into(), prices: vec![(1, 5)] },
             TldClaim { tld: t(), mode: 1, message: "first".into() },
-            TldGive { tld: t() },
+            TldGive { tld: t(), to: Addr::P2pkh([1; 20]) },
             ListMode { tld: t(), mode: 0 },
-            ListAdd { tld: t() },
-            ListRemove { tld: t() },
+            ListAdd { tld: t(), to: Addr::P2sh([2; 20]) },
+            ListRemove { tld: t(), to: Addr::P2wpkh([3; 20]) },
             ListClear { tld: t() },
             IpLimit { tld: t(), limit: 3 },
             IpClaim { tld: t(), ip: [1, 2, 3, 4] },
-            IpGive { tld: t(), ip: [1, 2, 3, 4] },
+            IpGive { tld: t(), ip: [1, 2, 3, 4], to: Addr::P2wsh([4; 32]) },
             IpName { tld: t(), ip: [1, 2, 3, 4], name: "mono".into() },
             MsgKey { tld: t(), ip: [1, 2, 3, 4], key: [2; 33] },
             Inscribe { mime: "text/plain".into(), name: "a.txt".into(), data: b"hello".to_vec() },
@@ -363,7 +368,7 @@ mod tests {
             FileDelete { tld: t(), ip: [1, 2, 3, 4], path: "a/b/c".into() },
             PropCreate { tld: t(), ip: [1, 2, 3, 4], kind: 0, name: "Moon".into(), ticker: "MBX".into(), supply: Some(21_000_000) },
             PropCreate { tld: t(), ip: [1, 2, 3, 4], kind: 1, name: "Mono".into(), ticker: "MONO".into(), supply: None },
-            TokenSend { ticker: "MBX".into(), amount: 5 },
+            TokenSend { ticker: "MBX".into(), amount: 5, to: Addr::P2tr([5; 32]) },
             Mint { ticker: "MONO".into(), amount: 7 },
             Message { tld: t(), ip: [1, 2, 3, 4], cipher: vec![8; 60] },
             Wallets { set: 2, proofs: vec![("ltc".into(), "ltc1qxyz".into(), [9; 65])] },
@@ -391,15 +396,33 @@ mod tests {
 
     #[test]
     fn strict_parsing() {
-        let p = Cmd::TldGive { tld: "moon".into() }.encode();
+        let p = Cmd::TldGive { tld: "moon".into(), to: Addr::P2pkh([1; 20]) }.encode();
         // a byte too many, a byte too few
         assert!(Cmd::parse(&[p.clone(), vec![0]].concat(), false).is_err());
         assert!(Cmd::parse(&p[..p.len() - 1], false).is_err());
+        // the form before 2026-12-25 (no address in the data) is no command
+        assert!(Cmd::parse(b"MB\x03\x04moon", false).is_err());
+        assert!(Cmd::parse(b"MB\x0a\x04moon\x01\x02\x03\x04", false).is_err());
+        assert!(Cmd::parse(b"MB\x14\x03MBX\x05", false).is_err());
         // other marker, unknown command
         assert!(Cmd::parse(b"MC\x03\x04moon", false).is_err());
         assert_eq!(Cmd::parse(b"MB\x1c", false), Err("unknown command"));
         // property kinds
         assert!(Cmd::parse(&Wr::default().raw(b"MB").var(19).str("t").raw(&[1, 2, 3, 4]).u8(5).str("n").str("TIC").0, false).is_err());
+    }
+
+    /// The page writes the same bytes (admin/web/arcade/moonbrix.js `encode`)
+    #[test]
+    fn commands_with_an_address_as_bytes() {
+        let hex = |c: Cmd| c.encode().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let t = || "moon".to_string();
+        assert_eq!(hex(Cmd::TldGive { tld: t(), to: Addr::P2pkh([1; 20]) }), format!("4d4203046d6f6f6e00{}", "01".repeat(20)));
+        assert_eq!(hex(Cmd::ListAdd { tld: t(), to: Addr::P2sh([2; 20]) }), format!("4d4205046d6f6f6e01{}", "02".repeat(20)));
+        assert_eq!(hex(Cmd::ListRemove { tld: t(), to: Addr::P2wpkh([3; 20]) }), format!("4d4206046d6f6f6e02{}", "03".repeat(20)));
+        assert_eq!(hex(Cmd::IpGive { tld: t(), ip: [1, 2, 3, 4], to: Addr::P2wsh([4; 32]) }), format!("4d420a046d6f6f6e0102030403{}", "04".repeat(32)));
+        assert_eq!(hex(Cmd::TokenSend { ticker: "MBX".into(), amount: 300, to: Addr::P2tr([5; 32]) }), format!("4d4214034d4258ac0204{}", "05".repeat(32)));
+        // the longest one fits an OP_RETURN of 80 bytes
+        assert_eq!(Cmd::IpGive { tld: "a".repeat(32), ip: [1, 2, 3, 4], to: Addr::P2tr([5; 32]) }.encode().len(), 73);
     }
 
     #[test]

@@ -1387,7 +1387,13 @@ impl Q<'_> {
           more = true;
           break;
         }
-        response.push(self.output(output)?);
+        // spent by a waiting transaction, and Ord does not know where its transaction stands (nothing of Ord on it): it
+        // is no coin of the address any more, and it must not take the whole list down (2026-12-25)
+        match self.output(output) {
+          Ok(o) => response.push(o),
+          Err((NOT_FOUND, _)) => continue,
+          Err(e) => return Err(e),
+        }
         last = Some(output);
       }
     }
