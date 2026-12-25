@@ -1,22 +1,26 @@
 //! MoonBrix inside chaind (spec /state/log/moonbrix-spec.md, plan /state/log/moonbrix-kotia-plan-2026-12-18.md):
 //! tbuuol's protocol (github.com/tbuuol/MoonBrix) in a compact form. TLDs with white- or blacklists, IPs in them (with
 //! names, which replace the @names), inscriptions of any size, folders and files, properties, encrypted messages,
-//! wallet proofs and swap offers. Commands stand in OP_RETURN outputs or, on chains with Taproot, in a Taproot
+//! wallet proofs, swap offers, NFTs and a DEX. Commands stand in OP_RETURN outputs or, on chains with Taproot, in a Taproot
 //! envelope (which goes first).
 //!
 //! Its own module, as Omni and Ord: its own database (`<chain dir>/moonbrix.rocks`) and thread. It reads the raw blocks
 //! itself (only transactions carrying the marker are parsed further) and finds senders through the chain's txindex.
 //!
 //! Layout: `wire` field types, `cmd` the commands, `extract` where a command stands in a transaction, `store` the
-//! state with its undo, `rules` what a command does, `run` blocks in and out, `rpc` the read methods.
+//! state with its undo, `rules` what a command does (`nft` and `dex` their part of it), `run` blocks in and out, `rpc` the read methods.
 
 pub mod cmd;
+pub mod dex;
 pub mod extract;
 pub mod hook;
+pub mod nft;
 pub mod rpc;
 pub mod rules;
 pub mod run;
 pub mod store;
+#[cfg(test)]
+mod tests;
 pub mod wire;
 
 /// The chains MoonBrix runs on (user 2026-12-18: Bitcoin, Litecoin, Bitcoin Testnet4, Litecoin Testnet4, Kotia)
