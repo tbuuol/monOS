@@ -47,6 +47,7 @@ mod lent;
 mod wallets;
 mod omni;
 mod ord;
+mod oldaddr;
 mod ordguard;
 mod arc;
 mod appnets;

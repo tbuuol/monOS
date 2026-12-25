@@ -14,6 +14,7 @@
 // (Serialisierung mit Witness). Die Box prueft danach, dass es die angebotene Transaktion ist; ungueltige Signaturen nimmt
 // der Knoten nicht an (es geht also nichts verloren, es kommt nur ein Fehler).
 import * as C from './crypto.js?v=15';
+import * as T from './ordtx.js?v=2';
 
 export const TYPES = ['legacy', 'nested', 'native'];
 export const TYPE_NAMES = { legacy: 'Legacy', nested: 'Nested SegWit', native: 'Native SegWit', taproot: 'Taproot' };
@@ -84,6 +85,21 @@ export function keyFor(words, c, type) {
   const seed = C.mnemonicToSeed(C.normalizeWords(words));
   const k = C.HDKey.fromMasterSeed(seed).derive(pathOf(c, type));
   return { priv: k.privateKey, pub: C.bytesToHex(k.publicKey), h160: C.hash160(k.publicKey), pubBytes: k.publicKey };
+}
+
+/** Alle Schluessel eines anderen Coin-Types auf den Plaetzen 0..slots-1 (alte Arcade-Adressen, oldaddr.js), in einem
+ *  Durchgang: [{type, path, address, key}] */
+export function keysAt(words, c, coin, slots, types) {
+  const root = C.HDKey.fromMasterSeed(C.mnemonicToSeed(C.normalizeWords(words))), out = [];
+  for (const type of types) {
+    const base = `m/${PURPOSE[type]}'/${coin}'/0'/0`, node = root.derive(base);
+    for (let i = 0; i < slots; i++) {
+      const k = node.deriveChild(i);
+      const key = { priv: k.privateKey, pub: C.bytesToHex(k.publicKey), h160: C.hash160(k.publicKey), pubBytes: k.publicKey };
+      out.push({ type, path: `${base}/${i}`, address: addressOf(c, type, key), key });
+    }
+  }
+  return out;
 }
 
 // BIP341/BIP86: Q = P + int(hashTapTweak(x(P)))·G (ohne Skript-Baum), Adresse = bech32m(x(Q)), Version 1
@@ -194,6 +210,8 @@ export function signMeasured(tx, key, type) {
  *  Class-B-Rueckholung (kind 'multisig', User 2026-12-16): ein nacktes 1-aus-n-Multisig, dessen ERSTER Schluessel der des
  *  Absenders ist (`owner` = sein Typ, `address` = seine Adresse); Legacy-Signatur-Hash mit scriptCode = das Multisig,
  *  scriptSig OP_0 <sig>.
+ *  Taproot (kind 'taproot', alte Arcade-Adressen, Nutzer 2026-12-25): Schluesselpfad nach BIP86/BIP341. tx.time: das
+ *  Zeitfeld von Kotia hinter der Version (wie signTx).
  *  -> {hex, vsize} (vsize wie BIP141). */
 export function signInputs(tx, keys) {
   const who = tx.inputs.map((inp) => {
@@ -201,7 +219,8 @@ export function signInputs(tx, keys) {
     if (!k || k.type !== (inp.kind === 'multisig' ? inp.owner : inp.kind)) throw new Error('An input does not belong to this wallet – nothing signed.');
     return k;
   });
-  const segwit = tx.inputs.some((inp) => inp.kind === 'nested' || inp.kind === 'native');
+  const segwit = tx.inputs.some((inp) => ['nested', 'native', 'taproot'].includes(inp.kind));
+  const head = tx.time == null ? u32(tx.version) : C.concatBytes(u32(tx.version), u32(tx.time));
   const outs = C.concatBytes(varint(tx.outputs.length), outputsBytes(tx));
   const scripts = [], witnesses = [];
   tx.inputs.forEach((inp, i) => {
@@ -211,7 +230,7 @@ export function signInputs(tx, keys) {
       if (!(ms.length >= 37 && ms[0] === 0x51 && ms[1] === 33 && ms[ms.length - 1] === 0xae && C.bytesToHex(ms.subarray(2, 35)) === C.bytesToHex(key.pubBytes))) {
         throw new Error('A multisig input does not start with your key – nothing signed.');
       }
-      const pre = C.concatBytes(u32(tx.version), varint(tx.inputs.length),
+      const pre = C.concatBytes(head, varint(tx.inputs.length),
         ...tx.inputs.map((x, j) => C.concatBytes(outpoint(x), j === i ? push(ms) : Uint8Array.of(0), seqOf(x))),
         outs, u32(tx.locktime || 0), u32(1));
       const sig = C.secp256k1.sign(dsha(pre), key.priv, { prehash: false, format: 'der' });
@@ -220,12 +239,17 @@ export function signInputs(tx, keys) {
     } else if (type === 'legacy') {
       const want = C.bytesToHex(C.concatBytes(Uint8Array.of(0x76, 0xa9, 0x14), key.h160, Uint8Array.of(0x88, 0xac)));
       if (inp.script !== want) throw new Error('An input does not belong to this key – nothing signed.');
-      const pre = C.concatBytes(u32(tx.version), varint(tx.inputs.length),
+      const pre = C.concatBytes(head, varint(tx.inputs.length),
         ...tx.inputs.map((x, j) => C.concatBytes(outpoint(x), j === i ? push(C.hexToBytes(x.script)) : Uint8Array.of(0), seqOf(x))),
         outs, u32(tx.locktime || 0), u32(1));
       const sig = C.secp256k1.sign(dsha(pre), key.priv, { prehash: false, format: 'der' });
       scripts.push(C.concatBytes(push(C.concatBytes(sig, Uint8Array.of(1))), push(key.pubBytes)));
       witnesses.push(Uint8Array.of(0));
+    } else if (type === 'taproot') {
+      const full = { version: tx.version, locktime: tx.locktime || 0, inputs: tx.inputs.map((x) => ({ txid: x.txid, vout: x.vout, sequence: x.sequence ?? 0xffffffff })), outputs: tx.outputs.map((o) => ({ value: o.value, script: C.hexToBytes(o.script) })) };
+      const sig = T.signSchnorr(T.sighash(full, i, tx.inputs.map((x) => ({ value: x.amount, script: C.hexToBytes(x.script) }))), T.tweakPriv(key.priv));
+      scripts.push(new Uint8Array(0));
+      witnesses.push(C.concatBytes(varint(1), push(sig)));
     } else {
       const sig = C.secp256k1.sign(bip143(tx, i, key.h160, inp.amount), key.priv, { prehash: false, format: 'der' });
       scripts.push(type === 'nested' ? Uint8Array.of(0x16, 0x00, 0x14, ...key.h160) : new Uint8Array(0));
@@ -233,7 +257,7 @@ export function signInputs(tx, keys) {
     }
   });
   const ins = C.concatBytes(varint(tx.inputs.length), ...tx.inputs.map((inp, i) => C.concatBytes(outpoint(inp), push(scripts[i]), seqOf(inp))));
-  const base = C.concatBytes(u32(tx.version), ins, outs, u32(tx.locktime || 0));
+  const base = C.concatBytes(head, ins, outs, u32(tx.locktime || 0));
   if (!segwit) return { hex: C.bytesToHex(base), vsize: base.length };
   const full = C.concatBytes(u32(tx.version), Uint8Array.of(0x00, 0x01), ins, outs, ...witnesses, u32(tx.locktime || 0));
   return { hex: C.bytesToHex(full), vsize: Math.ceil((base.length * 3 + full.length) / 4) };
