@@ -213,7 +213,10 @@ export function draw(view, act) {
   const v = view.querySelector('#mbview');
   const fn = { names: names, tlds: tlds, tok: K.tokens, nft: K.nfts, dex: K.dex, files: files, apps: apps, proto: proto }[sub];
   if (!kot()) X.loadParams().catch(() => {});
-  fn(v, act).catch((err) => { v.innerHTML = `<p class="msg err">${e(err.message)}</p>`; });
+  // jeder Reiter bekommt rechts seinen eigenen Kasten: ein langsamer, schon verlassener schreibt dann nirgends mehr hin
+  const a = document.createElement('div');
+  act.replaceChildren(a);
+  fn(v, a).catch((err) => { v.innerHTML = `<p class="msg err">${e(err.message)}</p>`; });
 }
 
 // ---- Names
