@@ -1330,12 +1330,36 @@ impl Block {
 
 /// A segment's place (CatalogEntry::slot): the mask of every leaf of its replicas.
 pub fn slot(net: &Net, chain: &str, family: u8, first: u64) -> Hash {
-    tagged::hash(net, "slot", &[&[chain.len() as u8], chain.as_bytes(), &[family], &first.to_le_bytes()])
+    // Under the seal domain, not the network's tag: one sealed copy is a replica on the testnet and mainnet alike
+    // (params::Net::seal_tag). The segment id and everything signed stay the network's own.
+    tagged::hash_under(net.seal_tag, "slot", &[&[chain.len() as u8], chain.as_bytes(), &[family], &first.to_le_bytes()])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A replica sealed on the testnet is one on mainnet as it stands (params::Net::seal_tag), the testnet's own masks
+    /// are what they always were, and nothing else made on one network matches the other.
+    #[test]
+    fn testnet_seals_carry_over_to_mainnet() {
+        use crate::params::{MAINNET, TESTNET};
+        use crate::sloth::{self, DATA_LEAF};
+        let (t, m) = (slot(&TESTNET, "pep", 0, 4_200), slot(&MAINNET, "pep", 0, 4_200));
+        assert_eq!(t, m);
+        // The testnet's masks are unchanged: every replica already sealed there stays valid.
+        assert_eq!(t, tagged::hash(&TESTNET, "slot", &[&[3], b"pep", &[0], &4_200u64.to_le_bytes()]));
+        assert_ne!(slot(&MAINNET, "pep", 0, 4_201), m);
+        let owner = [7u8; 32];
+        let data = [0x5au8; DATA_LEAF];
+        let sealed = sloth::seal_leaf(&owner, &t, 3, &data);
+        assert_eq!(sloth::unseal_leaf(&owner, &m, 3, &sealed).ok(), Some(data));
+        // Segment ids and signed messages stay each network's own.
+        let e = CatalogEntry { chain: "pep".into(), family: 0, first: 4_200, last: 4_300, bytes: 1 << 20, manifest: [0; 32], root: [1; 32], poster: [2; 32], sig: [0; 64] };
+        assert_ne!(e.segment(&TESTNET), e.segment(&MAINNET));
+        assert_ne!(e.message(&TESTNET), e.message(&MAINNET));
+        assert_eq!(e.slot(&TESTNET), e.slot(&MAINNET));
+    }
     use crate::params::{MAINNET, TESTNET};
 
     fn key(n: u8) -> SigningKey {

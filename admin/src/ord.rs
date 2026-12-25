@@ -38,10 +38,27 @@ pub trait Node {
 
 struct Live {
     port: &'static str,
+    /// Bitcoin: no Ordinals index there (user 2026-12-22), its coins come from the chain's own coin index
+    plain: Option<&'static str>,
+}
+
+/// The coins of an address in the form of ord_outputs_address, for a chain without an Ordinals index
+fn plain_outputs(coins: &Value, script: &str) -> Value {
+    let list: Vec<Value> = coins["coins"].as_array().cloned().unwrap_or_default().into_iter()
+        .filter(|c| !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100))
+        .map(|c| json!({"outpoint": format!("{}:{}", c["txid"].as_str().unwrap_or(""), c["vout"]), "value": c["sats"], "script_pubkey": script,
+            "confirmations": c["confirmations"], "spent": false, "indexed": true, "inscriptions": [], "runes": {}}))
+        .collect();
+    json!({"outputs": list, "more": false})
 }
 
 impl Node for Live {
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        if let (Some(net), "ord_outputs_address") = (self.plain, method) {
+            let a = params[0].as_str().unwrap_or("");
+            let script = crate::wallets::script_to(crate::wallets::params(net).ok_or("unknown chain")?, a)?;
+            return Ok(plain_outputs(&crate::wallets::share_rpc(self.port, "getaddresscoins", json!([[a]]))?, &script));
+        }
         crate::wallets::share_rpc(self.port, method, params)
     }
 }
@@ -53,8 +70,12 @@ pub fn net(name: &str) -> Option<&'static Net> {
 /// Litecoin main: erst nur fuer MoonBrix (/api/ord/mb), seit 2026-12-20 auch das Ord-Werkzeug (Nutzer)
 pub const LTC_MB: Net = Net { net: "ltc", unit: "LTC", tokens: "ltc20_", names: "ltcnames_", maps: "litemaps_", token_name: "LTC-20", map_suffix: ".litemap" };
 
+/// Bitcoin: only MoonBrix, none of the Ordinals tools (user 2026-12-25)
+const BTC_MB: Net = Net { net: "btc", unit: "BTC", tokens: "", names: "", maps: "", token_name: "", map_suffix: "" };
+
 fn live(n: &Net) -> Result<Live, String> {
-    Ok(Live { port: crate::wallets::own_port(n.net).ok_or("this chain is not an own node here")? })
+    let plain = (n.net == BTC_MB.net).then_some(BTC_MB.net);
+    Ok(Live { port: crate::wallets::own_port(n.net).ok_or("this chain is not an own node here")?, plain })
 }
 
 /// A native SegWit address (witness v0, 20 bytes) of this chain
@@ -633,6 +654,35 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
     }
     let tx = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"});
     Ok(json!({"via": "opreturn", "tx": tx, "address": address, "unit": n.unit}))
+}
+
+/// Coins for the parts of a big file, as mbx::split on Kotia: {"ready"} | {"wait"} | {"tx"}: n coins of `value` to the
+/// own SegWit address
+pub fn mb_split(node: &dyn Node, n: &Net, address: &str, b: &Value) -> Result<Value, String> {
+    if b["sent"].is_array() {
+        return crate::mbx::gone(&b["sent"], &|m, p| node.call(m, p));
+    }
+    let (count, value) = crate::mbx::split_of(b)?;
+    let rate = b["rate"].as_f64().unwrap_or(0.0);
+    check_rate(n, rate)?;
+    let address = segwit_address(n, address)?;
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let mine = crate::wallets::script_to(p, &address)?;
+    let coins = sorted_clean(node, &address)?;
+    if coins.iter().filter(|c| c["amount"].as_u64().unwrap_or(0) >= value).count() as u64 >= count {
+        return Ok(json!({"ready": true}));
+    }
+    if crate::mbx::waiting(b["old"].as_str(), &|m, p| node.call(m, p)) {
+        return Ok(json!({"wait": true}));
+    }
+    let weight = |k: usize, ch: bool| 42 + 8 + IN_WU * k as u64 + out_wu(22) * (count + u64::from(ch));
+    let (inputs, fee, change) = fund(&coins, 0, 0, value * count, rate, crate::wallets::dust_hex(n.net, &mine), &weight)
+        .ok_or_else(|| format!("Not enough free {} on {address}: about {} sat needed.", n.unit, value * count + fee_at(vsize(weight(1, true)), rate)))?;
+    let mut outputs = vec![json!({"value": value, "script": mine}); count as usize];
+    if change > 0 {
+        outputs.push(json!({"value": change, "script": mine}));
+    }
+    Ok(json!({"tx": {"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"}, "address": address, "unit": n.unit}))
 }
 
 // ------------------------------------------------------------------ Send an inscription
@@ -1615,9 +1665,20 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
         }
         return Ok(r);
     }
-    let n = net(body["chain"].as_str().unwrap_or("")).ok_or((400, "no Ordinals on this chain".to_string()))?;
+    let chain = body["chain"].as_str().unwrap_or("");
+    let n = match op {
+        "mb" | "mbsplit" if chain == BTC_MB.net => &BTC_MB,
+        _ => net(chain).ok_or((400, "no Ordinals on this chain".to_string()))?,
+    };
     let node = live(n).map_err(|e| (409, e))?;
     match (method, op) {
+        ("POST", "mbsplit") => {
+            let mut v = mb_split(&node, n, body["address"].as_str().unwrap_or(""), body).map_err(|e| (400, e))?;
+            if v["tx"].is_object() {
+                v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
+            }
+            Ok(v)
+        }
         ("POST", "view") => {
             let mut v = view(&node, n, body["address"].as_str().unwrap_or("")).map_err(|e| (400, e))?;
             if let Some(t) = body["taproot"].as_str().filter(|t| !t.is_empty()) {
@@ -2256,6 +2317,39 @@ mod tests {
         assert_eq!(hex::encode(&commit_of(&x, &env).unwrap().0[2..]), "99627d6ead023c829ca224cdecec64a7c14560070e517800296db9b03f4e00cd");
         let e = Etching { rune, spacers, divisibility: 2, symbol: Some('A'), premine: 1000, terms: Some((100, 50)) };
         assert_eq!(hex::encode(etching_runestone(&e)), "6a5d1a02030494c2a1dfd4aec6b63a010203a004054106e8070a640832");
+    }
+
+    #[test]
+    fn coins_for_the_parts_of_a_big_file() {
+        let n = net("btctest").unwrap();
+        let a = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7";
+        assert!(mb_split(&Fake(HashMap::new()), n, a, &json!({"n": 2, "value": 40_000, "rate": 1.0})).is_err(), "not a P2WPKH address");
+        let a = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        let mine = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
+        let coins = |v: &[u64]| {
+            let l: Vec<Value> = v.iter().enumerate().map(|(i, v)| json!({"outpoint": format!("{}:{i}", "ab".repeat(32)), "value": v, "script_pubkey": mine, "confirmations": 3,
+                "spent": false, "indexed": true, "inscriptions": [], "runes": {}})).collect();
+            Fake([("ord_outputs_address".to_string(), json!({"outputs": l, "more": false})), ("getrawtransaction".to_string(), json!({"height": null}))].into())
+        };
+        let ask = json!({"n": 2, "value": 40_000, "rate": 1.0});
+        assert_eq!(mb_split(&coins(&[50_000, 40_000]), n, a, &ask).unwrap(), json!({"ready": true}));
+        let v = mb_split(&coins(&[100_000, 39_999]), n, a, &ask).unwrap();
+        let (tx, sum) = (&v["tx"], |l: &Value, k: &str| l.as_array().unwrap().iter().map(|x| x[k].as_u64().unwrap()).sum::<u64>());
+        assert_eq!(tx["outputs"].as_array().unwrap().iter().filter(|o| o["value"] == 40_000 && o["script"] == mine).count(), 2);
+        assert!(tx["outputs"].as_array().unwrap().iter().all(|o| o["script"] == mine));
+        assert_eq!(sum(&tx["inputs"], "amount"), sum(&tx["outputs"], "value") + tx["fee"].as_u64().unwrap());
+        assert!(mb_split(&coins(&[60_000]), n, a, &ask).unwrap_err().contains("Not enough"));
+        // the split before waits for its block: no second one
+        assert_eq!(mb_split(&coins(&[100_000]), n, a, &json!({"n": 2, "value": 40_000, "rate": 1.0, "old": "cd".repeat(32)})).unwrap(), json!({"wait": true}));
+    }
+
+    #[test]
+    fn coins_of_a_chain_without_an_ordinals_index() {
+        let c = |v: u32, conf: u32, cb: bool| json!({"address": "x", "txid": "ab", "vout": v, "sats": 700, "confirmations": conf, "coinbase": cb});
+        let o = plain_outputs(&json!({"coins": [c(0, 3, false), c(1, 50, true), c(2, 100, true)]}), "0014aa");
+        assert_eq!(o["outputs"].as_array().unwrap().len(), 2);
+        assert_eq!(o["outputs"][0], json!({"outpoint": "ab:0", "value": 700, "script_pubkey": "0014aa", "confirmations": 3, "spent": false, "indexed": true, "inscriptions": [], "runes": {}}));
+        assert!(net("btc").is_none(), "the Ordinals tools stay off on Bitcoin");
     }
 
     #[test]

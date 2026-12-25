@@ -11,12 +11,12 @@ import * as W from './wallet.js?v=14';
 import * as O from './omni.js?v=20';
 import * as S from './swap.js?v=5';
 import * as D from './ord.js?v=17';
-import * as U from './upload.js?v=14';
-import * as MT from './mbtools.js?v=16';
+import * as U from './upload.js?v=15';
+import * as MT from './mbtools.js?v=18';
 import { qrSvg } from './qr.js?v=1';
-import * as MB from './moonbrix.js?v=3';
+import * as MB from './moonbrix.js?v=4';
 import * as N from './notify.js?v=3';
-import * as MBL from './mbltc.js?v=16';
+import * as MBL from './mbltc.js?v=17';
 import * as MW from './mweb.js?v=10';
 import * as OT from './ordtx.js?v=2';
 import * as RI from './rings.js?v=1';
@@ -720,7 +720,9 @@ const hasTokens = () => ['ltc', 'ltctest', 'btctest'].includes(curChain);
 const hasOrd = () => hasTokens();
 // MoonBrix-Reiter: Kotia (2026-12-19), Litecoin Testnet4 + Litecoin (Nutzer 2026-12-20: fuer alle, folgt der Wallet-Kette),
 // in beiden Ebenen (Nutzer 2026-12-24: fehlte in der Arcade-Ebene)
-const hasMb = () => (curChain === ACC || curChain === 'ltctest' || curChain === 'ltc');
+// Bitcoin und tBTC nur fuer das Konto, das dort aktiviert (Nutzer 2026-12-25); fuer alle erst, wenn er es sagt
+const mbOwner = () => !!me && mine?.address === me.address && mine.shown === MBL.OWNER_NAME;
+const hasMb = () => (curChain === ACC || curChain === 'ltctest' || curChain === 'ltc' || (['btc', 'btctest'].includes(curChain) && mbOwner()));
 // mit MWEB gewaehlt keine Protokoll-Reiter (Omni/Ord/MoonBrix leben auf den normalen Adressen)
 const hasTabs = () => (hasTokens() || hasOrd() || hasMb()) && curType() !== 'mweb';
 const tabKey = () => (curChain === ACC ? 'arcade-kot-tab' : 'arcade-ltctest-tab');
@@ -776,7 +778,7 @@ function mtSetup() {
   if (mtReady) return;
   mtReady = true;
   MT.setup({ mb, mbSend, named: namedNow, esc, msg, toast, pep, HU, me: () => me, kotAddress, p2pkhScript, feeFields, readFees, priceLines, dustFor, checkDust, ACC,
-    api, confirmCard, unlock, loadParams, acct: () => acct, chainParams: () => chainParams, chain: () => curChain,
+    api, confirmCard, unlock, loadParams, localId: () => localId(), acct: () => acct, chainParams: () => chainParams, chain: () => curChain,
     uploadDraw: async (el, pick) => { U.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, chainParams: () => chainParams }); try { await loadParams(); } catch (e) { return toast(e.message, 'err'); } U.draw(el, pick); } });
 }
 function mbTabs() {
@@ -860,6 +862,8 @@ function walletArea() {
   faucetBox();
   actCard();
   ltcActCard();
+  // Bitcoin: ob dies das Konto ist, das MoonBrix dort aktiviert, steht erst nach dem Lesen seiner IPs fest
+  if (me && mine?.address !== me.address && ['btc', 'btctest'].includes(curChain)) loadMine().then(() => { if (mbOwner() && area() === 'wallet' && ['btc', 'btctest'].includes(curChain) && !$('#mbpane') && !busyNow) walletArea(); });
 }
 
 // Coins von den alten Arcade-Adressen (oldaddr.js, Nutzer 2026-12-25): der Kasten erscheint nur, wenn dort etwas liegt
@@ -2032,7 +2036,8 @@ async function msgsArea() {
   P.R.innerHTML = `<div id="peer"></div>
     <div class="box"><h2>Messenger</h2>${ips.length ? `<p class="msg ok">People write to ${esc(mine.shown)}${ips.length > 1 ? ` and your other ${ips.length - 1} IP${ips.length > 2 ? 's' : ''}` : ''}.</p>
       <p class="muted small">Your reply address is in the text: write your name into the message if they should answer.</p>`
-      : '<p class="muted">Messages go only to IPs. Claim an IP (Wallet → Names), then people can write to you.</p>'}</div>`;
+      : '<p class="muted">Messages go only to IPs. Claim an IP (Wallet → Names), then people can write to you.</p>'}<div id="mbkeys"></div></div>`;
+  msgKeys(ips);
   $('#to').value = draft.to; $('#tx').value = draft.tx;
   $('#to').oninput = () => { draft.to = $('#to').value; checkMsgTo(); };
   $('#tx').oninput = () => { draft.tx = $('#tx').value; };
@@ -2041,6 +2046,23 @@ async function msgsArea() {
   $('#newc').onclick = () => { conv = null; composeNew = true; showList(); showPanel('M'); $('#to').value = draft.to = ''; $('#to').focus(); };
   $('#snd').onclick = async () => { busyNow = true; try { await sendNow(); } finally { busyNow = false; } };
   await pollMsgs(me, true);
+}
+
+/** "Turn on messages" nur, wo eine IP noch keinen Schluessel hat (z. B. geschenkt bekommen und nie etwas gesendet): Befehl 12 */
+async function msgKeys(ips) {
+  const l = await Promise.all(ips.map((x) => mb('mb_msgkey', [x.tld, x.ip]).then((k) => (k?.key ? null : x), () => null))), off = l.filter(Boolean), el = $('#mbkeys');
+  if (!el || !off.length) return;
+  el.innerHTML = off.map((x, i) => `<p class="muted small">Nobody can write to ${esc(nameOf(x))} yet: it has no key.</p><div class="row"><button type="button" class="alt" data-k="${i}">Turn on messages</button></div>`).join('');
+  el.querySelectorAll('[data-k]').forEach((b) => {
+    b.onclick = async () => {
+      const x = off[Number(b.dataset.k)];
+      try {
+        if (!await unlock(el)) return;
+        const r = await mbSend(el, { cmd: 'msgKey', tld: x.tld, ip: x.ip, key: C.hexToBytes(acct.pub) }, { what: `Turn on messages for ${nameOf(x)}?`, lines: [['What happens', 'your public key is written to the IP, so people can encrypt messages for you']] });
+        if (r) { b.disabled = true; toast(`Messages for ${nameOf(x)} – on with the next block.`); }
+      } catch (e) { msg(el, e.message); }
+    };
+  });
 }
 
 /** Empfaenger: name.tld -> {tld, ip, key, label} */

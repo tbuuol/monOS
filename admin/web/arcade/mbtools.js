@@ -8,14 +8,20 @@
 // Einfacher Name (Nutzer 2026-12-19): Name eingeben -> auf der oeffentlichen TLD "lwq" die naechste freie IP
 // ab 1.0.0.1 claimen (9), nach dem Block der IP den Namen geben (11). Grenze 1 IP je Adresse (MoonBrix-Vorgabe).
 
-import * as U from './upload.js?v=14';
+import * as U from './upload.js?v=15';
 import * as T from './ordtx.js?v=2';
+import * as K from './mbtoken.js?v=1';
 
 let X = null;
-export function setup(ctx) { X = ctx; }
+export function setup(ctx) {
+  X = ctx;
+  // Token, NFTs und DEX (mbtoken.js) mit den Helfern von hier
+  K.setup(ctx, { net, kot, unit, name: () => NETS[net()], mb, on, myAddr, target, toScript, send, sendOn, field, btn, val, showInscription });
+}
 
 /** Die MoonBrix-Kette der Werkzeuge: die Wallet-Kette, wenn MoonBrix dort laeuft, sonst Kotia */
-export const NETS = { kot: 'Kotia', ltctest: 'Litecoin Testnet4', ltc: 'Litecoin' };
+// BTC und tBTC: bis zur Aktivierung zeigt app.js den Reiter nur dem Konto, das aktiviert (Nutzer 2026-12-25)
+export const NETS = { kot: 'Kotia', ltctest: 'Litecoin Testnet4', ltc: 'Litecoin', btctest: 'Bitcoin Testnet4', btc: 'Bitcoin' };
 const net = () => (NETS[X.chain()] ? X.chain() : 'kot');
 const kot = () => net() === 'kot';
 const cpOf = (n) => (X.chainParams()?.chains || []).find((c) => c.chain === n) || null;
@@ -33,14 +39,14 @@ function myAddr() {
 }
 
 export const PUBLIC_TLD = 'lwq';   // Nutzer 2026-12-19: die oeffentliche TLD von LiteWorlds ist .lwq
-const SUBS = [['names', 'Names'], ['tlds', 'TLDs'], ['tok', 'Tokens'], ['files', 'Files'], ['apps', 'Apps'], ['proto', 'Protocol']];
-const KINDS = [[0, 'fixed, indivisible'], [1, 'managed, indivisible'], [2, 'fixed, divisible'], [3, 'managed, divisible'], [4, 'NFT']];
+const SUBS = [['names', 'Names'], ['tlds', 'TLDs'], ['tok', 'Tokens'], ['nft', 'NFTs'], ['dex', 'DEX'], ['files', 'Files'], ['apps', 'Apps'], ['proto', 'Protocol']];
 let sub = 'names';
 let selTld = PUBLIC_TLD;
 let selIp = '';   // "tld ip" fuer Files
 
 const e = (s) => X.esc(s);
-const mb = (m, p = []) => X.mb(m, p, kot() ? undefined : net());
+const mb = (m, p = []) => on(net(), m, p);
+const on = (n, m, p = []) => X.mb(m, p, n === 'kot' ? undefined : n);
 const ipNum = (s) => s.split('.').reduce((a, x) => a * 256 + Number(x), 0);
 const ipText = (n) => [24, 16, 8, 0].map((b) => Math.floor(n / 2 ** b) % 256).join('.');
 const okName = (s) => /^[a-z0-9_-]{1,32}$/.test(s);
@@ -77,6 +83,14 @@ async function sendRaw(box, c, opts) {
   ready();
   const txid = await U.sendCmd(net(), box, c, '', [], opts);
   return txid ? { txid } : null;
+}
+
+/** Einen Befehl auf einer bestimmten Kette senden, auch wenn gerade eine andere offen ist (Zahlung im DEX) -> txid oder null */
+async function sendOn(n, box, c, what, lines, opts) {
+  if (!await X.unlock(box)) return null;
+  if (n !== 'kot') await X.loadParams();
+  ready();
+  return await U.sendCmd(n, box, c, what, lines, opts) || null;
 }
 
 /** Einen Befehl senden; ok -> Toast + neu zeichnen */
@@ -197,9 +211,12 @@ export function draw(view, act) {
   view.innerHTML = `<div class="chips" id="mbsub">${SUBS.map(([k, t]) => `<button type="button" data-s="${k}" class="${k === sub ? 'on' : ''}">${t}</button>`).join('')}</div><div id="mbview"><p class="muted">Loading …</p></div>`;
   view.querySelectorAll('[data-s]').forEach((b) => { b.onclick = () => { sub = b.dataset.s; draw(view, act); }; });
   const v = view.querySelector('#mbview');
-  const fn = { names: names, tlds: tlds, tok: tokens, files: files, apps: apps, proto: proto }[sub];
+  const fn = { names: names, tlds: tlds, tok: K.tokens, nft: K.nfts, dex: K.dex, files: files, apps: apps, proto: proto }[sub];
   if (!kot()) X.loadParams().catch(() => {});
-  fn(v, act).catch((err) => { v.innerHTML = `<p class="msg err">${e(err.message)}</p>`; });
+  // jeder Reiter bekommt rechts seinen eigenen Kasten: ein langsamer, schon verlassener schreibt dann nirgends mehr hin
+  const a = document.createElement('div');
+  act.replaceChildren(a);
+  fn(v, a).catch((err) => { v.innerHTML = `<p class="msg err">${e(err.message)}</p>`; });
 }
 
 // ---- Names
@@ -329,79 +346,100 @@ async function tlds(v, act) {
   }
 }
 
-// ---- Tokens
-async function tokens(v, act) {
-  const me = myAddr();
-  const [bal, mine] = await Promise.all([mb('mb_balances', [me]), mb('mb_owner', [me])]);
-  const props = await Promise.all((bal || []).map((b) => mb('mb_property', [b.ticker]).catch(() => null)));
-  v.innerHTML = `<h2>Tokens</h2>${(bal || []).length ? `<table class="tbl"><tr><th>Ticker</th><th>Name</th><th>Balance</th><th>Kind</th></tr>${bal.map((b, i) => `<tr><td><b>${e(b.ticker)}</b></td><td>${e(props[i]?.name || '')}</td><td>${e(b.balance)}</td><td class="small">${e(KINDS.find((k) => k[0] === props[i]?.kind)?.[1] || '')}</td></tr>`).join('')}</table>` : '<p class="muted">No tokens on this address.</p>'}
-    <p class="muted small">Amounts are whole units as MoonBrix counts them. A property belongs to an IP: whoever holds the IP manages it.</p>`;
-  const own = (mine?.ips || []).map((x) => `<option value="${e(x.tld)} ${e(x.ip)}">${e(x.name ? `${x.name}.${x.tld}` : `${x.ip}.${x.tld}`)}</option>`).join('');
-  act.innerHTML = `<div class="box" id="mbk1"><h2>Send tokens</h2>${field('kt', 'Ticker', 'placeholder="e.g. MBX"')}${field('ka', 'Amount', 'type="number" min="1"')}${field('kto', 'To (name.tld or address)')}${btn('kgo', 'Send')}</div>
-    <div class="box" id="mbk2"><h2>Create a property</h2>${own ? `<label for="ci">On your IP</label><select id="ci">${own}</select>
-      <label for="ck">Kind</label><select id="ck">${KINDS.map(([k, t]) => `<option value="${k}">${e(t)}</option>`).join('')}</select>
-      ${field('cn', 'Name')}${field('ct', 'Ticker (3–5 capitals)', 'maxlength="5"')}${field('cs', 'Amount (fixed kinds only)', 'type="number" min="1"')}${btn('cgo', 'Create', 'alt')}` : '<p class="muted">You need an IP first (tab Names).</p>'}</div>
-    <div class="box" id="mbk3"><h2>Mint</h2><p class="muted small">Managed properties: the holder of the property's IP mints.</p>${field('mt', 'Ticker')}${field('ma', 'Amount', 'type="number" min="1"')}${btn('mgo', 'Mint', 'alt')}</div>`;
-  const amt = (box, id) => { const n = Number(val(box, id)); if (!Number.isSafeInteger(n) || n < 1) throw new Error('The amount is a whole number from 1.'); return n; };
-  act.querySelector('#kgo').onclick = async () => {
-    const box = act.querySelector('#mbk1');
-    try {
-      const ticker = val(box, 'kt').toUpperCase(), amount = amt(box, 'ka'), to = await target(val(box, 'kto'));
-      send(box, { cmd: 'tokenSend', ticker, amount, to: await toScript(to) }, `Send ${amount} ${ticker}?`, [['To', to]]);
-    } catch (err) { X.msg(box, err.message); }
-  };
-  if (own) act.querySelector('#cgo').onclick = () => {
-    const box = act.querySelector('#mbk2');
-    try {
-      const [tld, ip] = val(box, 'ci').split(' '), kind = Number(val(box, 'ck')), name = val(box, 'cn'), ticker = val(box, 'ct').toUpperCase();
-      if (!/^[A-Z]{3,5}$/.test(ticker)) throw new Error('The ticker has 3–5 capital letters.');
-      if (!name) throw new Error('The property needs a name.');
-      const fixed = kind === 0 || kind === 2;
-      const c = { cmd: 'propCreate', tld, ip, kind, name, ticker, ...(fixed ? { supply: amt(box, 'cs') } : {}) };
-      send(box, c, `Create ${ticker}?`, [['On', `${ip}.${tld}`], ['Kind', KINDS[kind][1]], ['Name', name], ...(fixed ? [['Amount', String(c.supply)]] : [])]);
-    } catch (err) { X.msg(box, err.message); }
-  };
-  act.querySelector('#mgo').onclick = () => {
-    const box = act.querySelector('#mbk3');
-    try { const ticker = val(box, 'mt').toUpperCase(), amount = amt(box, 'ma'); send(box, { cmd: 'mint', ticker, amount }, `Mint ${amount} ${ticker}?`, [['Ticker', ticker]]); } catch (err) { X.msg(box, err.message); }
-  };
+// ---- Files
+/** Den Inhalt einer MoonBrix-Inscription in `el` zeigen: Bild, Ton, Film, Text, eine Seite im Sandkasten, sonst zum
+ *  Herunterladen. false = es gibt keine mit dieser id auf dieser Kette */
+async function showInscription(el, id) {
+  const d = await mb('mb_inscription', [id, false]);
+  if (!d) return false;
+  const url = `/content/${id}`, mime = String(d.mime || '').split(';')[0].trim().toLowerCase(), box = document.createElement('div');
+  box.className = 'dbig';
+  if (/^(image|audio|video)\//.test(mime)) {
+    const x = document.createElement(mime.startsWith('image/') ? 'img' : mime.startsWith('audio/') ? 'audio' : 'video');
+    x.className = 'dimg'; x.src = url;
+    if (x.tagName === 'IMG') x.alt = d.name || ''; else x.controls = true;
+    box.append(x);
+  } else if (mime === 'text/html') {
+    // eigener leerer Ursprung: die Seite sieht weder diese hier noch ihre Schluessel
+    const f = document.createElement('iframe');
+    f.className = 'mbframe'; f.setAttribute('sandbox', 'allow-scripts'); f.referrerPolicy = 'no-referrer'; f.src = url; f.title = d.name || 'HTML';
+    box.append(f);
+  } else if (/^text\/|json$|javascript$|xml$/.test(mime) && d.size <= 300000) {
+    const p = document.createElement('pre');
+    p.className = 'dtext'; p.textContent = await (await fetch(url)).text();
+    box.append(p);
+  } else box.innerHTML = `<p class="muted">${e(d.mime)} cannot be shown here.</p>`;
+  el.innerHTML = `<div class="kv"><b>Name</b><span>${e(d.name || '–')}</span><b>Type</b><span>${e(d.mime)}</span><b>Size</b><span>${e(Number(d.size).toLocaleString('en-GB'))} bytes</span>
+    <b>Id</b><span class="mono brk small">${e(id)}</span></div><p class="small"><a href="${url}" download="${e(d.name || id)}">Download</a></p>`;
+  el.prepend(box);
+  return true;
 }
 
-// ---- Files
 async function files(v, act) {
   const mine = await mb('mb_owner', [myAddr()]);
   const ips = mine?.ips || [];
-  if (!ips.length) { v.innerHTML = '<h2>Files</h2><p class="muted">Files live on an IP: get one first (tab Names).</p>'; act.innerHTML = ''; return; }
-  if (!ips.some((x) => `${x.tld} ${x.ip}` === selIp)) selIp = `${ips[0].tld} ${ips[0].ip}`;
-  const [tld, ip] = selIp.split(' ');
-  const list = await mb('mb_files', [tld, ip]);
-  v.innerHTML = `<h2>Files</h2><label for="fip">IP</label><select id="fip">${ips.map((x) => `<option value="${e(x.tld)} ${e(x.ip)}" ${`${x.tld} ${x.ip}` === selIp ? 'selected' : ''}>${e(x.name ? `${x.name}.${x.tld}` : `${x.ip}.${x.tld}`)}</option>`).join('')}</select>
-    ${(list || []).length ? `<table class="tbl"><tr><th>Path</th><th>Points at</th></tr>${list.map((f) => `<tr><td class="mono">${e(f.path)}${f.file ? "" : "/"}</td><td class="mono small">${e(f.file ? `${String(f.file).slice(0, 16)}…` : "folder")}</td></tr>`).join('')}</table>` : '<p class="muted">No folders or files on this IP.</p>'}`;
-  v.querySelector('#fip').onchange = (ev) => { selIp = ev.target.value; files(v, act); };
-  act.innerHTML = `<div class="box" id="mbf1"><h2>Inscribe a file</h2><p class="muted small">One transaction: up to about 89,000 bytes for now. The id is the txid.</p>
+  if (ips.length && !ips.some((x) => `${x.tld} ${x.ip}` === selIp)) selIp = `${ips[0].tld} ${ips[0].ip}`;
+  const [tld, ip] = ips.length ? selIp.split(' ') : [];
+  const list = ips.length ? await mb('mb_files', [tld, ip]) || [] : [];
+  v.innerHTML = `<h2>Files</h2>${ips.length ? `<label for="fip">IP</label><select id="fip">${ips.map((x) => `<option value="${e(x.tld)} ${e(x.ip)}" ${`${x.tld} ${x.ip}` === selIp ? 'selected' : ''}>${e(x.name ? `${x.name}.${x.tld}` : `${x.ip}.${x.tld}`)}</option>`).join('')}</select>
+    ${list.length ? `<table class="tbl"><tr><th>Path</th><th></th></tr>${list.map((f, i) => `<tr class="${f.file ? 'olink' : ''}" data-i="${i}"><td class="mono">${e(f.path)}${f.file ? '' : '/'}</td><td class="muted small">${f.file ? 'show' : 'folder'}</td></tr>`).join('')}</table>` : '<p class="muted">No folders or files on this IP.</p>'}`
+    : '<p class="muted">Folders live on an IP: get one first (tab Names). You can inscribe files without one.</p>'}<div id="fview"></div>`;
+  const b2 = () => act.querySelector('#mbf2'), view = v.querySelector('#fview');
+  if (ips.length) v.querySelector('#fip').onchange = (ev) => { selIp = ev.target.value; files(v, act).catch((err) => X.msg(v, err.message)); };
+  v.querySelectorAll('[data-i]').forEach((r) => {
+    r.onclick = async () => {
+      const f = list[Number(r.dataset.i)];
+      b2().querySelector('#fp').value = f.path;
+      if (!f.file) return;
+      view.innerHTML = '<p class="muted">Loading …</p>';
+      try { if (!await showInscription(view, f.file)) view.innerHTML = '<p class="msg err">This file points at an inscription that does not exist.</p>'; } catch (err) { view.innerHTML = `<p class="msg err">${e(err.message)}</p>`; }
+    };
+  });
+  act.innerHTML = `<div class="box" id="mbf1"><h2>Inscribe a file</h2><p class="muted small">Up to ${(U.fileMax(net()) / 1e6).toFixed(1)} MB. Big files are split into parts; you see the whole cost first.</p>
       <input id="ff" type="file">${btn('ffgo', 'Inscribe')}<p class="msg muted small mono brk" id="ffid"></p></div>
-    <div class="box" id="mbf2"><h2>On ${e(`${ip}.${tld}`)}</h2>${field('fp', 'Path, e.g. games/run')}
-      <div class="row"><button type="button" class="alt" id="fdir">New folder</button><button type="button" class="alt" id="fdel">Delete file</button></div>
-      ${field('fid', 'Inscription id (for a file)')}${btn('ffile', 'New file at the path', 'alt')}</div>`;
+    ${ips.length ? `<div class="box" id="mbf2"><h2>On ${e(`${ip}.${tld}`)}</h2>${field('fp', 'Path, e.g. games/run')}
+      <div class="row"><button type="button" class="alt" id="fdir">New folder</button><button type="button" class="alt" id="fdel">Delete</button></div>
+      ${field('fid', 'Inscription id (for a file)')}${btn('ffile', 'New file at the path', 'alt')}
+      ${field('fnew', 'New path (move or rename)')}${btn('fmove', 'Move', 'alt')}</div>` : ''}`;
   act.querySelector('#ffgo').onclick = async () => {
-    const box = act.querySelector('#mbf1'), f = box.querySelector('#ff').files[0];
+    const box = act.querySelector('#mbf1'), f = box.querySelector('#ff').files[0], go = box.querySelector('#ffgo');
     if (!f) return X.msg(box, 'Pick a file.');
-    const data = new Uint8Array(await f.arrayBuffer());
-    if (data.length > 89800) return X.msg(box, `${data.length.toLocaleString('en-GB')} bytes – too big for one transaction for now.`);
-    const r = await send(box, { cmd: 'inscribe', mime: f.type || 'application/octet-stream', name: f.name, data }, `Inscribe ${f.name}?`, [['File', `${f.name}, ${data.length.toLocaleString('en-GB')} bytes`]]);
-    if (r?.txid) { box.querySelector('#ffid').textContent = `id: ${r.txid}`; act.querySelector('#fid').value = r.txid; }
-  };
-  const b2 = act.querySelector('#mbf2');
-  const path = () => { const p = val(b2, 'fp').replace(/^\/+|\/+$/g, ''); if (!p) throw new Error('Write a path.'); return p; };
-  act.querySelector('#fdir').onclick = () => { try { const p = path(); send(b2, { cmd: 'folder', tld, ip, path: p }, `New folder ${p}?`, [['On', `${ip}.${tld}`]]); } catch (err) { X.msg(b2, err.message); } };
-  act.querySelector('#fdel').onclick = () => { try { const p = path(); send(b2, { cmd: 'fileDelete', tld, ip, path: p }, `Delete ${p}?`, [['On', `${ip}.${tld}`]]); } catch (err) { X.msg(b2, err.message); } };
-  act.querySelector('#ffile').onclick = () => {
+    go.disabled = true;
     try {
-      const p = path(), id = val(b2, 'fid').toLowerCase();
-      if (!/^[0-9a-f]{64}$/.test(id)) throw new Error('The inscription id is a txid (64 hex characters).');
-      send(b2, { cmd: 'file', tld, ip, path: p, id }, `New file ${p}?`, [['On', `${ip}.${tld}`], ['Points at', id]]);
-    } catch (err) { X.msg(b2, err.message); }
+      if (!await X.unlock(box)) return;
+      await X.loadParams();
+      ready();
+      const id = await U.putFile(net(), box, { name: f.name, mime: f.type || 'application/octet-stream', data: new Uint8Array(await f.arrayBuffer()) }, `Inscribe ${f.name}?`);
+      if (!id) return;
+      X.toast(`${f.name} – sent, counts with the next block.`);
+      box.querySelector('#ffid').textContent = `id: ${id}`;
+      if (act.querySelector('#fid')) act.querySelector('#fid').value = id;
+    } catch (err) { X.msg(box, err.message); } finally { go.disabled = false; }
   };
+  if (!ips.length) return;
+  const box = b2(), on = [['On', `${ip}.${tld}`]];
+  const path = (id = 'fp') => { const p = val(box, id).replace(/^\/+|\/+$/g, ''); if (!p) throw new Error(id === 'fp' ? 'Write a path.' : 'Write the new path.'); return p; };
+  const go = (id, f) => { act.querySelector(id).onclick = async () => { try { await f(); } catch (err) { X.msg(box, err.message); } }; };
+  go('#fdir', () => { const p = path(); return send(box, { cmd: 'folder', tld, ip, path: p }, `New folder ${p}?`, on); });
+  go('#fdel', () => {
+    const p = path(), x = list.find((f) => f.path === p);
+    if (!x) throw new Error(`There is no ${p} on this IP.`);
+    if (x.file) return send(box, { cmd: 'fileDelete', tld, ip, path: p }, `Delete ${p}?`, on);
+    const inside = list.filter((f) => f.path.startsWith(`${p}/`)).length;
+    return send(box, { cmd: 'folderDelete', tld, ip, path: p }, `Delete the folder ${p}?`, [...on, ...(inside ? [['With everything in it', `${inside} folder(s) and file(s)`]] : []), ['Stays', 'the inscriptions themselves; only the entries go']]);
+  });
+  go('#fmove', () => {
+    const p = path(), to = path('fnew'), x = list.find((f) => f.path === p);
+    if (!x) throw new Error(`There is no ${p} on this IP.`);
+    if (list.some((f) => f.path === to)) throw new Error(`${to} exists already.`);
+    if (to === p || to.startsWith(`${p}/`)) throw new Error('A folder cannot go into itself.');
+    return send(box, { cmd: 'move', tld, ip, path: p, dest: to }, `Move ${p}?`, [...on, ['To', to]]);
+  });
+  go('#ffile', () => {
+    const p = path(), id = val(box, 'fid').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(id)) throw new Error('The inscription id is a txid (64 hex characters).');
+    return send(box, { cmd: 'file', tld, ip, path: p, id }, `New file ${p}?`, [...on, ['Points at', id]]);
+  });
 }
 
 // ---- Apps

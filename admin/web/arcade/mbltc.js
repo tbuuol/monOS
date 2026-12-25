@@ -6,7 +6,7 @@
 // "Mono was here" (nur Kotia). Preise in LTC, Vorschlag 1 / 0,1 / 0,01 / 0,001 (Nutzer), im Formular aenderbar.
 // Gesendet wird erst, wenn MoonBrix die Kette bis zur Spitze gelesen hat: vorher ist nicht sicher, dass noch keine
 // andere Aktivierung steht.
-import * as U from './upload.js?v=14';
+import * as U from './upload.js?v=15';
 
 let X = null;
 export function setup(ctx) { X = ctx; }
@@ -16,6 +16,9 @@ export const OWNER_NAME = 'tbuuol.lwq';
 const NETS = [
   { net: 'ltctest', name: 'Litecoin Testnet4', unit: 'tLTC', genesis: '4966625a4b2851d9fdee139e56211a0d88575f59ed816ff5e6a63deb4e3e29a0', money: 'Testnet coins.', armed: true },
   { net: 'ltc', name: 'Litecoin', unit: 'LTC', genesis: '12a765e31ffd4059bada1e25190f6e98c99d9714d334efa41a195a7e7e04bfe2', money: 'REAL MONEY.', armed: true },
+  // Bitcoin (Nutzer 2026-12-25)
+  { net: 'btctest', name: 'Bitcoin Testnet4', unit: 'tBTC', genesis: '00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043', money: 'Testnet coins.', armed: true },
+  { net: 'btc', name: 'Bitcoin', unit: 'BTC', genesis: '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f', money: 'REAL MONEY.', armed: true },
 ];
 const PRICES = [[1, 100000000], [4, 10000000], [5, 1000000], [7, 100000]];
 

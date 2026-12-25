@@ -132,8 +132,12 @@ pub fn connect(s: &Store, w: &mut RwTxn, net: &'static Net, look: &dyn Lookup, h
         let Some(found) = extract::payload(tx) else { continue };
         n += 1;
         let txid = id_of(&tx.txid);
-        let mut event = |st: &mut St, op: Option<u64>, sender: &str, why: Result<(), String>| -> Result<(), String> {
-            let v = json!({"txid": crate::cmd::id_hex(&txid), "op": op, "sender": sender, "ok": why.is_ok(), "why": why.err()});
+        let mut note = serde_json::Value::Null;
+        let mut event = |st: &mut St, note: &serde_json::Value, op: Option<u64>, sender: &str, why: Result<(), String>| -> Result<(), String> {
+            let mut v = json!({"txid": crate::cmd::id_hex(&txid), "op": op, "sender": sender, "ok": why.is_ok(), "why": why.err()});
+            if !note.is_null() {
+                v["note"] = note.clone();
+            }
             st.jput(&key(b'E', &[&h.to_be_bytes(), &ev.to_be_bytes()]), &v)?;
             ev += 1;
             Ok(())
@@ -142,7 +146,7 @@ pub fn connect(s: &Store, w: &mut RwTxn, net: &'static Net, look: &dyn Lookup, h
             Ok(x) => x,
             Err(why) => {
                 if active {
-                    event(&mut st, None, "", Err(why.to_string()))?;
+                    event(&mut st, &note, None, "", Err(why.to_string()))?;
                 }
                 continue;
             }
@@ -155,22 +159,25 @@ pub fn connect(s: &Store, w: &mut RwTxn, net: &'static Net, look: &dyn Lookup, h
         let sender = sender_of(net, look, tx, &via)?;
         let op = cmd.as_ref().ok().map(Cmd::op);
         let Some(sender) = sender else {
-            event(&mut st, op, "", Err("the sender has no address".into()))?;
+            event(&mut st, &note, op, "", Err("the sender has no address".into()))?;
             continue;
         };
         let cmd = match cmd {
             Ok(c) => c,
             Err(why) => {
-                event(&mut st, None, &sender, Err(why.to_string()))?;
+                event(&mut st, &note, None, &sender, Err(why.to_string()))?;
                 continue;
             }
         };
         let outs: Vec<(Option<String>, u64)> = tx.outputs.iter().map(|o| (addr(net, &o.script_pubkey), o.value)).collect();
         let mono = || mono_ok(look);
-        let ctx = Ctx { net, h, pos, time, txid, sender: sender.clone(), outs, mono_ok: &mono };
+        let ctx = Ctx { net, h, pos, time, txid, sender: sender.clone(), outs, mono_ok: &mono, note: Default::default() };
         let r = rules::apply(&mut st, &ctx, &cmd)?;
-        event(&mut st, op, &sender, r)?;
+        note = ctx.note.into_inner();
+        event(&mut st, &note, op, &sender, r)?;
     }
+    // a DEX acceptance not paid by the end of its last block
+    crate::dex::expire(&mut st, h)?;
     Ok(n)
 }
 
@@ -209,6 +216,15 @@ const PIECE_TIME: Duration = Duration::from_secs(10);
 
 /// One round: take a block back (reorg) or go on. Ok(true): it did something.
 pub fn step(s: &Store, net: &'static Net, c: &dyn Chain) -> Result<bool, String> {
+    let known = { let r = s.env.read_txn().map_err(crate::store::e)?; s.rules_ok(&r)? };
+    if !known {
+        let mut w = s.env.write_txn().map_err(crate::store::e)?;
+        let from = s.follow_rules(&mut w)?;
+        w.commit().map_err(crate::store::e)?;
+        if let Some(h) = from {
+            c.say(&format!("moonbrix: new rules, reads again from block {}", h + 1));
+        }
+    }
     let r = s.env.read_txn().map_err(crate::store::e)?;
     let (done, id) = s.done(&r)?;
     drop(r);
@@ -237,6 +253,9 @@ pub fn step(s: &Store, net: &'static Net, c: &dyn Chain) -> Result<bool, String>
                 break;
             }
             connect(s, &mut w, net, c, h, b.header.time, &b.txs)?;
+        } else if s.t.prefix_iter(&w, &crate::dex::ending(h)).map_err(crate::store::e)?.next().is_some() {
+            // a block without commands, but the last one of a DEX acceptance
+            crate::dex::expire(&mut St::new(s, &mut w, h), h)?;
         }
         s.set_done(&mut w, h, bid.0)?;
         h += 1;

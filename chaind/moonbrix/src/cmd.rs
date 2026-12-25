@@ -1,4 +1,4 @@
-//! The commands (spec §4–§11): one per transaction, numbered 0..=26 without gaps, the number a `var` right after the
+//! The commands (spec §4–§11): one per transaction, numbered 0..=36 without gaps, the number a `var` right after the
 //! marker "MB". `parse` is strict: a field cut short, a byte too many or a bad number rejects the command.
 
 use crate::wire::{Addr, Rd, Wr, R};
@@ -76,6 +76,27 @@ pub enum Cmd {
     /// 27: an app on an IP (user 2026-12-19): name, description, version, genre, players, play page, cover, icon
     /// (32 zero bytes = none), rights bits (APP_RIGHTS)
     App { tld: String, ip: [u8; 4], name: String, about: String, version: String, genre: String, players: String, play: Id, cover: Id, icon: Id, rights: u64 },
+    /// 28..=30 (user 2026-12-25): one NFT with its grant text; ids `from`..=`last` to an address; a text of one NFT
+    /// (field 1 issuer, 2 holder)
+    NftMint { ticker: String, grant: String },
+    NftSend { ticker: String, from: u64, last: u64, to: Addr },
+    NftData { ticker: String, id: u64, field: u8, text: String },
+    /// 31..=34, the DEX: price for all of it in the coin's smallest unit, window = blocks to pay in; `replaces` 32 zero
+    /// bytes = a new offer
+    Sell { replaces: Id, ticker: String, what: What, price: u64, window: u8 },
+    SellCancel { offer: Id },
+    Accept { offer: Id, amount: u64 },
+    Pay { accept: Id },
+    /// 35, 36: a folder with all in it; a file or folder to another path of the same IP
+    FolderDelete { tld: String, ip: [u8; 4], path: String },
+    Move { tld: String, ip: [u8; 4], path: String, to: String },
+}
+
+/// What an offer sells: `u8` 0 and an amount, or 1 and the first and last id
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum What {
+    Amount(u64),
+    Nfts(u64, u64),
 }
 
 /// The rights an app asks for (bits of App.rights), as the arcade's app window asks for them
@@ -116,6 +137,15 @@ impl Cmd {
             SwapTake { .. } => 25,
             SwapCancel { .. } => 26,
             App { .. } => 27,
+            NftMint { .. } => 28,
+            NftSend { .. } => 29,
+            NftData { .. } => 30,
+            Sell { .. } => 31,
+            SellCancel { .. } => 32,
+            Accept { .. } => 33,
+            Pay { .. } => 34,
+            FolderDelete { .. } => 35,
+            Move { .. } => 36,
         }
     }
 
@@ -209,6 +239,23 @@ impl Cmd {
                 tld: r.str()?, ip: ip(&mut r)?, name: r.str()?, about: r.str()?, version: r.str()?, genre: r.str()?, players: r.str()?,
                 play: r.arr()?, cover: r.arr()?, icon: r.arr()?, rights: r.var()?,
             },
+            28 => Cmd::NftMint { ticker: r.str()?, grant: r.str()? },
+            29 => Cmd::NftSend { ticker: r.str()?, from: r.var()?, last: r.var()?, to: r.addr()? },
+            30 => Cmd::NftData { ticker: r.str()?, id: r.var()?, field: r.u8()?, text: r.str()? },
+            31 => {
+                let (replaces, ticker) = (r.arr()?, r.str()?);
+                let what = match r.u8()? {
+                    0 => What::Amount(r.var()?),
+                    1 => What::Nfts(r.var()?, r.var()?),
+                    _ => return Err("an offer sells an amount (0) or NFTs (1)"),
+                };
+                Cmd::Sell { replaces, ticker, what, price: r.var()?, window: r.u8()? }
+            }
+            32 => Cmd::SellCancel { offer: r.arr()? },
+            33 => Cmd::Accept { offer: r.arr()?, amount: r.var()? },
+            34 => Cmd::Pay { accept: r.arr()? },
+            35 => Cmd::FolderDelete { tld: r.str()?, ip: ip(&mut r)?, path: r.str()? },
+            36 => Cmd::Move { tld: r.str()?, ip: ip(&mut r)?, path: r.str()?, to: r.str()? },
             _ => return Err("unknown command"),
         };
         r.end()?;
@@ -275,7 +322,7 @@ impl Cmd {
                     w.str(mime).str(name).raw(sha);
                 }
             }
-            Folder { tld, ip, path } | FileDelete { tld, ip, path } => {
+            Folder { tld, ip, path } | FileDelete { tld, ip, path } | FolderDelete { tld, ip, path } => {
                 w.str(tld).raw(ip).str(path);
             }
             File { tld, ip, path, id } => {
@@ -308,8 +355,34 @@ impl Cmd {
             SwapTake { offer, h, d, key, lock, vout, t } => {
                 w.raw(offer).raw(h).u8(*d).raw(key).raw(lock).var(*vout).var(*t);
             }
-            SwapCancel { offer } => {
+            SwapCancel { offer } | SellCancel { offer } => {
                 w.raw(offer);
+            }
+            NftMint { ticker, grant } => {
+                w.str(ticker).str(grant);
+            }
+            NftSend { ticker, from, last, to } => {
+                w.str(ticker).var(*from).var(*last).addr(to);
+            }
+            NftData { ticker, id, field, text } => {
+                w.str(ticker).var(*id).u8(*field).str(text);
+            }
+            Sell { replaces, ticker, what, price, window } => {
+                w.raw(replaces).str(ticker);
+                match what {
+                    What::Amount(a) => w.u8(0).var(*a),
+                    What::Nfts(from, last) => w.u8(1).var(*from).var(*last),
+                };
+                w.var(*price).u8(*window);
+            }
+            Accept { offer, amount } => {
+                w.raw(offer).var(*amount);
+            }
+            Pay { accept } => {
+                w.raw(accept);
+            }
+            Move { tld, ip, path, to } => {
+                w.str(tld).raw(ip).str(path).str(to);
             }
             App { tld, ip, name, about, version, genre, players, play, cover, icon, rights } => {
                 w.str(tld).raw(ip).str(name).str(about).str(version).str(genre).str(players).raw(play).raw(cover).raw(icon).var(*rights);
@@ -377,6 +450,16 @@ mod tests {
             SwapCancel { offer: [1; 32] },
             App { tld: t(), ip: [1, 2, 3, 4], name: "Moon Run".into(), about: "a game".into(), version: "1.0".into(), genre: "arcade".into(),
                 players: "1-4".into(), play: [2; 32], cover: [0; 32], icon: [3; 32], rights: 1 | 2 },
+            NftMint { ticker: "ART".into(), grant: "abc".into() },
+            NftSend { ticker: "ART".into(), from: 1, last: 300, to: Addr::P2wpkh([6; 20]) },
+            NftData { ticker: "ART".into(), id: 7, field: 2, text: "mine".into() },
+            Sell { replaces: [0; 32], ticker: "MBX".into(), what: What::Amount(1000), price: 5000, window: 42 },
+            Sell { replaces: [1; 32], ticker: "ART".into(), what: What::Nfts(1, 10), price: 5000, window: 255 },
+            SellCancel { offer: [1; 32] },
+            Accept { offer: [1; 32], amount: 200 },
+            Pay { accept: [2; 32] },
+            FolderDelete { tld: t(), ip: [1, 2, 3, 4], path: "a/b".into() },
+            Move { tld: t(), ip: [1, 2, 3, 4], path: "a/b".into(), to: "c".into() },
         ]
     }
 
@@ -391,7 +474,7 @@ mod tests {
             ops.push(c.op());
         }
         ops.dedup();
-        assert_eq!(ops, (0..=27).collect::<Vec<u64>>());
+        assert_eq!(ops, (0..=36).collect::<Vec<u64>>());
     }
 
     #[test]
@@ -406,7 +489,7 @@ mod tests {
         assert!(Cmd::parse(b"MB\x14\x03MBX\x05", false).is_err());
         // other marker, unknown command
         assert!(Cmd::parse(b"MC\x03\x04moon", false).is_err());
-        assert_eq!(Cmd::parse(b"MB\x1c", false), Err("unknown command"));
+        assert_eq!(Cmd::parse(b"MB\x25", false), Err("unknown command"));
         // property kinds
         assert!(Cmd::parse(&Wr::default().raw(b"MB").var(19).str("t").raw(&[1, 2, 3, 4]).u8(5).str("n").str("TIC").0, false).is_err());
     }
@@ -421,6 +504,16 @@ mod tests {
         assert_eq!(hex(Cmd::ListRemove { tld: t(), to: Addr::P2wpkh([3; 20]) }), format!("4d4206046d6f6f6e02{}", "03".repeat(20)));
         assert_eq!(hex(Cmd::IpGive { tld: t(), ip: [1, 2, 3, 4], to: Addr::P2wsh([4; 32]) }), format!("4d420a046d6f6f6e0102030403{}", "04".repeat(32)));
         assert_eq!(hex(Cmd::TokenSend { ticker: "MBX".into(), amount: 300, to: Addr::P2tr([5; 32]) }), format!("4d4214034d4258ac0204{}", "05".repeat(32)));
+        // the DEX and the NFTs
+        assert_eq!(hex(Cmd::NftMint { ticker: "ART".into(), grant: "ab".into() }), "4d421c03415254026162");
+        assert_eq!(hex(Cmd::NftSend { ticker: "ART".into(), from: 1, last: 300, to: Addr::P2pkh([1; 20]) }), format!("4d421d0341525401ac0200{}", "01".repeat(20)));
+        assert_eq!(hex(Cmd::NftData { ticker: "ART".into(), id: 7, field: 2, text: "x".into() }), "4d421e0341525407020178");
+        assert_eq!(hex(Cmd::Sell { replaces: [0; 32], ticker: "MBX".into(), what: What::Amount(300), price: 5, window: 42 }), format!("4d421f{}034d425800ac02052a", "00".repeat(32)));
+        assert_eq!(hex(Cmd::Sell { replaces: [1; 32], ticker: "ART".into(), what: What::Nfts(1, 10), price: 5, window: 42 }), format!("4d421f{}0341525401010a052a", "01".repeat(32)));
+        assert_eq!(hex(Cmd::Accept { offer: [1; 32], amount: 300 }), format!("4d4221{}ac02", "01".repeat(32)));
+        assert_eq!(hex(Cmd::Pay { accept: [2; 32] }), format!("4d4222{}", "02".repeat(32)));
+        assert_eq!(hex(Cmd::Move { tld: t(), ip: [1, 2, 3, 4], path: "a".into(), to: "b".into() }), "4d4224046d6f6f6e0102030401610162");
+        assert!(Cmd::Sell { replaces: [1; 32], ticker: "ABCDE".into(), what: What::Nfts(u64::MAX, u64::MAX), price: u64::MAX, window: 255 }.encode().len() <= 80);
         // the longest one fits an OP_RETURN of 80 bytes
         assert_eq!(Cmd::IpGive { tld: "a".repeat(32), ip: [1, 2, 3, 4], to: Addr::P2tr([5; 32]) }.encode().len(), 73);
     }

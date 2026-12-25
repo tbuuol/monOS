@@ -253,6 +253,13 @@ pub trait Storage {
 
     /// Take back the block last applied.
     fn undo(&mut self, undo: Self::Undo);
+
+    /// While on, the blocks applied are ones this arcade judged and joined before (going back to its branch after a
+    /// better-looking one failed, or its own store read again): what depends on more than the branch (this arcade's
+    /// copies of the source chains, which may have moved since) isn't judged a second time.
+    fn trust(&mut self, on: bool) {
+        let _ = on;
+    }
 }
 
 /// What became of a block handed to [`Chain::accept`].
@@ -706,8 +713,14 @@ impl<T: TimeProofs, S: Storage> Chain<T, S> {
                 for _ in 0..done {
                     self.leave();
                 }
-                for id in undone.iter().rev() {
-                    self.join(id).expect("a block that was on the branch before joins it again");
+                self.storage.trust(true);
+                let back = undone.iter().rev().try_for_each(|id| self.join(id));
+                self.storage.trust(false);
+                // Never seen, and never a stop: the chain stands on the part that joined, and the rest is tried again
+                // (after the branch that waits, when one does).
+                if let Err(e) = back {
+                    eprintln!("arc: a block this arcade had taken didn't join again ({e}): on block {} for now, trying again", self.tip().height);
+                    self.waiting = self.waiting.or(undone.first().copied());
                 }
                 return Err(error);
             }
@@ -731,11 +744,28 @@ impl<T: TimeProofs, S: Storage> Chain<T, S> {
         self.waiting.is_some()
     }
 
-    /// Step 3: the block after the tip, against the coins and the storage records.
-    fn join(&mut self, id: &Hash256) -> Result<(), ChainError> {
-        let block = &self.blocks[id];
-        let entry = &self.entries[id];
-        debug_assert_eq!(Some(&entry.prev), self.best.last());
+    /// The blocks accepted while on were this arcade's branch before (its own store, read back): [`Storage::trust`].
+    pub fn trust(&mut self, on: bool) {
+        self.storage.trust(on);
+    }
+
+    /// Whether `block` would join the tip as the next block, all of it checked as [`Chain::accept`] does; nothing is
+    /// kept. A writer asks before it gives its block out: a refused one costs it its turn.
+    pub fn would_join(&self, block: &Block, now: u64) -> Result<(), ChainError>
+    where
+        S: Clone,
+    {
+        let entry = self.enter(&block.header, now)?;
+        block.check(&self.net)?;
+        let (changes, _, writer_paid) = self.checks(block, &entry)?;
+        self.storage.clone().apply(block, &Applied { height: entry.height, id: entry.id, seed: entry.seed, fees: changes.fees, writer_paid })?;
+        Ok(())
+    }
+
+    /// What a block after the tip is checked for before its storage items: its writer's weight, its transactions and
+    /// their order, its blobs.
+    #[allow(clippy::type_complexity)]
+    fn checks(&self, block: &Block, entry: &Entry) -> Result<(coins::Changes, Vec<(Hash, crate::blob::State)>, u64), ChainError> {
         if block.header.weight != self.storage.weight(&block.header.writer) {
             return Err(ChainError::Weight);
         }
@@ -749,6 +779,15 @@ impl<T: TimeProofs, S: Storage> Chain<T, S> {
         let (payouts, writer_paid) = self.payouts_at(entry.height, &block.header.writer);
         let changes = coins::check_block(&block.txs, entry.height, &entry.prev, &self.coins, &payouts, crate::script::Rules::at(&self.net, entry.height))?;
         let blob_changes = self.blob_changes(block, entry.height, &changes)?;
+        Ok((changes, blob_changes, writer_paid))
+    }
+
+    /// Step 3: the block after the tip, against the coins and the storage records.
+    fn join(&mut self, id: &Hash256) -> Result<(), ChainError> {
+        let block = &self.blocks[id];
+        let entry = &self.entries[id];
+        debug_assert_eq!(Some(&entry.prev), self.best.last());
+        let (changes, blob_changes, writer_paid) = self.checks(block, entry)?;
         let undo = self.storage.apply(block, &Applied { height: entry.height, id: *id, seed: entry.seed, fees: changes.fees, writer_paid })?;
         for (at, _) in &changes.spent {
             self.coins.remove(at);
@@ -1608,6 +1647,78 @@ pub(crate) mod tests {
         // And the chain goes on.
         grow_to(&mut a, 10);
         assert_eq!(a.id_at(6), Some(mine.id()));
+    }
+
+    /// Storage records that depend on something outside the chain, as fraud proofs do on this arcade's source headers:
+    /// once `moved`, a block is refused, unless it is known to have been judged before.
+    #[derive(Clone)]
+    struct Moody {
+        inner: FixedHolders,
+        moved: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        trusted: bool,
+    }
+
+    impl Storage for Moody {
+        type Undo = <FixedHolders as Storage>::Undo;
+        fn weight(&self, key: &Key) -> u64 {
+            self.inner.weight(key)
+        }
+        fn weight_bound(&self, key: &Key) -> u64 {
+            self.inner.weight_bound(key)
+        }
+        fn payouts(&self, height: u64) -> Vec<(u64, Vec<u8>)> {
+            self.inner.payouts(height)
+        }
+        fn apply(&mut self, block: &Block, at: &Applied) -> Result<Self::Undo, BlockError> {
+            if !self.trusted && self.moved.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(BlockError::Invalid("the source chain has moved"));
+            }
+            self.inner.apply(block, at)
+        }
+        fn undo(&mut self, undo: Self::Undo) {
+            self.inner.undo(undo)
+        }
+        fn trust(&mut self, on: bool) {
+            self.trusted = on;
+        }
+    }
+
+    #[test]
+    fn a_branch_gone_back_to_is_not_judged_again() {
+        let mut a = chain();
+        let first = grow_to(&mut a, 5);
+        let order = ranked(&a);
+        let mine = block_by(&a, order[0], next_time(&a), &[], Vec::new());
+        let bad = block_by(&a, order[1], next_time(&a), &[(COIN, p2pkh(&coin_key(9).1))], Vec::new());
+        a.accept(mine.clone(), LATE).unwrap();
+        a.accept(bad.clone(), LATE).unwrap();
+        let parent = a.entry(&bad.id()).unwrap().clone();
+        let ticket = a.ticket_on(&parent, &secret(order[0]), order[0] as u64 * GIB, None).unwrap();
+        let txs = vec![coins::coinbase(ticket.height, &ticket.prev, b"", &[])];
+        let next = ticket.seal(&NET, &secret(order[0]), parent.time + 150, txs, Vec::new(), StandIn.prove(&ticket.challenge, ticket.steps), None);
+        // The same blocks on records that change their mind after `mine` was joined.
+        let moved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut c = Chain::new(NET, &genesis(), StandIn, Moody { inner: holders(), moved: moved.clone(), trusted: false }, &[]);
+        for b in first.iter().chain([&mine, &bad]) {
+            c.accept(b.clone(), LATE).unwrap();
+        }
+        moved.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(c.accept(next, LATE).is_err());
+        assert_eq!(c.tip().id, mine.id(), "back on its branch");
+        assert!(!c.storage().trusted, "new blocks are judged");
+    }
+
+    #[test]
+    fn a_writer_can_ask_whether_its_block_would_join() {
+        let mut a = chain();
+        grow_to(&mut a, 3);
+        let good = block_by(&a, ranked(&a)[0], next_time(&a), &[], Vec::new());
+        let bad = block_by(&a, ranked(&a)[0], next_time(&a), &[(COIN, p2pkh(&coin_key(9).1))], Vec::new());
+        let (tip, coins, storage) = (a.tip().clone(), a.coins().clone(), a.storage().clone());
+        assert_eq!(a.would_join(&good, LATE), Ok(()));
+        assert_eq!(a.would_join(&bad, LATE), Err(ChainError::Tx(TxError::CoinbaseAmount)));
+        assert_eq!((a.tip(), a.coins(), a.storage()), (&tip, &coins, &storage));
+        assert!(matches!(a.accept(good, LATE), Ok(Accepted::Tip { .. })));
     }
 
     /// A local network on rules version 3 (blobs) from block 2.

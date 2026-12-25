@@ -20,16 +20,18 @@
 //!   W addr                 an address's wallet proofs
 //!   S id / Y addr          a swap offer / an address's open offer
 //!   E h n                  the event log of block h
+//!   small letters          NFTs (nft.rs) and the DEX (dex.rs); `B` is the free balance, `b` offered, `c` reserved
 
 use crate::cmd::{hash_of, id_hex, Cmd, Id, Prices, Proof};
 use crate::store::{key, St};
+use crate::{dex, nft};
 use crate::wire::{ip_text, Addr};
 use crate::Net;
 use serde_json::{json, Value};
 
-type Rej = Result<(), String>;
+pub type Rej = Result<(), String>;
 
-fn no(why: &str) -> Rej {
+pub fn no(why: &str) -> Rej {
     Err(why.to_string())
 }
 
@@ -47,6 +49,8 @@ pub struct Ctx<'c> {
     pub outs: Vec<(Option<String>, u64)>,
     /// Kotia: whether "Mono was here" stands where it should (asked only by an activation)
     pub mono_ok: &'c dyn Fn() -> bool,
+    /// what a command came to (an NFT's id, what was reserved), for its line in the event log
+    pub note: std::cell::RefCell<Value>,
 }
 
 impl Ctx<'_> {
@@ -58,6 +62,10 @@ impl Ctx<'_> {
             return Err("the target is the sender".into());
         }
         Ok(a)
+    }
+
+    pub fn note(&self, v: Value) {
+        *self.note.borrow_mut() = v;
     }
 
     /// What the transaction pays to `addr`
@@ -149,10 +157,19 @@ pub fn apply(st: &mut St, c: &Ctx, cmd: &Cmd) -> Result<Rej, String> {
         Cmd::App { tld, ip, name, about, version, genre, players, play, cover, icon, rights } => {
             app(st, c, tld, *ip, &AppText { name, about, version, genre, players }, play, cover, icon, *rights)?
         }
+        Cmd::NftMint { ticker, grant } => nft::mint(st, c, ticker, grant)?,
+        Cmd::NftSend { ticker, from, last, to } => nft::send(st, c, ticker, *from, *last, to)?,
+        Cmd::NftData { ticker, id, field, text } => nft::data(st, c, ticker, *id, *field, text)?,
+        Cmd::Sell { replaces, ticker, what, price, window } => dex::sell(st, c, replaces, ticker, what, *price, *window)?,
+        Cmd::SellCancel { offer } => dex::cancel(st, c, offer)?,
+        Cmd::Accept { offer, amount } => dex::accept(st, c, offer, *amount)?,
+        Cmd::Pay { accept } => dex::pay(st, c, accept)?,
+        Cmd::FolderDelete { tld, ip, path } => folder_delete(st, c, tld, *ip, path)?,
+        Cmd::Move { tld, ip, path, to } => move_path(st, c, tld, *ip, path, to)?,
     })
 }
 
-type Out = Result<Rej, String>;
+pub type Out = Result<Rej, String>;
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -556,6 +573,52 @@ fn file_delete(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4], path: &str) -> Out 
     Ok(Ok(()))
 }
 
+/// 35: a folder with everything in it (pointers only, the inscriptions stay)
+fn folder_delete(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4], path: &str) -> Out {
+    let Some(t) = tld_name(tld) else { return Ok(no("no such TLD")) };
+    let Some(v) = st.jget(&ip_key(&t, ip))? else { return Ok(no("no such IP")) };
+    if v["owner"] != c.sender.as_str() {
+        return Ok(no("the sender does not own the IP"));
+    }
+    let k = file_key(&t, ip, path);
+    if st.jget(&k)?.is_none_or(|f| f["dir"] != 1) {
+        return Ok(no("no such folder"));
+    }
+    for (x, _) in st.scan(&file_key(&t, ip, &format!("{path}/")))? {
+        st.del(&x)?;
+    }
+    st.del(&k)?;
+    Ok(Ok(()))
+}
+
+/// 36: a file or a folder with everything in it to a free path of the same IP (renames too)
+fn move_path(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4], path: &str, to: &str) -> Out {
+    let t = match place(st, c, tld, ip, to)? {
+        Ok(t) => t,
+        Err(why) => return Ok(Err(why)),
+    };
+    let k = file_key(&t, ip, path);
+    let Some(what) = st.get(&k)? else { return Ok(no("no such file or folder")) };
+    let inside = format!("{path}/");
+    if to.starts_with(&inside) {
+        return Ok(no("a folder cannot go into itself"));
+    }
+    let from = file_key(&t, ip, &inside);
+    let rows = st.scan(&from)?;
+    // the longest path below it must still be one
+    if rows.iter().any(|(x, _)| to.len() + 1 + (x.len() - from.len()) > 255) {
+        return Ok(no("a path in the folder would be longer than 255 bytes"));
+    }
+    st.del(&k)?;
+    st.put(&file_key(&t, ip, to), &what)?;
+    let new = file_key(&t, ip, &format!("{to}/"));
+    for (x, v) in rows {
+        st.del(&x)?;
+        st.put(&[&new, &x[from.len()..]].concat(), &v)?;
+    }
+    Ok(Ok(()))
+}
+
 // ------------------------------------------------------------------ properties
 
 #[allow(clippy::too_many_arguments)]
@@ -637,7 +700,7 @@ fn mint(st: &mut St, c: &Ctx, ticker: &str, amount: u64) -> Out {
 }
 
 /// Does `addr` own the IP a record names ("tld", "ip" as text)?
-fn holds_ip_of(st: &St, rec: &Value, addr: &str) -> Result<bool, String> {
+pub fn holds_ip_of(st: &St, rec: &Value, addr: &str) -> Result<bool, String> {
     let (Some(t), Some(ip)) = (rec["tld"].as_str(), rec["ip"].as_str().and_then(crate::wire::ip_parse)) else { return Ok(false) };
     Ok(st.jget(&ip_key(t, ip))?.is_some_and(|v| v["owner"] == addr))
 }
@@ -867,7 +930,7 @@ mod tests {
         for (net, has) in [("kot", 2), ("ltc", 5), ("ltctest", 5), ("btc", 5), ("btctest", 5)] {
             let net = crate::net_of(net).unwrap();
             let text = |a: &Addr| chaind_core::addr::address_of(net.params(), &a.script()).map(|x| x.1);
-            let ctx = |sender: &str| Ctx { net, h: 1, pos: 0, time: 0, txid: [0; 32], sender: sender.into(), outs: vec![], mono_ok: &|| false };
+            let ctx = |sender: &str| Ctx { net, h: 1, pos: 0, time: 0, txid: [0; 32], sender: sender.into(), outs: vec![], mono_ok: &|| false, note: Default::default() };
             for (i, a) in all.iter().enumerate() {
                 let got = ctx("someone").target(a);
                 if i < has {

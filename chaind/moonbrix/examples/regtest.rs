@@ -452,6 +452,8 @@ fn main() {
             (h, id)
         };
         let events = |h: u32| rpc("mb_events", json!([h]));
+        // [[ticker, balance], ..] of an address
+        let held = |a: String| Value::Array(rpc("mb_balances", json!([a])).as_array().unwrap().iter().map(|b| json!([b["ticker"], b["balance"]])).collect());
 
         // 105: B schickt einen Befehl vor der Aktivierung (zaehlt nicht), dann aktiviert A; 106: C versucht es noch einmal
         let prices = vec![(1u8, 50_000u64), (4, 20_000)];
@@ -577,8 +579,8 @@ fn main() {
         block(txs, 121, next_time());
         let txs = vec![tx(kb, &Cmd::TokenSend { ticker: "MBX".into(), amount: 100, to: at(kc) }, &[]), tx(kc, &Cmd::Mint { ticker: "MBX".into(), amount: 5 }, &[])];
         let (h, _) = block(txs, 122, next_time());
-        let bc = rpc("mb_balances", json!([ad(kc)]));
-        check("Token: 100 MBX bei C, Minten abgelehnt", bc == json!([{"ticker": "MBX", "balance": 100}]) && events(h)[1]["ok"] == false, &bc);
+        let bc = held(ad(kc));
+        check("Token: 100 MBX bei C, Minten abgelehnt", bc == json!([["MBX", 100]]) && events(h)[1]["ok"] == false, &bc);
 
         // 1221: das Ziel steht nur im Befehl: ein Ausgang an A aendert nichts (C bekommt), an sich selbst wird abgelehnt;
         // eine Taproot-Adresse als Ziel geht
@@ -591,9 +593,8 @@ fn main() {
         ];
         let (h, _) = block(txs, 1221, next_time());
         let ev = events(h);
-        let of = |a: String| rpc("mb_balances", json!([a]));
         check("Ziel nur aus dem Befehl", ev[0]["ok"] == true && ev[1]["why"] == "the target is the sender" && ev[2]["ok"] == true && ev[3]["ok"] == true
-            && of(ad(ka)) == json!([]) && of(ad(kc)) == json!([{"ticker": "MBX", "balance": 100}]) && of(addr(&tr.script())) == json!([{"ticker": "MBX", "balance": 3}]), &ev);
+            && held(ad(ka)) == json!([]) && held(ad(kc)) == json!([["MBX", 100]]) && held(addr(&tr.script())) == json!([["MBX", 3]]), &ev);
 
         // 123: Nachricht von C an home.moon; der Schluessel dafuer ist der, den B zuletzt gezeigt hat
         let txs = vec![tx(kc, &Cmd::Message { tld: "moon".into(), ip: [10, 0, 0, 1], cipher: vec![0xab; 80] }, &[])];
@@ -663,15 +664,38 @@ fn main() {
         let ipv = rpc("mb_ip", json!(["moon", "10.0.0.1"]));
         check("nach der Weitergabe mintet C, nicht mehr B; Spielseite muss von C sein",
             ev[0]["why"] == "only the owner of the property's IP mints" && ev[1]["ok"] == true && ev[2]["why"] == "the play page is another sender's inscription"
-            && mono["owner"] == ad(kc) && mono["creator"] == ad(kb) && mono["supply"] == 10, &ev);
+            && mono["owner"] == ad(kc) && mono["creator"] == ad(kb) && mono["total"] == "10", &ev);
         check("die IP zeigt ihre Properties und Apps", ipv["properties"] == json!(["MBX", "MONO"]) && ipv["apps"] == json!(["moon run"]) && rpc("mb_apps", json!([]))[0]["owner"] == ad(kc), &ipv);
+
+        // 1281-1284: Ordner verschieben und loeschen, NFT minten, anbieten, annehmen, bezahlen (Plan 2026-12-25)
+        let ip = [10, 0, 0, 1];
+        let txs = vec![tx(kc, &Cmd::Move { tld: "moon".into(), ip, path: "site".into(), to: "web".into() }, &[]),
+            tx(kc, &Cmd::PropCreate { tld: "moon".into(), ip, kind: 4, name: "Art".into(), ticker: "ART".into(), supply: None }, &[])];
+        block(txs, 1281, next_time());
+        let files = rpc("mb_files", json!(["moon", "home"]));
+        check("Ordner samt Inhalt verschoben", files.as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect::<Vec<_>>() == ["web", "web/big.txt", "web/index.html"], &files);
+        let mint = |g: &str| Cmd::NftMint { ticker: "ART".into(), grant: g.into() };
+        block(vec![tx(kc, &mint("eins"), &[]), tx(kc, &mint(""), &[]), tx(kc, &Cmd::FolderDelete { tld: "moon".into(), ip, path: "web".into() }, &[])], 1282, next_time());
+        let offer = tx(kc, &Cmd::Sell { replaces: [0; 32], ticker: "ART".into(), what: chaind_moonbrix::cmd::What::Nfts(1, 2), price: 30_000, window: 5 }, &[]);
+        let oid = id_of(&offer.0);
+        block(vec![offer], 1283, next_time());
+        let take = tx(kb, &Cmd::Accept { offer: oid, amount: 2 }, &[]);
+        let aid = id_of(&take.0);
+        let (h, _) = block(vec![take], 1284, next_time());
+        let t = rpc("mb_trades", json!([ad(kb)]));
+        check("Ordner geloescht, NFT-Range reserviert", rpc("mb_files", json!(["moon", "home"])) == json!([]) && events(h)[0]["ok"] == true && t["buys"][0]["price"] == "30000" && t["buys"][0]["until"] == h + 5, &t);
+        // zu wenig bezahlt: nichts passiert; dann der volle Preis
+        let (h, _) = block(vec![tx(kb, &Cmd::Pay { accept: aid }, &[(kc, 29_999)]), tx(kb, &Cmd::Pay { accept: aid }, &[(kc, 30_000)])], 1285, next_time());
+        let (ev, n) = (events(h), rpc("mb_nft", json!(["ART", 1])));
+        check("bezahlt: ganz oder gar nicht, die NFTs gehoeren B", ev[0]["ok"] == false && ev[1]["ok"] == true && n["holder"] == ad(kb) && n["data"]["grant"] == "eins"
+            && rpc("mb_nfts", json!([ad(kb), null, null, 10])).as_array().unwrap().len() == 1, &ev);
 
         // 128: Reorg: B schickt D 50 MBX, der Block verschwindet (zwei andere an seiner Stelle)
         let fork = node.lock().unwrap().height();
         let snapshot = coins.borrow().clone();
         let txs = vec![tx(kb, &Cmd::TokenSend { ticker: "MBX".into(), amount: 50, to: at(kd) }, &[])];
         block(txs, 128, next_time());
-        check("vor der Reorg: D hat 50", rpc("mb_balances", json!([ad(kd)])) == json!([{"ticker": "MBX", "balance": 50}]), &Value::Null);
+        check("vor der Reorg: D hat 50", held(ad(kd)) == json!([["MBX", 50]]), &Value::Null);
         *coins.borrow_mut() = snapshot;
         node.lock().unwrap().fork_at(fork);
         let t = next_time();
@@ -680,9 +704,9 @@ fn main() {
             n.mine(t, &keys[km].hash, &[], 9128);
         }
         let (_, _) = block(vec![], 9129, next_time() + 1);
-        let bd = rpc("mb_balances", json!([ad(kd)]));
-        let bb = rpc("mb_balances", json!([ad(kb)]));
-        check("nach der Reorg: D hat nichts, B wieder 897 MBX (und seine 7 MONO)", bd == json!([]) && bb == json!([{"ticker": "MBX", "balance": 897}, {"ticker": "MONO", "balance": 7}]), &bb);
+        let bd = held(ad(kd));
+        let bb = held(ad(kb));
+        check("nach der Reorg: D hat nichts, B wieder 897 MBX (und seine 7 MONO)", bd == json!([]) && bb == json!([["ART", 2], ["MBX", 897], ["MONO", 7]]), &bb);
     }));
     let _ = child.kill();
     let _ = child.wait();

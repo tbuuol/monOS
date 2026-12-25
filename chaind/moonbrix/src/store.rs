@@ -13,6 +13,10 @@ pub type R<T> = Result<T, String>;
 /// Blocks whose undo is kept (a reorg deeper than this needs a rebuild)
 pub const KEEP: u32 = 300;
 
+/// The rules a database was read with. Raise it with every change of what a command means: each node then reads its
+/// chain again from the activation on. 2: NFTs, DEX, folders (2026-12-25).
+pub const RULES: u32 = 2;
+
 pub fn e(x: chaind_core::kv::Error) -> String {
     x.to_string()
 }
@@ -60,6 +64,26 @@ impl Store {
             self.undo.delete_range(w, (Bound::Included(&lo[..]), Bound::Excluded(&hi[..]))).map_err(e)?;
         }
         Ok(())
+    }
+
+    /// Whether it was read with today's rules
+    pub fn rules_ok(&self, r: &RoTxn) -> R<bool> {
+        Ok(self.meta.get(r, b"rules").map_err(e)?.and_then(|v| v.try_into().ok()).map(u32::from_be_bytes) == Some(RULES))
+    }
+
+    /// The rules it was read with are not today's (`rules_ok`): forget everything and read again from the activation on (before it
+    /// nothing is written). Returns the height it stands at now, if it did.
+    pub fn follow_rules(&self, w: &mut RwTxn) -> R<Option<u32>> {
+        let g: Option<Value> = self.t.get(w, b"G").map_err(e)?.and_then(|v| serde_json::from_slice(&v).ok());
+        let from = g.and_then(|g| g["h"].as_u64()).map(|h| (h as u32).saturating_sub(1));
+        if let Some(h) = from {
+            self.t.clear(w).map_err(e)?;
+            self.undo.clear(w).map_err(e)?;
+            self.meta.clear(w).map_err(e)?;
+            self.meta.put(w, b"done", &h.to_be_bytes()).map_err(e)?;
+        }
+        self.meta.put(w, b"rules", &RULES.to_be_bytes()).map_err(e)?;
+        Ok(from)
     }
 
     /// Take block `h` back (the highest first): its writes in reverse, then `done` = h - 1
@@ -122,6 +146,33 @@ impl<'a, 't> St<'a, 't> {
 
     pub fn height(&self) -> u32 {
         self.h
+    }
+
+    /// Where the writes stand now, for `back_to`
+    pub fn mark(&self) -> u32 {
+        self.seq
+    }
+
+    /// Take back this block's writes since `mark` (a command that turns out to be rejected after it wrote)
+    pub fn back_to(&mut self, mark: u32) -> R<()> {
+        while self.seq > mark {
+            self.seq -= 1;
+            let mut uk = self.h.to_be_bytes().to_vec();
+            uk.extend(self.seq.to_be_bytes());
+            let v = self.s.undo.get(self.w, &uk).map_err(e)?.ok_or("moonbrix: undo record missing")?;
+            let (key, old) = undo_decode(&v).ok_or("moonbrix: undo record unreadable")?;
+            match old {
+                Some(o) => self.s.t.put(self.w, &key, &o).map_err(e)?,
+                None => self.s.t.delete(self.w, &key).map_err(e)?,
+            }
+            self.s.undo.delete(self.w, &uk).map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// The last row with a key from `lo` to `hi`
+    pub fn last_in(&self, lo: &[u8], hi: &[u8]) -> R<Option<(Vec<u8>, Vec<u8>)>> {
+        self.s.t.rev_range(self.w, (Bound::Included(lo), Bound::Included(hi))).map_err(e)?.next().transpose().map_err(e)
     }
 
     pub fn get(&self, k: &[u8]) -> R<Option<Vec<u8>>> {
