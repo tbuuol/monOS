@@ -11,6 +11,7 @@ keine Daten, keine Schluessel, keine Konten):
 | arcledger/start | /state/arcledger/ | Start von arcledger (Ledger der Arcade fuer tPEP und tARC, seit 2026-12-22; Dienst S65arcledger) |
 | omniexplorer/start | /state/omniexplorer/ | Start von omniexplorer (Omni-Explorer unter liteworlds.quest/omni-explorer, seit 2026-12-24; Dienst S66omniexplorer; Programm: omniexplorer/, Seite: admin/web/omni-explorer) |
 | ordexplorer/start | /state/ordexplorer/ | Start von ordexplorer (Ordinals-Explorer unter liteworlds.quest/ord-explorer, seit 2026-12-24; Dienst S66ordexplorer; Programm: ordexplorer/, Seite: admin/web/ord-explorer) |
+| mbexplorer/start | /state/mbexplorer/ | Start von mbexplorer (MoonBrix-Explorer unter liteworlds.quest/moonbrix-explorer, seit 2026-12-25; Dienst S66mbexplorer; Programm: mbexplorer/, Seite: admin/web/moonbrix-explorer) |
 | lwq/lwq-house | /state/lwq/ | Start des LWQ-Hauses (S68lwq); das Spiel selbst: Repo LiteWorldsQuest_RPG |
 | web/Caddyfile | /state/web/ | Webserver (Arcade, Admin, Monitor) |
 | web/monitor/ | /state/web/monitor/ | Monitor-Seite, wie sie ausgeliefert wird |

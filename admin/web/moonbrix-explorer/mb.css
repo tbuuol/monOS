@@ -1,0 +1,8 @@
+/* MoonBrix-Explorer: was zum Omni-Explorer (/omni-explorer/explorer.css) und den Karten (/ord-explorer/ord.css) dazukommt */
+.pager.head { margin:0 0 12px; }
+.quote { margin:0; padding:.4em .9em; border-left:3px solid var(--acc); overflow-wrap:anywhere; white-space:pre-wrap; }
+.path { font-family:var(--mono); font-size:.94em; overflow-wrap:anywhere; }
+.fields { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap:14px 22px; margin-top:14px; } .fields h3 { margin-top:0; } .fields .pic { max-width:20rem; } .fields p { margin:.4em 0 0; }
+.txs td:nth-child(2) { width:46%; } .txs td:nth-child(2) .mono { white-space:nowrap; }
+.app { display:grid; grid-template-columns:minmax(0, 1fr) auto; gap:4px 16px; padding:12px 0; border-top:1px solid var(--edge-soft); } .app:first-child { border-top:0; padding-top:0; } .app b { font:700 1.05rem var(--head); } .app p { margin:0; grid-column:1 / -1; overflow-wrap:anywhere; }
+@media (max-width:760px) { .txs td:nth-child(2) { width:100%; } .txs td:nth-child(2) > span { text-align:right; overflow-wrap:anywhere; } }

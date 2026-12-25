@@ -1,0 +1,20 @@
+[package]
+name = "mbexplorer"
+version = "0.1.0"
+edition = "2021"
+description = "monOS: der MoonBrix-Explorer unter liteworlds.quest/moonbrix-explorer, gelesen aus den eigenen Knoten"
+license = "MIT"
+publish = false
+
+[dependencies]
+arcade-chain = { path = "../chaind/vendor/arcade-chain" }
+serde_json = "1"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

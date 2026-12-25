@@ -167,6 +167,20 @@ liteworlds.quest {
 		try_files {path} /index.html
 		file_server
 	}
+	# MoonBrix-Explorer (Nutzer 2026-12-25): wie der Omni-Explorer, Fragen an mbexplorer (127.0.0.1:47760). Der Inhalt von
+	# Inschriften kommt vom Weg /content/ oben, HTML nur in einem Rahmen in der Sandbox; /extern.html fuer Bilder von aussen
+	redir /moonbrix-explorer /moonbrix-explorer/ 308
+	handle /moonbrix-explorer/api/* {
+		uri strip_prefix /moonbrix-explorer
+		reverse_proxy 127.0.0.1:47760
+	}
+	handle_path /moonbrix-explorer/* {
+		root * /state/web/sites/moonbrix-explorer
+		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-src https://liteworlds.quest/content/ https://liteworlds.quest/extern.html; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		header Cache-Control no-cache
+		try_files {path} /index.html
+		file_server
+	}
 	# LiteWorldsQuest beta: the house (WebSocket, sign-in through the arcade cookie) and the game page
 	handle /lwq/ws {
 		# Sicherheits-Fix 2026-12-21 (A-08): das Haus bekommt nie das 30-Tage-Cookie, nur ein Spiel-Ticket (60 s, nur
