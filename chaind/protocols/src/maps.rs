@@ -1,10 +1,8 @@
 //! .litemap (spec 5): "<height>.litemap" claims a block height not above the inscription's own block. On Bitcoin
 //! the same as OPI's Bitmap: "<height>.bitmap", content type exactly text/plain or text/plain;... (brc20-spec M1, M2).
 
-use crate::engine::{Created, Ctx, Moved};
-use crate::names::{activity, record, Registration};
+use crate::engine::{Created, Ctx};
 use crate::store::{be32, k, Plugin, R};
-use serde_json::json;
 
 const P: Plugin = Plugin::Litemaps;
 pub const SUFFIX: &str = ".litemap";
@@ -52,22 +50,10 @@ pub fn created(ctx: &mut Ctx, ev: &Created) -> R<()> {
   if ctx.db.has(ctx.w, &key)? {
     return Ok(());
   }
-  let reg = Registration { name: body.to_string(), claimed_height: Some(height), seq: ev.insc.seq, id: ev.insc.id.clone(), number: ev.insc.number, height: ev.insc.height };
-  ctx.db.put_json(ctx.w, &key, &reg)?;
+  ctx.db.put(ctx.w, &key, &be32(ev.insc.seq))?;
   ctx.db.put(ctx.w, &key_asset(ev.insc.seq), &be32(height))?;
-  ctx.track(&ev.insc)?;
-  let row = format!("inscribe;{};{height}", ev.insc.id);
-  let event = json!({"inscription_id": ev.insc.id, "inscription_number": ev.insc.number, "name": body, "claimed_height": height});
-  ctx.emit(P, row, &event, ev.insc.seq)?;
-  activity(ctx, P, &ev.txid, &ev.insc.id, "register", &[(&ev.insc.owner, "receiver")], record(&reg, &ev.insc))
-}
-
-pub fn moved(ctx: &mut Ctx, ev: &Moved) -> R<()> {
-  let Some(h) = ctx.db.get(ctx.w, &key_asset(ev.before.seq))? else { return Ok(()) };
-  let height = u32::from_be_bytes(h.as_slice().try_into().map_err(|_| "maps: claim unreadable")?);
-  let reg: Registration = ctx.db.get_json(ctx.w, &key_claim(height))?.ok_or("maps: claim missing")?;
-  let list = [(&ev.before.owner, "sender"), (&ev.after.owner, "receiver")];
-  activity(ctx, P, &ev.txid, &ev.before.id, "move", &list, record(&reg, &ev.after))
+  ctx.emit(P, format!("inscribe;{};{height}", ev.insc.id));
+  Ok(())
 }
 
 #[cfg(test)]

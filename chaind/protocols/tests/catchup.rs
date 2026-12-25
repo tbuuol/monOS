@@ -42,7 +42,7 @@ fn a_late_sink_catches_up_to_the_same_state() {
   late.activate();
   c.wait_caught_up(&late);
   let a = c.dump(&c.proto);
-  assert!(a.len() > 30);
+  assert!(a.len() > 12, "{}", a.len());
   assert_eq!(a, c.dump(&late));
   // H5: the same hashes from both
   let h = hashes(&c, &c.proto);
@@ -76,25 +76,32 @@ fn a_reset_replays_to_the_same_state() {
   assert_eq!(ord_tables(&c), ord_before, "ord's tables untouched");
 }
 
-/// Way B (2026-12-15): a table from before the protocols kept their own occupancy (blocks done, no marker) is not
-/// taken on; a fresh table gets the marker
+/// A table with the history (from before 2026-12-24) is neither taken on nor silently built anew (days on Litecoin)
 #[test]
-fn a_table_from_before_the_own_occupancy_is_refused() {
+fn a_table_with_the_history_is_refused() {
+  use chaind_core::sink::BlockSink;
   let c = Context::funded(8);
-  scenario(&c);
   let o = c.own("old");
-  c.own_commit(&o, 1, c.height());
-  // as a table written before 2026-12-15: blocks done, no marker
-  {
-    let mut w = o.env.write_txn().unwrap();
-    let (_, db) = o.proto.db().unwrap();
-    db.del(&mut w, b"occupancy-v1").unwrap();
-    w.commit().unwrap();
-  }
-  let again = chaind_protocols::sink::ProtocolsSink::new(o.proto.config().clone(), o.ord.clone());
-  let mut w = o.env.write_txn().unwrap();
-  let e = chaind_core::sink::BlockSink::open(&again, &o.env, &mut w).unwrap_err();
-  assert!(e.contains("from before the protocols kept their own occupancy"), "{e}");
+  let dir = std::env::temp_dir().join(format!("chaind-protocols-refused-{}", std::process::id()));
+  let env = chaind_core::kv::Env::open(&dir).unwrap();
+  let again = || chaind_protocols::sink::ProtocolsSink::new(o.proto.config().clone(), o.ord.clone()).with_table("protocols-x");
+  let mut w = env.write_txn().unwrap();
+  let old = chaind_protocols::store::Db::open(&env, &mut w, "protocols-x").unwrap();
+  // an old table without a block done: nothing in it, the new one starts
+  again().open(&env, &mut w).unwrap();
+  w.commit().unwrap();
+  let mut w = env.write_txn().unwrap();
+  let new = chaind_protocols::store::Db::open(&env, &mut w, "protocols-x-lean").unwrap();
+  assert!(new.has(&w, b"lean-v1").unwrap());
+  old.put(&mut w, b"done", &[0, 0, 0, 9]).unwrap();
+  let e = again().open(&env, &mut w).unwrap_err();
+  assert!(e.contains("convert it"), "{e}");
+  // converted: it goes on
+  new.put(&mut w, b"done", &[0, 0, 0, 9]).unwrap();
+  again().open(&env, &mut w).unwrap();
+  drop(w);
+  drop(env);
+  let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 2026-12-15 (tBTC, start 0): chaind has no raw block 0, only the genesis header; a sink starting at 0 must not wait
@@ -109,21 +116,39 @@ fn a_sink_starting_at_block_0_does_not_need_the_genesis_block() {
   let late = c.late.clone().unwrap();
   late.activate();
   c.wait_caught_up(&late);
-  // a plugin's block hash: plugin byte, `h`, height; value: block hash (32), cumulative (32), count (4)
-  let is_hash = |k: &[u8]| k.len() == 6 && k[1] == b'h';
-  let height = |k: &[u8]| u32::from_be_bytes(k[2..6].try_into().unwrap());
+  // the last block's hash record of a plugin: height (4), block hash (32), cumulative (32), count (4)
+  let is_hash = |k: &[u8]| k.len() == 2 && k[1] == b'h';
   let (a, b) = (c.dump(&c.proto), c.dump(&late));
   let data = |d: &Vec<(Vec<u8>, Vec<u8>)>| d.iter().filter(|x| !is_hash(&x.0)).cloned().collect::<Vec<_>>();
-  assert!(data(&a).len() > 30);
+  assert!(data(&a).len() > 12);
   assert_eq!(data(&a), data(&b));
-  let blocks = |d: &Vec<(Vec<u8>, Vec<u8>)>, from: u32| {
-    d.iter().filter(|x| is_hash(&x.0) && height(&x.0) >= from).map(|x| (x.0.clone(), x.1[..32].to_vec(), x.1[64..].to_vec())).collect::<Vec<_>>()
-  };
-  assert!(!blocks(&a, 1).is_empty());
-  assert_eq!(blocks(&a, 1), blocks(&b, 1));
-  // block 0: an empty block for each plugin
-  let empty = blocks(&a, 1)[0].1.clone();
-  let zero: Vec<_> = b.iter().filter(|x| is_hash(&x.0) && height(&x.0) == 0).collect();
-  assert_eq!(zero.len(), 3);
-  assert!(zero.iter().all(|x| x.1[..32] == empty[..] && x.1[64..] == [0, 0, 0, 0]));
+  let last = |d: &Vec<(Vec<u8>, Vec<u8>)>| d.iter().filter(|x| is_hash(&x.0)).map(|x| (x.0.clone(), x.1[..36].to_vec(), x.1[68..].to_vec())).collect::<Vec<_>>();
+  assert_eq!(last(&a).len(), 3);
+  assert_eq!(last(&a), last(&b));
+}
+
+/// User 2026-12-24: the table does not grow with moves, only with new registrations and valid token inscriptions
+#[test]
+fn moving_things_around_adds_nothing() {
+  let c = Context::funded(30);
+  scenario(&c);
+  let n = c.inscribe(T, "wander.ltc", &S(1));
+  let m = c.inscribe(T, "1.litemap", &S(1));
+  let x = c.inscribe(T, "nothing", &S(1));
+  c.mine();
+  let before = c.dump(&c.proto);
+  let (mut n, mut m, mut x) = (n, m, x);
+  for i in 0..5 {
+    n = c.spend(&n, 0, &[(SUBSIDY, S(20 + i))]);
+    m = c.spend(&m, 0, &[(SUBSIDY, S(20 + i))]);
+    x = c.spend(&x, 0, &[(SUBSIDY, S(20 + i))]);
+    c.mine();
+  }
+  let after = c.dump(&c.proto);
+  let keys = |d: &Vec<(Vec<u8>, Vec<u8>)>| d.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+  assert_eq!(keys(&before), keys(&after));
+  assert!(!keys(&after).iter().any(|k| k[0] == b'O'), "no open transfer, nothing followed");
+  // and the owner is the one of now
+  assert_eq!(c.ok("ltcnames_claim", json!({"key": "wander.ltc"}))["data"]["inscription"]["owner"]["script"], hex(&S(24)));
+  assert_eq!(c.ok("litemaps_claim", json!({"key": "1"}))["data"]["inscription"]["owner"]["script"], hex(&S(24)));
 }

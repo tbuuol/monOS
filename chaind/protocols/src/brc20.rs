@@ -6,15 +6,15 @@
 //! Order of the checks per creation as OPI's brc20_indexer.rs: fee-created out, then "p", "op", the brc20-prog
 //! branch, predeploy, "tick" (NUL, length), the brc20-module branch, deploy / mint / transfer.
 
-use crate::addr::{hex, unhex, wallet};
-use crate::amount::{decimal, dotted, maxu, scaled, scaled_u128};
+use crate::addr::{hex, unhex};
+use crate::amount::{decimal, dotted, maxu, scaled_u128};
 use crate::engine::{text_or_json, Created, Ctx, Moved};
 use crate::hash::sha256;
-use crate::ltc20::{activity, amount_field, change, deploy_decimals, get_token, note_reveal, participant, payload, put_token, Token};
+use crate::ltc20::{amount_field, change, deploy_decimals, get_token, put_token, Token};
 use crate::prog::{BlockInfo, Prog, ProgEvent, MODULE_SCRIPT, ZERO_ADDRESS};
-use crate::store::{be32, k, Plugin, R};
+use crate::store::{be32, k, Did, Plugin, R};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 const P: Plugin = Plugin::Ltc20;
 /// OPI PREDEPLOY_BLOCK_HEIGHT_DELAY: a 6-byte deploy comes at least 3 blocks after its predeploy
@@ -28,7 +28,7 @@ pub struct Predeploy {
   pub height: u32,
 }
 
-/// A BRC2.0 inscription waiting for its first move
+/// What a BRC2.0 inscription asks for
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ProgKind {
   Deploy,
@@ -37,14 +37,15 @@ pub enum ProgKind {
   Withdraw { ticker: String, original: String, amount: u128, dec: u8 },
 }
 
+/// A BRC2.0 inscription waiting for its first move; gone from the table with it
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ProgNote {
+  pub id: String,
   pub kind: ProgKind,
   pub source: String,
   pub data: Option<String>,
   pub base64: Option<String>,
   pub byte_len: u64,
-  pub used: bool,
 }
 
 pub fn key_predeploy(id: &str) -> Vec<u8> {
@@ -170,10 +171,8 @@ fn deploy(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owner: &[u8], tic
     return Ok(());
   }
   let row = format!("deploy-inscribe;{};{};{tick};{original};{};{dec};{};{self_mint}", ev.insc.id, hex(owner), dotted(max, dec), dotted(lim, dec));
-  let event = json!({"event_type": "deploy-inscribe", "inscription_id": ev.insc.id, "deployer_pkScript": hex(owner),
-    "deployer_wallet": wallet(owner), "tick": tick, "original_tick": original, "max_supply": scaled(max, dec),
-    "decimals": dec.to_string(), "limit_per_mint": scaled(lim, dec), "is_self_mint": self_mint.to_string()});
-  let idx = ctx.emit(P, row, &event, ev.insc.seq)?;
+  let idx = ctx.emit(P, row);
+  ctx.did(ev.insc.seq, Did::new(Did::DEPLOY, 0, &original))?;
   let t = Token {
     ticker: tick,
     original,
@@ -192,10 +191,7 @@ fn deploy(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owner: &[u8], tic
     mint_start: None,
     mint_end: None,
   };
-  put_token(ctx, &t)?;
-  note_reveal(ctx, ev)?;
-  let data = json!({"operation": "deploy", "ticker": t.ticker, "payload": payload(o), "valid": true});
-  activity(ctx, &t, (&ev.txid, &ev.insc.id, "deploy"), max, false, vec![participant(owner, &["actor"], 0, 0)], data)
+  put_token(ctx, &t)
 }
 
 /// hex::decode as OPI uses it: even length, either case
@@ -211,9 +207,8 @@ fn predeploy(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owner: &[u8]) 
   let Some(hash) = str_of(o, "hash") else { return Ok(()) };
   let pre = Predeploy { pkscript: hex(owner), hash: hash.to_string(), height: ctx.h };
   let row = format!("predeploy-inscribe;{};{};{};{}", ev.insc.id, pre.pkscript, pre.hash, pre.height);
-  let event = json!({"event_type": "predeploy-inscribe", "inscription_id": ev.insc.id, "predeployer_pkScript": pre.pkscript,
-    "predeployer_wallet": wallet(owner), "hash": pre.hash, "block_height": pre.height.to_string()});
-  ctx.emit(P, row, &event, ev.insc.seq)?;
+  ctx.emit(P, row);
+  ctx.did(ev.insc.seq, Did::new(Did::PREDEPLOY, 0, ""))?;
   ctx.db.put_json(ctx.w, &key_predeploy(&ev.insc.id), &pre)
 }
 
@@ -224,15 +219,14 @@ fn prog_inscribe(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, op: &str, 
     return Ok(());
   }
   let src = hex(owner);
-  let (kind, row, extra) = match op {
-    "deploy" | "d" => (ProgKind::Deploy, format!("brc20prog-deploy-inscribe;{};{src};{};{}", ev.insc.id, d.clone().unwrap_or_default(), b.clone().unwrap_or_default()), json!({})),
+  let (kind, row) = match op {
+    "deploy" | "d" => (ProgKind::Deploy, format!("brc20prog-deploy-inscribe;{};{src};{};{}", ev.insc.id, d.clone().unwrap_or_default(), b.clone().unwrap_or_default())),
     "call" | "c" => {
       if !o.contains_key("c") && !o.contains_key("i") {
         return Ok(());
       }
       let (c, i) = (str_of(o, "c").unwrap_or("").to_string(), str_of(o, "i").unwrap_or("").to_string());
       let row = format!("brc20prog-call-inscribe;{};{src};{c};{i};{};{}", ev.insc.id, d.clone().unwrap_or_default(), b.clone().unwrap_or_default());
-      let extra = json!({"contract_address": c, "contract_inscription_id": i});
       let kind = ProgKind::Call {
         contract: c,
         inscription: i,
@@ -241,21 +235,22 @@ fn prog_inscribe(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, op: &str, 
         c_str: str_of(o, "c").map(str::to_string),
         i_str: str_of(o, "i").map(str::to_string),
       };
-      (kind, row, extra)
+      (kind, row)
     }
-    "transact" | "t" => (ProgKind::Transact, format!("brc20prog-transact-inscribe;{};{src};{};{}", ev.insc.id, d.clone().unwrap_or_default(), b.clone().unwrap_or_default()), json!({})),
+    "transact" | "t" => (ProgKind::Transact, format!("brc20prog-transact-inscribe;{};{src};{};{}", ev.insc.id, d.clone().unwrap_or_default(), b.clone().unwrap_or_default())),
     _ => return Ok(()),
   };
-  let name = row.split(';').next().unwrap_or("").to_string();
-  let mut event = json!({"event_type": name, "inscription_id": ev.insc.id, "source_pkScript": src, "source_wallet": wallet(owner),
-    "data": d, "base64_data": b});
-  if let (Value::Object(e), Value::Object(x)) = (&mut event, extra) {
-    e.extend(x);
-  }
-  ctx.emit(P, row, &event, ev.insc.seq)?;
-  let note = ProgNote { kind, source: src, data: d, base64: b, byte_len: ev.byte_len, used: false };
+  ctx.emit(P, row);
+  let did = match kind {
+    ProgKind::Deploy => Did::PROG_DEPLOY,
+    ProgKind::Call { .. } => Did::PROG_CALL,
+    _ => Did::PROG_TRANSACT,
+  };
+  ctx.did(ev.insc.seq, Did::new(did, 0, ""))?;
+  let note = ProgNote { id: ev.insc.id.clone(), kind, source: src, data: d, base64: b, byte_len: ev.byte_len };
   ctx.db.put_json(ctx.w, &key_prog(ev.insc.seq), &note)?;
-  ctx.track(&ev.insc)
+  ctx.follow(ev.insc.seq);
+  Ok(())
 }
 
 /// A brc20-module withdraw creation (brc20-spec P4): token deployed, amount valid and not 0; no balance check
@@ -267,25 +262,23 @@ fn withdraw_inscribe(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, op: &s
   let Some(amt) = str_of(o, "amt").and_then(|s| decimal(s, t.dec)).filter(|&a| a > 0 && a <= maxu(t.dec)) else { return Ok(()) };
   let src = hex(owner);
   let row = format!("brc20prog-withdraw-inscribe;{};{src};{tick};{original};{}", ev.insc.id, dotted(amt, t.dec));
-  let event = json!({"event_type": "brc20prog-withdraw-inscribe", "inscription_id": ev.insc.id, "source_pkScript": src,
-    "source_wallet": wallet(owner), "tick": tick, "original_tick": original, "amount": scaled(amt, t.dec)});
-  ctx.emit(P, row, &event, ev.insc.seq)?;
-  let note = ProgNote { kind: ProgKind::Withdraw { ticker: tick, original, amount: amt, dec: t.dec }, source: src, data: None, base64: None, byte_len: ev.byte_len, used: false };
+  ctx.emit(P, row);
+  ctx.did(ev.insc.seq, Did::new(Did::PROG_WITHDRAW, amt, &original))?;
+  let kind = ProgKind::Withdraw { ticker: tick, original, amount: amt, dec: t.dec };
+  let note = ProgNote { id: ev.insc.id.clone(), kind, source: src, data: None, base64: None, byte_len: ev.byte_len };
   ctx.db.put_json(ctx.w, &key_prog(ev.insc.seq), &note)?;
-  ctx.track(&ev.insc)
+  ctx.follow(ev.insc.seq);
+  Ok(())
 }
 
 /// The first event of a BRC2.0 inscription (brc20-spec P3, P5, X1); true when it was one (handled here)
 pub fn moved(ctx: &mut Ctx, ev: &Moved) -> R<bool> {
-  let seq = ev.before.seq;
-  let Some(mut note) = ctx.db.get_json::<ProgNote>(ctx.w, &key_prog(seq))? else { return Ok(false) };
-  if note.used {
-    return Ok(true);
-  }
+  let seq = ev.seq;
+  let Some(note) = ctx.db.get_json::<ProgNote>(ctx.w, &key_prog(seq))? else { return Ok(false) };
   // only the first move counts (OPI feeds the first transfer only)
-  note.used = true;
-  ctx.db.put_json(ctx.w, &key_prog(seq), &note)?;
-  let id = ev.before.id.clone();
+  ctx.db.del(ctx.w, &key_prog(seq))?;
+  ctx.unfollow(seq);
+  let id = note.id.clone();
   // a fee spend has no spent script (OPI: refund to the source)
   let spent: Option<String> = if ev.fee || ev.destination.is_none() { None } else { ev.destination.as_deref().map(hex) };
   match note.kind.clone() {
@@ -296,29 +289,13 @@ pub fn moved(ctx: &mut Ctx, ev: &Moved) -> R<bool> {
       }
       let (d, b, len, txid) = (note.data.clone().unwrap_or_default(), note.base64.clone().unwrap_or_default(), note.byte_len, ev.txid.clone());
       let src = note.source.clone();
-      let swallet = unhex(&src).map(|s| wallet(&s)).unwrap_or_default();
-      let (row, event) = match &kind {
-        ProgKind::Deploy => (
-          format!("brc20prog-deploy-transfer;{id};{src};{MODULE_SCRIPT};{d};{b};{len};{txid}"),
-          json!({"event_type": "brc20prog-deploy-transfer"}),
-        ),
-        ProgKind::Call { contract, inscription, .. } => (
-          format!("brc20prog-call-transfer;{id};{src};{MODULE_SCRIPT};{contract};{inscription};{d};{b};{len};{txid}"),
-          json!({"event_type": "brc20prog-call-transfer", "contract_address": contract, "contract_inscription_id": inscription}),
-        ),
-        _ => (format!("brc20prog-transact-transfer;{id};{src};{MODULE_SCRIPT};{d};{b};{len};{txid}"), json!({"event_type": "brc20prog-transact-transfer"})),
+      let row = match &kind {
+        ProgKind::Deploy => format!("brc20prog-deploy-transfer;{id};{src};{MODULE_SCRIPT};{d};{b};{len};{txid}"),
+        ProgKind::Call { contract, inscription, .. } => format!("brc20prog-call-transfer;{id};{src};{MODULE_SCRIPT};{contract};{inscription};{d};{b};{len};{txid}"),
+        _ => format!("brc20prog-transact-transfer;{id};{src};{MODULE_SCRIPT};{d};{b};{len};{txid}"),
       };
-      let mut event = event;
-      if let Value::Object(e) = &mut event {
-        e.extend(
-          json!({"inscription_id": id, "source_pkScript": src, "source_wallet": swallet, "spent_pkScript": MODULE_SCRIPT,
-            "data": note.data, "base64_data": note.base64, "byte_len": len, "btc_txId": txid})
-          .as_object()
-          .cloned()
-          .unwrap_or_default(),
-        );
-      }
-      ctx.emit(P, row, &event, seq)?;
+      ctx.emit(P, row);
+      did_move(ctx, seq)?;
       let (p, blk) = prog(ctx)?;
       let n = match &kind {
         ProgKind::Deploy => p.deploy(&src, note.data.as_deref(), note.base64.as_deref(), &blk, ctx.tx_idx, &id, len, &txid).map(|_| 1)?,
@@ -333,16 +310,19 @@ pub fn moved(ctx: &mut Ctx, ev: &Moved) -> R<bool> {
   Ok(true)
 }
 
+/// Its first move counted (its page shows it)
+fn did_move(ctx: &mut Ctx, seq: u32) -> R<()> {
+  let d = ctx.db.get(ctx.w, &crate::store::key_did(seq))?.and_then(|v| Did::load(&v)).ok_or("brc20: a moved inscription without its record")?;
+  ctx.did(seq, Did { moved: true, ..d })
+}
+
 /// OPI brc20_prog_withdraw_transfer: the row always; onto an OP_RETURN script nothing else; otherwise the EVM decides,
 /// and only when it took the withdraw the module script pays the target (spent script, or the source for a fee spend)
 #[allow(clippy::too_many_arguments)]
 fn withdraw_moved(ctx: &mut Ctx, ev: &Moved, note: &ProgNote, id: &str, spent: Option<String>, ticker: &str, original: &str, amount: u128, dec: u8) -> R<()> {
   let row = format!("brc20prog-withdraw-transfer;{id};{};{};{ticker};{original};{}", note.source, spent.clone().unwrap_or_default(), dotted(amount, dec));
-  let swallet = unhex(&note.source).map(|s| wallet(&s)).unwrap_or_default();
-  let event = json!({"event_type": "brc20prog-withdraw-transfer", "inscription_id": id, "source_pkScript": note.source,
-    "source_wallet": swallet, "spent_pkScript": spent, "spent_wallet": spent.as_deref().and_then(unhex).map(|s| wallet(&s)),
-    "tick": ticker, "original_tick": original, "amount": scaled(amount, dec)});
-  ctx.emit(P, row, &event, ev.before.seq)?;
+  ctx.emit(P, row);
+  did_move(ctx, ev.seq)?;
   if spent.as_deref().is_some_and(|s| s.starts_with("6a")) {
     return Ok(());
   }
@@ -359,10 +339,7 @@ fn withdraw_moved(ctx: &mut Ctx, ev: &Moved, note: &ProgNote, id: &str, spent: O
   change(ctx, &mut t, &module, -a, 0)?;
   change(ctx, &mut t, &target, a, 0)?;
   t.transactions += 1;
-  put_token(ctx, &t)?;
-  let parts = vec![participant(&module, &["sender"], -a, 0), participant(&target, &["receiver"], a, 0)];
-  let data = json!({"ticker": ticker, "amount": amount.to_string(), "receiver": hex(&target)});
-  activity(ctx, &t, (&ev.txid, id, "withdraw"), amount, ev.fee, parts, data)
+  put_token(ctx, &t)
 }
 
 /// A BRC-20 transfer settled onto the module script: the tokens into the EVM for the sender (OPI brc20_deposit)
@@ -385,13 +362,14 @@ pub fn key_prog_balance(wallet: &str, ticker: &str) -> Vec<u8> {
 pub fn key_prog_holder(ticker: &str, wallet: &str) -> Vec<u8> {
   k(&[b"tL", &be32(ticker.len() as u32), ticker.as_bytes(), wallet.as_bytes()])
 }
-pub fn key_trace(h: u32) -> Vec<u8> {
-  k(&[b"tE", &be32(h)])
+pub fn key_trace() -> Vec<u8> {
+  k(&[b"tE"])
 }
 
-/// A block's EVM trace hashes (OPI brc20_cumulative_event_hashes block_trace_hash, cumulative_trace_hash)
+/// The last block's EVM trace hashes (OPI brc20_cumulative_event_hashes block_trace_hash, cumulative_trace_hash)
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct Trace {
+  pub height: u32,
   pub block: String,
   pub cumulative: String,
 }
@@ -416,13 +394,10 @@ fn set_prog_balance(ctx: &mut Ctx, wallet: &str, ticker: &str, v: u128) -> R<()>
 pub fn block_end(ctx: &mut Ctx, p: &dyn Prog) -> R<()> {
   let h = ctx.h;
   let (block, events) = p.block_extras(crate::prog::opi_read_block(h))?;
-  let prev = match h.checked_sub(1) {
-    Some(ph) => ctx.db.get_json::<Trace>(ctx.w, &key_trace(ph))?.map(|t| t.cumulative),
-    None => None,
-  };
+  let prev = ctx.db.get_json::<Trace>(ctx.w, &key_trace())?.filter(|t| t.height + 1 == h).map(|t| t.cumulative);
   // brc20_database.rs set_block_hashes: an empty block trace hash gives an empty cumulative one
   let cumulative = if block.is_empty() { String::new() } else { hex(&sha256(format!("{}{block}", prev.unwrap_or_default()).as_bytes())) };
-  ctx.db.put_json(ctx.w, &key_trace(h), &Trace { block, cumulative })?;
+  ctx.db.put_json(ctx.w, &key_trace(), &Trace { height: h, block, cumulative })?;
   for ev in events {
     match ev {
       ProgEvent::Created { ticker, contract } => {

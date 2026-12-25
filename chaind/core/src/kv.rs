@@ -250,12 +250,15 @@ impl Env {
 
     /// Merge each table into one sorted run (after a build: least space, fastest reads)
     pub fn compact(&self) -> Result<()> {
+        self.tables().iter().try_for_each(|n| self.compact_table(n))
+    }
+
+    /// The same for one table
+    pub fn compact_table(&self, name: &str) -> Result<()> {
         let mut c = CompactOptions::default();
         c.set_bottommost_level_compaction(BottommostLevelCompaction::ForceOptimized);
-        for n in self.tables() {
-            if let Some(h) = self.0.db.cf_handle(&n) {
-                self.0.db.compact_range_cf_opt(&h, None::<&[u8]>, None::<&[u8]>, &c);
-            }
+        if let Some(h) = self.0.db.cf_handle(name) {
+            self.0.db.compact_range_cf_opt(&h, None::<&[u8]>, None::<&[u8]>, &c);
         }
         Ok(())
     }

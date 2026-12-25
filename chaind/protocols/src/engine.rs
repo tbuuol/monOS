@@ -1,10 +1,11 @@
-//! One block: the Ordinals movement log of the block mapped to the reference's events (spec 1.2), the transfer ids
-//! (spec 1.3), the event order (spec 2) and the per-block event hashes (spec 7.1).
+//! One block: the Ordinals movement log of the block mapped to the reference's events (spec 1.2), the event order
+//! (spec 2) and the event hashes (spec 7.1). Since 2026-12-24 only what counts now is written (store.rs): no events, no
+//! moves; so the transfer ids (spec 1.3), which only the events carried, are gone.
 
 use crate::addr::{hex, is_boundary, is_unspendable};
 use crate::hash::{cumulative, rows_hash, rows_hash_trimmed};
 use crate::prog::{BlockInfo, Prog};
-use crate::store::{be32, k, key_flag, key_ignored, key_tracked, BlockHash, Db, Insc, Loc, Plugin, R, PLUGINS};
+use crate::store::{key_did, BlockHash, Db, Did, Insc, Loc, Plugin, R, PLUGINS};
 use crate::{ltc20, maps, names, Config};
 use arcade_chain::Block;
 use chaind_ord::index::entry::{key as ordkey, InscriptionEntry, Move, MoveKind, VOUT_NULL, VOUT_UNBOUND};
@@ -13,15 +14,7 @@ use chaind_ord::inscriptions::inscription_id::txid_hex;
 use chaind_ord::inscriptions::{InscriptionId, ParsedEnvelope, RawEnvelope};
 use chaind_ord::Charm;
 use chaind_core::kv::RwTxn;
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
-
-/// What a plugin emitted in this block so far
-#[derive(Default)]
-pub struct Out {
-  pub rows: Vec<String>,
-  pub activity: u32,
-}
+use std::collections::HashMap;
 
 /// The state of one block while it is processed
 pub struct Ctx<'a, 't> {
@@ -33,7 +26,10 @@ pub struct Ctx<'a, 't> {
   pub prog: Option<&'a dyn Prog>,
   pub block: Option<BlockInfo>,
   pub tx_idx: u64,
-  out: [Out; 3],
+  /// the rows of each plugin in this block (for the hashes)
+  rows: [Vec<String>; 3],
+  /// inscriptions to follow from now on (true), or no longer (false)
+  follow: HashMap<u32, bool>,
 }
 
 fn slot(p: Plugin) -> usize {
@@ -46,72 +42,49 @@ fn slot(p: Plugin) -> usize {
 
 impl<'a, 't> Ctx<'a, 't> {
   pub fn new(db: &'a Db, w: &'a mut RwTxn<'t>, cfg: &'a Config, h: u32) -> Self {
-    Ctx { db, w, cfg, h, prog: None, block: None, tx_idx: 0, out: Default::default() }
+    Ctx { db, w, cfg, h, prog: None, block: None, tx_idx: 0, rows: Default::default(), follow: HashMap::new() }
   }
 
-  /// An accepted protocol event: its row (for the hash), its JSON (per block and per inscription); returns its index
-  pub fn emit(&mut self, p: Plugin, row: String, event: &Value, seq: u32) -> R<u32> {
-    let idx = self.out[slot(p)].rows.len() as u32;
-    self.out[slot(p)].rows.push(row);
-    let (db, h) = (self.db, self.h);
-    db.put_json(self.w, &p.key_event(h, idx), event)?;
-    db.put(self.w, &p.key_ins_event(seq, h, idx), &[])?;
-    Ok(idx)
+  /// An accepted protocol event: its row (for the hash); returns its index in the block
+  pub fn emit(&mut self, p: Plugin, row: String) -> u32 {
+    self.rows[slot(p)].push(row);
+    self.rows[slot(p)].len() as u32 - 1
   }
 
-  /// Next activity index of a plugin in this block
-  pub fn activity_index(&self, p: Plugin) -> u32 {
-    self.out[slot(p)].activity
+  /// What a valid token inscription did
+  pub fn did(&mut self, seq: u32, d: Did) -> R<()> {
+    self.db.put(self.w, &key_did(seq), &d.store())
   }
 
-  /// An activity entry (spec 6.6): stored per block and per participant script (and per ticker for ltc20)
-  pub fn activity(&mut self, p: Plugin, mut entry: Value, scripts: &[Vec<u8>], ticker: Option<&str>) -> R<()> {
-    let idx = self.out[slot(p)].activity;
-    self.out[slot(p)].activity += 1;
-    let (db, h) = (self.db, self.h);
-    entry["event_id"] = json!(format!("{}:{h}:{idx}", p.id()));
-    entry["height"] = json!(h);
-    db.put_json(self.w, &p.key_activity(h, idx), &entry)?;
-    let mut seen = HashSet::new();
-    for s in scripts {
-      if seen.insert(s.clone()) {
-        db.put(self.w, &p.key_activity_by(s, h, idx), &[])?;
-      }
-    }
-    if let Some(t) = ticker {
-      db.put(self.w, &k(&[b"tY", t.as_bytes(), &[0], &be32(h), &be32(idx)]), &[])?;
-    }
-    Ok(())
+  /// Its later moves count: follow it (its output goes into the table's occupancy)
+  pub fn follow(&mut self, seq: u32) {
+    self.follow.insert(seq, true);
   }
 
-  /// The block's hash records (spec 7.1), from the start height on
-  fn finish(self) -> R<()> {
+  /// Nothing it does counts any more
+  pub fn unfollow(&mut self, seq: u32) {
+    self.follow.insert(seq, false);
+  }
+
+  /// The hash records after this block (spec 7.1), from the start height on; what is followed since this block
+  fn finish(self) -> R<HashMap<u32, bool>> {
     if self.h < self.cfg.start {
-      return Ok(());
+      return Ok(self.follow);
     }
     for p in PLUGINS.into_iter().filter(|&p| self.cfg.has(p)) {
-      let rows = &self.out[slot(p)].rows;
+      let rows = &self.rows[slot(p)];
       // BRC-20 (Bitcoin): OPI trims every trailing '|' of the block string (brc20-spec X10, H1)
       let block = if p == Plugin::Ltc20 && self.cfg.chain == crate::Chain::Bitcoin { rows_hash_trimmed(rows) } else { rows_hash(rows) };
-      let cum = if self.h == self.cfg.start {
+      let cumulative = if self.h == self.cfg.start {
         block.clone()
       } else {
-        let prev = self.db.get(self.w, &p.key_hash(self.h - 1))?.and_then(|v| BlockHash::load(&v));
+        let prev = self.db.get(self.w, &p.key_hash())?.and_then(|v| BlockHash::load(&v)).filter(|b| b.height == self.h - 1);
         let prev = prev.ok_or_else(|| format!("protocols: no hash record for block {}", self.h - 1))?;
         cumulative(&prev.cumulative, &block)
       };
-      self.db.put(self.w, &p.key_hash(self.h), &BlockHash { block, cumulative: cum, count: rows.len() as u32 }.store())?;
+      self.db.put(self.w, &p.key_hash(), &BlockHash { height: self.h, block, cumulative, count: rows.len() as u32 }.store())?;
     }
-    Ok(())
-  }
-
-  pub fn tracked(&self, seq: u32) -> R<Option<Insc>> {
-    self.db.get_json(self.w, &key_tracked(seq))
-  }
-
-  /// Track an inscription from now on (transfer reservation, name or map registration)
-  pub fn track(&mut self, insc: &Insc) -> R<()> {
-    self.db.put_json(self.w, &key_tracked(insc.seq), insc)
+    Ok(self.follow)
   }
 }
 
@@ -122,8 +95,6 @@ pub struct Created {
   pub destination: Option<Vec<u8>>,
   pub sent_as_fee: bool,
   pub unbound: bool,
-  /// the event's transaction (display hex): the reveal
-  pub txid: String,
   pub content_type: Option<Vec<u8>>,
   pub body: Option<Vec<u8>>,
   /// the accepted protocol parent (spec 1.1.3, D6); on Bitcoin ord's first parent (brc20-spec B10, E5)
@@ -143,17 +114,13 @@ impl Created {
   }
 }
 
-/// A later event of a tracked inscription: a landing (move) or, for LTC-20 only, the fee spend
+/// A later event of a followed inscription: a landing (move) or the fee spend
 pub struct Moved {
-  pub before: Insc,
-  pub after: Insc,
+  pub seq: u32,
   pub destination: Option<Vec<u8>>,
   /// the fee event at the spending transaction (location unchanged)
   pub fee: bool,
-  pub sent_as_fee: bool,
   pub txid: String,
-  /// the transfer id ("height:n") of this item, if it has one (spec 1.3)
-  pub using: Option<String>,
 }
 
 /// Where a log entry landed
@@ -172,7 +139,6 @@ struct NewInfo {
   body: Option<Vec<u8>>,
   parent_raw: Option<Vec<u8>>,
   unbound: bool,
-  textual: bool,
 }
 
 /// The reference's "protocol parent" (spec 1.1.3): 32 to 36 bytes, txid in internal order, the 0..4 rest bytes put
@@ -242,9 +208,9 @@ impl Extra<'_> {
   }
 }
 
-/// Process block `h` (the ord sink has already written its movement log in this transaction)
+/// Process block `h` with its moves (sink.rs); returns the inscriptions to follow (true) or not any more (false)
 #[allow(clippy::too_many_arguments)]
-pub fn process_block(db: &Db, ord: &OrdStore, w: &mut RwTxn, cfg: &Config, block: Option<&Block>, h: u32, moves: &[Move], extra: &Extra) -> R<()> {
+pub fn process_block(db: &Db, ord: &OrdStore, w: &mut RwTxn, cfg: &Config, block: Option<&Block>, h: u32, moves: &[Move], extra: &Extra) -> R<HashMap<u32, bool>> {
   let mut ctx = Ctx::new(db, w, cfg, h);
   ctx.prog = extra.prog;
   ctx.block = extra.info.clone();
@@ -375,210 +341,99 @@ impl<'b> Block_<'b> {
     }
     let content_type = env.payload.content_type.clone();
     let body = env.payload.body.clone();
-    let textual = !unbound
-      && (text_or_json(content_type.as_deref()) || body.as_deref().is_some_and(|b| crate::json::strict(b).is_some()));
     let parent_raw = env.payload.parents.first().cloned();
-    Ok((NewInfo { entry, id, content_type, body, parent_raw, unbound, textual }, d1))
+    Ok((NewInfo { entry, id, content_type, body, parent_raw, unbound }, d1))
   }
 
   fn run(mut self, ctx: &mut Ctx, moves: &[Move]) -> R<()> {
-    let h = self.h;
-    // pass 1: landings, new inscriptions, which entries the reference does not see (D2: not followed after landing on
-    // an MWEB boundary script)
-    let mut ignored: HashMap<u32, bool> = HashMap::new();
-    let mut skip = vec![false; moves.len()];
-    let mut landings: Vec<Option<Landing>> = vec![None; moves.len()];
-    let mut news: Vec<Option<NewInfo>> = (0..moves.len()).map(|_| None).collect();
+    let tokens = self.cfg.has(Plugin::Ltc20);
+    // not followed any more: landed on an MWEB boundary script (D2), or Ord and the reference differ (D1)
+    let mut gone: HashMap<u32, bool> = HashMap::new();
     let mut fee_pos: HashMap<u32, u32> = HashMap::new();
-    for (i, m) in moves.iter().enumerate() {
-      let is_ignored = match ignored.get(&m.seq) {
-        Some(&x) => x,
-        None => {
-          let x = ctx.db.has(ctx.w, &key_ignored(m.seq))?;
-          ignored.insert(m.seq, x);
-          x
-        }
-      };
-      if m.kind != MoveKind::Created && is_ignored {
-        skip[i] = true;
-        continue;
-      }
-      match m.kind {
-        MoveKind::Created => {
-          let (info, d1) = self.new_info(ctx.w, m)?;
-          landings[i] = Some(match d1 {
-            Some(l) => {
-              ctx.db.put(ctx.w, &key_ignored(m.seq), &[2])?;
-              ignored.insert(m.seq, true);
-              l
-            }
-            None if m.vout == VOUT_UNBOUND => Landing { loc: Loc::Unbound, owner: None, destination: None },
-            None => self.landing(m.pos, m.vout, m.offset)?,
-          });
-          news[i] = Some(info);
-        }
-        MoveKind::Moved => landings[i] = Some(self.landing(m.pos, m.vout, m.offset)?),
-        MoveKind::Fee => {
-          fee_pos.insert(m.seq, m.pos);
-        }
-      }
-      if let Some(l) = &landings[i] {
+    for m in moves {
+      if m.kind == MoveKind::Created {
+        let (info, d1) = self.new_info(ctx.w, m)?;
+        gone.insert(m.seq, d1.is_some());
+        let l = match d1 {
+          Some(l) => l,
+          None if m.vout == VOUT_UNBOUND => Landing { loc: Loc::Unbound, owner: None, destination: None },
+          None => self.landing(m.pos, m.vout, m.offset)?,
+        };
         if l.loc == Loc::Untrackable {
-          ctx.db.put(ctx.w, &key_ignored(m.seq), &[1])?;
-          ignored.insert(m.seq, true);
+          gone.insert(m.seq, true);
         }
-      }
-    }
-    // the fee items of each transaction, in the order of their coinbase landings (spec 1.3)
-    let mut fee_items: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (i, m) in moves.iter().enumerate() {
-      if m.pos != 0 || skip[i] || m.kind == MoveKind::Fee {
+        let parent = match info.parent_raw.as_deref().and_then(protocol_parent) {
+          _ if !tokens => None,
+          _ if self.cfg.chain == crate::Chain::Bitcoin => self.ord_parent(ctx.w, &info.entry)?,
+          Some(pid) => self.accept_parent(ctx, moves, &gone, pid, &info.entry)?,
+          None => None,
+        };
+        let ev = Created {
+          insc: Insc {
+            id: info.id.to_string(),
+            seq: m.seq,
+            number: info.entry.inscription_number,
+            height: info.entry.height,
+            tx: info.entry.tx,
+            index: info.entry.index,
+            vindicated: Charm::Vindicated.is_set(info.entry.charms),
+            owner: l.owner.as_deref().map(hex),
+            loc: l.loc,
+          },
+          destination: l.destination,
+          sent_as_fee: m.pos == 0,
+          unbound: info.unbound,
+          content_type: info.content_type,
+          byte_len: info.body.as_ref().map_or(0, |b| b.len() as u64),
+          body: info.body,
+          parent,
+        };
+        if self.cfg.has(Plugin::Litemaps) {
+          maps::created(ctx, &ev)?;
+        }
+        if tokens {
+          ltc20::created(ctx, &ev)?;
+        }
+        if self.cfg.has(Plugin::Names) {
+          names::created(ctx, &ev)?;
+        }
         continue;
       }
-      let source = match (&news[i], m.kind) {
-        (Some(n), _) => n.entry.tx,
-        (None, _) => *fee_pos.get(&m.seq).ok_or_else(|| format!("protocols: block {h}: inscription {} lands in the coinbase without a fee entry", m.seq))?,
-      };
-      fee_items.entry(source).or_default().push(m.seq);
-    }
-
-    // pass 2: transfer ids and events, in log order (= the reference's event order)
-    let mut counter = 0u32;
-    let mut ids: HashMap<u32, String> = HashMap::new();
-    let mut next_id = |ids: &mut HashMap<u32, String>, seq: u32| {
-      if !ids.contains_key(&seq) {
-        counter += 1;
-        ids.insert(seq, format!("{h}:{counter}"));
-      }
-    };
-    let mut closed: BTreeMap<u32, bool> = fee_items.keys().map(|&t| (t, false)).collect();
-    let close_upto = |closed: &mut BTreeMap<u32, bool>, ids: &mut HashMap<u32, String>, next_id: &mut dyn FnMut(&mut HashMap<u32, String>, u32), upto: u32| {
-      for (t, done) in closed.iter_mut() {
-        if *t >= upto {
-          break;
-        }
-        if !*done {
-          *done = true;
-          for &seq in &fee_items[t] {
-            next_id(ids, seq);
-          }
-        }
-      }
-    };
-    for (i, m) in moves.iter().enumerate() {
-      if skip[i] {
+      if !tokens || gone.get(&m.seq) == Some(&true) {
         continue;
       }
-      let upto = match (m.pos, m.kind) {
-        (0, _) => u32::MAX,
-        (p, MoveKind::Fee) => p + 1,
-        (p, _) => p,
+      let ev = if m.kind == MoveKind::Fee {
+        fee_pos.insert(m.seq, m.pos);
+        Moved { seq: m.seq, destination: None, fee: true, txid: self.txid(m.pos)? }
+      } else {
+        let l = self.landing(m.pos, m.vout, m.offset)?;
+        if l.loc == Loc::Untrackable {
+          gone.insert(m.seq, true);
+        }
+        // in the coinbase: the spending transaction
+        let pos = match m.pos {
+          0 => *fee_pos.get(&m.seq).ok_or("protocols: coinbase landing without fee entry")?,
+          p => p,
+        };
+        Moved { seq: m.seq, destination: l.destination, fee: false, txid: self.txid(pos)? }
       };
-      close_upto(&mut closed, &mut ids, &mut next_id, upto);
-      match m.kind {
-        MoveKind::Created => {
-          let info = news[i].take().unwrap();
-          let l = landings[i].clone().unwrap();
-          if info.textual {
-            next_id(&mut ids, m.seq);
-            if matches!(l.loc, Loc::Output { .. }) {
-              ctx.db.put(ctx.w, &key_flag(m.seq), &[])?;
-            }
-          }
-          let parent = match info.parent_raw.as_deref().and_then(protocol_parent) {
-            _ if self.cfg.chain == crate::Chain::Bitcoin => self.ord_parent(ctx.w, &info.entry)?,
-            Some(pid) => self.accept_parent(ctx, moves, &skip, pid, info.entry.tx)?,
-            None => None,
-          };
-          let ev = Created {
-            insc: Insc {
-              id: info.id.to_string(),
-              seq: m.seq,
-              number: info.entry.inscription_number,
-              height: info.entry.height,
-              tx: info.entry.tx,
-              index: info.entry.index,
-              vindicated: Charm::Vindicated.is_set(info.entry.charms),
-              owner: l.owner.as_deref().map(hex),
-              loc: l.loc,
-            },
-            destination: l.destination,
-            sent_as_fee: m.pos == 0,
-            unbound: info.unbound,
-            txid: txid_hex(&info.id.txid),
-            content_type: info.content_type,
-            byte_len: info.body.as_ref().map_or(0, |b| b.len() as u64),
-            body: info.body,
-            parent,
-          };
-          if self.cfg.has(Plugin::Litemaps) {
-            maps::created(ctx, &ev)?;
-          }
-          if self.cfg.has(Plugin::Ltc20) {
-            ltc20::created(ctx, &ev)?;
-          }
-          if self.cfg.has(Plugin::Names) {
-            names::created(ctx, &ev)?;
-          }
-        }
-        MoveKind::Moved => {
-          let l = landings[i].clone().unwrap();
-          let flag = key_flag(m.seq);
-          if ctx.db.has(ctx.w, &flag)? {
-            ctx.db.del(ctx.w, &flag)?;
-            next_id(&mut ids, m.seq);
-          }
-          if let Some(before) = ctx.tracked(m.seq)? {
-            let txid = if m.pos == 0 {
-              self.txid(*fee_pos.get(&m.seq).ok_or("protocols: coinbase landing without fee entry")?)?
-            } else {
-              self.txid(m.pos)?
-            };
-            let after = Insc { owner: l.owner.as_deref().map(hex), loc: l.loc, ..before.clone() };
-            ctx.track(&after)?;
-            let ev = Moved { before, after, destination: l.destination, fee: false, sent_as_fee: m.pos == 0, txid, using: ids.get(&m.seq).cloned() };
-            if self.cfg.has(Plugin::Litemaps) {
-              maps::moved(ctx, &ev)?;
-            }
-            if self.cfg.has(Plugin::Ltc20) {
-              ltc20::moved(ctx, &ev)?;
-            }
-            if self.cfg.has(Plugin::Names) {
-              names::moved(ctx, &ev)?;
-            }
-          }
-        }
-        MoveKind::Fee => {
-          if let Some(before) = ctx.tracked(m.seq)? {
-            let ev = Moved {
-              after: before.clone(),
-              before,
-              destination: None,
-              fee: true,
-              sent_as_fee: true,
-              txid: self.txid(m.pos)?,
-              using: ids.get(&m.seq).cloned(),
-            };
-            if self.cfg.has(Plugin::Ltc20) {
-              ltc20::moved(ctx, &ev)?;
-            }
-          }
-        }
-      }
+      ltc20::moved(ctx, &ev)?;
+    }
+    for (seq, _) in gone.into_iter().filter(|x| x.1) {
+      ctx.unfollow(seq);
     }
     Ok(())
   }
 
-  /// D6: the candidate parent counts when it sat on an input of the reveal (a Moved or Fee entry of it at the
-  /// reveal's position in this block; inscriptions of the same transaction do not count)
-  fn accept_parent(&self, ctx: &Ctx, moves: &[Move], skip: &[bool], pid: InscriptionId, reveal: u32) -> R<Option<String>> {
+  /// D6: the candidate parent counts when it sat on an input of the reveal (inscriptions of the same transaction do
+  /// not count). A followed one (the deploy of a self-mint token) shows it by its Moved or Fee entry at the reveal's
+  /// position; for any other Ord has it: its accepted parents are those on the inputs (the same reading of the bytes
+  /// for index 0, the only one an ordinary mint names).
+  fn accept_parent(&self, ctx: &Ctx, moves: &[Move], gone: &HashMap<u32, bool>, pid: InscriptionId, e: &InscriptionEntry) -> R<Option<String>> {
     let Some(v) = self.ord.get(ctx.w, &ordkey::id(&pid))? else { return Ok(None) };
-    let seq = u32::from_be_bytes(v.as_slice().try_into().map_err(|_| "protocols: sequence number unreadable")?);
-    let on_input = moves
-      .iter()
-      .zip(skip)
-      .any(|(m, s)| !s && m.seq == seq && m.pos == reveal && m.pos != 0 && matches!(m.kind, MoveKind::Moved | MoveKind::Fee));
-    let _ = self.cfg;
+    let seq = crate::store::seq_of(&v)?;
+    let followed = moves.iter().any(|m| m.seq == seq && m.pos == e.tx && m.pos != 0 && matches!(m.kind, MoveKind::Moved | MoveKind::Fee));
+    let on_input = gone.get(&seq) != Some(&true) && (followed || (pid.index == 0 && e.parents.contains(&seq)));
     Ok(on_input.then(|| pid.to_string()))
   }
 }

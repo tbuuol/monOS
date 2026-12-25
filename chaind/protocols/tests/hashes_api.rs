@@ -11,16 +11,20 @@ const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca49599
 #[test]
 fn h1_h2_empty_blocks() {
   let c = Context::new();
-  c.mine_n(2);
+  c.mine();
   for p in PLUGINS {
     let b1 = c.hash(p, 1);
     assert_eq!((b1.block.as_str(), b1.cumulative.as_str(), b1.count), (EMPTY_HASH, EMPTY_HASH, 0), "{p:?}");
+  }
+  c.mine();
+  for p in PLUGINS {
     let b2 = c.hash(p, 2);
     assert_eq!(b2.block, EMPTY_HASH);
     assert_eq!(b2.cumulative, "3b7546ed79e3e5a7907381b093c5a182cbf364c5dd0443dfa956c8cca271cc33");
   }
   let v = c.ok("ltc20_get_hash_of_all_activity", json!({"block_height": 2}));
   assert!(v.to_string().contains("3b7546ed79e3e5a7907381b093c5a182cbf364c5dd0443dfa956c8cca271cc33"), "{v}");
+  assert!(c.rpc("ltc20_get_hash_of_all_activity", json!({"block_height": 1})).is_err(), "only the last block's");
 }
 
 #[test]
@@ -30,7 +34,7 @@ fn a1_a2_balances() {
   c.mine();
   c.inscribe(T, r#"{"p":"ltc-20","op":"mint","tick":"test","amt":"80"}"#, &S(1));
   c.inscribe(T, r#"{"p":"ltc-20","op":"mint","tick":"test","amt":"80"}"#, &S(1));
-  let hm = c.mine();
+  c.mine();
   c.inscribe(T, r#"{"p":"ltc-20","op":"transfer","tick":"test","amt":"60"}"#, &S(1));
   let ht = c.mine();
   let addr = standard_address(&S(1)).unwrap();
@@ -39,11 +43,11 @@ fn a1_a2_balances() {
     v,
     json!({"overall_balance": "100000000000000000000", "available_balance": "40000000000000000000", "block_height": ht})
   );
-  let on = |h: u32| c.rpc("ltc20_balance_on_block", json!({"block_height": h, "ticker": "test", "pkscript": hex(&S(1))}));
-  assert!(on(hm).is_err(), "nothing before the mints");
-  let all = json!({"overall_balance": "100000000000000000000", "available_balance": "100000000000000000000"});
-  assert_eq!(on(ht).unwrap(), all);
-  assert_eq!(on(ht + 1).unwrap(), json!({"overall_balance": "100000000000000000000", "available_balance": "40000000000000000000"}));
+  // nothing about the past is kept (user 2026-12-24)
+  for m in ["ltc20_balance_on_block", "ltc20_activity_on_block", "ltc20_event", "ltc20_events", "ltc20_inscription_transaction", "ltcnames_events", "litemaps_events"] {
+    let e = c.rpc(m, json!({"block_height": ht})).unwrap_err();
+    assert!(e.1.contains("no history is kept"), "{m}: {e:?}");
+  }
 }
 
 #[test]

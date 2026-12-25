@@ -68,8 +68,12 @@ fn b1_tag_prefixes_and_four_bytes() {
   assert!(!names.iter().any(|m| m.starts_with("ltc")), "Litecoin's names are not served on Bitcoin");
   assert_eq!(c.ok("brc20_block_height", Value::Null), json!(h));
   // addresses in testnet4 form
-  let v = c.ok("brc20_event", json!({"inscription_id": id(&d)}));
+  let m = c.inscribe(T, r#"{"p":"brc-20","op":"mint","tick":"ordi","amt":"1"}"#, &S(1));
+  c.mine();
+  let v = c.ok("brc20_ticker_holders", json!({"ticker": "ordi"}));
   assert!(v.to_string().contains("tb1q"), "{v}");
+  let v = c.ok("brc20_events_by_inscriptions", json!({"inscription_ids": [id(&m)]}));
+  assert_eq!(v["inscriptions"][0]["events"][0]["amount"], e18(1));
   // every block finalised in the EVM, also without its transactions: no EVM transaction so far
   assert!(c.fake().calls().is_empty(), "{:?}", c.fake().calls());
   // the state identities name Bitcoin's rules (user 2026-12-11), not Litecoin's
@@ -81,8 +85,6 @@ fn b1_tag_prefixes_and_four_bytes() {
   for want in ["\"id\":\"brc20\"", "\"id\":\"sns\"", "\"id\":\"bitmap\""] {
     assert!(all.contains(want), "{want} missing in {all}");
   }
-  let e = c.ok("brc20_events", json!({"address": "tb1qqyqszqgpqyqszqgpqyqszqgpqyqszqgpw0yxjz", "ticker": "ordi"})).to_string();
-  assert!(e.contains("\"protocol\":\"brc20\"") && e.contains("\"event_id\":\"brc20:"), "{e}");
   assert!(all.contains("\"index_ruleset\":\"bitcoin-ord-"), "{all}");
   for not in ["\"ltc-20\"", "\".ltc\"", "\".litemap\"", "unicode-16", "\"ltc20\"", "ltc_names", "litemaps", "litecoin"] {
     assert!(!all.contains(not), "{not} in {all}");

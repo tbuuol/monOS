@@ -85,26 +85,14 @@ fn t2_exact_rows_and_a_map_in_the_same_block() {
   let h2 = c.mine();
   c.assert_rows(L, h2, &[format!("transfer-transfer;{};{s1};{};test;TeST;30.00", id(&t), hex(&S(2)))]);
   assert_eq!(c.hash(Plugin::Litemaps, h2).block, EMPTY);
-  // the JSON of the block (spec 6.4)
-  let ev = c.ok("ltc20_activity_on_block", json!({"block_height": h}));
-  assert_eq!(
-    ev[0],
-    json!({"event_type":"deploy-inscribe","inscription_id":id(&d),"deployer_pkScript":s1,"deployer_wallet":common_wallet(&S(1)),
-      "tick":"test","original_tick":"TEST","max_supply":units(10000, 2),"decimals":"2","limit_per_mint":units(10000, 2),"is_self_mint":"false"})
-  );
-  assert_eq!(ev[1]["amount"], units(8000, 2));
-  assert_eq!(ev[1]["parent_id"], "");
-  let ev2 = c.ok("ltc20_event", json!({"inscription_id": id(&t)}));
-  assert_eq!(ev2.as_array().unwrap().len(), 2);
-  assert_eq!(ev2[1]["event_type"], "transfer-transfer");
-  assert_eq!(ev2[1]["spent_pkScript"], hex(&S(2)));
-  assert_eq!(ev2[1]["original_tick"], "TeST");
-  // the transfer inscription's first move: the block's first transfer id
-  assert_eq!(ev2[1]["using_tx_id"], format!("{h2}:1"));
-}
-
-fn common_wallet(s: &[u8]) -> String {
-  chaind_protocols::addr::wallet(s)
+  // what each inscription did, short (user 2026-12-24)
+  let did = |t: &Txid| c.ok("ltc20_events_by_inscriptions", json!({"inscription_ids": [id(t)]}))["inscriptions"][0]["events"].clone();
+  let ev = |kind: &str, t: &Txid, tick: &str, amount: Value| json!({"event_type": kind, "inscription_id": id(t), "tick": "test", "original_tick": tick, "amount": amount});
+  assert_eq!(did(&d), json!([ev("deploy-inscribe", &d, "TEST", Value::Null)]));
+  assert_eq!(did(&m), json!([ev("mint-inscribe", &m, "tEsT", json!(units(8000, 2)))]));
+  let a = json!(units(3000, 2));
+  assert_eq!(did(&t), json!([ev("transfer-inscribe", &t, "TeST", a.clone()), ev("transfer-transfer", &t, "TeST", a)]));
+  assert_eq!(did(&map), json!([]));
 }
 
 #[test]
@@ -120,12 +108,6 @@ fn t3_fee_refund_before_a_later_transfer() {
   let h = c.mine();
   assert_eq!(bal(&c, "test", &S(1)), Some((units(80, 0), units(0, 0))));
   assert_eq!(c.hash(L, h).count, 2);
-  let ev = c.ok("ltc20_activity_on_block", json!({"block_height": h}));
-  assert_eq!(ev[0]["event_type"], "transfer-transfer");
-  assert_eq!(ev[0]["spent_pkScript"], Value::Null);
-  assert_eq!(ev[0]["spent_wallet"], Value::Null);
-  assert_eq!(ev[0]["using_tx_id"], format!("{h}:1"));
-  assert_eq!(ev[1]["inscription_id"], id(&t2));
   c.assert_rows(
     L,
     h,
@@ -340,8 +322,6 @@ fn t21_settlement_to_an_empty_script_refunds() {
   let h = c.mine();
   c.assert_rows(L, h, &[format!("transfer-transfer;{};{};;test;test;40", id(&t), hex(&S(1)))]);
   assert_eq!(bal(&c, "test", &S(1)), Some((units(100, 0), units(100, 0))));
-  let ev = c.ok("ltc20_activity_on_block", json!({"block_height": h}));
-  assert_eq!(ev[0]["spent_pkScript"], "");
 }
 
 #[test]
@@ -482,8 +462,6 @@ fn long_scripts_and_long_names_fit_the_keys() {
   let holders = c.ok("ltc20_holders", json!({"ticker": "test"}));
   let scripts: Vec<&str> = holders["unused_txes"].as_array().unwrap().iter().map(|x| x["pkscript"].as_str().unwrap()).collect();
   assert_eq!(scripts, [hex(&S(1)), hex(&s)]);
-  let ev = c.ok("ltc20_events", json!({"pkscript": hex(&s)}));
-  assert_eq!(ev["data"].as_array().map(|a| a.len()), Some(1), "{ev}");
   assert!(c.ok("ltcnames_get_info_of_sns", json!({"name": long})).is_object());
   let found = c.ok("ltcnames_search", json!({"prefix": &long[..1000]}));
   assert_eq!(found["names"].as_array().unwrap().len(), 1);

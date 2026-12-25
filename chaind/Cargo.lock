@@ -1695,6 +1695,8 @@ dependencies = [
  "chaind-prog",
  "chaind-protocols",
  "heed",
+ "mimalloc",
+ "serde",
  "serde_json",
 ]
 

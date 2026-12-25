@@ -1,13 +1,13 @@
 //! LTC-20 (spec 3), profile standard on Litecoin: deploy, mint, transfer-inscribe and the settlement of a transfer
 //! inscription on its first move.
 
-use crate::addr::{hex, unhex, wallet};
-use crate::amount::{decimal, dotted, maxu, scaled, MAX_DEC};
+use crate::addr::{hex, unhex};
+use crate::amount::{decimal, dotted, maxu, MAX_DEC};
 use crate::engine::{text_or_json, Created, Ctx, Moved};
-use crate::store::{be32, k, lscript, Insc, Plugin, R};
+use crate::store::{be32, k, lscript, Did, Insc, Plugin, R};
 use crate::unicode::lower;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 const P: Plugin = Plugin::Ltc20;
 
@@ -49,6 +49,7 @@ pub struct Token {
   pub mint_end: Option<String>,
 }
 
+/// An open transfer; gone from the table when it is settled
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Reservation {
   pub ticker: String,
@@ -56,7 +57,6 @@ pub struct Reservation {
   pub sender: String,
   #[serde(with = "u128s")]
   pub amount: u128,
-  pub settled: bool,
   /// the transfer inscription at its creation place
   pub insc: Insc,
 }
@@ -79,14 +79,7 @@ pub fn key_note_wallet(script: &[u8], seq: u32) -> Vec<u8> {
 pub fn key_note_ticker(tick: &str, seq: u32) -> Vec<u8> {
   k(&[b"tN", tick.as_bytes(), &[0], &be32(seq)])
 }
-pub fn key_history(script: &[u8], tick: &str, h: u32) -> Vec<u8> {
-  k(&[b"tH", &lscript(script), tick.as_bytes(), &[0], &be32(h)])
-}
-pub fn key_reveal(txid: &str) -> Vec<u8> {
-  k(&[b"tX", txid.as_bytes()])
-}
-
-/// (available, reserved) of a balance or history value; a balance value has the script after them
+/// (available, reserved) of a balance value; the script stands after them
 pub fn balance_load(v: &[u8]) -> (u128, u128) {
   if v.len() < 32 {
     return (0, 0);
@@ -112,8 +105,7 @@ pub(crate) fn balance(ctx: &Ctx, tick: &str, script: &[u8]) -> R<(u128, u128)> {
   Ok(ctx.db.get(ctx.w, &key_balance(tick, script))?.map(|v| balance_load(&v)).unwrap_or((0, 0)))
 }
 
-/// Change a balance by (available, reserved) deltas; keeps the holder count, the wallet's ticker list and the
-/// per-height history (spec 3.8)
+/// Change a balance by (available, reserved) deltas; keeps the holder count and the wallet's ticker list
 pub(crate) fn change(ctx: &mut Ctx, t: &mut Token, script: &[u8], da: i128, dr: i128) -> R<()> {
   let (a, r) = balance(ctx, &t.ticker, script)?;
   let add = |x: u128, d: i128| -> R<u128> {
@@ -134,38 +126,9 @@ pub(crate) fn change(ctx: &mut Ctx, t: &mut Token, script: &[u8], da: i128, dr: 
     _ => {}
   }
   let v = balance_store(na, nr);
-  let h = ctx.h;
   ctx.db.put(ctx.w, &key_balance(&t.ticker, script), &[v.as_slice(), script].concat())?;
   ctx.db.put(ctx.w, &key_wallet(script, &t.ticker), &[])?;
-  ctx.db.put(ctx.w, &key_history(script, &t.ticker, h), &v)?;
   Ok(())
-}
-
-/// A participant of an activity entry (spec 6.6)
-pub(crate) fn participant(script: &[u8], roles: &[&str], da: i128, dr: i128) -> Value {
-  json!({"pkscript": hex(script), "address": wallet(script), "roles": roles, "available_delta": da.to_string(),
-    "reserved_delta": dr.to_string()})
-}
-
-pub(crate) fn activity(ctx: &mut Ctx, t: &Token, c: (&str, &str, &str), amount: u128, fee_refund: bool, mut parts: Vec<Value>, data: Value) -> R<()> {
-  let (txid, id, action) = c;
-  parts.sort_by(|a, b| a["pkscript"].as_str().cmp(&b["pkscript"].as_str()));
-  let scripts: Vec<Vec<u8>> = parts.iter().filter_map(|p| p["pkscript"].as_str().and_then(unhex)).collect();
-  let entry = json!({"protocol": P.id(), "transaction": txid, "inscription_id": id, "action": action,
-    "ticker": t.ticker, "amount": amount.to_string(), "decimals": t.dec, "fee_refund": fee_refund,
-    "participants": parts, "data": data});
-  ctx.activity(P, entry, &scripts, Some(&t.ticker))
-}
-
-/// The message fields of a deploy/transfer that were present (activity payload)
-pub(crate) fn payload(o: &Map<String, Value>) -> Value {
-  let mut m = Map::new();
-  for f in ["p", "op", "tick", "max", "lim", "amt", "dec"] {
-    if let Some(v) = o.get(f) {
-      m.insert(f.to_string(), v.clone());
-    }
-  }
-  Value::Object(m)
 }
 
 /// The decimals of a deploy (spec 3.4 step 1): absent or not a string -> 18; a string must be ASCII digits 0..=18
@@ -224,22 +187,6 @@ pub fn created(ctx: &mut Ctx, ev: &Created) -> R<()> {
   }
 }
 
-/// The first reveal transaction's inscription with an LTC-20 event (ltc20_inscription_transaction)
-pub(crate) fn note_reveal(ctx: &mut Ctx, ev: &Created) -> R<()> {
-  let key = key_reveal(&ev.txid);
-  let better = match ctx.db.get(ctx.w, &key)? {
-    Some(v) => {
-      let old = String::from_utf8_lossy(&v).to_string();
-      old.rsplit('i').next().and_then(|x| x.parse::<u32>().ok()).is_none_or(|i| ev.insc.index < i)
-    }
-    None => true,
-  };
-  if better {
-    ctx.db.put(ctx.w, &key, ev.insc.id.as_bytes())?;
-  }
-  Ok(())
-}
-
 fn deploy(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owner: &[u8], tick: String, original: String) -> R<()> {
   if get_token(ctx, &tick)?.is_some() {
     return Ok(());
@@ -274,10 +221,8 @@ fn deploy(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owner: &[u8], tic
     dotted(max, dec),
     dotted(lim, dec)
   );
-  let event = json!({"event_type": "deploy-inscribe", "inscription_id": ev.insc.id, "deployer_pkScript": hex(owner),
-    "deployer_wallet": wallet(owner), "tick": tick, "original_tick": original, "max_supply": scaled(max, dec),
-    "decimals": dec.to_string(), "limit_per_mint": scaled(lim, dec), "is_self_mint": self_mint.to_string()});
-  let idx = ctx.emit(P, row, &event, ev.insc.seq)?;
+  let idx = ctx.emit(P, row);
+  ctx.did(ev.insc.seq, Did::new(Did::DEPLOY, 0, &original))?;
   let t = Token {
     ticker: tick,
     original,
@@ -296,10 +241,11 @@ fn deploy(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owner: &[u8], tic
     mint_start: None,
     mint_end: None,
   };
-  put_token(ctx, &t)?;
-  note_reveal(ctx, ev)?;
-  let data = json!({"operation": "deploy", "ticker": t.ticker, "payload": payload(o), "valid": true});
-  activity(ctx, &t, (&ev.txid, &ev.insc.id, "deploy"), max, false, vec![participant(owner, &["actor"], 0, 0)], data)
+  // its mints name it as parent: it must be known where it sits (D6)
+  if self_mint {
+    ctx.follow(ev.insc.seq);
+  }
+  put_token(ctx, &t)
 }
 
 pub(crate) fn mint(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owner: &[u8], tick: String, original: String) -> R<()> {
@@ -314,10 +260,8 @@ pub(crate) fn mint(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owner: &
   }
   let parent = ev.parent.clone().unwrap_or_default();
   let row = format!("mint-inscribe;{};{};{tick};{original};{};{parent}", ev.insc.id, hex(owner), dotted(minted, t.dec));
-  let event = json!({"event_type": "mint-inscribe", "inscription_id": ev.insc.id, "minted_pkScript": hex(owner),
-    "minted_wallet": wallet(owner), "tick": tick, "original_tick": original, "amount": scaled(minted, t.dec),
-    "parent_id": parent});
-  ctx.emit(P, row, &event, ev.insc.seq)?;
+  ctx.emit(P, row);
+  ctx.did(ev.insc.seq, Did::new(Did::MINT, minted, &original))?;
   change(ctx, &mut t, owner, minted as i128, 0)?;
   t.minted += minted;
   t.transactions += 1;
@@ -325,10 +269,7 @@ pub(crate) fn mint(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owner: &
     t.mint_start = Some(ev.insc.id.clone());
   }
   t.mint_end = Some(ev.insc.id.clone());
-  put_token(ctx, &t)?;
-  note_reveal(ctx, ev)?;
-  let data = json!({"ticker": t.ticker, "amount": minted.to_string(), "owner": hex(owner)});
-  activity(ctx, &t, (&ev.txid, &ev.insc.id, "mint"), minted, false, vec![participant(owner, &["receiver"], minted as i128, 0)], data)
+  put_token(ctx, &t)
 }
 
 pub(crate) fn transfer(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owner: &[u8], tick: String, original: String) -> R<()> {
@@ -339,22 +280,18 @@ pub(crate) fn transfer(ctx: &mut Ctx, ev: &Created, o: &Map<String, Value>, owne
     return Ok(());
   }
   let row = format!("transfer-inscribe;{};{};{tick};{original};{}", ev.insc.id, hex(owner), dotted(amt, t.dec));
-  let event = json!({"event_type": "transfer-inscribe", "inscription_id": ev.insc.id, "source_pkScript": hex(owner),
-    "source_wallet": wallet(owner), "tick": tick, "original_tick": original, "amount": scaled(amt, t.dec)});
-  ctx.emit(P, row, &event, ev.insc.seq)?;
+  ctx.emit(P, row);
+  ctx.did(ev.insc.seq, Did::new(Did::TRANSFER, amt, &original))?;
   // i128 holds every amount: amt <= available <= MAXU(18) < 2^127
   change(ctx, &mut t, owner, -(amt as i128), amt as i128)?;
   t.transactions += 1;
   put_token(ctx, &t)?;
-  let res = Reservation { ticker: tick.clone(), original, sender: hex(owner), amount: amt, settled: false, insc: ev.insc.clone() };
+  let res = Reservation { ticker: tick.clone(), original, sender: hex(owner), amount: amt, insc: ev.insc.clone() };
   ctx.db.put_json(ctx.w, &key_reservation(ev.insc.seq), &res)?;
   ctx.db.put(ctx.w, &key_note_wallet(owner, ev.insc.seq), &[])?;
   ctx.db.put(ctx.w, &key_note_ticker(&tick, ev.insc.seq), &[])?;
-  ctx.track(&ev.insc)?;
-  note_reveal(ctx, ev)?;
-  let data = json!({"operation": "transfer", "ticker": t.ticker, "payload": payload(o), "valid": true});
-  let parts = vec![participant(owner, &["actor"], -(amt as i128), amt as i128)];
-  activity(ctx, &t, (&ev.txid, &ev.insc.id, "transfer-inscribe"), amt, false, parts, data)
+  ctx.follow(ev.insc.seq);
+  Ok(())
 }
 
 /// The first event of a transfer inscription after its reservation settles it (spec 3.7)
@@ -362,11 +299,8 @@ pub fn moved(ctx: &mut Ctx, ev: &Moved) -> R<()> {
   if ctx.cfg.chain == crate::Chain::Bitcoin && crate::brc20::moved(ctx, ev)? {
     return Ok(());
   }
-  let seq = ev.before.seq;
-  let Some(mut res) = ctx.db.get_json::<Reservation>(ctx.w, &key_reservation(seq))? else { return Ok(()) };
-  if res.settled {
-    return Ok(());
-  }
+  let seq = ev.seq;
+  let Some(res) = ctx.db.get_json::<Reservation>(ctx.w, &key_reservation(seq))? else { return Ok(()) };
   let mut t = get_token(ctx, &res.ticker)?.ok_or_else(|| format!("ltc20: token {} of a reservation missing", res.ticker))?;
   let sender = unhex(&res.sender).ok_or("ltc20: sender unreadable")?;
   // fee event (and a lost landing, which never comes first): refund, no spent script
@@ -379,28 +313,22 @@ pub fn moved(ctx: &mut Ctx, ev: &Moved) -> R<()> {
     Some(s) => Some(s.to_vec()),
   };
   let amt = res.amount as i128;
-  let parts = if receiver.as_deref() == Some(sender.as_slice()) {
+  if receiver.as_deref() == Some(sender.as_slice()) {
     change(ctx, &mut t, &sender, amt, -amt)?;
-    vec![participant(&sender, &["sender", "receiver"], amt, -amt)]
   } else {
     change(ctx, &mut t, &sender, 0, -amt)?;
-    let mut parts = vec![participant(&sender, &["sender"], 0, -amt)];
     match &receiver {
-      Some(r) => {
-        change(ctx, &mut t, r, amt, 0)?;
-        parts.push(participant(r, &["receiver"], amt, 0));
-      }
+      Some(r) => change(ctx, &mut t, r, amt, 0)?,
       None => t.burned += res.amount,
     }
-    parts
-  };
-  res.settled = true;
-  ctx.db.put_json(ctx.w, &key_reservation(seq), &res)?;
+  }
+  ctx.db.del(ctx.w, &key_reservation(seq))?;
   ctx.db.del(ctx.w, &key_note_wallet(&sender, seq))?;
   ctx.db.del(ctx.w, &key_note_ticker(&res.ticker, seq))?;
+  ctx.unfollow(seq);
   t.transactions += 1;
   put_token(ctx, &t)?;
-  let id = &ev.before.id;
+  let id = &res.insc.id;
   let spent_hex = spent.as_deref().map(hex);
   let row = format!(
     "transfer-transfer;{id};{};{};{};{};{}",
@@ -410,17 +338,11 @@ pub fn moved(ctx: &mut Ctx, ev: &Moved) -> R<()> {
     res.original,
     dotted(res.amount, t.dec)
   );
-  let using = ev.using.clone().unwrap_or_else(|| ev.txid.clone());
-  let event = json!({"event_type": "transfer-transfer", "inscription_id": id, "source_pkScript": res.sender,
-    "source_wallet": wallet(&sender), "spent_pkScript": spent_hex, "spent_wallet": spent.as_deref().map(wallet),
-    "tick": res.ticker, "original_tick": res.original, "amount": scaled(res.amount, t.dec), "using_tx_id": using});
-  ctx.emit(P, row, &event, seq)?;
+  ctx.emit(P, row);
   // BRC-20 onto the module script: booked like any script above, and the tokens go into the EVM (OPI
   // brc20_transfer_transfer, brc20-spec X3/P6)
   if ctx.cfg.chain == crate::Chain::Bitcoin && spent_hex.as_deref() == Some(crate::prog::MODULE_SCRIPT) {
     crate::brc20::deposit(ctx, &res.sender, &res.ticker, crate::amount::scaled_u128(res.amount, t.dec), id)?;
   }
-  let data = json!({"ticker": res.ticker, "amount": res.amount.to_string(), "sender": res.sender,
-    "receiver": receiver.as_deref().map(hex), "sent_as_fee": ev.sent_as_fee});
-  activity(ctx, &t, (&ev.txid, id, "transfer-settle"), res.amount, ev.fee, parts, data)
+  Ok(())
 }

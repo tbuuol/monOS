@@ -39,11 +39,12 @@ pub fn open(view: &ChainView) -> Result<Arc<Mw>, String> {
     Ok(Arc::new(Mw { store, view: view.clone() }))
 }
 
-/// The mempool's MWEB coins: unspent outputs as the index has them
-impl chaind_core::mempool::MwebCoins for Mw {
+/// The mempool's MWEB coins: unspent outputs as the index has them. On the store alone, never on `Mw`: `Mw` holds the chain
+/// and with it the mempool, and in that circle a chain switched off kept its databases open (2026-12-24)
+impl chaind_core::mempool::MwebCoins for store::Store {
     fn mweb_coin(&self, id: &[u8; 32]) -> Option<([u8; 33], [u8; 33])> {
-        let r = self.store.env.read_txn().ok()?;
-        self.store.coin(&r, id).ok().flatten()
+        let r = self.env.read_txn().ok()?;
+        self.coin(&r, id).ok().flatten()
     }
 }
 

@@ -3,12 +3,12 @@
 
 use crate::addr::{hex, script_of_address, script_of_query, standard_address, unhex, wallet};
 use crate::amount::{scaled, scaled_u128, stripped};
-use crate::hash::sha256;
-use crate::ltc20::{balance_load, key_balance, key_history, key_reservation, key_token, Reservation, Token};
-use crate::names::{domain, first_word, key_asset as key_name_asset, key_name, name_of, record, Registration, MAX_WORD};
+use crate::ltc20::{balance_load, key_balance, key_reservation, key_token, Reservation, Token};
+use crate::names::{domain, key_asset as key_name_asset, key_name, name_of, record, Registration, MAX_WORD};
+use crate::place::Places;
 use crate::maps::{key_asset as key_map_asset, key_claim};
-use crate::state::{self, identity, Blocks, Checkpoint, APP_VERSION};
-use crate::store::{be32, k, key_tracked, lscript, u32_at, BlockHash, Db, Insc, Plugin, PLUGINS};
+use crate::state::{self, identity, Checkpoint, APP_VERSION};
+use crate::store::{k, key_did, lscript, seq_of, u32_at, BlockHash, Db, Did, Plugin, PLUGINS};
 use crate::unicode::lower;
 use crate::ProtocolsSink;
 use arcade_chain::Block;
@@ -89,6 +89,9 @@ fn internal(e: String) -> RpcErr {
   (-32603, e)
 }
 
+/// The queries about the past, gone since 2026-12-24 (user: only genesis and current state, no history)
+const PAST: [&str; 5] = ["balance_on_block", "activity_on_block", "event", "events", "inscription_transaction"];
+
 const OPI_ACTIONS: [&str; 20] = [
   "block_height",
   "get_hash_of_all_activity",
@@ -120,9 +123,6 @@ fn actions(p: Plugin) -> &'static [&'static str] {
       "get_hash_of_all_activity",
       "get_hash_of_all_current_balances",
       "get_current_balance_of_wallet",
-      "balance_on_block",
-      "activity_on_block",
-      "event",
       "holders",
       "get_valid_tx_notes_of_wallet",
       "get_valid_tx_notes_of_ticker",
@@ -131,7 +131,6 @@ fn actions(p: Plugin) -> &'static [&'static str] {
       "db_version",
       "events_by_inscriptions",
       "state_hash",
-      "events",
       "ticker",
       "tickers",
       "ticker_holders",
@@ -139,7 +138,6 @@ fn actions(p: Plugin) -> &'static [&'static str] {
       "ticker_statistics",
       "tickers_statistics",
       "address_transfers",
-      "inscription_transaction",
     ],
     Plugin::Names => &[
       "block_height",
@@ -151,7 +149,6 @@ fn actions(p: Plugin) -> &'static [&'static str] {
       "by_inscription",
       "by_inscriptions",
       "state_hash",
-      "events",
       "claim",
       "search",
     ],
@@ -162,7 +159,6 @@ fn actions(p: Plugin) -> &'static [&'static str] {
       "get_inscription_id_of_bitmap",
       "by_inscription",
       "state_hash",
-      "events",
       "claim",
       "search",
     ],
@@ -313,8 +309,20 @@ impl Rd<'_> {
     self.json(&key_token(tick))
   }
 
-  fn tracked(&self, seq: u32) -> Result<Insc, RpcErr> {
-    state::tracked(&self.r, self.db, seq).map_err(internal)
+  /// Ord's view of the inscriptions behind the sequence numbers
+  fn places<T>(&self, f: impl FnOnce(&mut Places) -> Result<T, String>) -> Result<T, RpcErr> {
+    let get = |h: u32| self.chain.block(h);
+    f(&mut Places::new(&self.r, self.ord, &get)).map_err(internal)
+  }
+
+  /// Names (key: name) or claims (key: height) with their inscriptions
+  fn regs(&self, list: Vec<(String, Option<u32>, u32)>) -> Result<Vec<Registration>, RpcErr> {
+    self.places(|p| p.registrations(list))
+  }
+
+  /// The sequence number under a key
+  fn seq_at(&self, key: &[u8]) -> Result<Option<u32>, RpcErr> {
+    self.db.get(&self.r, key).and_then(|v| v.map(|v| seq_of(&v)).transpose()).map_err(internal)
   }
 
   /// BRC2.0 holders of a ticker (0 on Litecoin)
@@ -378,6 +386,9 @@ fn dispatch(sink: &ProtocolsSink, chain: &dyn ProtoChain, fam: Option<Plugin>, m
   let action = fam.map(|f| &method[prefix(f).len()..]).unwrap_or(method);
   if let Some(f) = fam {
     if !actions(f).contains(&action) {
+      if PAST.contains(&action) {
+        return fail("query unavailable: no history is kept, only the current state");
+      }
       if OPI_ACTIONS.contains(&action) || actions(Plugin::Ltc20).contains(&action) || actions(Plugin::Names).contains(&action) {
         return fail("endpoint is unavailable for this plugin");
       }
@@ -435,9 +446,6 @@ fn dispatch(sink: &ProtocolsSink, chain: &dyn ProtoChain, fam: Option<Plugin>, m
     "get_hash_of_all_activity" => activity_hash(&rd, &q, f),
     "get_hash_of_all_current_balances" | "get_hash_of_all_registered_names" | "get_hash_of_all_bitmaps" => ledger(&rd, &q, f),
     "get_current_balance_of_wallet" => current_balance(&rd, &q),
-    "balance_on_block" => balance_on_block(&rd, &q),
-    "activity_on_block" => activity_on_block(&rd, &q, f),
-    "event" => events_of(&rd, f, &q.req("inscription_id")?).map(Value::Array),
     "events_by_inscriptions" => events_by_inscriptions(&rd, &q),
     "holders" => holders(&rd, &q),
     "get_valid_tx_notes_of_wallet" => notes_of_wallet(&rd, &q),
@@ -452,7 +460,6 @@ fn dispatch(sink: &ProtocolsSink, chain: &dyn ProtoChain, fam: Option<Plugin>, m
     }),
     "by_inscriptions" => by_inscriptions(&rd, &q),
     "state_hash" => state_hashes(&rd, &q, Some(f)),
-    "events" => activity_query(&rd, &q, f),
     "claim" => claim(&rd, &q, f),
     "search" => search(&rd, &q, f),
     "ticker" => ticker(&rd, &q),
@@ -462,7 +469,6 @@ fn dispatch(sink: &ProtocolsSink, chain: &dyn ProtoChain, fam: Option<Plugin>, m
     "ticker_statistics" => ticker_statistics(&rd, &q),
     "tickers_statistics" => tickers_statistics(&rd, &q),
     "address_transfers" => address_transfers(&rd, &q),
-    "inscription_transaction" => inscription_transaction(&rd, &q),
     _ => fail("unknown query"),
   }
 }
@@ -481,13 +487,13 @@ fn activity_hash(rd: &Rd, q: &Q, p: Plugin) -> Res {
       return fail("checkpoint changed; block hash differs");
     }
   }
-  let rec = rd.db.get(&rd.r, &p.key_hash(h)).map_err(internal)?.and_then(|v| BlockHash::load(&v));
+  let rec = rd.db.get(&rd.r, &p.key_hash()).map_err(internal)?.and_then(|v| BlockHash::load(&v)).filter(|b| b.height == h);
   let Some(rec) = rec else { return fail("bad request: block hash history unavailable") };
   let mut v = json!({"block_height": text, "block_event_hash": rec.block, "cumulative_event_hash": rec.cumulative,
     "indexer_version": indexer_version()});
   if p == Plugin::Ltc20 {
     // BRC2.0 (Bitcoin): the EVM's trace hashes as OPI records them (brc20-spec A3); LTC-20 has none
-    let t: crate::brc20::Trace = rd.json(&crate::brc20::key_trace(h))?.unwrap_or_default();
+    let t = rd.json::<crate::brc20::Trace>(&crate::brc20::key_trace())?.filter(|t| t.height == h).unwrap_or_default();
     v["block_trace_hash"] = json!(t.block);
     v["cumulative_trace_hash"] = json!(t.cumulative);
   }
@@ -497,11 +503,11 @@ fn activity_hash(rd: &Rd, q: &Q, p: Plugin) -> Res {
 fn ledger(rd: &Rd, q: &Q, p: Plugin) -> Res {
   rd.at_tip(q, "block_height", CHANGED)?;
   let (field, h) = match p {
-    Plugin::Ltc20 => ("current_balances_hash", state::ledger_ltc20(&rd.r, rd.db)),
-    Plugin::Names => ("current_sns_names_hash", state::ledger_names(&rd.r, rd.db)),
-    Plugin::Litemaps => ("current_bitmaps_hash", state::ledger_maps(&rd.r, rd.db)),
+    Plugin::Ltc20 => ("current_balances_hash", state::ledger_ltc20(&rd.r, rd.db).map_err(internal)),
+    Plugin::Names => ("current_sns_names_hash", rd.places(|p| state::ledger_names(&rd.r, rd.db, p))),
+    Plugin::Litemaps => ("current_bitmaps_hash", rd.places(|p| state::ledger_maps(&rd.r, rd.db, p))),
   };
-  Ok(json!({"block_height": rd.tip, "indexer_version": indexer_version(), field: h.map_err(internal)?}))
+  Ok(json!({"block_height": rd.tip, "indexer_version": indexer_version(), field: h?}))
 }
 
 fn current_balance(rd: &Rd, q: &Q) -> Res {
@@ -513,65 +519,26 @@ fn current_balance(rd: &Rd, q: &Q) -> Res {
   Ok(json!({"overall_balance": scaled(a + r, t.dec), "available_balance": scaled(a, t.dec), "block_height": rd.tip}))
 }
 
-fn balance_on_block(rd: &Rd, q: &Q) -> Res {
-  let Some(h) = q.u32("block_height")? else { return fail("bad request: missing block_height") };
-  if h > rd.tip.saturating_add(1) {
-    return fail("bad request: block not indexed yet");
-  }
-  let tick = lower(&q.req("ticker")?);
-  let script = unhex(&q.req("pkscript")?).ok_or_else(|| error("bad request: invalid pkscript"))?;
-  let Some(t) = rd.token(&tick)? else { return fail("bad request: no balance found") };
-  let start = key_history(&script, &tick, 0);
-  let end = key_history(&script, &tick, h);
-  let mut found = None;
-  rd.db
-    .visit(&rd.r, Bound::Included(&start), Bound::Excluded(&end), true, &mut |_, v| {
-      found = Some(balance_load(v));
-      Ok(false)
-    })
-    .map_err(internal)?;
-  let Some((a, r)) = found else { return fail("bad request: no balance found") };
-  Ok(json!({"overall_balance": scaled(a + r, t.dec), "available_balance": scaled(a, t.dec)}))
-}
-
-fn events_at(rd: &Rd, p: Plugin, h: u32) -> Result<Vec<Value>, RpcErr> {
-  let mut out = Vec::new();
-  rd.visit_prefix(&p.key(b'e', &[&be32(h)]), &mut |_, v| {
-    out.push(serde_json::from_slice(v).map_err(|e| e.to_string())?);
-    Ok(true)
-  })?;
-  Ok(out)
-}
-
-fn activity_on_block(rd: &Rd, q: &Q, p: Plugin) -> Res {
-  let Some(h) = q.u32("block_height")? else { return fail("bad request: missing block_height") };
-  if h > rd.tip {
-    return fail("bad request: block not indexed yet");
-  }
-  let v = events_at(rd, p, h)?;
-  if v.len() > MAX_ROWS {
-    return fail("response too large");
-  }
-  Ok(Value::Array(v))
-}
-
-fn events_of(rd: &Rd, p: Plugin, id: &str) -> Result<Vec<Value>, RpcErr> {
+/// What a token inscription did, from its short record: one step, and a second one once its first move counted
+fn events_of(rd: &Rd, id: &str) -> Result<Vec<Value>, RpcErr> {
   let Some(seq) = rd.seq_of(id)? else { return Ok(Vec::new()) };
-  let mut keys = Vec::new();
-  rd.visit_prefix(&p.key(b'i', &[&be32(seq)]), &mut |k, _| {
-    keys.push((u32_at(k, 6), u32_at(k, 10)));
-    Ok(keys.len() <= MAX_ROWS)
-  })?;
-  if keys.len() > MAX_ROWS {
-    return fail("response too large");
-  }
-  let mut out = Vec::new();
-  for (h, i) in keys {
-    if let Some(v) = rd.json::<Value>(&p.key_event(h, i))? {
-      out.push(v);
-    }
-  }
-  Ok(out)
+  let Some(d) = rd.db.get(&rd.r, &key_did(seq)).map_err(internal)?.and_then(|v| Did::load(&v)) else { return Ok(Vec::new()) };
+  let tick = if crate::chain() == crate::Chain::Bitcoin { crate::brc20::lower_ticker(&d.original) } else { lower(&d.original) };
+  let amount = if d.amount == 0 { Value::Null } else { json!(scaled(d.amount, dec_of(rd, &tick)?)) };
+  let (first, second, moved) = match d.kind {
+    Did::DEPLOY => ("deploy-inscribe", "", false),
+    Did::MINT => ("mint-inscribe", "", false),
+    // settled when its reservation is gone
+    Did::TRANSFER => ("transfer-inscribe", "transfer-transfer", !rd.db.has(&rd.r, &key_reservation(seq)).map_err(internal)?),
+    Did::PREDEPLOY => ("predeploy-inscribe", "", false),
+    Did::PROG_DEPLOY => ("brc20prog-deploy-inscribe", "brc20prog-deploy-transfer", d.moved),
+    Did::PROG_CALL => ("brc20prog-call-inscribe", "brc20prog-call-transfer", d.moved),
+    Did::PROG_TRANSACT => ("brc20prog-transact-inscribe", "brc20prog-transact-transfer", d.moved),
+    _ => ("brc20prog-withdraw-inscribe", "brc20prog-withdraw-transfer", d.moved),
+  };
+  let (t, o) = if d.original.is_empty() { (Value::Null, Value::Null) } else { (json!(tick), json!(d.original)) };
+  let ev = |kind: &str| json!({"event_type": kind, "inscription_id": id, "tick": t, "original_tick": o, "amount": amount});
+  Ok(if moved { vec![ev(first), ev(second)] } else { vec![ev(first)] })
 }
 
 fn id_list(q: &Q) -> Result<Vec<String>, RpcErr> {
@@ -588,14 +555,9 @@ fn id_list(q: &Q) -> Result<Vec<String>, RpcErr> {
 }
 
 fn events_by_inscriptions(rd: &Rd, q: &Q) -> Res {
-  let mut total = 0;
   let mut out = Vec::new();
   for id in id_list(q)? {
-    let ev = events_of(rd, Plugin::Ltc20, &id)?;
-    total += ev.len();
-    if total > MAX_ROWS {
-      return fail("response too large");
-    }
+    let ev = events_of(rd, &id)?;
     out.push(json!({"inscription_id": id, "events": ev}));
   }
   Ok(json!({"block_height": rd.tip, "inscriptions": out}))
@@ -686,34 +648,37 @@ fn notes_of_ticker(rd: &Rd, q: &Q) -> Res {
 
 fn info_of_sns(rd: &Rd, q: &Q) -> Res {
   let name = q.req("name")?;
-  let Some(reg) = rd.json::<Registration>(&key_name(&name))? else { return fail("bad request: sns name not found") };
+  let Some(seq) = rd.seq_at(&key_name(&name))? else { return fail("bad request: sns name not found") };
+  let reg = rd.regs(vec![(name, None, seq)])?.remove(0);
   Ok(json!({"inscription_id": reg.id, "inscription_number": reg.number, "domain": domain(&reg.name), "sns_name": reg.name}))
 }
 
 fn inscriptions_of_domain(rd: &Rd, q: &Q) -> Res {
   let d = q.req("domain")?;
-  let mut v: Vec<Registration> = state::names(&rd.r, rd.db).map_err(internal)?.into_iter().filter(|r| domain(&r.name) == d).collect();
+  let v: Vec<(String, u32)> = state::names(&rd.r, rd.db).map_err(internal)?.into_iter().filter(|r| domain(&r.0) == d).collect();
   if v.len() > MAX_ROWS {
     return fail("response too large");
   }
+  let mut v = rd.regs(v.into_iter().map(|(n, seq)| (n, None, seq)).collect())?;
   v.sort_by_key(|r| r.number);
   Ok(Value::Array(v.into_iter().map(|r| json!({"inscription_id": r.id, "inscription_number": r.number, "sns_name": r.name})).collect()))
 }
 
 fn namespaces(rd: &Rd) -> Res {
-  let mut v = state::namespaces(&rd.r, rd.db).map_err(internal)?;
+  let v = state::namespaces(&rd.r, rd.db).map_err(internal)?;
   if v.len() > MAX_ROWS {
     return fail("response too large");
   }
+  let mut v = rd.regs(v.into_iter().map(|(n, seq)| (n, None, seq)).collect())?;
   v.sort_by_key(|n| n.number);
-  Ok(Value::Array(v.into_iter().map(|n| json!({"namespace": n.namespace, "inscription_id": n.id, "inscription_number": n.number})).collect()))
+  Ok(Value::Array(v.into_iter().map(|n| json!({"namespace": n.name, "inscription_id": n.id, "inscription_number": n.number})).collect()))
 }
 
 fn bitmap(rd: &Rd, q: &Q) -> Res {
   let text = q.req("bitmap_number")?;
   let n = q.u32("bitmap_number").map_err(|_| error("bad request: bitmap not found"))?.unwrap_or(0);
-  let Some(reg) = rd.json::<Registration>(&key_claim(n))? else { return fail("bad request: bitmap not found") };
-  Ok(json!({"inscription_id": reg.id, "bitmap_number": text}))
+  let Some(seq) = rd.seq_at(&key_claim(n))? else { return fail("bad request: bitmap not found") };
+  Ok(json!({"inscription_id": rd.places(|p| p.id(seq))?, "bitmap_number": text}))
 }
 
 fn name_view(reg: &Registration) -> Value {
@@ -731,18 +696,18 @@ fn by_inscription(rd: &Rd, p: Plugin, id: &str) -> Result<Option<Value>, RpcErr>
     return fail("bad request: invalid inscription_id");
   }
   let Some(seq) = rd.seq_of(id)? else { return Ok(None) };
-  match p {
-    Plugin::Names => {
-      let Some(name) = rd.db.get(&rd.r, &key_name_asset(seq)).map_err(internal)? else { return Ok(None) };
-      let reg: Option<Registration> = rd.json(&key_name(&String::from_utf8_lossy(&name)))?;
-      Ok(reg.as_ref().map(name_view))
-    }
-    _ => {
-      let Some(h) = rd.db.get(&rd.r, &key_map_asset(seq)).map_err(internal)? else { return Ok(None) };
-      let reg: Option<Registration> = rd.json(&key_claim(u32_at(&h, 0)))?;
-      Ok(reg.as_ref().map(map_view))
-    }
-  }
+  let key = if p == Plugin::Names { key_name_asset(seq) } else { key_map_asset(seq) };
+  let Some(v) = rd.db.get(&rd.r, &key).map_err(internal)? else { return Ok(None) };
+  let e = rd.places(|x| x.entry(seq))?;
+  let id = parse_id(id).map(|i| i.to_string()).unwrap_or_default();
+  let mut reg = Registration { name: String::new(), claimed_height: None, seq, id, number: e.inscription_number, height: e.height };
+  Ok(Some(if p == Plugin::Names {
+    reg.name = String::from_utf8_lossy(&v).into_owned();
+    name_view(&reg)
+  } else {
+    reg.claimed_height = Some(seq_of(&v).map_err(internal)?);
+    map_view(&reg)
+  }))
 }
 
 fn by_inscriptions(rd: &Rd, q: &Q) -> Res {
@@ -768,157 +733,21 @@ fn state_hashes(rd: &Rd, q: &Q, plugin: Option<Plugin>) -> Res {
   let mut plugins = Vec::new();
   for p in PLUGINS.into_iter().filter(|&p| cfg.has(p)) {
     if plugin.is_none_or(|x| x == p) {
-      let (h, n) = state::plugin_hash(&rd.r, rd.db, cfg, p).map_err(internal)?;
+      let (h, n) = rd.places(|x| state::plugin_hash(&rd.r, rd.db, cfg, p, x))?;
       plugins.push((p, h, n));
     }
   }
-  let engine = if plugin.is_none() {
-    let ord_done = {
-      use chaind_core::sink::BlockSink;
-      rd.sink.ord().done(&rd.r).map_err(internal)?
-    };
-    if ord_done != rd.tip {
-      return fail("query unavailable: the protocols are still catching up with the Ordinals index, retry later");
-    }
-    let anchor = rd.hash_of(cfg.start.saturating_sub(1)).unwrap_or_default();
-    let get = |h: u32| rd.chain.block(h);
-    let mut blocks = Blocks::new(&get);
-    Some(state::engine_hash(&rd.r, rd.db, rd.ord, cfg, &mut blocks, &anchor).map_err(internal)?)
-  } else {
-    None
-  };
-  state::report(cfg, &checkpoint(rd), engine, &plugins).map_err(internal)
+  state::report(cfg, &checkpoint(rd), &plugins).map_err(internal)
 }
 
-/// A cursor: (height, index) of the last row, bound to the filter and the checkpoint
-fn cursor_make(filter: &str, tip: u32, h: u32, i: u32) -> String {
-  let mut v = be32(h).to_vec();
-  v.extend(be32(i));
-  v.extend(&sha256(format!("{filter}|{tip}").as_bytes())[..8]);
-  hex(&v)
-}
-
-fn cursor_read(c: &str, filter: &str, tip: u32) -> Result<(u32, u32), RpcErr> {
-  let v = unhex(c).filter(|v| v.len() == 16).ok_or_else(|| error("bad request: invalid cursor"))?;
-  if v[8..] != sha256(format!("{filter}|{tip}").as_bytes())[..8] {
-    return fail("bad request: the cursor belongs to another query or checkpoint");
-  }
-  Ok((u32_at(&v, 0), u32_at(&v, 4)))
-}
-
-fn activity_query(rd: &Rd, q: &Q, p: Plugin) -> Res {
-  if q.opt("address").is_some() && q.opt("pkscript").is_some() {
-    return fail("bad request: give address or pkscript, not both");
-  }
-  let script = q.script()?;
-  let ticker = match q.text("ticker")? {
-    Some(_) if p != Plugin::Ltc20 => return fail("bad request: ticker is only for ltc20"),
-    Some(t) if t.is_empty() || t.len() > 16 => return fail("bad request: invalid ticker"),
-    Some(t) => Some(lower(&t)),
-    None => None,
-  };
-  if script.is_none() && ticker.is_none() {
-    return fail("bad request: address or pkscript required");
-  }
-  let from = q.u32("from_height")?.unwrap_or(rd.sink.config().start);
-  let to = q.u32("to_height")?.unwrap_or(rd.tip).min(rd.tip);
-  let desc = match q.text("order")?.as_deref() {
-    None | Some("desc") => true,
-    Some("asc") => false,
-    Some(_) => return fail("bad request: order must be asc or desc"),
-  };
-  let limit = q.range("limit", 1, 200, 50)? as usize;
-  let action = q.text("action")?;
-  if let Some(a) = &action {
-    let ok: &[&str] = if p == Plugin::Ltc20 { &["deploy", "mint", "transfer-inscribe", "transfer-settle"] } else { &["register", "move", "namespace-register"] };
-    if !ok.contains(&a.as_str()) {
-      return fail("bad request: invalid action");
-    }
-  }
-  let cursor = q.text("cursor")?;
-  let page = match q.opt("page") {
-    Some(_) if cursor.is_some() => return fail("bad request: page cannot be used with a cursor"),
-    Some(_) => q.range("page", 1, 100_000, 1)?,
-    None => 1,
-  };
-  let filter = format!("{}|{:?}|{:?}|{from}|{to}|{desc}|{limit}|{:?}", p.id(), script.as_deref().map(hex), ticker, action);
-  let after = cursor.as_deref().map(|c| cursor_read(c, &filter, rd.tip)).transpose()?;
-  let base = match (&script, &ticker) {
-    (Some(s), _) => p.key(b'A', &[&lscript(s)]),
-    (None, Some(t)) => k(&[b"tY", t.as_bytes(), &[0]]),
-    (None, None) => unreachable!(),
-  };
-  let at = |h: u32, i: u32| k(&[&base, &be32(h), &be32(i)]);
-  let lo = at(from, 0);
-  let hi = at(to, u32::MAX);
-  let (lower_b, upper_b) = match (after, desc) {
-    (Some((h, i)), false) => (Bound::Excluded(at(h, i)), Bound::Included(hi)),
-    (Some((h, i)), true) => (Bound::Included(lo), Bound::Excluded(at(h, i))),
-    (None, _) => (Bound::Included(lo), Bound::Included(hi)),
-  };
-  let mut skip = (page as usize - 1) * limit;
-  let mut rows: Vec<(u32, u32, Value)> = Vec::new();
-  let mut more = false;
-  let mut err = None;
-  let lb = match &lower_b {
-    Bound::Included(x) => Bound::Included(x.as_slice()),
-    Bound::Excluded(x) => Bound::Excluded(x.as_slice()),
-    Bound::Unbounded => Bound::Unbounded,
-  };
-  let ub = match &upper_b {
-    Bound::Included(x) => Bound::Included(x.as_slice()),
-    Bound::Excluded(x) => Bound::Excluded(x.as_slice()),
-    Bound::Unbounded => Bound::Unbounded,
-  };
-  let mut scanned = 0usize;
-  rd.db
-    .visit(&rd.r, lb, ub, desc, &mut |key, _| {
-      scanned += 1;
-      if scanned > 1_000_000 {
-        err = Some("search budget exhausted; narrow the query".to_string());
-        return Ok(false);
-      }
-      let n = key.len();
-      let (h, i) = (u32_at(key, n - 8), u32_at(key, n - 4));
-      let entry: Value = match rd.db.get_json(&rd.r, &p.key_activity(h, i))? {
-        Some(v) => v,
-        None => return Ok(true),
-      };
-      if action.as_deref().is_some_and(|a| entry["action"] != a) || ticker.as_deref().is_some_and(|t| entry["ticker"] != t) {
-        return Ok(true);
-      }
-      if skip > 0 {
-        skip -= 1;
-        return Ok(true);
-      }
-      if rows.len() == limit {
-        more = true;
-        return Ok(false);
-      }
-      rows.push((h, i, entry));
-      Ok(true)
-    })
-    .map_err(internal)?;
-  if let Some(e) = err {
-    return fail(e);
-  }
-  let next = if more { rows.last().map(|(h, i, _)| cursor_make(&filter, rd.tip, *h, *i)) } else { None };
-  let data: Vec<Value> = rows
-    .into_iter()
-    .map(|(h, _, mut e)| {
-      e["block_hash"] = json!(rd.hash_of(h));
-      e["timestamp"] = json!(rd.chain.block_time(h));
-      e
-    })
-    .collect();
-  Ok(json!({"indexed_tip": rd.tip, "checkpoint": {"height": rd.tip, "block_hash": rd.hash_of(rd.tip)},
-    "coverage": {"from_height": from, "through_height": to, "complete_for_requested_range": true, "accepted_activity_only": true},
-    "data": data, "next_cursor": next}))
+/// The text that claimed block `n`
+fn map_name(n: u32) -> String {
+  format!("{n}{}", crate::maps::suffix())
 }
 
 fn claim(rd: &Rd, q: &Q, p: Plugin) -> Res {
   let key = q.req("key")?;
-  let reg: Option<Registration> = match p {
+  let found: Option<(String, Option<u32>, u32)> = match p {
     Plugin::Names => {
       // Bitcoin: a name as OPI's SNS reads it (any one-dot name); Litecoin: a .ltc name
       let name = match crate::chain() {
@@ -931,17 +760,18 @@ fn claim(rd: &Rd, q: &Q, p: Plugin) -> Res {
       let Some(name) = name else {
         return fail(if crate::chain() == crate::Chain::Bitcoin { "bad request: invalid name" } else { "bad request: invalid .ltc name" });
       };
-      rd.json(&key_name(&name))?
+      rd.seq_at(&key_name(&name))?.map(|seq| (name, None, seq))
     }
     _ => {
       let Some(n) = (!key.is_empty() && key.len() <= 10 && key.bytes().all(|b| b.is_ascii_digit())).then(|| key.parse::<u32>().ok()).flatten() else {
         return fail("bad request: invalid litemap number");
       };
-      rd.json(&key_claim(n))?
+      rd.seq_at(&key_claim(n))?.map(|seq| (map_name(n), Some(n), seq))
     }
   };
-  let Some(reg) = reg else { return fail("record not found at the indexed tip") };
-  let insc = rd.tracked(reg.seq)?;
+  let Some((name, claimed_height, seq)) = found else { return fail("record not found at the indexed tip") };
+  let insc = rd.places(|p| p.insc(seq))?;
+  let reg = Registration { name, claimed_height, seq, id: insc.id.clone(), number: insc.number, height: insc.height };
   Ok(json!({"indexed_tip": rd.tip, "data": record(&reg, &insc), "next_cursor": null}))
 }
 
@@ -952,26 +782,34 @@ fn search(rd: &Rd, q: &Q, p: Plugin) -> Res {
     let prefix = lower(&q.text("prefix")?.unwrap_or_default());
     let alt = prefix.strip_suffix('ς').map(|x| format!("{x}σ"));
     let ns = q.text("namespace")?;
-    let mut hits: Vec<Registration> = Vec::new();
+    let mut hits: Vec<(String, u32)> = Vec::new();
     let mut more = false;
     for pre in std::iter::once(prefix.clone()).chain(alt) {
       let start = &pre.as_bytes()[..pre.len().min(crate::store::KEY_TEXT_MAX)];
-      rd.visit_prefix(&k(&[b"nR", start]), &mut |_, v| {
-        let reg: Registration = serde_json::from_slice(v).map_err(|e| e.to_string())?;
-        if !reg.name.starts_with(pre.as_str()) || after.as_deref().is_some_and(|a| reg.name.as_str() <= a) || ns.as_deref().is_some_and(|n| domain(&reg.name) != n) {
+      rd.visit_prefix(&k(&[b"nR", start]), &mut |key, v| {
+        let seq = seq_of(v)?;
+        // a long name's key holds only its start and hash: the text stands under its number
+        let name = if key.len() > 2 + crate::store::KEY_TEXT_MAX {
+          rd.db.get(&rd.r, &key_name_asset(seq))?.ok_or("names: name missing")?
+        } else {
+          key[2..].to_vec()
+        };
+        let name = String::from_utf8(name).map_err(|_| "names: name unreadable")?;
+        if !name.starts_with(pre.as_str()) || after.as_deref().is_some_and(|a| name.as_str() <= a) || ns.as_deref().is_some_and(|n| domain(&name) != n) {
           return Ok(true);
         }
-        hits.push(reg);
+        hits.push((name, seq));
         Ok(hits.len() <= limit * 2 + 1)
       })?;
     }
-    hits.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-    hits.dedup_by(|a, b| a.name == b.name);
+    hits.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    hits.dedup_by(|a, b| a.0 == b.0);
     if hits.len() > limit {
       more = true;
       hits.truncate(limit);
     }
-    let next = if more { hits.last().map(|r| r.name.clone()) } else { None };
+    let next = if more { hits.last().map(|r| r.0.clone()) } else { None };
+    let hits = rd.regs(hits.into_iter().map(|(n, seq)| (n, None, seq)).collect())?;
     return Ok(json!({"prefix": prefix, "namespace": ns, "limit": limit, "has_more": more, "next_after": next,
       "names": hits.iter().map(name_view).collect::<Vec<_>>()}));
   }
@@ -996,13 +834,14 @@ fn search(rd: &Rd, q: &Q, p: Plugin) -> Res {
       if a <= b {
         let mut stop = false;
         rd.db
-          .visit(&rd.r, Bound::Included(&key_claim(a as u32)), Bound::Included(&key_claim(b as u32)), false, &mut |_, v| {
+          .visit(&rd.r, Bound::Included(&key_claim(a as u32)), Bound::Included(&key_claim(b as u32)), false, &mut |key, v| {
             if hits.len() == limit {
               more = true;
               stop = true;
               return Ok(false);
             }
-            hits.push(serde_json::from_slice::<Registration>(v).map_err(|e| e.to_string())?);
+            let h = u32_at(key, 2);
+            hits.push((map_name(h), Some(h), seq_of(v)?));
             Ok(true)
           })
           .map_err(internal)?;
@@ -1017,7 +856,8 @@ fn search(rd: &Rd, q: &Q, p: Plugin) -> Res {
       hi = hi * 10 + 9;
     }
   }
-  let next = if more { hits.last().and_then(|r| r.claimed_height).map(|h| h.to_string()) } else { None };
+  let next = if more { hits.last().and_then(|r| r.1).map(|h| h.to_string()) } else { None };
+  let hits = rd.regs(hits)?;
   Ok(json!({"prefix": prefix, "limit": limit, "has_more": more, "next_after": next,
     (Plugin::Litemaps.id()): hits.iter().map(map_view).collect::<Vec<_>>()}))
 }
@@ -1218,15 +1058,6 @@ fn address_transfers(rd: &Rd, q: &Q) -> Res {
   Ok(json!({"indexed_tip": rd.tip, "data": data, "total": total, "page": page, "limit": limit, "next_cursor": null}))
 }
 
-fn inscription_transaction(rd: &Rd, q: &Q) -> Res {
-  let t = q.req("transaction")?;
-  if t.len() != 64 || unhex(&t).is_none() {
-    return fail("bad request: invalid transaction");
-  }
-  let id = rd.db.get(&rd.r, &crate::ltc20::key_reveal(&t.to_ascii_lowercase())).map_err(internal)?.map(|v| String::from_utf8_lossy(&v).to_string());
-  Ok(json!({"indexed_tip": rd.tip, "data": id, "next_cursor": null}))
-}
-
 fn status(sink: &ProtocolsSink, chain: &dyn ProtoChain, r: &RoTxn, db: &Db, done: Option<u32>) -> Res {
   let cfg = sink.config();
   let start = cfg.start;
@@ -1254,7 +1085,7 @@ fn status(sink: &ProtocolsSink, chain: &dyn ProtoChain, r: &RoTxn, db: &Db, done
       "database_rows": {"state": rows, "blocks": 0, "undo": 0, "metadata": 0, "owners": 0, "owner_ids": 0,
         "activity_events": 0, "activity_lookups": 0, "total": rows},
       "storage_format": "chaind-lmdb",
-      "activity": {"version": 1, "live_from_height": start, "token_backfill_complete": true, "completed_token_plugins": [Plugin::Ltc20.id()]},
+      "activity": null,
       "initial_sync": null,
     },
     "runtime": {"phase": phase, "source_tip": source_tip, "source_online": true, "last_error": null, "last_reorg_depth": 0},
@@ -1287,16 +1118,6 @@ pub fn rfc3339(t: u32) -> String {
   let m = if mp < 10 { mp + 3 } else { mp - 9 };
   let y = if m <= 2 { y + 1 } else { y };
   format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
-}
-
-#[allow(dead_code)]
-fn first(s: &str) -> Option<String> {
-  first_word(s)
-}
-
-#[allow(dead_code)]
-fn tracked_key(seq: u32) -> Vec<u8> {
-  key_tracked(seq)
 }
 
 #[cfg(test)]
