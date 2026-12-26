@@ -20,7 +20,9 @@
 
 use super::*;
 use arcade_chain::params::ChainParams;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 /// Ketten mit eigenem Knoten: (Netz, Name, Einheit, Lese-Port von chaind-ng)
 /// (Nutzer 2026-12-21: Wallet wie Teilen dynamisch, keine feste Liste) die Ketten aus share::chains(): jede, die chaind
@@ -653,11 +655,52 @@ fn own_hint(port: &str, min: f64, round: impl Fn(f64) -> f64) -> Value {
     }
 }
 
-/// Ein Vorschlag aus dem Mempool (sat/vByte): eigener Knoten - der naechste Block nachgebaut (Platz: Mindest);
-/// geliehen - estimatesmartfee des Teilers fuer 2 Bloecke (sein Wort). Nie unter der Mindestgebuehr.
+/// Der letzte Gebuehren-Vorschlag einer Kette, fuer alle derselbe
+#[derive(Default)]
+struct Hint {
+    at: Option<Instant>,
+    v: Value,
+    asking: Option<Instant>,
+}
+impl Hint {
+    /// Gilt er noch? Die Seite fragt alle 15 s (Nutzer 2026-12-26). Eigener Mempool: 10 s. Geliehene Kette: 60 s, denn dort zaehlt
+    /// jede Frage an einen Teiler gegen unsere 10 Pakete je Minute (share.rs); ohne Antwort nach 15 s noch einmal.
+    fn holds(&self, src: Src) -> bool {
+        let keep = match src {
+            Src::Own(_) => 10,
+            Src::Borrowed if self.v["suggest"].is_null() => 15,
+            Src::Borrowed => 60,
+        };
+        self.at.is_some_and(|t| t.elapsed().as_secs() < keep)
+    }
+}
+
+/// Ein Vorschlag aus dem Mempool (sat/vByte), kurz gemerkt (Hint). Einen Teiler fragt immer nur einer: haengt er, warten die
+/// anderen nicht mit, sie bekommen den letzten Stand.
 pub fn fee_hint(net: &str) -> Value {
+    static H: Mutex<BTreeMap<String, Hint>> = Mutex::new(BTreeMap::new());
     let min = min_rate(net);
     let Ok((_, src)) = chain_of(net) else { return json!({"min": min}) };
+    {
+        let mut m = H.lock().unwrap();
+        let h = m.entry(net.to_string()).or_default();
+        if h.holds(src) {
+            return h.v.clone();
+        }
+        if src == Src::Borrowed && h.asking.is_some_and(|t| t.elapsed().as_secs() < 30) {
+            return if h.v.is_null() { json!({"min": min, "note": "Asking the arcades that share this chain …"}) } else { h.v.clone() };
+        }
+        h.asking = Some(Instant::now());
+    }
+    let v = hint_now(net, src, min);
+    let h = Hint { at: Some(Instant::now()), v: v.clone(), asking: None };
+    H.lock().unwrap().insert(net.to_string(), h);
+    v
+}
+
+/// Eigener Knoten - der naechste Block nachgebaut (Platz: Mindest); geliehen - estimatesmartfee des Teilers fuer 2 Bloecke
+/// (sein Wort). Nie unter der Mindestgebuehr.
+fn hint_now(net: &str, src: Src, min: f64) -> Value {
     let round = |x: f64| (x * 10.0).ceil() / 10.0;
     match src {
         // ARCADE: feste Saetze der Kette (arcnode estimatesmartfee), der Mempool sagt nichts dazu
@@ -726,6 +769,23 @@ pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, Stri
             Ok(lent_coins(&e))
         }
     }
+}
+
+/// Dieselben Coins nur zum Ansehen (Nutzer 2026-12-26: "Coins bleiben sichtbar, waehrend der Index nachzieht"): liegt unser
+/// Index zurueck, der Stand bis Block `height` von `tip`, egal wie weit. Ausgegeben wird damit nichts: jeder Sender fragt
+/// weiter coins_on, und das gibt nach mehr als SEND_LAG Bloecken Rueckstand keine her.
+pub fn coins_shown(app: &App, net: &str, address: &str) -> Result<Value, String> {
+    let (p, src) = chain_of(net)?;
+    let Src::Own(port) = src else { return coins_on(app, net, address).map(|c| json!({"coins": c})) };
+    let script = hex::decode(script_to(p, address)?).unwrap_or_default();
+    kind_of(&script).ok_or("This address type is not kept here.")?;
+    let behind = own_stage(net, port)?.err();
+    let mut v = json!({"coins": own_coins(net, port, address, p)?});
+    if let Some((h, tip)) = behind {
+        v["height"] = json!(h);
+        v["tip"] = json!(tip);
+    }
+    Ok(v)
 }
 
 /// Die Coins mehrerer Adressen in einer Frage, je mit "address" (alte Arcade-Adressen, oldaddr.rs; auch Taproot, das hier

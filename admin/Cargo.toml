@@ -35,6 +35,11 @@ flate2 = "1"
 # Test: HTLC-Ausgaben auf tLTC/tBTC durch Bitcoin Cores Skript-Pruefung
 bitcoinconsensus = { path = "../chaind/vendor/bitcoinconsensus" }
 
+# tiny_http mit einer Korrektur (vendor/tiny_http/src/util/task_pool.rs, 2026-12-26): kamen mehrere Verbindungen zugleich, blieben
+# manche Anfragen liegen, bis irgendeine andere Verbindung zuging
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
+
 [profile.release]
 opt-level = "s"
 lto = true

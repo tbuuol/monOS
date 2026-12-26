@@ -1,0 +1,26 @@
+# tiny_http 0.12.0 (https://github.com/tiny-http/tiny-http, MIT OR Apache-2.0) with one fix for monOS, see src/util/task_pool.rs
+# ("monOS fix"). Without the TLS features and the test dependencies of the original: the admin speaks plain HTTP to Caddy only.
+[package]
+edition = "2018"
+name = "tiny_http"
+version = "0.12.0"
+authors = ["pierre.krieger1708@gmail.com", "Corey Farwell <coreyf@rwell.org>"]
+description = "Low level HTTP server library"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tiny-http/tiny-http"
+
+[lib]
+doctest = false
+
+[dependencies]
+ascii = "1.0"
+chunked_transfer = "1"
+httpdate = "1.0.2"
+log = "0.4.4"
+
+[features]
+default = []
+# named so that the cfg(feature = ...) of the original source stay known; not usable here
+ssl = []
+ssl-openssl = []
+ssl-rustls = []
