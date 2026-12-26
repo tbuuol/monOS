@@ -541,12 +541,23 @@ impl Chain {
         }
     }
 
+    /// The id the best chain has at a height, up to its best header only: after a reorg to a shorter branch with more work
+    /// (or a dropped branch) headers.dat still holds the old headers above the tip. Taken for the chain, a late block of
+    /// the old branch was stored above the tip, and the right block of that height was never asked for (tLTC 5180667,
+    /// 2026-12-26: the index stopped a few blocks later at a missing coin).
+    fn best_id(&self, height: u32) -> Option<Hash256> {
+        if height > self.htip() {
+            return None;
+        }
+        self.store.id_at(height)
+    }
+
     /// Ask again for heights that did not come. Always with the id the best chain has at that height NOW: a task asked
     /// before a reorg carries ids of the old branch, which peers ignore (Core sends no notfound for an unknown block),
     /// so requeueing those ids would ask for them forever (tBTC 2026-12-01: stuck at 164264 after a reorg).
     pub(crate) fn requeue(&self, t: Vec<(u32, Hash256)>) {
         let stored = self.stored();
-        let t: Vec<_> = t.into_iter().filter(|x| x.0 > stored).filter_map(|(h, _)| self.store.id_at(h).map(|id| (h, id))).collect();
+        let t: Vec<_> = t.into_iter().filter(|x| x.0 > stored).filter_map(|(h, _)| self.best_id(h).map(|id| (h, id))).collect();
         if !t.is_empty() {
             self.sched.lock().unwrap().requeue.push_back(t);
         }
@@ -556,7 +567,7 @@ impl Chain {
     /// A block that came for `height` with `id`, which the best chain no longer has there (a reorg while it was asked
     /// for): the height is asked again with the id it has now, unless the right block already waits in `pending`.
     fn ask_again_if_stale(&self, height: u32, id: Hash256, pending: &BTreeMap<u32, (Hash256, Vec<u8>)>) {
-        let now = self.store.id_at(height);
+        let now = self.best_id(height);
         if height <= self.stored() || now.is_none() || now == Some(id) {
             return;
         }
@@ -1114,8 +1125,8 @@ impl Chain {
                     let len = raw.len() as u64;
                     match ok {
                         // only a block of the best chain as it is now; one of an old branch waiting here gives way
-                        Ok(()) if height > self.stored() && self.store.id_at(height) == Some(id)
-                            && pending.get(&height).map_or(true, |(old, _)| self.store.id_at(height) != Some(*old)) =>
+                        Ok(()) if height > self.stored() && self.best_id(height) == Some(id)
+                            && pending.get(&height).map_or(true, |(old, _)| self.best_id(height) != Some(*old)) =>
                         {
                             if let Some((_, old)) = pending.insert(height, (id, raw)) {
                                 self.mem.give_back(&self.name, old.len() as u64);
@@ -1154,7 +1165,7 @@ impl Chain {
                 while let Some((id, raw)) = pending.remove(&(stored + 1)) {
                     let len = raw.len() as u64;
                     // a reorg may have changed the id at this height since it was asked for
-                    if self.store.id_at(stored + 1) == Some(id) {
+                    if self.best_id(stored + 1) == Some(id) {
                         if let Err(e) = self.store.put_block(stored + 1, &raw) {
                             self.log(&format!("{e}"));
                             self.mem.give_back(&self.name, len);
@@ -1165,7 +1176,7 @@ impl Chain {
                         stored += 1;
                         self.mem.give_back(&self.name, len);
                     } else {
-                        if let Some(now) = self.store.id_at(stored + 1) {
+                        if let Some(now) = self.best_id(stored + 1) {
                             self.requeue(vec![(stored + 1, now)]);
                         }
                         self.mem.give_back(&self.name, len);
@@ -1483,6 +1494,36 @@ mod tests {
         c.ask_again_if_stale(4, b[1].0, &BTreeMap::new());
         c.ask_again_if_stale(2, a[1].0, &BTreeMap::new());
         assert!(c.next_task(16, Duration::from_millis(10)).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// tLTC 2026-12-26: our chain got shorter, headers.dat still holds the old header above the new tip, and the old
+    /// branch's block for that height comes late: it must not be stored, else the right block is never asked for.
+    #[test]
+    fn a_late_block_above_a_shortened_tip_is_not_stored() {
+        let d = tmp("abovetip");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        c.progress.live.store(true, Ordering::SeqCst);
+        let a = branch(&c, 0, 4, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(2, Ordering::SeqCst);
+        c.discard_from(3, a[2].0, Duration::from_secs(60), "test"); // the tip is 2 again, the file still holds 3 and 4
+        assert_eq!((c.htip(), c.store.id_at(3)), (2, Some(a[2].0)));
+        let write = |height: u32, id: Hash256, raw: &[u8]| {
+            let (tx, rx) = channel();
+            c.mem.charge(&c.name, raw.len() as u64);
+            tx.send(Msg::Block { height, id, ok: Ok(()), raw: raw.to_vec() }).unwrap();
+            drop(tx);
+            c.clone().writer_thread(rx); // ends with the channel
+        };
+        write(3, a[2].0, b"old");
+        assert_eq!((c.stored(), c.store.block(3)), (2, None));
+        // the right header comes, its block is asked for and stored
+        let b = branch(&c, 2, 1, 2);
+        assert_eq!(c.apply_headers(b.clone()).unwrap(), 3);
+        assert_eq!(c.next_task(16, Duration::from_millis(10)).unwrap(), vec![(3, b[0].0)]);
+        write(3, b[0].0, b"new");
+        assert_eq!((c.stored(), c.store.block(3).unwrap()), (3, b"new".to_vec()));
         let _ = std::fs::remove_dir_all(&d);
     }
 
