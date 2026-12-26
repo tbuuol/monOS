@@ -31,7 +31,10 @@ pub const SHARED: &[&str] = &[
 ];
 
 /// Security fix 2026-12-21 (B-06): methods that change what the node keeps for somebody (the swap watch set). On the
-/// share port only the admin service may call them: chaind looks up which uid opened the connection (/proc/net/tcp).
+/// share port only the admin service may call them: chaind looks up which uid opened the connection (/proc/net/tcp). It
+/// looks only when somebody calls one of them, once per connection: reading the long table costs more than most answers
+/// (2026-12-26).
+/// The client still waits for its answer then; the entry of a socket already closed belongs to uid 0, so it is refused.
 pub const ADMIN_ONLY: &[&str] = &["watchaddress", "unwatchaddress"];
 /// uid of monos-admin (the service that registers swap addresses)
 const ADMIN_UID: u32 = 1001;
@@ -117,6 +120,17 @@ pub fn write_cookie(path: &Path) -> Result<String, String> {
     Ok(cookie)
 }
 
+/// Wait until somebody connects, at most `ms`: then the loop looks again whether the chain stops. (Before 2026-12-26 it
+/// slept 100 ms between two looks, and every call of the site waited for that.)
+fn wait_for_client(l: &TcpListener, ms: i32) {
+    use std::os::fd::AsRawFd;
+    let mut p = libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one pollfd on the stack, for a listener that outlives the call
+    if unsafe { libc::poll(&mut p, 1, ms) } < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Start an endpoint: bound now (so a busy port is an error the caller sees), served by a thread that ends when the
 /// chain stops. `cookie`: Some = the cookie port, None = the share port (127.0.0.1 only).
 pub fn start(ctx: Arc<RpcCtx>, bind: &str, cookie: Option<String>) -> Result<JoinHandle<()>, String> {
@@ -145,17 +159,18 @@ pub fn start(ctx: Arc<RpcCtx>, bind: &str, cookie: Option<String>) -> Result<Joi
                         let (ctx, auth, mine) = (ctx.clone(), auth.clone(), open.clone());
                         let spawned = std::thread::Builder::new().name(format!("{name}-rpc-c")).spawn(move || {
                             let _ = s.set_nonblocking(false);
+                            let _ = s.set_nodelay(true);
                             let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-                            let admin = auth.is_some()
-                                || s.local_addr().ok().and_then(|l| local_peer_uid(peer, l)) == Some(ADMIN_UID);
-                            let _ = handle(&ctx, s, auth.as_deref(), admin);
+                            let (at, known) = (s.local_addr().ok(), std::cell::OnceCell::new());
+                            let admin = || *known.get_or_init(|| auth.is_some() || at.and_then(|l| local_peer_uid(peer, l)) == Some(ADMIN_UID));
+                            let _ = handle(&ctx, s, auth.as_deref(), &admin);
                             mine.fetch_sub(1, SeqCst);
                         });
                         if spawned.is_err() {
                             open.fetch_sub(1, SeqCst);
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_for_client(&l, 200),
                     Err(e) => {
                         log(&name, &format!("rpc accept: {e}"));
                         std::thread::sleep(Duration::from_millis(500));
@@ -166,8 +181,8 @@ pub fn start(ctx: Arc<RpcCtx>, bind: &str, cookie: Option<String>) -> Result<Joi
         .map_err(|e| e.to_string())
 }
 
-/// `admin`: the cookie port, or the share port opened by the admin service (may call ADMIN_ONLY)
-fn handle(ctx: &RpcCtx, s: TcpStream, auth: Option<&str>, admin: bool) -> std::io::Result<()> {
+/// `admin`: is this the cookie port, or the share port opened by the admin service (may call ADMIN_ONLY)?
+fn handle(ctx: &RpcCtx, s: TcpStream, auth: Option<&str>, admin: &dyn Fn() -> bool) -> std::io::Result<()> {
     let share = auth.is_none();
     let mut r = BufReader::new(s.try_clone()?);
     let mut w = s;
@@ -207,8 +222,7 @@ fn handle(ctx: &RpcCtx, s: TcpStream, auth: Option<&str>, admin: bool) -> std::i
         if !ok || len > MAX_BODY {
             let code = if ok { 400 } else { 401 };
             let reason = if ok { "Bad Request" } else { "Unauthorized" };
-            write!(w, "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
-            w.flush()?;
+            w.write_all(format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())?;
             return Ok(());
         }
         let mut body = vec![0u8; len];
@@ -229,19 +243,21 @@ fn handle(ctx: &RpcCtx, s: TcpStream, auth: Option<&str>, admin: bool) -> std::i
             400 => "Bad Request",
             _ => "Internal Server Error",
         };
-        write!(w, "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{out}", out.len(), if close { "Connection: close\r\n" } else { "" })?;
-        w.flush()?;
+        // head and answer in one write: many small ones wait for each other on an open connection
+        let mut msg = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n", out.len(), if close { "Connection: close\r\n" } else { "" });
+        msg.push_str(&out);
+        w.write_all(msg.as_bytes())?;
         if close {
             return Ok(());
         }
     }
 }
 
-fn one(ctx: &RpcCtx, c: &Value, share: bool, admin: bool) -> Value {
+fn one(ctx: &RpcCtx, c: &Value, share: bool, admin: &dyn Fn() -> bool) -> Value {
     let id = c["id"].clone();
     let p = c["params"].as_array().cloned().unwrap_or_default();
     let m = c["method"].as_str().unwrap_or("");
-    if share && !admin && ADMIN_ONLY.contains(&m) {
+    if share && ADMIN_ONLY.contains(&m) && !admin() {
         return json!({"result": null, "error": {"code": -32601, "message": format!("on the share port only the admin service may call {m}")}, "id": id});
     }
     match call(ctx, m, &p, share) {
@@ -810,6 +826,90 @@ mod http_tests {
         c.progress.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         h1.join().unwrap();
         h2.join().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// User 2026-12-26 (load times of the site): a call costs its work, not a pause of the endpoint. Before, every new
+    /// connection waited for the 100 ms sleep of the accepting loop, and an answer on an open connection 40 ms for the
+    /// reader's delayed ACK (it went out in many small writes).
+    #[test]
+    fn answers_come_without_a_pause() {
+        let (c, d) = chain(4);
+        let pool = Arc::new(Pool::new(64 << 20));
+        let mempool = Arc::new(std::sync::Mutex::new(crate::mempool::Mempool::new("t", pool.clone(), crate::mempool::TEST_MIN_FEE_PER_KB)));
+        let ctx = Arc::new(RpcCtx { chain: c.clone(), module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None, coins: None, txindex: None });
+        let a = free_port();
+        let h = start(ctx, &a, None).unwrap();
+        let body = r#"{"method":"getblockcount","params":[],"id":1}"#;
+
+        // the median, so that a busy machine does not fail it
+        let median = |mut v: Vec<Duration>| {
+            v.sort();
+            v[v.len() / 2]
+        };
+        // new connections, one after another: around 100 ms each with the old loop
+        let mut fresh = Vec::new();
+        for _ in 0..21 {
+            let t = std::time::Instant::now();
+            assert_eq!(ask(&a, None, body).0, 200);
+            fresh.push(t.elapsed());
+        }
+
+        // calls on one open connection: 44 ms each with the old writes
+        let s = TcpStream::connect(&a).unwrap();
+        s.set_nodelay(true).unwrap();
+        let (mut r, mut w) = (BufReader::new(s.try_clone().unwrap()), s);
+        let mut open = Vec::new();
+        for _ in 0..21 {
+            let t = std::time::Instant::now();
+            w.write_all(format!("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.strip_prefix("Content-Length: ") {
+                    len = n.trim().parse().unwrap();
+                }
+            }
+            let mut b = vec![0u8; len];
+            r.read_exact(&mut b).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["result"], json!(0));
+            open.push(t.elapsed());
+        }
+        let (fresh, open) = (median(fresh), median(open));
+        assert!(fresh < Duration::from_millis(30), "a new connection took {fresh:?}");
+        assert!(open < Duration::from_millis(30), "a call on an open connection took {open:?}");
+
+        // and it still ends with the chain, also while a client keeps its connection
+        c.progress.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t = std::time::Instant::now();
+        h.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Who opened the connection is looked up for the methods that need it and for nothing else
+    #[test]
+    fn the_caller_is_looked_up_only_when_it_matters() {
+        let (c, d) = chain(1);
+        let pool = Arc::new(Pool::new(64 << 20));
+        let mempool = Arc::new(std::sync::Mutex::new(crate::mempool::Mempool::new("t", pool.clone(), crate::mempool::TEST_MIN_FEE_PER_KB)));
+        let ctx = RpcCtx { chain: c, module: None, slot: Arc::new(InitSlot::new()), pool, mempool, relay: None, coins: None, txindex: None };
+        let looked = std::cell::Cell::new(0);
+        let (yes, no) = (|| { looked.set(looked.get() + 1); true }, || { looked.set(looked.get() + 1); false });
+        let refused = |v: &Value| v["error"]["message"].as_str().is_some_and(|m| m.contains("only the admin service"));
+
+        assert_eq!(one(&ctx, &json!({"method": "getblockcount", "id": 1}), true, &no)["result"], json!(0));
+        assert!(!refused(&one(&ctx, &json!({"method": "watchaddress", "params": ["x"], "id": 1}), false, &no)), "the cookie port");
+        assert_eq!(looked.get(), 0);
+        for m in ADMIN_ONLY {
+            assert!(refused(&one(&ctx, &json!({"method": m, "params": ["x"], "id": 1}), true, &no)), "{m}");
+            assert!(!refused(&one(&ctx, &json!({"method": m, "params": ["x"], "id": 1}), true, &yes)), "{m}");
+        }
+        assert_eq!(looked.get(), 2 * ADMIN_ONLY.len());
         let _ = std::fs::remove_dir_all(&d);
     }
 
