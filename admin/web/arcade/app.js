@@ -720,9 +720,8 @@ const hasTokens = () => ['ltc', 'ltctest', 'btctest'].includes(curChain);
 const hasOrd = () => hasTokens();
 // MoonBrix-Reiter: Kotia (2026-12-19), Litecoin Testnet4 + Litecoin (Nutzer 2026-12-20: fuer alle, folgt der Wallet-Kette),
 // in beiden Ebenen (Nutzer 2026-12-24: fehlte in der Arcade-Ebene)
-// Bitcoin und tBTC nur fuer das Konto, das dort aktiviert (Nutzer 2026-12-25); fuer alle erst, wenn er es sagt
-const mbOwner = () => !!me && mine?.address === me.address && mine.shown === MBL.OWNER_NAME;
-const hasMb = () => (curChain === ACC || curChain === 'ltctest' || curChain === 'ltc' || (['btc', 'btctest'].includes(curChain) && mbOwner()));
+// Bitcoin und tBTC seit der Aktivierung dort auch fuer alle (Nutzer 2026-12-26)
+const hasMb = () => [ACC, 'ltctest', 'ltc', 'btctest', 'btc'].includes(curChain);
 // mit MWEB gewaehlt keine Protokoll-Reiter (Omni/Ord/MoonBrix leben auf den normalen Adressen)
 const hasTabs = () => (hasTokens() || hasOrd() || hasMb()) && curType() !== 'mweb';
 const tabKey = () => (curChain === ACC ? 'arcade-kot-tab' : 'arcade-ltctest-tab');
@@ -863,8 +862,6 @@ function walletArea() {
   actCard();
   ltcActCard();
   renewCard();
-  // Bitcoin: ob dies das Konto ist, das MoonBrix dort aktiviert, steht erst nach dem Lesen seiner IPs fest
-  if (me && mine?.address !== me.address && ['btc', 'btctest'].includes(curChain)) loadMine().then(() => { if (mbOwner() && area() === 'wallet' && ['btc', 'btctest'].includes(curChain) && !$('#mbpane') && !busyNow) walletArea(); });
 }
 
 // Coins von den alten Arcade-Adressen (oldaddr.js, Nutzer 2026-12-25): der Kasten erscheint nur, wenn dort etwas liegt
