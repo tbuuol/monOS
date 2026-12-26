@@ -6,10 +6,10 @@
 //
 // Grosse Dateien (Plan 2026-12-25, Paket 5): putFile teilt sie auf - eine Transaktion teilt die Coins auf, dann je Teil ein
 // Befehl 14, zuletzt der Kopf (15). Senden ueber das Mesh fuer Ketten ohne eigenen Knoten (hier laufen alle drei selbst).
-import * as C from './crypto.js?v=15';
-import * as W from './wallet.js?v=14';
-import * as T from './ordtx.js?v=2';
-import * as D from './ord.js?v=17';
+import * as C from './crypto.js?v=17';
+import * as W from './wallet.js?v=15';
+import * as T from './ordtx.js?v=3';
+import * as D from './ord.js?v=18';
 import * as MB from './moonbrix.js?v=4';
 
 let X = null;

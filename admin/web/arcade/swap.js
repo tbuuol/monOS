@@ -8,8 +8,8 @@
 //   Maker: label "maker:<x>:<n>:<y>:<m>:<dmin>:<exp>" (alles steht im Angebot auf der Kette -> wiederherstellbar)
 //   Taker: label "taker:<offer txid>";  Secret S = HMAC-SHA256(Taker-Schluessel, offer txid), H = sha256(S)
 // Der Taker sperrt zuerst und haelt deshalb das Secret. Texte der Seite auf Englisch (Nutzer 2026-12-08).
-import * as C from './crypto.js?v=15';
-import * as W from './wallet.js?v=14';
+import * as C from './crypto.js?v=17';
+import * as W from './wallet.js?v=15';
 
 let X = null;          // Hilfen aus app.js (setup)
 let ov = null;         // letzte Antwort von /api/swaps

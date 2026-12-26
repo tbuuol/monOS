@@ -13,8 +13,8 @@
 // Signieren: Legacy wie bisher (crypto.js signTx, mit Kotias Zeitfeld); SegWit nach BIP143 (Signatur-Hash) und BIP144
 // (Serialisierung mit Witness). Die Box prueft danach, dass es die angebotene Transaktion ist; ungueltige Signaturen nimmt
 // der Knoten nicht an (es geht also nichts verloren, es kommt nur ein Fehler).
-import * as C from './crypto.js?v=15';
-import * as T from './ordtx.js?v=2';
+import * as C from './crypto.js?v=17';
+import * as T from './ordtx.js?v=3';
 
 export const TYPES = ['legacy', 'nested', 'native'];
 export const TYPE_NAMES = { legacy: 'Legacy', nested: 'Nested SegWit', native: 'Native SegWit', taproot: 'Taproot' };
@@ -80,22 +80,19 @@ const b58 = (version, payload) => {
   return s;
 };
 
+const rootOf = (words) => C.HDKey.fromMasterSeed(C.mnemonicToSeed(C.normalizeWords(words)));
+const keyOf = (k) => ({ priv: k.privateKey, pub: C.bytesToHex(k.publicKey), h160: C.hash160(k.publicKey), pubBytes: k.publicKey });
 /** Der Schluessel eines Typs auf einer Kette: {priv, pub (hex), h160 (bytes)} */
-export function keyFor(words, c, type) {
-  const seed = C.mnemonicToSeed(C.normalizeWords(words));
-  const k = C.HDKey.fromMasterSeed(seed).derive(pathOf(c, type));
-  return { priv: k.privateKey, pub: C.bytesToHex(k.publicKey), h160: C.hash160(k.publicKey), pubBytes: k.publicKey };
-}
+export function keyFor(words, c, type) { return keyOf(rootOf(words).derive(pathOf(c, type))); }
 
 /** Alle Schluessel eines anderen Coin-Types auf den Plaetzen 0..slots-1 (alte Arcade-Adressen, oldaddr.js), in einem
  *  Durchgang: [{type, path, address, key}] */
 export function keysAt(words, c, coin, slots, types) {
-  const root = C.HDKey.fromMasterSeed(C.mnemonicToSeed(C.normalizeWords(words))), out = [];
+  const root = rootOf(words), out = [];
   for (const type of types) {
     const base = `m/${PURPOSE[type]}'/${coin}'/0'/0`, node = root.derive(base);
     for (let i = 0; i < slots; i++) {
-      const k = node.deriveChild(i);
-      const key = { priv: k.privateKey, pub: C.bytesToHex(k.publicKey), h160: C.hash160(k.publicKey), pubBytes: k.publicKey };
+      const key = keyOf(node.deriveChild(i));
       out.push({ type, path: `${base}/${i}`, address: addressOf(c, type, key), key });
     }
   }
@@ -131,13 +128,26 @@ export function scriptOf(type, key) {
   throw new Error(`no script for address type ${type}`);
 }
 
-/** Alle Adressen eines Kontos: {chain: {legacy, nested?, native?, taproot?}} (nur oeffentliche Teile) */
+/** Alle Adressen eines Kontos: {chain: {legacy, nested?, native?, taproot?}} (nur oeffentliche Teile). Jede Stufe eines Pfads
+ *  wird nur einmal gerechnet (Ladezeiten, Nutzer 2026-12-26): die Test-Ketten haben denselben Pfad, m/44' alle zusammen */
 export function allAddresses(words, chains) {
-  const out = {};
+  const steps = new Map([['m', rootOf(words)]]), keys = new Map(), out = {};
+  const node = (path) => {
+    if (!steps.has(path)) {
+      const cut = path.lastIndexOf('/'), s = path.slice(cut + 1);
+      steps.set(path, node(path.slice(0, cut)).deriveChild(parseInt(s, 10) + (s.endsWith("'") ? 0x80000000 : 0)));
+    }
+    return steps.get(path);
+  };
+  const at = (c, t) => {
+    const path = pathOf(c, t);
+    if (!keys.has(path)) keys.set(path, keyOf(node(path)));
+    return addressOf(c, t, keys.get(path));
+  };
   for (const c of chains) {
     const a = {};
-    for (const t of typesOf(c)) a[t] = addressOf(c, t, keyFor(words, c, t));
-    if (c.chain === 'ltc' || c.chain === 'ltctest') a.taproot = addressOf(c, 'taproot', keyFor(words, c, 'taproot'));
+    for (const t of typesOf(c)) a[t] = at(c, t);
+    if (c.chain === 'ltc' || c.chain === 'ltctest') a.taproot = at(c, 'taproot');
     out[c.chain] = a;
   }
   return out;

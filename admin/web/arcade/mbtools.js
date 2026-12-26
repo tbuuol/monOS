@@ -8,8 +8,8 @@
 // Einfacher Name (Nutzer 2026-12-19): Name eingeben -> auf der oeffentlichen TLD "lwq" die naechste freie IP
 // ab 1.0.0.1 claimen (9), nach dem Block der IP den Namen geben (11). Grenze 1 IP je Adresse (MoonBrix-Vorgabe).
 
-import * as U from './upload.js?v=17';
-import * as T from './ordtx.js?v=2';
+import * as U from './upload.js?v=18';
+import * as T from './ordtx.js?v=3';
 import * as K from './mbtoken.js?v=2';
 
 let X = null;
@@ -237,6 +237,12 @@ export function namesRefresh() { if (sub === 'names' && shownIn && shownIn[0].is
 export function draw(view, act) {
   shownIn = [view, act];
   if (!kot() && !myAddr()) {
+    // entsperrt, nur die Kettenparameter fehlen noch: laden und dann zeichnen (Ladezeiten, Nutzer 2026-12-26)
+    if (X.acct() && !cpOf(net())) {
+      view.innerHTML = '<p class="muted">Loading …</p>'; act.innerHTML = '';
+      X.loadParams().then(() => { if (view.isConnected && shownIn[0] === view && cpOf(net())) draw(view, act); }, () => {});
+      return;
+    }
     view.innerHTML = `<h2>MoonBrix on ${e(NETS[net()])}</h2><p class="muted">Unlock the page: your ${e(NETS[net()])} address comes from your keys.</p>`;
     act.innerHTML = '';
     return;

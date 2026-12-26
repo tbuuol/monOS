@@ -6,7 +6,7 @@
 //   Scannen       Keychain.cpp ScanOutput: View-Tag, Unteradresse, Betrag/Nonce entmaskieren, Commitment, Ke pruefen
 //   Commitment    secp256k1-zkp blind_switch + pedersen_commit (Generatoren H und J aus dem Code)
 // Scan- und Spend-Key verlassen den Browser nie; die Box liefert jedem denselben ganzen Index.
-import * as C from './crypto.js?v=15';
+import * as C from './crypto.js?v=17';
 
 const P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
 const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
@@ -105,10 +105,11 @@ export function keysOf(words) {
   const B = point(root.derive("m/0'/100'/1'").publicKey);
   return { a, B };
 }
+/** Der Spend-Pubkey der Unteradresse i (Punkt): mehr braucht der Scan nicht */
+export const spendKey = (k, i) => k.B.add(mul(G, big(hashed('A', u32le(i), b32(k.a)))));
 /** Unteradresse i: {A, B} (Punkte) */
 export function subaddress(k, i) {
-  const off = big(hashed('A', u32le(i), b32(k.a)));
-  const Bi = k.B.add(mul(G, off));
+  const Bi = spendKey(k, i);
   return { A: mul(Bi, k.a), B: Bi };
 }
 const CHARS = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
