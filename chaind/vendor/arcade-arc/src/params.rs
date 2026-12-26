@@ -141,8 +141,9 @@ pub const BLOB_TEMPORARY: u64 = 90 * 24 * 3600;
 /// [`rules_v8`]. Version 9 (ord packs): see [`rules_v9`]. Version 10 (arc roots: canonical roots for merge-mined blocks,
 /// orphan listings replaced, docs/ARC-ROOTS.md; and the dunes family listed, [`RULES_DUNES`]): see [`rules_v10`].
 /// Version 11 (an audit pick of a superseded replica goes with it): see [`rules_v11`]. Version 12 (ord packs on every
-/// chain): see [`rules_v12`].
-pub const RULES_KNOWN: u32 = 12;
+/// chain): see [`rules_v12`]. Version 14 (HDPlay's journals listed): see [`RULES_HDPLAY`]. 13 names no rules: a proposal had
+/// the number when 14 was scheduled, and takes a later one.
+pub const RULES_KNOWN: u32 = 14;
 
 /// The testnet height rules version 6 starts at (CONSENSUS: set in the release that ships it, ahead of the tip; this is
 /// a placeholder until then). [`TESTNET`]'s schedule reads it.
@@ -178,11 +179,16 @@ pub const RULES_V10_HEIGHT: u64 = 15_000;
 pub const RULES_V11_HEIGHT: u64 = 16_700;
 
 /// The testnet height rules version 12 (ord packs on every chain, [`rules_v12`]) starts at (CONSENSUS): set ahead of
-/// the tip, which was 22,028 on 2026-12-23 (about five days of blocks ahead). The release that ships it must be out well
+/// the tip: first 25,000, moved to 24,000 on 2026-12-26 (Martin; the tip was 23,686), in v0.1.246. The release that ships it must be out well
 /// before this height: an arcade that doesn't know version 12 stops at this block. Not next to an epoch's end.
 /// [`TESTNET`]'s schedule reads it; nothing else names the number. Mainnet: not scheduled here (a mainnet that starts
 /// at a later version starts at 12).
-pub const RULES_V12_HEIGHT: u64 = 25_000;
+pub const RULES_V12_HEIGHT: u64 = 24_000;
+
+/// The testnet height rules version 14 (HDPlay's journals listed, [`RULES_HDPLAY`]) starts at (CONSENSUS): with version 12
+/// (Martin 2026-12-26), so a block from here says version 14. An arcade that knows only version 12 (v0.1.244, v0.1.245)
+/// stops at this block as an older one does. HDPlay itself starts on Dogecoin about then (arcade_ledger::hdplay::DOGE_FROM).
+pub const RULES_V14_HEIGHT: u64 = RULES_V12_HEIGHT;
 
 /// Whether rules version 4 applies to the block at `height` (testnet only so far; the height is set in the release
 /// that ships it, about a day ahead): Shibacoin, Bellscoin, Luckycoin and Junkcoin listed and the
@@ -286,9 +292,8 @@ pub fn dunes_listed(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= RULES_DUNES
 }
 
-/// The rules version from which the catalog takes HDPlay's journals (docs/HDPLAY.md, segment::FAMILY_HDPLAY): a
-/// proposal, the first version no other proposal takes (12 is ord packs on every chain, #209; 13 is #215's); no network
-/// schedules it yet, so they are sealed and kept, not paid.
+/// The rules version from which the catalog takes HDPlay's journals (docs/HDPLAY.md, segment::FAMILY_HDPLAY): the
+/// testnet from [`RULES_V14_HEIGHT`], mainnet not yet.
 pub const RULES_HDPLAY: u32 = 14;
 
 /// Whether the catalog takes HDPlay segments at `height` ([`RULES_HDPLAY`]): only where a network schedules it.
@@ -451,8 +456,8 @@ pub const TESTNET: Net = Net {
     // and older arcades would read it as an update to make.
     // Version 9 (ord packs in the catalog) from [`RULES_V9_HEIGHT`]: the schedule goes from 7 straight to 9. Version 10
     // (arc roots and the dunes family) from [`RULES_V10_HEIGHT`]. Version 11 (a superseded replica's audit picks go
-    // with it) from [`RULES_V11_HEIGHT`]. Version 12 (ord packs on every chain) from [`RULES_V12_HEIGHT`].
-    rules: &[(3, 0), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT), (9, RULES_V9_HEIGHT), (10, RULES_V10_HEIGHT), (11, RULES_V11_HEIGHT), (12, RULES_V12_HEIGHT)],
+    // with it) from [`RULES_V11_HEIGHT`]. Version 12 (ord packs on every chain) and 14 (HDPlay listed) from [`RULES_V14_HEIGHT`], as one entry: two versions can't start at one height, and a block there says 14.
+    rules: &[(3, 0), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT), (9, RULES_V9_HEIGHT), (10, RULES_V10_HEIGHT), (11, RULES_V11_HEIGHT), (14, RULES_V14_HEIGHT)],
     audit_period: AUDIT_PERIOD_BLOCKS,
     blob_window: BLOB_WINDOW,
     blob_temporary: BLOB_TEMPORARY,
@@ -517,10 +522,11 @@ mod tests {
         assert!(rules_v8(&v8_9, 2_000) && rules_v8(&v8_9, 3_000) && !rules_v9(&v8_9, 2_999));
         // The testnet's own schedule: 9 from its constant, straight after 7, and never 8 (work stamps are not
         // scheduled there); the versions before keep their heights.
-        assert_eq!(TESTNET.rules, &[(3, 0), (4, 1_000), (5, 2_150), (6, 2_725), (7, 4_247), (9, 13_000), (10, 15_000), (11, RULES_V11_HEIGHT), (12, RULES_V12_HEIGHT)]);
+        assert_eq!(TESTNET.rules, &[(3, 0), (4, 1_000), (5, 2_150), (6, 2_725), (7, 4_247), (9, 13_000), (10, 15_000), (11, RULES_V11_HEIGHT), (14, RULES_V14_HEIGHT)]);
         // Version 12 (ord packs on every chain) after 11, at a height not next to an epoch's end.
         assert!(RULES_V11_HEIGHT < RULES_V12_HEIGHT && !(80..100).contains(&(RULES_V12_HEIGHT % 100)));
-        assert_eq!((TESTNET.rules_at(RULES_V12_HEIGHT - 1), TESTNET.rules_at(RULES_V12_HEIGHT)), (11, 12));
+        assert_eq!((TESTNET.rules_at(RULES_V12_HEIGHT - 1), TESTNET.rules_at(RULES_V12_HEIGHT)), (11, 14));
+        assert!(!hdplay_listed(&TESTNET, RULES_V14_HEIGHT - 1) && hdplay_listed(&TESTNET, RULES_V14_HEIGHT) && !hdplay_listed(&MAINNET, u64::MAX));
         assert!(!rules_v12(&TESTNET, RULES_V12_HEIGHT - 1) && rules_v12(&TESTNET, RULES_V12_HEIGHT) && !rules_v12(&MAINNET, u64::MAX));
         assert_eq!(RULES_V9_HEIGHT, 13_000);
         assert!(RULES_V7_HEIGHT < RULES_V9_HEIGHT && !(80..100).contains(&(RULES_V9_HEIGHT % 100)));
@@ -533,7 +539,7 @@ mod tests {
         // Version 11 (a superseded replica's picks go with it) from its constant, straight after 10; not next to an
         // epoch's end; never on mainnet.
         assert!(RULES_V10_HEIGHT < RULES_V11_HEIGHT && !(80..100).contains(&(RULES_V11_HEIGHT % 100)));
-        assert_eq!((TESTNET.rules_at(RULES_V11_HEIGHT), TESTNET.rules_at(RULES_V12_HEIGHT - 1), TESTNET.rules_at(u64::MAX)), (11, 11, 12));
+        assert_eq!((TESTNET.rules_at(RULES_V11_HEIGHT), TESTNET.rules_at(RULES_V12_HEIGHT - 1), TESTNET.rules_at(u64::MAX)), (11, 11, 14));
         assert!(!rules_v11(&TESTNET, RULES_V11_HEIGHT - 1) && rules_v11(&TESTNET, RULES_V11_HEIGHT) && rules_v10(&TESTNET, RULES_V11_HEIGHT));
         assert!([0, RULES_V11_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX].iter().all(|h| rules_v11(&MAINNET, *h)));
         assert!(!rules_v10(&TESTNET, RULES_V10_HEIGHT - 1) && rules_v10(&TESTNET, RULES_V10_HEIGHT) && rules_v10(&TESTNET, u64::MAX));
