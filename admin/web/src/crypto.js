@@ -43,7 +43,14 @@ export const hash160 = (b) => ripemd160(sha256(b));
 export { bytesToHex, hexToBytes, wordlist };
 // Fuer wallet.js (Adressen aller Ketten, SegWit/Taproot-Signaturen): so wie im Bundle bis 2026-12-03 (ab9d8f4), das sie
 // beim Bauen zusaetzlich exportierte; seit dem Neubau 27e7f66 fehlten sie (Unlock leitete nichts mehr ab, 2026-12-08)
-export { HDKey, secp256k1, sha256, concatBytes, mnemonicToSeedSync as mnemonicToSeed, norm as normalizeWords };
+export { HDKey, secp256k1, sha256, concatBytes, seedNow as mnemonicToSeed, norm as normalizeWords };
+// Der Seed zu den Woertern (BIP39, 2048 Runden, rund 16 ms) wird in einem Zug oft gebraucht: je Kette und Adresstyp einmal.
+// Gemerkt nur, bis dieser Schritt des Skripts zu Ende ist (Nutzer 2026-12-26, Ladezeiten), danach vergessen.
+let seedOnce = null;
+function seedNow(words) {
+  if (seedOnce?.words !== words) { seedOnce = { words, seed: mnemonicToSeedSync(words) }; queueMicrotask(() => { seedOnce = null; }); }
+  return seedOnce.seed.slice();
+}
 // BIP340 (Taproot): Signaturen fuer Ord-Commit/Reveal im Hintergrund (Plan ord-tool 2026-12-11)
 export { schnorr };
 
@@ -59,7 +66,7 @@ export function address(pubkey, version = NETWORK.pubkeyhash) {
 export function account(words) {
   const w = norm(words);
   if (!validateMnemonic(w, wordlist)) throw new Error('Die Woerter stimmen nicht (Rechtschreibung oder Pruefsumme).');
-  const key = HDKey.fromMasterSeed(mnemonicToSeedSync(w)).derive(NETWORK.path);
+  const key = HDKey.fromMasterSeed(seedNow(w)).derive(NETWORK.path);
   return { priv: key.privateKey, pub: bytesToHex(key.publicKey), address: address(key.publicKey) };
 }
 
@@ -128,7 +135,7 @@ export function arcadePath(seed, path) {
 }
 /** Woerter wie die Arcades sie normalisieren (signin.js normalise) */
 export const normaliseWords = (w) => String(w || '').normalize('NFKD').toLowerCase().split(/\s+/).filter(Boolean).join(' ');
-const seedOf = (words) => mnemonicToSeedSync(normaliseWords(words));
+const seedOf = (words) => seedNow(normaliseWords(words));
 
 /** Anmeldeschluessel eines Kontos: {secret (32), pubkey (hex) = Konto-Kennung} */
 export function loginKey(words) {
@@ -147,7 +154,7 @@ export function messagingKey(words) {
 /** Der Schluessel der Mainnets (arcade-v1 keys.rs: BIP44 coin type 3 fuer PEP, DOGE, LTC, DGB, KOT, FLOP …; Testnetze
  *  nehmen coin type 1 = NETWORK.path): {pub, h160} (hex). Nur fuer die Anzeige der Adressen auf diesen Ketten. */
 export function mainKey(words) {
-  const key = HDKey.fromMasterSeed(mnemonicToSeedSync(norm(words))).derive("m/44'/3'/0'/0/0");
+  const key = HDKey.fromMasterSeed(seedNow(norm(words))).derive("m/44'/3'/0'/0/0");
   return { pub: bytesToHex(key.publicKey), h160: bytesToHex(hash160(key.publicKey)), priv: key.privateKey };
 }
 
@@ -161,15 +168,27 @@ export function fullAccount(words) {
 // Schluessel PBKDF2-HMAC-SHA512(Passwort). Gleiches Format => Konten gehen zwischen den Arcades und uns hin und her.
 export const ARCADE_ROUNDS = 600000;
 export const MIN_PASSWORD = 12;
+// Den Schluessel aus dem Passwort rechnet der Browser mit seiner eingebauten Funktion (Nutzer 2026-12-26, Ladezeiten): derselbe
+// Schluessel wie vorher, aber in rund 1 s statt 6-9 s. Gibt es sie nicht (Seite ohne HTTPS) oder lehnt sie ab: wie bisher.
+async function arcadeKey(password, salt, rounds) {
+  const pw = utf8ToBytes(password), subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    try {
+      const k = await subtle.importKey('raw', pw, 'PBKDF2', false, ['deriveBits']);
+      return new Uint8Array(await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-512', salt, iterations: rounds }, k, 256));
+    } catch { /* dann hier in JavaScript */ }
+  }
+  return pbkdf2Async(sha512, pw, salt, { c: rounds, dkLen: 32 });
+}
 export async function arcadeSeal(words, password) {
   const salt = randomBytes(16), nonce = randomBytes(12);
-  const key = await pbkdf2Async(sha512, utf8ToBytes(password), salt, { c: ARCADE_ROUNDS, dkLen: 32 });
+  const key = await arcadeKey(password, salt, ARCADE_ROUNDS);
   const sealed = gcm(key, nonce).encrypt(utf8ToBytes(normaliseWords(words)));
   return { kdf: 'PBKDF2-SHA512', iterations: ARCADE_ROUNDS, salt: bytesToHex(salt), nonce: bytesToHex(nonce), sealed: bytesToHex(sealed) };
 }
 export async function arcadeOpen(blob, password) {
   if (!blob || blob.kdf !== 'PBKDF2-SHA512' || !(blob.iterations >= 100000)) throw new Error('Unbekanntes Wallet-Format.');
-  const key = await pbkdf2Async(sha512, utf8ToBytes(password), hexToBytes(blob.salt), { c: blob.iterations, dkLen: 32 });
+  const key = await arcadeKey(password, hexToBytes(blob.salt), blob.iterations);
   let pt;
   try { pt = gcm(key, hexToBytes(blob.nonce)).decrypt(hexToBytes(blob.sealed)); } catch { throw new Error('Falsches Passwort.'); }
   return new TextDecoder().decode(pt);

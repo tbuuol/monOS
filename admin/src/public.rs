@@ -295,7 +295,8 @@ fn guest_name(addr: &str) -> String {
 }
 
 fn me(app: &App, p: &Pub, pk: &str) -> Out {
-    let a = p.accounts.lock().unwrap().get(pk).cloned().unwrap_or(Value::Null);
+    // gerade in einem anderen Tab abgemeldet: kein leeres Konto zeigen
+    let Some(a) = p.accounts.lock().unwrap().get(pk).cloned() else { return bad(401, "please sign in") };
     // das Konto in Kotia-Form (derselbe Schluessel, home.rs)
     let addr = crate::home::norm(a["address"].as_str().unwrap_or(""));
     // der Name: die IP, die das Konto am laengsten haelt (MoonBrix, names.rs)
@@ -423,9 +424,10 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
         }
         (_, path) if path.starts_with("/api/") => {
             let Some(pk) = me_pk else { return bad(401, "please sign in") };
-            // Lebenszeichen fuer die Erreichbarkeit im Swap-Markt (swaps.rs, 3 h)
-            if let Some(a) = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str() {
-                crate::swaps::seen(a);
+            // Lebenszeichen fuer die Erreichbarkeit im Swap-Markt (swaps.rs, 3 h); die Konten bleiben dabei nicht gesperrt
+            let from = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().map(String::from);
+            if let Some(a) = from {
+                crate::swaps::seen(&a);
             }
             // Atomic Swaps (Testnet, swaps.rs): Markt, Angebot, Annehmen, Sperren, vorsignierte Ausgaben, Push-Abo
             if path == "/api/swaps" || path.starts_with("/api/swaps/") {
@@ -675,6 +677,13 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 }
                 ("GET", "/api/coins") => {
                     let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or("").to_string();
+                    // show=1: nur zum Ansehen, auch solange der Index nachzieht (dann mit height und tip)
+                    if q("show=") == "1" {
+                        return match crate::wallets::coins_shown(app, &q("chain="), &q("addr=")) {
+                            Ok(v) => ok(v),
+                            Err(e) => bad(409, e),
+                        };
+                    }
                     match crate::wallets::coins_on(app, &q("chain="), &q("addr=")) {
                         Ok(c) => ok(json!({"coins": c})),
                         Err(e) => bad(409, e),
@@ -801,7 +810,7 @@ pub fn serve(app: Arc<App>, listen: String) {
     log(&format!("oeffentlich auf {listen} (Host {}, keine Nutzerdatenbank)", p.host));
     // Sicherheits-Fix 2026-12-20 (A-02/A-03): mehrere Worker lesen Anfragen (ein langsamer Body haelt nicht mehr alle
     // auf); die Routen selbst laufen weiter eine nach der anderen (ROUTE), wie vorher, damit sich nichts ueberholt
-    // (Konten, Claims, Startguthaben). Endet der Accept-Faden von tiny_http (z.B. keine fds mehr), endet der Prozess:
+    // (Konten, Claims, Startguthaben) - ausser reinen Abfragen (only_reads, Nutzer 2026-12-26). Endet der Accept-Faden von tiny_http (z.B. keine fds mehr), endet der Prozess:
     // admin-supervise startet ihn neu, statt dass 8091 still tot bleibt.
     let server = Arc::new(server);
     let route_lock = Arc::new(Mutex::new(()));
@@ -824,8 +833,28 @@ pub fn serve(app: Arc<App>, listen: String) {
     }
 }
 
-/// Wie viele Anfragen 8091 zugleich lesen darf (Sicherheits-Fix 2026-12-20, A-02)
-const PUBLIC_WORKERS: usize = 8;
+/// Wie viele Anfragen 8091 zugleich lesen darf (Sicherheits-Fix 2026-12-20, A-02); seit reine Abfragen nebeneinander laufen
+/// (2026-12-26), belegt jede einen Worker bis zu ihrer Antwort: 16 statt 8
+const PUBLIC_WORKERS: usize = 16;
+
+/// Reine Abfragen (Nutzer 2026-12-26, Ladezeiten: "Reine Abfragen warten nicht mehr aufeinander, alles andere laeuft weiter
+/// nacheinander"): sie aendern weder Konten noch Angebote noch sonst etwas auf der Box. Was hier NICHT steht, wartet auf
+/// die Anfrage davor - neue Wege gehoeren nur hierher, wenn sie wirklich nur lesen.
+fn only_reads(method: &str, path: &str) -> bool {
+    match method {
+        "GET" => {
+            matches!(path, "/api/home" | "/api/apps" | "/api/me" | "/api/chainparams" | "/api/feehint" | "/api/wallets" | "/api/coins" | "/api/mweb"
+                | "/api/dust" | "/api/payto" | "/api/faucet" | "/api/swaps" | "/api/omni/status")
+                || path.strip_prefix("/api/arc/").is_some_and(|op| {
+                    matches!(op, "me" | "msgs" | "waiting" | "name" | "payto" | "profile" | "follows" | "search" | "contacts")
+                })
+                || path.starts_with("/api/social/")
+        }
+        "POST" => matches!(path, "/api/wallets" | "/api/mb" | "/api/old/find" | "/api/omni/wallet" | "/api/omni/q" | "/api/ord/view"
+            | "/api/ord/content" | "/api/ord/check" | "/api/ord/mapblock"),
+        _ => false,
+    }
+}
 
 fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http::Request) {
     {
@@ -846,7 +875,7 @@ fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http:
         let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
         let r = Req { method: req.method().as_str(), path, query, body: &body, ip: if ip.is_empty() { "lokal".into() } else { ip }, cookie };
         let (code, v, set) = {
-            let _one_at_a_time = route_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _one_at_a_time = (!only_reads(r.method, r.path)).then(|| route_lock.lock().unwrap_or_else(|e| e.into_inner()));
             route(app, p, &r)
         };
         let mut resp = tiny_http::Response::from_string(v.to_string())
@@ -934,6 +963,26 @@ mod login_tests {
             hits: Default::default(),
             tickets: Default::default(),
             host: "test".into(),
+        }
+    }
+
+    /// Was etwas aendert (Anmeldung, Angebote, Senden, Zustimmungen, Abos, Faucet-Claim), laeuft weiter eine Anfrage nach der
+    /// anderen; ein Weg, den es nicht gibt, auch
+    #[test]
+    fn only_questions_run_side_by_side() {
+        for (m, p) in [("GET", "/api/me"), ("GET", "/api/coins"), ("POST", "/api/wallets"), ("POST", "/api/mb"), ("GET", "/api/feehint"),
+            ("GET", "/api/arc/msgs"), ("GET", "/api/social/feed_posts"), ("POST", "/api/ord/view"), ("POST", "/api/omni/q")] {
+            assert!(only_reads(m, p), "{m} {p} liest nur");
+        }
+        for (m, p) in [("GET", "/api/challenge"), ("POST", "/api/login"), ("POST", "/api/logout"), ("POST", "/api/me"), ("GET", "/api/lwq-ticket"),
+            ("POST", "/api/chainpay"), ("POST", "/api/chainmerge"), ("POST", "/api/chainsend"), ("POST", "/api/mwebsend"), ("POST", "/api/mbtx"),
+            ("POST", "/api/mbsplit"), ("POST", "/api/faucet"), ("POST", "/api/swaps"), ("POST", "/api/swaps/offer"), ("GET", "/api/swaps/probe"),
+            ("POST", "/api/push/ack"), ("POST", "/api/old/offer"), ("POST", "/api/omni/offer"), ("POST", "/api/omni/send"), ("POST", "/api/omni/reclaim"),
+            ("POST", "/api/ord/send"), ("POST", "/api/ord/etchings"), ("POST", "/api/ord/taproot"), ("POST", "/api/ord/inscribe"), ("POST", "/api/ord/mb"),
+            ("POST", "/api/arc/me"), ("POST", "/api/arc/profile"), ("POST", "/api/arc/contact"), ("POST", "/api/arc/claim"), ("POST", "/api/arc/send"),
+            ("POST", "/api/social/post"), ("POST", "/api/svcpay"), ("POST", "/api/viewer"), ("GET", "/api/sendreqs"), ("POST", "/api/state"),
+            ("POST", "/api/storage/x"), ("GET", "/api/access"), ("DELETE", "/api/me"), ("GET", "/api/coins/"), ("GET", "/")] {
+            assert!(!only_reads(m, p), "{m} {p} wartet");
         }
     }
 

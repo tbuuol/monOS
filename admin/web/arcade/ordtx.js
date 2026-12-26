@@ -7,7 +7,7 @@
 //     back to SegWit.
 //   * Runestones (ord runes): OP_RETURN OP_13 + LEB128 integers.
 // Signatures: BIP340 (crypto.js schnorr), sighash BIP341 (SIGHASH_DEFAULT). Tested against the BIP340/341 vectors.
-import * as C from './crypto.js?v=16';
+import * as C from './crypto.js?v=17';
 
 const te = new TextEncoder();
 const hex = (b) => C.bytesToHex(b);

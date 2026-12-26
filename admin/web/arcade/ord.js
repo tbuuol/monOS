@@ -6,9 +6,9 @@
 //   Rechts: "Ord actions".
 // Vorschau: Text als Text, Bilder nur als <img> aus einer data:-URL (dort laufen keine Skripte), alles andere als Download.
 
-import * as W from './wallet.js?v=14';
-import * as T from './ordtx.js?v=2';
-import * as C from './crypto.js?v=15';
+import * as W from './wallet.js?v=15';
+import * as T from './ordtx.js?v=3';
+import * as C from './crypto.js?v=17';
 import * as M from './blockmap.js?v=1';
 
 let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, cw, curType, setType, chain, chainParams, setBusy, txLink)

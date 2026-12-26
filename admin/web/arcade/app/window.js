@@ -36,7 +36,7 @@ async function get(url) {
 // Krypto erst bei Bedarf, dann auf die Heimat-Chain der Arcade gestellt (Adressform, Signatur-Praefix: crypto.js setHome)
 let HOMEP = null;   // /api/home (Kotia)
 async function loadC() {
-  const c = await import('../crypto.js?v=15');
+  const c = await import('../crypto.js?v=17');
   HOMEP = await get('/api/home').catch(() => null);
   c.setHome(HOMEP);
   return c;
@@ -671,7 +671,7 @@ async function unlockWith(pw, note) {
   let words;
   try { words = await C.arcadeOpen(blob, pw); } catch { throw new Error('The password is wrong.'); }
   // das Kotia-Konto (wallet.js homeAccount, Nutzer 2026-12-19: Electrum-Pfad 44'/10')
-  const W = await import('../wallet.js?v=14');
+  const W = await import('../wallet.js?v=15');
   let a = W.homeAccount(words, HOMEP.pkh);
   if (a.address !== me.address) throw new Error('These words do not belong to the signed-in account.');
   // eine App auf tPEP oder tARC: gespielt und gesendet wird mit dem Wallet ihrer Kette (44'/1', Nutzer 2026-12-22)
@@ -1012,7 +1012,7 @@ async function allowed(kind) {
 async function arcMod() {
   if (!AR) {
     AR = (async () => {
-      const m = await import('../arc.js?v=8');
+      const m = await import('../arc.js?v=9');
       arcMe = await get('/api/arc/me');
       const call = async (url, body) => {
         const res = await fetch(url, body === undefined ? { cache: 'no-store', credentials: 'same-origin' }
@@ -1506,7 +1506,7 @@ const doors = makeDoors({
   /** Der ARCADE-Schluessel des Spielers (m/44'/1'/0'/0/0), nach dem Ja der Karte schon offen */
   async arcadeKey() {
     if (!acct && !await this.one(() => keyCard('Unlock your words', [`${appInfo.name || 'This app'} asks a service in your name.`], 'Unlock', 'No'))) throw new Error('Cancelled.');
-    const W = await import('../wallet.js?v=14');
+    const W = await import('../wallet.js?v=15');
     me ??= await get('/api/arc/me');
     return { C, key: W.keyFor(acct.words, { chain: 'arctest', testnet: true }, 'legacy'), address: me.address };
   },

@@ -1,6 +1,6 @@
 // MWEB-Scan im Web-Worker (mweb.js verteilt die Ausgaenge auf mehrere davon): bekommt den Scan-Key und die eigenen
 // Spend-Pubkeys der Unteradressen, prueft Datensatz fuer Datensatz (mwebcore.js scan) und meldet nur die eigenen zurueck.
-import * as M from './mwebcore.js?v=2';
+import * as M from './mwebcore.js?v=3';
 
 let a = 0n;
 let subs = new Map();

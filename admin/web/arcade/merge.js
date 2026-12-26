@@ -2,8 +2,8 @@
 // dieselbe Adresse zurueck, je Transaktion bleibt ein Coin. Die Box baut die Pakete (/api/chainmerge), diese Seite prueft
 // jedes gegen die eigene Adresse, signiert, misst die Groesse und rechnet daraus die Gebuehr; gesendet wird erst nach EINER
 // Bestaetigung fuer alle zusammen, ueber /api/chainsend. Coins mit Inscription oder Runes und unreife bleiben liegen.
-import * as W from './wallet.js?v=14';
-import * as T from './ordtx.js?v=2';
+import * as W from './wallet.js?v=15';
+import * as T from './ordtx.js?v=3';
 
 let X = null;   // Helfer aus app.js (api, esc, pep, msg, toast, confirmCard, unlock, acct, chainParams, setBusy, changed)
 export function setup(x) { X = x; }

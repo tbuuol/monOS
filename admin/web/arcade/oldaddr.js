@@ -5,9 +5,9 @@
 // Klick, Schritt fuer Schritt: die Box baut, die Seite prueft und signiert. Gespeichert wird nichts, Schluessel bleiben hier.
 //   Reihenfolge (LTC): Omni-NFTs, Omni-Guthaben (brauchen einen Coin der alten Adresse), freie LTC-20 (als Transfer
 //   eingeschrieben), dann die Coins: mit Runen einzeln, mit Inschrift 1:1, das Geld zuletzt.
-import * as W from './wallet.js?v=14';
-import * as T from './ordtx.js?v=2';
-import * as D from './ord.js?v=17';
+import * as W from './wallet.js?v=15';
+import * as T from './ordtx.js?v=3';
+import * as D from './ord.js?v=18';
 
 /** Dogecoins Coin-Type, mit dem frueher alles abgeleitet wurde, und die Plaetze /0/i, die v1 benutzte */
 export const OLD = 3;

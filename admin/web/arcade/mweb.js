@@ -11,9 +11,9 @@
 // also aus den 12 Woertern; ohne Entsperren unlesbar), die Box speichert nichts. Beim naechsten Mal nur die neuen
 // Bloecke; stimmt der Block-Hash des gespeicherten Stands nicht mehr (Reorg), alles weg und der ganze Index neu. Der
 // erste Scan nimmt immer den ganzen Index ab Block 0, die Box gibt jedem dasselbe.
-import * as M from './mwebcore.js?v=2';
-import * as C from './crypto.js?v=15';
-import * as T from './mwebtx.js?v=1';
+import * as M from './mwebcore.js?v=3';
+import * as C from './crypto.js?v=17';
+import * as T from './mwebtx.js?v=2';
 import * as Z from './mwebzkp.js?v=1';
 
 let X = null;
@@ -27,7 +27,7 @@ const LOOK = 100;
 const RECEIVE = 2;
 const REC = 157;
 
-let st = null;      // {words, chain, a, subs, address, height, hash, tip, coins: Map id -> coin, inputs: [Uint8Array], times, scanned, error, saved, pending: []}
+let st = null;      // {words, chain, keys, a, subs, address, height, hash, tip, coins: Map id -> coin, inputs: [Uint8Array], times, scanned, error, saved, pending: []}
 let busy = false;
 
 /** Betrag in Satoshi (BigInt) als Zahl mit 8 Stellen */
@@ -40,11 +40,9 @@ function state(chain) {
   const a = X.acct();
   if (!a) { st = null; return null; }
   if (!st || st.words !== a.words || st.chain !== chain) {
-    const keys = M.keysOf(a.words);
-    const subs = [];
-    for (let i = 0; i < LOOK; i++) subs.push([C.bytesToHex(M.subaddress(keys, i).B.toBytes(true)), i]);
+    const same = st?.words === a.words ? st : null, keys = same?.keys || M.keysOf(a.words);
     const a32 = M._t.b32(keys.a);
-    st = { words: a.words, chain, a: keys.a, subs, address: M.addressOf(M.subaddress(keys, RECEIVE), HRP[chain]), height: 0, hash: null, tip: 0, coins: new Map(), inputs: [], times: new Map(), scanned: 0, error: '', started: false, saved: false, pending: [],
+    st = { words: a.words, chain, keys, a: keys.a, subs: same?.subs || null, address: M.addressOf(M.subaddress(keys, RECEIVE), HRP[chain]), height: 0, hash: null, tip: 0, coins: new Map(), inputs: [], times: new Map(), scanned: 0, error: '', started: false, saved: false, pending: [],
       slot: `arcade-mweb:${chain}:${C.bytesToHex(C.sha256(C.concatBytes(TXT.encode('arcade-mweb-slot'), a32)).subarray(0, 8))}`,
       key: C.sha256(C.concatBytes(TXT.encode('arcade-mweb-state'), a32)), restored: null };
   }
@@ -97,6 +95,18 @@ function b64bytes(s) {
   return o;
 }
 
+/** Die Spend-Pubkeys der eigenen Unteradressen: erst gerechnet, wenn es etwas zu scannen gibt, und in kleinen Stuecken, damit
+ *  die Seite dabei nicht stehen bleibt (Ladezeiten, Nutzer 2026-12-26) */
+async function subsOf(s) {
+  if (s.subs) return s.subs;
+  const out = [];
+  for (let i = 0; i < LOOK; i++) {
+    if (i % 10 === 0) await new Promise((r) => setTimeout(r, 0));
+    out.push([C.bytesToHex(M.spendKey(s.keys, i).toBytes(true)), i]);
+  }
+  return (s.subs = out);
+}
+
 /** Worker fuer den Scan (je Kern einer, hoechstens 8) */
 function pool(a, subs) {
   const n = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1));
@@ -104,7 +114,7 @@ function pool(a, subs) {
   let job = 0;
   const wait = new Map();
   for (let i = 0; i < n; i++) {
-    const w = new Worker(new URL('./mwebscan.js?v=2', import.meta.url), { type: 'module' });
+    const w = new Worker(new URL('./mwebscan.js?v=3', import.meta.url), { type: 'module' });
     w.onmessage = (ev) => { const m = ev.data; if (m.job !== undefined) { wait.get(m.job)?.(m); wait.delete(m.job); } };
     w.postMessage({ init: true, a: a.toString(16).padStart(64, '0'), subs });
     ws.push(w);
@@ -156,7 +166,7 @@ async function load(s, from) {
         if (r.next) X.api(`/api/mweb?chain=${s.chain}&op=status`).then((q) => { run.total = Math.max(0, (q.outputs || 0) - base); tick(); }, () => { /* dann ohne Balken */ });
         else run.total = recs.length;
       }
-      if (recs.length && !p) p = pool(s.a, s.subs);
+      if (recs.length && !p) p = pool(s.a, await subsOf(s));
       for (let k = 0; k < recs.length; k += PART) {
         const part = recs.slice(k, k + PART);
         const buf = new Uint8Array(part.length * REC);

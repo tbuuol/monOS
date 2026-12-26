@@ -6,7 +6,7 @@
 // "Mono was here" (nur Kotia). Preise in LTC, Vorschlag 1 / 0,1 / 0,01 / 0,001 (Nutzer), im Formular aenderbar.
 // Gesendet wird erst, wenn MoonBrix die Kette bis zur Spitze gelesen hat: vorher ist nicht sicher, dass noch keine
 // andere Aktivierung steht.
-import * as U from './upload.js?v=17';
+import * as U from './upload.js?v=18';
 
 let X = null;
 export function setup(ctx) { X = ctx; }
