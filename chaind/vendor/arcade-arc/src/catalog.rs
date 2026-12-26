@@ -855,11 +855,11 @@ pub(crate) mod tests {
 
     /// Releases that don't know rules version 12 take an ord entry of any chain but
     /// Dogecoin's at every testnet height, so this one must too, or a block with one splits the chain by release. Only
-    /// what this arcade offers and attests itself waits for block 25,000.
+    /// what this arcade offers and attests itself waits for block 24,000.
     #[test]
     fn an_ord_entry_older_releases_take_is_taken_below_rules_version_12_too() {
         let v12 = params::RULES_V12_HEIGHT;
-        assert_eq!(v12, 25_000);
+        assert_eq!(v12, 24_000);
         let offer = |net: Net, e: &CatalogEntry, at: u64| Catalog::new(net, FULL).apply(&[Item::CatalogEntry(e.clone())], at, &held()).map(|_| ());
         for chain in ["ltc", "btc", "jkc", "ltctest", "pep", "dgb", "dgbtest", "flop", "wjk"] {
             let h = arcade_chain::params::ord_packs_from(chain).unwrap_or_else(|| panic!("{chain} has packs")) as u64;
