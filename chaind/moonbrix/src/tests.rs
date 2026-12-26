@@ -43,7 +43,7 @@ impl T {
         let mut w = s.env.write_txn().unwrap();
         let mut st = St::new(&s, &mut w, 1);
         // active, one TLD without a list
-        st.jput(b"G", &json!({"owner": a(9), "fee": a(9), "prices": [[1, 0]], "h": 1})).unwrap();
+        st.jput(b"G", &json!({"owner": a(9), "fee": a(9), "prices": [[1, 0]], "h": 1, "since": 1, "until": 1 + crate::KOTIA.price_blocks})).unwrap();
         s.set_done(&mut w, 1, [1; 32]).unwrap();
         w.commit().unwrap();
         let mut t = T { net: &crate::KOTIA, dir, s, h: 1, n: 0 };
@@ -168,6 +168,59 @@ fn sell_nfts(from: u64, to: u64, price: u64, window: u8) -> Cmd {
 
 fn send(from: u64, last: u64, to: u8) -> Cmd {
     Cmd::NftSend { ticker: ART.into(), from, last, to: who(to) }
+}
+
+#[test]
+fn the_prices_end_after_a_year_unless_the_owner_sets_them_again() {
+    let year = crate::KOTIA.price_blocks;
+    let mut t = T::new("year");
+    let fees = |p: Vec<(u8, u64)>| Cmd::SetFees { fee_addr: a(8), prices: p };
+    let tld = |s: &str| Cmd::TldClaim { tld: s.into(), mode: 1, message: "".into() };
+    let until = |t: &T| t.rpc("mb_status", json!([]))["activation"]["until"].as_u64().unwrap() as u32;
+    t.ok(9, fees(vec![(2, 500), (5, 70)]));
+    assert_eq!(until(&t), t.h + year);
+    // while they hold: only for the price, at the fee address, and no length without a price
+    assert_eq!(t.no(1, tld("aa")), "fee not paid");
+    assert_eq!(t.no(1, tld("a")), "no price for a TLD of this length");
+    assert!(t.cmd(1, tld("bb"), vec![(9, 500)]).1.is_err());
+    assert!(t.cmd(1, tld("bb"), vec![(8, 500)]).1.is_ok());
+    // nobody else renews, a rejected try changes nothing
+    let end = until(&t);
+    assert_eq!(t.no(1, fees(vec![(1, 0)])), "only the protocol owner sets the fees");
+    assert_eq!(until(&t), end);
+
+    // the last block they hold in, then the first free one: any length
+    t.h = end - 2;
+    t.blocks(1);
+    assert_eq!(t.no(1, tld("aa")), "fee not paid");
+    assert_eq!(t.h, end);
+    t.ok(1, tld("aa"));
+    t.ok(2, tld("a"));
+    // what was claimed before stays as it is
+    assert_eq!(t.rpc("mb_tld", json!(["bb"]))["owner"], a(1));
+
+    // renewed late: counts from its own block, the price is back; taken back with its block it is gone again
+    t.ok(9, fees(vec![(1, 900)]));
+    assert_eq!(until(&t), t.h + year);
+    assert_eq!(t.no(3, tld("cc")), "fee not paid");
+    t.back(2);
+    assert_eq!(until(&t), end);
+    t.ok(3, tld("cc"));
+
+    // renewed early: a new year from there, nothing is added on top of the old one
+    t.ok(9, fees(vec![(1, 900)]));
+    let first = until(&t);
+    t.blocks(3);
+    t.ok(9, fees(vec![(1, 900)]));
+    assert_eq!(until(&t), first + 4);
+}
+
+#[test]
+fn a_year_of_prices_is_about_a_year() {
+    for n in [&crate::KOTIA, &crate::BITCOIN, &crate::LITECOIN, &crate::BITCOIN_TEST4, &crate::LITECOIN_TEST4] {
+        let days = u64::from(n.price_blocks) * u64::from(n.spacing) / 86_400;
+        assert!((335..=366).contains(&days), "{}: {days} days", n.name);
+    }
 }
 
 #[test]

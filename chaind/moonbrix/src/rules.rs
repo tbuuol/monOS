@@ -244,7 +244,7 @@ fn activate(st: &mut St, c: &Ctx, text: &str, genesis: &Id, fee_addr: &str, pric
     if !text_ok(message, 10_000) {
         return Ok(no("message holds control characters"));
     }
-    st.jput(b"G", &json!({"owner": c.sender, "fee": fee_addr, "prices": prices_json(prices), "h": c.h, "txid": id_hex(&c.txid),
+    st.jput(b"G", &json!({"owner": c.sender, "fee": fee_addr, "prices": prices_json(prices), "since": c.h, "until": c.h + c.net.price_blocks, "h": c.h, "txid": id_hex(&c.txid),
         "message": message, "mono": mono.map(id_hex)}))?;
     Ok(Ok(()))
 }
@@ -262,12 +262,18 @@ fn set_fees(st: &mut St, c: &Ctx, fee_addr: &str, prices: &Prices) -> Out {
     }
     g["fee"] = json!(fee_addr);
     g["prices"] = prices_json(prices);
+    g["since"] = json!(c.h);
+    g["until"] = json!(c.h + c.net.price_blocks);
     st.jput(b"G", &g)?;
     Ok(Ok(()))
 }
 
-/// The price of a TLD of `len` characters: the entry with the largest length <= len
-fn price(g: &Value, len: usize) -> Option<u64> {
+/// The price of a TLD of `len` characters in block `h`: the entry with the largest length <= len. The prices hold up to and
+/// including block `until`; if the protocol owner has not set them again by then, every TLD is free (user 2026-12-25).
+fn price(g: &Value, len: usize, h: u32) -> Option<u64> {
+    if g["until"].as_u64().is_some_and(|u| u64::from(h) > u) {
+        return Some(0);
+    }
     g["prices"].as_array()?.iter().filter_map(|e| Some((e[0].as_u64()?, e[1].as_u64()?))).filter(|(l, _)| *l as usize <= len).max_by_key(|(l, _)| *l).map(|(_, p)| p)
 }
 
@@ -286,7 +292,7 @@ fn tld_claim(st: &mut St, c: &Ctx, tld: &str, mode: u8, message: &str) -> Out {
         return Ok(no("TLD is taken"));
     }
     let g = st.jget(b"G")?.unwrap_or_default();
-    let Some(p) = price(&g, t.len()) else { return Ok(no("no price for a TLD of this length")) };
+    let Some(p) = price(&g, t.len(), c.h) else { return Ok(no("no price for a TLD of this length")) };
     let fee = g["fee"].as_str().unwrap_or_default();
     if c.paid(fee) < p {
         return Ok(no("fee not paid"));

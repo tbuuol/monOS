@@ -1,12 +1,12 @@
 // MoonBrix auf Litecoin Testnet4 und Litecoin main aktivieren (Nutzer 2026-12-20; tLTC zuerst, "damit wir vorher
 // pruefen koennen ob es mit Ordinals kollidiert"): nur sichtbar fuer das Konto mit dem Namen tbuuol.lwq,
-// gesendet wird nur auf Klick (die Aktivierung schickt der Nutzer selbst). Befehl 0 im Taproot-Umschlag (Commit +
+// gesendet wird nur auf Klick (die Aktivierung schickt der Nutzer selbst). Befehl 0 im OP_RETURN oder, wenn zu gross, im Taproot-Umschlag (Commit +
 // Reveal) von der Native-SegWit-Adresse des Kontos auf Litecoin; wer zuerst gueltig aktiviert, ist Protokoll-Besitzer
 // (der Absender = wer den Commit bezahlt hat). Text und Genesis-Blockhash sind fest (Spec 4), kein Verweis auf
 // "Mono was here" (nur Kotia). Preise in LTC, Vorschlag 1 / 0,1 / 0,01 / 0,001 (Nutzer), im Formular aenderbar.
 // Gesendet wird erst, wenn MoonBrix die Kette bis zur Spitze gelesen hat: vorher ist nicht sicher, dass noch keine
 // andere Aktivierung steht.
-import * as U from './upload.js?v=15';
+import * as U from './upload.js?v=17';
 
 let X = null;
 export function setup(ctx) { X = ctx; }
@@ -62,15 +62,18 @@ async function card(el, n) {
     return;
   }
   el.innerHTML = `<div class="box mblbox"><h2>Activate MoonBrix <span class="hx">${e(n.name)}</span></h2>
-    <p class="muted">Only you see this card (${OWNER_NAME}). There is exactly one activation per chain: the first valid one wins, its sender becomes the protocol owner. Sent from your ${e(n.name)} SegWit address in a Taproot envelope (commit + reveal). ${n.money}</p>
+    <p class="muted">Only you see this card (${OWNER_NAME}). There is exactly one activation per chain: the first valid one wins, its sender becomes the protocol owner. Sent from your ${e(n.name)} SegWit address in one OP_RETURN; what is too large for it on this chain goes in a Taproot envelope (commit + reveal). ${n.money}</p>
     <p class="muted small mblst">${e(stateText(n, h, tip, caught))}</p>
     <div class="kv"><span>Text</span><b>MoonBrix on ${e(n.name)} activated</b><span>Genesis block</span><span class="mono brk">${n.genesis}</span><span>Sender</span><span class="mono brk" data-f="from">(locked – unlock the page)</span></div>
     <label>Fee address (TLD prices are paid here)</label><input data-f="fee" spellcheck="false" placeholder="your ${e(n.name)} address">
     <label>Prices: one line each, “from length: price in ${n.unit}”</label>
     <textarea data-f="pr" rows="4" spellcheck="false">${PRICES.map(([l, v]) => `${l}: ${(v / 1e8).toFixed(8).replace(/\.?0+$/, '')}`).join('\n')}</textarea>
     <label>Message (optional, stays forever)</label><input data-f="msg" maxlength="200">
+    <label>Fee rate (sat/vByte)</label><div class="inrow"><input data-f="rate" inputmode="decimal" spellcheck="false"><button type="button" class="link hidden" data-f="use">Use suggestion</button></div>
+    <p class="muted small" data-f="hint">Loading fee level …</p>
     <div class="row"><button type="button" class="mblgo"${caught && n.armed ? '' : ' disabled'}>Activate MoonBrix on ${e(n.name)}</button></div>${n.armed ? '' : '<p class="muted small">Not armed yet: the button stays off until it is switched on.</p>'}</div>`;
   const box = el.querySelector('.mblbox');
+  feeLevel(box, n);
   box.querySelector('.mblgo').onclick = () => send(box, n).catch((err) => X.msg(box, err.message));
   showSender(box, n).catch(() => {});
 }
@@ -92,6 +95,23 @@ function stateText(n, h, tip, caught) {
   return caught ? `MoonBrix has read ${n.name} up to the tip (block ${tip}): not activated yet.` : `MoonBrix is still reading ${n.name}: block ${h} of ${tip}. Sending opens once it is at the tip.`;
 }
 
+/** Der Gebuehrensatz (Nutzer 2026-12-25): vorausgefuellt mit dem Vorschlag fuer den naechsten Block, frei aenderbar */
+async function feeLevel(box, n) {
+  const f = (k) => box.querySelector(`[data-f="${k}"]`);
+  let h;
+  try { h = await X.api(`/api/feehint?chain=${n.net}`); } catch { f('hint').textContent = 'No fee level – enter a rate.'; return; }
+  const sug = Math.max(h.suggest || 0, h.min);
+  if (!f('rate').value) f('rate').value = String(sug);
+  f('hint').textContent = `At least ${h.min} sat/vByte, suggested ${sug}.${h.note ? ` ${h.note}` : ''}`;
+  f('use').classList.remove('hidden');
+  f('use').onclick = () => { f('rate').value = String(sug); };
+}
+function readRate(box) {
+  const v = box.querySelector('[data-f="rate"]').value.trim().replace(',', '.');
+  if (!/^\d+(\.\d{1,3})?$/.test(v) || Number(v) <= 0) throw new Error('Fee rate: a number above 0, e.g. 0.5');
+  return Number(v);
+}
+
 async function send(box, n) {
   if (!n.armed) { X.msg(box, `Activation on ${n.name} is not armed yet.`); return; }
   if (!await X.unlock(box)) return;
@@ -102,7 +122,7 @@ async function send(box, n) {
   const feeIn = box.querySelector('[data-f="fee"]');
   if (!feeIn.value.trim()) feeIn.value = from;
   const fee = feeIn.value.trim();
-  const prices = readPrices(box);
+  const prices = readPrices(box), rate = readRate(box);
   await X.checkDust(n.net, fee, prices, n.unit);
   const message = box.querySelector('[data-f="msg"]').value;
   // kurz vor dem Senden noch einmal: steht schon eine Aktivierung, hat MoonBrix bis oben gelesen?
@@ -111,6 +131,6 @@ async function send(box, n) {
   if (st?.tip == null || st.height < st.tip) { X.msg(box, `MoonBrix is still reading ${n.name} (block ${st?.height} of ${st?.tip}) – try again at the tip.`); return; }
   const c = { cmd: 'activate', text: `MoonBrix on ${n.name} activated`, genesis: n.genesis, fee, prices, message };
   const txid = await U.sendCmd(n.net, box, c, `Activate MoonBrix on ${n.name}?`,
-    [['Protocol owner', from], ['Fee address', fee], ...priceLines(prices, n.unit), ...(message ? [['Message', message]] : [])]);
-  if (txid) { X.msg(box, `Activation sent (${txid}) – MoonBrix is active once the reveal is in a block.`, 'ok'); X.toast(`MoonBrix activation on ${n.name} sent.`); }
+    [['Protocol owner', from], ['Fee address', fee], ...priceLines(prices, n.unit), ...(message ? [['Message', message]] : [])], { rate });
+  if (txid) { X.msg(box, `Activation sent (${txid}) – MoonBrix is active once it is in a block.`, 'ok'); X.toast(`MoonBrix activation on ${n.name} sent.`); }
 }

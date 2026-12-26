@@ -11,12 +11,12 @@ import * as W from './wallet.js?v=14';
 import * as O from './omni.js?v=20';
 import * as S from './swap.js?v=5';
 import * as D from './ord.js?v=17';
-import * as U from './upload.js?v=15';
-import * as MT from './mbtools.js?v=19';
+import * as U from './upload.js?v=17';
+import * as MT from './mbtools.js?v=22';
 import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=4';
 import * as N from './notify.js?v=3';
-import * as MBL from './mbltc.js?v=17';
+import * as MBL from './mbltc.js?v=20';
 import * as MW from './mweb.js?v=10';
 import * as OT from './ordtx.js?v=2';
 import * as RI from './rings.js?v=1';
@@ -831,7 +831,7 @@ function walletArea() {
   const acc = isAccount();
   accMode = acc;
   layout('wallet', ['Wallet', 'Coins', 'Send'], 'L');
-  P.L.innerHTML = `<div id="mbact"></div><div id="mbltc"></div><div class="box" id="acctbox"><h2>Wallet</h2>
+  P.L.innerHTML = `<div id="mbact"></div><div id="mbltc"></div><div id="mbrenew"></div><div class="box" id="acctbox"><h2>Wallet</h2>
       <label id="chainlbl">Chain</label><div id="chainsel" class="csel"></div>
       <div class="chips" id="types"></div>
       <div id="kbody"></div><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
@@ -862,6 +862,7 @@ function walletArea() {
   faucetBox();
   actCard();
   ltcActCard();
+  renewCard();
   // Bitcoin: ob dies das Konto ist, das MoonBrix dort aktiviert, steht erst nach dem Lesen seiner IPs fest
   if (me && mine?.address !== me.address && ['btc', 'btctest'].includes(curChain)) loadMine().then(() => { if (mbOwner() && area() === 'wallet' && ['btc', 'btctest'].includes(curChain) && !$('#mbpane') && !busyNow) walletArea(); });
 }
@@ -883,6 +884,7 @@ function walletRefresh() {
   faucetBox();
   if (!$('#mbact')?.contains(document.activeElement)) actCard();
   if (!$('#mbltc')?.contains(document.activeElement)) ltcActCard();
+  if (!$('#mbrenew')?.contains(document.activeElement)) renewCard();
   firstSteps();
   swapSection();
   loadWallets();
@@ -1892,6 +1894,15 @@ function ltcActCard() {
   }
   MBL.draw($('#mbltc')).catch(() => {});
 }
+/** Die TLD-Preise laufen nach einem Jahr ab (Nutzer 2026-12-25): kurz davor und danach die Karte zum Erneuern, nur fuer den Protokoll-Besitzer */
+function renewCard() {
+  const el = $('#mbrenew');
+  if (!el || isArc()) return;
+  if (!me) { el.innerHTML = ''; return; }
+  mtSetup();
+  // ausser auf Kotia ist die eigene Adresse erst entsperrt bekannt: bis dahin zaehlt der gezeigte Name, wie bei der Aktivierungskarte
+  MT.renewCard(el, async () => (await loadMine())?.shown === MBL.OWNER_NAME).catch(() => {});
+}
 async function actCard() {
   const el = $('#mbact');
   if (!el || isArc()) return;
@@ -1921,13 +1932,6 @@ function activateBox(el) {
       if (r) toast('Activation sent – MoonBrix is active from the next block.');
     } catch (e) { msg(box, e.message); }
   };
-}
-
-/** Der Preis einer TLD: der Eintrag mit der groessten Mindestlaenge <= Laenge (rules.rs price) */
-function tldPrice(st, tld) {
-  const len = new TextEncoder().encode(tld).length;
-  const p = (st?.activation?.prices || []).filter((e) => e[0] <= len).sort((a, b) => b[0] - a[0])[0];
-  return p ? p[1] : null;
 }
 
 function askLine(box, label, ph, ok, run) {

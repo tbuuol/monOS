@@ -6,6 +6,7 @@
 //! GET  /              page.html; every other path is a file of the web directory, /content/<id> an inscription
 //! POST /mb            {"method", "params"}: the read methods (mb_status with "tip")
 //! POST /send          {"from", "payload" (hex), "pay": [{"to", "value"}]} -> {"txid"}: waits for the next block
+//! The accounts are 01.., 02.., 03.. and 09.., the protocol owner (T.as(3)).
 //! POST /block         {"n"}: n blocks, the first with everything that waits
 //! Only 127.0.0.1, only for tests.
 
@@ -18,7 +19,8 @@ use chaind_moonbrix::{extract, rpc, Net, BITCOIN_REGTEST};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 
-static NET: &Net = &BITCOIN_REGTEST;
+/// The regtest, with a short "year" so that the end of the TLD prices can be tried
+static NET: &Net = &Net { price_blocks: 48, ..BITCOIN_REGTEST };
 
 #[derive(Default)]
 struct Small {
@@ -147,12 +149,12 @@ fn main() {
     }
     let owner = address(&Addr::P2pkh([9; 20]).script());
     c.mine(&s).unwrap();
-    for cmd in [Cmd::Activate { text: NET.activation_text(), genesis: id_of(&NET.params().genesis_hash()), fee_addr: owner.clone(), prices: vec![(1, 0)], mono: None, message: "".into() },
+    for cmd in [Cmd::Activate { text: NET.activation_text(), genesis: id_of(&NET.params().genesis_hash()), fee_addr: owner.clone(), prices: vec![(1, 5000), (4, 2000)], mono: None, message: "".into() },
         Cmd::TldClaim { tld: "lwq".into(), mode: 1, message: "".into() }] {
-        c.send(&owner, &cmd.encode(), &[]).unwrap();
+        c.send(&owner, &cmd.encode(), &[(Addr::P2pkh([9; 20]).script(), 5000)]).unwrap();
         c.mine(&s).unwrap();
     }
-    let accounts: Vec<String> = (1..=3u8).map(|n| address(&Addr::P2pkh([n; 20]).script())).collect();
+    let accounts: Vec<String> = [1, 2, 3, 9u8].into_iter().map(|n| address(&Addr::P2pkh([n; 20]).script())).collect();
     println!("accounts {accounts:?}\nhttp://127.0.0.1:{port}/");
     let l = std::net::TcpListener::bind(("127.0.0.1", port)).expect("port");
     for mut t in l.incoming().flatten() {
