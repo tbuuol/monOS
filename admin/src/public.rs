@@ -692,6 +692,16 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                         Err(e) => bad(400, e),
                     }
                 }
+                // Coins einer Adresse zusammenlegen (wallets.rs merge_offers, Nutzer 2026-12-26); gesendet wird ueber /api/chainsend
+                ("POST", "/api/chainmerge") => {
+                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                    let b = r.body;
+                    let fees: Vec<u64> = b["fees"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                    match crate::wallets::merge_offers(app, &addr, b["chain"].as_str().unwrap_or(""), b["from"].as_str().unwrap_or(""), &fees) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(400, e),
+                    }
+                }
                 ("POST", "/api/chainsend") => {
                     let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
                     match crate::wallets::pay_send(app, &addr, r.body) {

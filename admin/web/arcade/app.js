@@ -21,6 +21,7 @@ import * as MW from './mweb.js?v=10';
 import * as OT from './ordtx.js?v=2';
 import * as RI from './rings.js?v=1';
 import * as OA from './oldaddr.js?v=1';
+import * as MG from './merge.js?v=1';
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 C.setHome(HOME);
@@ -836,7 +837,7 @@ function walletArea() {
       <div id="kbody"></div><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
     <div id="oldbox"></div><div id="faucet"></div><div id="names"></div><div id="steps"></div>`;
   P.M.innerHTML = `<div class="box">${hasTabs() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button>${hasTokens() ? '<button type="button" data-t="tokens">Omnilayer</button>' : ''}${hasOrd() ? '<button type="button" data-t="ord">Ordinals</button>' : ''}${hasMb() ? '<button type="button" data-t="mb">MoonBrix</button>' : ''}</div>` : ''}
-      <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coins"><p class="muted">Loading …</p></div>
+      <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coinmerge"></div><div id="coins"><p class="muted">Loading …</p></div>
       <p class="muted small" id="coinsnote">The unspent coins of the selected address. History and collection exist only for the account address so far.</p></div>
       ${hasTokens() ? '<div id="tokens" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordpane" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbpane" class="hidden"></div>' : ''}</div>`;
   P.R.innerHTML = `<div class="box" id="sendbox"><h2 id="sendh">Send</h2><div id="sendform"></div>${hasTokens() ? '<div id="tokact" class="hidden"></div>' : ''}${hasOrd() ? '<div id="ordact" class="hidden"></div>' : ''}${hasMb() ? '<div id="mbtact" class="hidden"></div>' : ''}</div>
@@ -866,6 +867,8 @@ function walletArea() {
 
 // Coins von den alten Arcade-Adressen (oldaddr.js, Nutzer 2026-12-25): der Kasten erscheint nur, wenn dort etwas liegt
 function oldBox() {
+  MG.setup({ api, esc, pep, msg, toast, confirmCard, unlock, acct: () => acct, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; },
+    changed: () => { setTimeout(() => { if (area() === 'wallet' && !busyNow) { loadWallets(); loadCoins(); } }, 3000); } });
   OA.setup({ api, esc, pep, msg, toast, confirmCard, unlock, txLink, acct: () => acct, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; },
     changed: () => { setTimeout(() => { if (area() === 'wallet' && !busyNow) loadWallets(); }, 5000); } });
   OA.draw();
@@ -1158,14 +1161,15 @@ async function loadCoins() {
   const el = $('#coins');
   if (!el) return;
   coinsTimer = setTimeout(() => { if ($('#coins') && area() === 'wallet' && !busyNow && !document.hidden && !document.querySelector('.ask')) loadCoins(); }, 15000);
-  const w = cw(), a = curAddr();
-  if (isMw()) { drawCoinsMw(); MW.update(curChain); return; }
+  const w = cw(), a = curAddr(), merge = (list) => MG.draw($('#coinmerge'), list && acct ? { chain: curChain, address: a.address, type: curType() } : null, list || []);
+  if (isMw()) { merge(null); drawCoinsMw(); MW.update(curChain); return; }
   if (!a) { el.innerHTML = `<p class="muted">${w?.needs_unlock ? 'Unlock first (in the wallet on the left).' : 'Loading …'}</p>`; return; }
   if (!a.ready && !a.sendable) { el.innerHTML = `<p class="muted">${esc(a.status || a.error || 'Loading …')}</p>`; return; }
   let r;
   try { r = await api(`/api/coins?chain=${encodeURIComponent(curChain)}&addr=${encodeURIComponent(a.address)}`); } catch (e) { el.innerHTML = `<p class="msg wait">${esc(e.message)}</p>`; return; }
   if (!el.isConnected) return;
   const unit = curUnit();
+  merge(r.coins);
   if (!r.coins.length) {
     el.innerHTML = `<div class="empty"><p>No coins on this address yet.</p><p class="muted">Share it (right, Receive) – or pick another address type above.</p></div>`;
     return;
@@ -1177,9 +1181,11 @@ async function loadCoins() {
   // MWEB-Peg-out (Nutzer 2026-12-22): reift 6 Bloecke ("Peg-out · n/6 confirmations"), danach bleibt das Schild "Peg-out"
   const pegTag = (c) => (!c.pegout ? '' : c.confirmations < c.pegout_maturity
     ? `<span class="tag wait">Peg-out · ${esc(c.confirmations)}/${esc(c.pegout_maturity)} confirmations</span>` : '<span class="tag">Peg-out</span>');
+  // Gemint und noch nicht reif (Nutzer 2026-12-26): wie viele Bloecke er schon hat, die Reife sagt die Kette
+  const mineTag = (c) => (MG.unripe(c) ? `<span class="tag wait">Mined · ${esc(c.confirmations)}/${esc(c.maturity)} confirmations</span>` : '');
   // Schutz (Nutzer 2026-12-22): Coins mit Inscription oder Runes gibt kein Senden aus, nur der Reiter Ordinals bewegt sie
   const heldTag = (c) => (!c.held ? '' : `<span class="tag wait">${c.held === 'unchecked' ? 'not checked for inscriptions yet' : `Held back · ${esc(c.held)}`}</span>`);
-  el.innerHTML = `<div class="list log">${rows.map((c) => `${open(c)}<div><b>Coin</b> ${c.confirmations === 0 ? '<span class="tag wait">unconfirmed</span>' : ''}${pegTag(c)}${heldTag(c)}<div class="muted small"><span class="mono">${c.height ? `Block ${esc(Number(c.height).toLocaleString('en-US'))}` : c.confirmations ? `${esc(c.confirmations)} confirmations` : 'waiting for the block'}</span> · <span class="mono">${esc(String(c.txid).slice(0, 16))}…:${esc(c.vout)}</span></div></div>
+  el.innerHTML = `<div class="list log">${rows.map((c) => `${open(c)}<div><b>Coin</b> ${c.confirmations === 0 ? '<span class="tag wait">unconfirmed</span>' : ''}${mineTag(c)}${pegTag(c)}${heldTag(c)}<div class="muted small"><span class="mono">${c.height ? `Block ${esc(Number(c.height).toLocaleString('en-US'))}` : c.confirmations ? `${esc(c.confirmations)} confirmations` : 'waiting for the block'}</span> · <span class="mono">${esc(String(c.txid).slice(0, 16))}…:${esc(c.vout)}</span></div></div>
     <div class="amt pos">${pep(c.sats)} <small>${esc(unit)}</small></div>${close(c)}`).join('')}</div>`;
 }
 

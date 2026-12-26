@@ -682,7 +682,6 @@ fn spendable(node: &dyn Node, address: &str, script: &[u8]) -> Result<Vec<Coin>,
     let kind = kind_of(script).ok_or("This address type cannot be spent from here.")?;
     let mut list: Vec<Coin> = node.coins(address)?.into_iter()
         .filter(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
-            && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
             && !crate::wallets::blocked(c))
         .filter_map(|c| Some(Coin { txid: c["txid"].as_str()?.to_ascii_lowercase(), vout: c["vout"].as_u64()? as u32, sats: c["sats"].as_u64()?,
             script: script.to_vec(), address: address.to_string(), kind }))

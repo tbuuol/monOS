@@ -129,8 +129,7 @@ pub fn fund(app: &App, account: &str, outputs: Vec<Value>, fee: u64) -> Result<V
 /// Die Kotia-Coins einer Adresse, die ein Befehl ausgeben darf: bestaetigt (oder `also`), reif, nicht gesperrt
 fn usable(app: &App, from: &str, also: &dyn Fn(&Value) -> bool) -> Result<Vec<Value>, String> {
     let mut coins = crate::wallets::coins_on(app, NET, from)?;
-    coins.retain(|c| (c["confirmations"].as_u64().unwrap_or(0) > 0 || also(c)) && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100)
-        && !crate::wallets::blocked(c));
+    coins.retain(|c| (c["confirmations"].as_u64().unwrap_or(0) > 0 || also(c)) && !crate::wallets::blocked(c));
     Ok(coins)
 }
 
