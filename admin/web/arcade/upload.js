@@ -52,7 +52,7 @@ export async function sendCmd(net, box, cmd, what, lines, opts = {}) {
   if (cmd.to && cmd.to === k.segScript) throw new Error('This is your own address.');
   const payload = MB.encode(cmd);
   const h = await X.api(`/api/feehint?chain=${net}`).catch(() => ({}));
-  const rate = h.min || 1;
+  const rate = opts.rate || X.rate?.(net) || h.min || 1;
   const o = await X.api('/api/ord/mb', { chain: net, address: k.segAddr, x: C.bytesToHex(T.xonly(k.tap.priv).x), payload: MB.hex(payload), rate,
     ...(pay.length ? { pay } : {}), ...(parent ? { parent } : {}) });
   const unit = cpOf(net)?.unit || net, coin = (v) => `${(v / 1e8).toFixed(8)} ${unit}`;
@@ -69,13 +69,13 @@ export async function sendCmd(net, box, cmd, what, lines, opts = {}) {
     const rest = tx.outputs.filter((x) => !x.script.startsWith('6a') && x.script !== own);
     if (rest.length !== want.length || rest.some((x, i) => x.script !== want[i][0] || x.value !== want[i][1])) throw new Error('The offer pays someone else – nothing signed.');
     const s = W.signMeasured(tx, k.seg, 'native');
-    if (ask && !await X.confirmCard(box, what, [...lines, ['Chain', cpOf(net)?.name || net], ['Fee', coin(tx.fee)]], 'Sign and send')) return null;
+    if (ask && !await X.confirmCard(box, what, [...lines, ['Chain', cpOf(net)?.name || net], ['Fee', `${coin(tx.fee)} (${rate} sat/vByte)`]], 'Sign and send')) return null;
     return (await X.api('/api/ord/send', { chain: net, offer: o.offer, hex: s.hex })).txid;
   }
   if (pay.length || parent) throw new Error('This command is too large for an OP_RETURN here – shorten it (e.g. the message).');
   const s = D.checkAndSignCommit(o, k, mbCommit(k.tap.priv, payload));
   const fee = (o.commit ? o.commit.fee : 0) + o.reveal.fee;
-  if (ask && !await X.confirmCard(box, what, [...lines, ['Chain', `${cpOf(net)?.name || net} (Taproot, commit + reveal)`], ['Fees', coin(fee)], ['Output', `${coin(o.postage)} stays yours`]], 'Sign and send')) return null;
+  if (ask && !await X.confirmCard(box, what, [...lines, ['Chain', `${cpOf(net)?.name || net} (Taproot, commit + reveal)`], ['Fees', `${coin(fee)} (${rate} sat/vByte)`], ['Output', `${coin(o.postage)} stays yours`]], 'Sign and send')) return null;
   if (o.phase === 'commit') await X.api('/api/ord/send', { chain: net, offer: o.commit_offer, hex: s.commit.hex });
   return (await X.api('/api/ord/send', { chain: net, offer: o.reveal_offer, hex: s.reveal.hex })).txid;
 }
@@ -120,7 +120,7 @@ function partCost(net, k, bytes, rate, dust) {
   }
   const script = MB.envelope(T.xonly(k.tap.priv).x, new Uint8Array(payload)).length;
   const fee = Math.ceil((153 + (330 + 110 + script) / 4 + 2) * rate) + 2;
-  return { fee, value: fee + 10000 + dust };
+  return { fee, value: fee + 2 * dust };
 }
 
 /** Eine Aufteilung der Coins senden oder auf sie warten; fertig, wenn `n` Coins zu `value` bestaetigt sind */
@@ -174,7 +174,7 @@ export async function putFile(net, box, f, what) {
     at.forEach(([, i], j) => { ok[i] = !!l[j] && l[j].sha === hashes[i] && l[j].sender === k.addr; });
     return ok;
   };
-  const h = await X.api(`/api/feehint?chain=${net}`).catch(() => ({})), rate = h.min || (net === 'kot' ? 10 : 1);
+  const h = await X.api(`/api/feehint?chain=${net}`).catch(() => ({})), rate = X.rate?.(net) || h.min || (net === 'kot' ? 10 : 1);
   const d = await X.api(`/api/dust?chain=${net}&address=${encodeURIComponent(k.addr)}`);
   if (!Number.isFinite(d.dust)) throw new Error('The dust limit of the chain is not readable.');
   let ok = await there();
@@ -184,7 +184,7 @@ export async function putFile(net, box, f, what) {
     ['How', `${n} parts, each its own transaction, then one that ties them together: at least 4 blocks`],
     ...(open < n ? [['Continues', `${n - open} of ${n} parts were sent before and are not paid again`]] : []),
     ['Chain', net === 'kot' ? 'Kotia' : cpOf(net)?.name || net], ['Fees in all', `about ${coin(all)}`],
-    ...(net === 'kot' ? [] : [['Outputs', `${coin(10000 * (open + 1))} stay yours`]])], open < n ? 'Continue' : 'Send all')) return null;
+    ...(net === 'kot' ? [] : [['Outputs', `${coin(d.dust * (open + 1))} stay yours`]])], open < n ? 'Continue' : 'Send all')) return null;
   begun.put(rec);
   try {
     for (let round = 0; !ok.every(Boolean); round++) {

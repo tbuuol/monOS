@@ -213,7 +213,7 @@ const pages = {
       ${box('Latest commands', txTable(v.txs), a('txs', 'All', 'more'))}
       ${box('New tokens', v.tokens.length ? tokenTable(v.tokens, false) : none('No tokens yet.'), a('tokens', 'All', 'more'))}
       ${box(`MoonBrix on ${esc(NETS[net].name)}`, `<div class="split"><div>${kv([['Active since', `Block ${blk(x.h)}${x.time ? ` · ${fullTime(x.time)}` : ''}`], ['Activated by', addr(x.owner, true)], ['Message', quote(x.message)], ['Activation', txl(x.txid)]])}</div>
-        <div><h3>Price of a TLD</h3>${kv((x.prices || []).map(([from, p], i, l) => [i + 1 < l.length ? (l[i + 1][0] - 1 === from ? many(from, 'character') : `${from} to ${l[i + 1][0] - 1} characters`) : `${from} characters or more`, coins(p)]))}</div></div>`)}` };
+        <div><h3>Price of a TLD</h3>${x.until && state.tip >= x.until ? `<p>The prices ended with block ${group(x.until)}. A TLD costs only the network fee until the protocol owner sets new ones.</p>` : `${kv((x.prices || []).map(([from, p], i, l) => [i + 1 < l.length ? (l[i + 1][0] - 1 === from ? many(from, 'character') : `${from} to ${l[i + 1][0] - 1} characters`) : `${from} characters or more`, coins(p)]))}${x.until ? `<p class="muted">Prices valid until block ${group(x.until)}. After that a TLD costs only the network fee, unless the protocol owner renews them.</p>` : ''}`}</div></div>`)}` };
   },
 
   async txs(_, q) {

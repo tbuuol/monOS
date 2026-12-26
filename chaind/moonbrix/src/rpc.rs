@@ -552,5 +552,19 @@ mod tests {
         let tiny = Build { tx_max: 100, ..tr };
         assert!(outputs(&tiny, &[json!(big)]).unwrap_err().contains("moonbrix_tx_max"));
         assert!(outputs(&kot, &[json!("00ff")]).is_err());
+        // Bitcoin: up to 420 bytes in one OP_RETURN, one more goes to Taproot; Litecoin from 81 on (user 2026-12-25)
+        let of = |n: usize| {
+            let make = |d: usize| crate::cmd::Cmd::Inscribe { mime: "text/plain".into(), name: "a".into(), data: vec![7; d] }.encode();
+            make(n - (make(0).len()))
+        };
+        let via = |net: &'static crate::Net, n: usize| {
+            let p = of(n);
+            assert_eq!(p.len(), n);
+            outputs(&Build::default_for(net), &[json!(hex(&p))]).unwrap()["via"].as_str().unwrap().to_string()
+        };
+        for net in [&crate::BITCOIN, &crate::BITCOIN_TEST4] {
+            assert_eq!((via(net, 81).as_str(), via(net, 420).as_str(), via(net, 421).as_str()), ("opreturn", "opreturn", "taproot"));
+        }
+        assert_eq!((via(&crate::LITECOIN, 80).as_str(), via(&crate::LITECOIN, 81).as_str()), ("opreturn", "taproot"));
     }
 }

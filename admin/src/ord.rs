@@ -409,7 +409,7 @@ pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_
     if let Some(id) = parent {
         note["parent"] = json!(id);
     }
-    let mut v = envelope_offer(node, n, address, &xb, &script, note, coin.as_ref(), dest, rate)?;
+    let mut v = envelope_offer(node, n, address, &xb, &script, note, coin.as_ref(), dest, Keep::Postage, rate)?;
     v["inscription_id"] = json!(format!("{}i0", v["reveal_txid"].as_str().unwrap_or("")));
     if let Some(id) = parent {
         v["parent"] = json!(id);
@@ -475,14 +475,22 @@ fn with_parent(reveal: &mut Value, coin: &Value, mine: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// What the reveal's output holds. An inscription lies on it, so it gets ord's POSTAGE. A MoonBrix command lies on no
+/// coin: the least the chain relays is enough, and all above the fee comes back (user 2026-12-25)
+#[derive(Clone, Copy, PartialEq)]
+pub enum Keep {
+    Postage,
+    Least,
+}
+
 /// Commit and reveal for any tapscript `script` whose leaf `<x> OP_CHECKSIG ...` the account's BIP86 key `xb` signs
 /// (an ord envelope, or a MoonBrix envelope: mbx.rs). Clean SegWit coins of `address` -> Taproot commit + change; the
-/// reveal spends the commit to `address` with POSTAGE. `note`: what the commit carries (Recover), "script" and "leaf"
+/// reveal spends the commit to `address` with what `keep` says. `note`: what the commit carries (Recover), "script" and "leaf"
 /// are added. A commit for exactly this script that waits already is finished (phase "reveal"), no new commit.
 /// `parent`: the coin of a parent inscription (`parent_coin`), spent as the reveal's second input and given back.
 /// `dest`: where the reveal's output goes, else `address`.
 #[allow(clippy::too_many_arguments)]
-pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], script: &[u8], note: Value, parent: Option<&Value>, dest: Option<&str>, rate: f64) -> Result<Value, String> {
+pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], script: &[u8], note: Value, parent: Option<&Value>, dest: Option<&str>, keep: Keep, rate: f64) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
     let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
     let mine = crate::wallets::script_to(p, &address)?;
@@ -493,30 +501,39 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
     if rw > MAX_STANDARD_TX_WEIGHT {
         return Err(format!("Too large: the reveal would weigh {rw} WU, the limit is {MAX_STANDARD_TX_WEIGHT} WU (about {} bytes too many).", rw - MAX_STANDARD_TX_WEIGHT));
     }
+    let least = match keep {
+        Keep::Postage => POSTAGE,
+        Keep::Least => crate::wallets::dust_hex(n.net, &lands),
+    };
+    let reveal_fee = fee_at(vsize(rw), rate);
     // a commit for exactly this content waits already (sent earlier, the reveal did not follow): finish it, no new commit
     let spk_hex = hex::encode(&spk);
     let commit_address = crate::swaps::bech32_encode(p.bech32_hrp.ok_or("no SegWit on this chain")?, 1, &spk[2..]);
     if let Some(c) = taproot_outputs(node, &commit_address, &spk_hex)?.into_iter().next() {
         let value = c["amount"].as_u64().unwrap_or(0);
-        let fee = value
-            .checked_sub(POSTAGE)
+        let most = value
+            .checked_sub(least)
             .filter(|f| *f >= fee_at(vsize(rw), crate::wallets::min_rate(n.net)))
             .ok_or("A commit for this content is there, but it holds too little for the reveal – bring its coins back to SegWit (Recover).")?;
-        let mut reveal = json!({"version": 2, "locktime": 0, "inputs": [c], "outputs": [{"value": POSTAGE, "script": lands}], "fee": fee, "chain": n.net, "kind": "taproot-script"});
+        // never more than the fee asked for: a commit from before (10,000 sat) gives the rest back
+        let fee = if keep == Keep::Least { most.min(reveal_fee) } else { most };
+        let back = value - fee;
+        let mut reveal = json!({"version": 2, "locktime": 0, "inputs": [c], "outputs": [{"value": back, "script": lands}], "fee": fee, "chain": n.net, "kind": "taproot-script"});
         if let Some(pc) = parent {
             with_parent(&mut reveal, pc, &mine)?;
         }
         sent_commits().lock().unwrap().remove(&spk_hex);
         return Ok(json!({"phase": "reveal", "reveal": reveal, "commit_txid": reveal["inputs"][0]["txid"], "reveal_weight": rw, "reveal_vsize": vsize(rw),
-            "postage": POSTAGE, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT, "reveal_txid": txid_of(&reveal)?}));
+            "postage": back, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT, "reveal_txid": txid_of(&reveal)?}));
     }
     if let Some(t) = sent_commits().lock().unwrap().get(&spk_hex).cloned() {
         if node.call("getrawmempool", json!([]))?.as_array().is_some_and(|l| l.iter().any(|x| x.as_str() == Some(t.as_str()))) {
             return Err("A commit for this content waits for its block – press Inscribe again after the next block to send the reveal.".into());
         }
     }
-    let reveal_fee = fee_at(vsize(rw), rate);
-    let commit_value = POSTAGE + reveal_fee;
+    // the commit's own Taproot output must not be dust either
+    let commit_value = (least + reveal_fee).max(crate::wallets::dust_hex(n.net, &spk_hex));
+    let back = commit_value - reveal_fee;
     // commit: P2WPKH inputs (272 WU each with a 72-byte signature), outputs P2TR (43 bytes) + change P2WPKH (31 bytes)
     let mut coins = clean_coins(node, &address)?;
     coins.sort_by_key(|c| std::cmp::Reverse(c["amount"].as_u64().unwrap_or(0)));
@@ -560,12 +577,12 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
     let ctxid = txid_of(&commit)?;
     let mut reveal = json!({"version": 2, "locktime": 0,
         "inputs": [{"txid": ctxid, "vout": 0, "amount": commit_value, "script": hex::encode(&spk), "sequence": SEQ}],
-        "outputs": [{"value": POSTAGE, "script": lands}], "fee": reveal_fee, "chain": n.net, "kind": "taproot-script"});
+        "outputs": [{"value": back, "script": lands}], "fee": reveal_fee, "chain": n.net, "kind": "taproot-script"});
     if let Some(pc) = parent {
         with_parent(&mut reveal, pc, &mine)?;
     }
     Ok(json!({"phase": "commit", "commit": commit, "reveal": reveal, "commit_txid": ctxid, "reveal_weight": rw, "reveal_vsize": vsize(rw),
-        "postage": POSTAGE, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT,
+        "postage": back, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT,
         "reveal_txid": txid_of(&reveal)?}))
 }
 
@@ -611,7 +628,7 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
         if leaf.len() < 34 || leaf[0] != 0x20 || leaf[1..33] != xb || leaf[33] != 0xac {
             return Err("chaind built a leaf without this account's key".into());
         }
-        let mut v = envelope_offer(node, n, &address, &xb, &leaf, json!({"kind": "moonbrix", "size": payload.len()}), None, None, rate)?;
+        let mut v = envelope_offer(node, n, &address, &xb, &leaf, json!({"kind": "moonbrix", "size": payload.len()}), None, None, Keep::Least, rate)?;
         v["via"] = json!("taproot");
         return Ok(v);
     }
@@ -2450,7 +2467,34 @@ mod tests {
         let (spk, _) = commit_of(&hex::decode(x).unwrap().try_into().unwrap(), &hex::decode(&leaf).unwrap()).unwrap();
         assert_eq!(v["commit"]["outputs"][0]["script"], hex::encode(spk));
         assert_eq!(v["commit"]["note"]["kind"], "moonbrix");
-        assert_eq!(v["reveal"]["outputs"][0], json!({"value": POSTAGE, "script": mine}));
+        // no ord postage (user 2026-12-25): the commit's Taproot output holds just what the chain relays, the reveal the rest
+        let paid = v["reveal"]["fee"].as_u64().unwrap();
+        let commit = v["commit"]["outputs"][0]["value"].as_u64().unwrap();
+        let back = v["reveal"]["outputs"][0]["value"].as_u64().unwrap();
+        assert_eq!((commit, back, v["postage"].as_u64()), (330.max(294 + paid), commit - paid, Some(back)));
+        assert!((294..1000).contains(&back), "{back}");
+        // 4,000 sat are enough for a command (the activation on Bitcoin wanted 10,036)
+        let key = format!("ord_outputs_address [\"{a}\",\"cardinal\",null]");
+        let mut small = t.clone();
+        small.get_mut(&key).unwrap()["outputs"][0]["value"] = json!(4_000);
+        for rate in [0.1, 2.0, 8.0] {
+            let v = mb_offer(&Fake(small.clone()), n, a, x, payload, &[], None, rate).unwrap();
+            let (c, r) = (&v["commit"], &v["reveal"]);
+            let sum = |t: &Value| t["outputs"].as_array().unwrap().iter().map(|o| o["value"].as_u64().unwrap()).sum::<u64>();
+            assert_eq!(sum(c) + c["fee"].as_u64().unwrap(), 4_000);
+            assert_eq!(sum(r) + r["fee"].as_u64().unwrap(), c["outputs"][0]["value"].as_u64().unwrap());
+            assert!(c["outputs"][0]["value"].as_u64().unwrap() >= 330 && sum(r) >= 294, "no dust");
+        }
+        // a commit from before (10,000 sat) waits: the reveal pays the fee asked for, the rest comes back
+        let ca = crate::swaps::bech32_encode("tb", 1, &commit_of(&hex::decode(x).unwrap().try_into().unwrap(), &hex::decode(&leaf).unwrap()).unwrap().0[2..]);
+        let mut wait = t.clone();
+        let cs = hex::encode(commit_of(&hex::decode(x).unwrap().try_into().unwrap(), &hex::decode(&leaf).unwrap()).unwrap().0);
+        wait.insert(format!("ord_outputs_address [\"{ca}\",\"any\",null]"), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:0", "c0".repeat(32)), "value": 10_300, "indexed": false, "spent": false, "confirmations": 0, "inscriptions": [], "runes": {}, "script_pubkey": cs}]}));
+        let v = mb_offer(&Fake(wait), n, a, x, payload, &[], None, 2.0).unwrap();
+        assert_eq!(v["phase"], "reveal");
+        assert_eq!(v["reveal"]["fee"].as_u64(), Some(paid));
+        assert_eq!(v["reveal"]["outputs"][0]["value"].as_u64(), Some(10_300 - paid));
         // a leaf without this key is refused
         let mut w = m.clone();
         w.insert("mb_outputs".into(), json!({"via": "taproot", "leaf": "0063024d42010a6851"}));

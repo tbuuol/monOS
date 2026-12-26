@@ -32,19 +32,12 @@ pub fn has_taproot(net: &Net) -> bool {
     net.params().bech32_hrp.is_some()
 }
 
-/// Kotia: bytes per OP_RETURN and OP_RETURNs per transaction (user 2026-12-19)
-pub const KOT_OPRETURN_MAX: usize = 15_000;
-pub const KOT_OPRETURN_COUNT: usize = 6;
-
 impl Build {
-    /// The defaults: OP_RETURN as most nodes relay it (80 bytes, one per transaction), Taproot where the chain has it,
-    /// 100,000 bytes per transaction (Core's standard size). Kotia relays 15,000 bytes per OP_RETURN and up to 6 of
-    /// them per transaction (user 2026-12-19).
+    /// The defaults: OP_RETURN as the chain's module says (lib.rs `op_return`), Taproot where the chain has it, 100,000
+    /// bytes per transaction (Core's standard size).
     pub fn default_for(net: &Net) -> Build {
-        if net.key == "kot" {
-            return Build { taproot: false, opreturn_max: KOT_OPRETURN_MAX, opreturn_count: KOT_OPRETURN_COUNT, tx_max: 100_000 };
-        }
-        Build { taproot: has_taproot(net), opreturn_max: 80, opreturn_count: 1, tx_max: 100_000 }
+        let (opreturn_max, opreturn_count) = net.op_return;
+        Build { taproot: has_taproot(net), opreturn_max, opreturn_count, tx_max: 100_000 }
     }
 
     pub fn from_conf(net: &Net, conf: &ChainConf) -> Result<Build, String> {
@@ -177,7 +170,8 @@ mod tests {
     #[test]
     fn build_defaults_follow_the_chain() {
         assert_eq!(Build::default_for(&crate::KOTIA), Build { taproot: false, opreturn_max: 15_000, opreturn_count: 6, tx_max: 100_000 });
-        assert!(Build::default_for(&crate::LITECOIN_TEST4).taproot);
-        assert!(Build::default_for(&crate::BITCOIN_TEST4).taproot);
+        for (net, max) in [(&crate::BITCOIN, 420), (&crate::BITCOIN_TEST4, 420), (&crate::LITECOIN, 80), (&crate::LITECOIN_TEST4, 80)] {
+            assert_eq!(Build::default_for(net), Build { taproot: true, opreturn_max: max, opreturn_count: 1, tx_max: 100_000 }, "{}", net.name);
+        }
     }
 }

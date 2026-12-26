@@ -8,7 +8,7 @@
 // Einfacher Name (Nutzer 2026-12-19): Name eingeben -> auf der oeffentlichen TLD "lwq" die naechste freie IP
 // ab 1.0.0.1 claimen (9), nach dem Block der IP den Namen geben (11). Grenze 1 IP je Adresse (MoonBrix-Vorgabe).
 
-import * as U from './upload.js?v=15';
+import * as U from './upload.js?v=17';
 import * as T from './ordtx.js?v=2';
 import * as K from './mbtoken.js?v=2';
 
@@ -28,7 +28,35 @@ const cpOf = (n) => (X.chainParams()?.chains || []).find((c) => c.chain === n) |
 const unit = () => (kot() ? X.HU : cpOf(net())?.unit || net());
 const coin = (v) => (kot() ? X.pep(v) : `${(v / 1e8).toFixed(8).replace(/\.?0+$/, '')}`);
 function ready() {
-  U.setup({ api: X.api, esc: X.esc, msg: X.msg, toast: X.toast, confirmCard: X.confirmCard, unlock: X.unlock, mbSend: X.mbSend, acct: X.acct, chainParams: X.chainParams });
+  U.setup({ api: X.api, esc: X.esc, msg: X.msg, toast: X.toast, confirmCard: X.confirmCard, unlock: X.unlock, mbSend: X.mbSend, acct: X.acct, chainParams: X.chainParams, rate: rateOf });
+}
+
+// Der Gebuehrensatz fuer alle MoonBrix-Befehle einer Kette (Nutzer 2026-12-25): vorausgefuellt mit dem Vorschlag fuer den
+// naechsten Block, frei aenderbar; ein eigener Wert bleibt bis zum Neuladen. Kotia hat einen festen Satz
+const rates = new Map();   // Kette -> {text, own}
+function rateOf(n) {
+  const r = rates.get(n);
+  if (!r) return undefined;
+  const t = r.text.trim().replace(',', '.');
+  if (!/^\d+(\.\d{1,3})?$/.test(t) || Number(t) <= 0) throw new Error('Fee rate: a number above 0, e.g. 0.5');
+  return Number(t);
+}
+function rateBox() {
+  const n = net(), el = document.createElement('div');
+  el.className = 'box';
+  el.id = 'mbrate';
+  el.innerHTML = `<label for="mbr">Fee rate for every action here (sat/vByte)</label><div class="inrow"><input id="mbr" inputmode="decimal" autocomplete="off" spellcheck="false" value="${e(rates.get(n)?.text || '')}"><button type="button" class="link hidden" id="mbruse">Use suggestion</button></div><p class="muted small" id="mbrh">Loading fee level …</p>`;
+  const i = el.querySelector('#mbr'), hint = el.querySelector('#mbrh'), use = el.querySelector('#mbruse');
+  i.oninput = () => { rates.set(n, { text: i.value, own: true }); };
+  X.api(`/api/feehint?chain=${n}`).then((h) => {
+    const sug = String(Math.max(h.suggest || 0, h.min));
+    const take = () => { i.value = sug; rates.set(n, { text: sug, own: false }); };
+    if (!rates.get(n)?.own) take();
+    hint.textContent = `At least ${h.min} sat/vByte, suggested ${sug}.${h.note ? ` ${h.note}` : ''}`;
+    use.classList.remove('hidden');
+    use.onclick = take;
+  }).catch(() => { hint.textContent = 'No fee level – enter a rate, else the minimum of the chain applies.'; });
+  return el;
 }
 /** Die eigene Adresse auf der Kette: Kotia = das Konto; sonst die SegWit-Adresse (nur entsperrt bekannt) oder null */
 function myAddr() {
@@ -220,7 +248,7 @@ export function draw(view, act) {
   if (!kot()) X.loadParams().catch(() => {});
   // jeder Reiter bekommt rechts seinen eigenen Kasten: ein langsamer, schon verlassener schreibt dann nirgends mehr hin
   const a = document.createElement('div');
-  act.replaceChildren(a);
+  act.replaceChildren(...(kot() ? [] : [rateBox()]), a);
   fn(v, a).catch((err) => { v.innerHTML = `<p class="msg err">${e(err.message)}</p>`; });
 }
 
@@ -295,8 +323,8 @@ async function tlds(v, act) {
       <span>IPs</span><span>${(t.ips || []).length}</span>${t.message ? `<span>Message</span><span>${e(t.message)}</span>` : ''}</div>
       ${(t.ips || []).length ? `<table class="tbl"><tr><th>IP</th><th>Name</th><th>Owner</th></tr>${t.ips.slice(0, 200).map((x) => `<tr><td class="mono">${xip({ ip: x.ip, tld: t.tld }, e(x.ip))}</td><td>${e(x.name || '')}</td><td class="mono small">${xa(`address/${x.owner}`, e(x.owner))}</td></tr>`).join('')}</table>` : ''}` : ''}`;
   v.querySelectorAll('[data-t]').forEach((b) => { b.onclick = () => { selTld = b.dataset.t; tlds(v, act); }; });
-  const prices = st?.activation?.prices || [];
-  const priceOf = (s) => { const p = prices.filter((x) => x[0] <= s.length).sort((a, b) => b[0] - a[0])[0]; return p ? p[1] : null; };
+  const prices = st?.activation?.prices || [], over = term(st)?.over;
+  const priceOf = (s) => { if (over) return 0; const p = prices.filter((x) => x[0] <= s.length).sort((a, b) => b[0] - a[0])[0]; return p ? p[1] : null; };
   const mine = t && t.owner === me;
   act.innerHTML = `<div class="box" id="mbt1"><h2>Claim a TLD</h2>${field('tn', 'TLD', `placeholder="e.g. ${PUBLIC_TLD}"`)}
       <label for="tm">Who may claim IPs in it</label><select id="tm"><option value="1">everyone not on the list (black list)</option><option value="0">only who is on the list (white list)</option></select>
@@ -314,7 +342,7 @@ async function tlds(v, act) {
     if (!okTld(s)) { tnm.className = 'msg err small'; tnm.textContent = '1–32 of a–z, 0–9, - (not at the start or end)'; return; }
     const p = priceOf(s), taken = all.some((x) => x.tld === s);
     tnm.className = `msg ${taken || p == null ? 'err' : 'ok'} small`;
-    tnm.textContent = taken ? `.${s} is taken` : p == null ? 'no price for this length' : (p > 0 ? `.${s} is free ✓ – ${coin(p)} ${unit()} to the MoonBrix fee address` : `.${s} is free ✓ – no price`);
+    tnm.textContent = taken ? `.${s} is taken` : p == null ? 'no price for this length' : (p > 0 ? `.${s} is free ✓ – ${coin(p)} ${unit()} to the MoonBrix fee address` : `.${s} is free ✓ – ${over ? 'the prices have ended, you pay only the network fee' : 'no price'}`);
   };
   act.querySelector('#tngo').onclick = async () => {
     const s = val(b1, 'tn').toLowerCase(), p = priceOf(s);
@@ -328,7 +356,7 @@ async function tlds(v, act) {
       try { pay = Math.max(p, await X.dustFor(net(), fa)); } catch (err) { return X.msg(b1, err.message); }
     }
     send(b1, { cmd: 'tldClaim', tld: s, mode: Number(val(b1, 'tm')), message: val(b1, 'tmsg') }, `Claim .${s}?`,
-      [['TLD', `.${s}`], ['Price', p > 0 ? `${coin(p)} ${unit()} → ${fa}` : 'free'], ...(pay > p ? [['Paid', `${coin(pay)} ${unit()} (dust limit of the fee address)`]] : [])],
+      [['TLD', `.${s}`], ['Price', p > 0 ? `${coin(p)} ${unit()} → ${fa}` : over ? 'free (the prices have ended)' : 'free'], ...(pay > p ? [['Paid', `${coin(pay)} ${unit()} (dust limit of the fee address)`]] : [])],
       { pay: p > 0 ? [{ to: fa, value: pay }] : [] });
   };
   if (mine) {
@@ -459,14 +487,53 @@ async function apps(v, act) {
 }
 
 // ---- Protokoll
+/** Wie lange die TLD-Preise noch gelten (rules.rs price, Nutzer 2026-12-25): bis einschliesslich Block `until`, danach ist jede
+ *  TLD kostenlos. Ein Claim von jetzt steht fruehestens im naechsten Block. null = keine Aktivierung oder ein Knoten ohne Ablauf */
+function term(st) {
+  const a = st?.activation, now = Math.max(st?.tip ?? 0, st?.height ?? 0);
+  if (!a?.until) return null;
+  const left = a.until - now;   // so viele Bloecke mit Preis kommen noch
+  return { until: a.until, left, over: left < 1, soon: left < (a.until - a.since) / 12 };
+}
+const blocksText = (n) => `${n.toLocaleString('en-US')} ${n === 1 ? 'block' : 'blocks'}`;
+const untilText = (t) => (t.over ? `ended with block ${t.until}: a TLD costs only the network fee` : `hold until block ${t.until} (${blocksText(t.left)} left), then a TLD costs only the network fee`);
+
+const renewed = new Map();   // Kette -> `since` der Preise, deren Erneuerung schon gesendet ist
+/** Etwa die letzten 30 Tage und nach dem Ende der Preise: erneuern. Nur fuer den Protokoll-Besitzer, gesendet wird nur auf Klick */
+export async function renewCard(el, named) {
+  const n = X.chain();
+  const st = NETS[n] ? await mb('mb_status') : null, a = st?.activation, t = term(st), me = NETS[n] ? myAddr() : null;
+  const show = !!t && (t.soon || t.over) && (me ? me === a.owner : await named());
+  if (X.chain() !== n) return;
+  if (!show) { el.innerHTML = ''; return; }
+  const sent = renewed.get(n) === a.since;
+  el.innerHTML = `<div class="box" id="mbrn"><h2>TLD prices <span class="hx">${e(NETS[n])}</span></h2>
+    <p>${t.over ? `They ended with block ${e(t.until)}. Every TLD costs only the network fee until you renew them.` : `They end with block ${e(t.until)}, in ${blocksText(t.left)}. After that every TLD costs only the network fee.`}</p>
+    <p class="muted small">Only you see this card. Renewing sends the same prices and the same fee address again; they hold for another year from the block it is in. To change them: tab MoonBrix, Protocol.</p>
+    ${sent ? '<p class="msg wait">Sent. The new year starts with its block.</p>' : btn('rngo', 'Renew')}</div>`;
+  const box = el.querySelector('#mbrn');
+  if (!sent) box.querySelector('#rngo').onclick = () => renew(box, n, a).then((r) => r && renewCard(el, named)).catch((err) => X.msg(box, err.message));
+}
+async function renew(box, n, a) {
+  if (!await X.unlock(box)) return false;
+  if (n !== 'kot') await X.loadParams();
+  if (X.chain() !== n) return false;
+  if (myAddr() !== a.owner) throw new Error(`Only the protocol owner can renew them: ${a.owner}`);
+  await X.checkDust(n, a.fee, a.prices, unit());
+  if (!await send(box, { cmd: 'setFees', fee: a.fee, prices: a.prices }, `Renew the TLD prices on ${NETS[n]}?`, [['Fee address', a.fee], ...X.priceLines(a.prices, unit()), ['They hold', 'one year from the block this is in']])) return false;
+  renewed.set(n, a.since);
+  return true;
+}
+
 async function proto(v, act) {
   const st = await mb('mb_status');
-  const a = st?.activation;
+  const a = st?.activation, t = term(st);
   v.innerHTML = `<h2>MoonBrix on ${e(NETS[net()])}</h2>${a ? `<div class="kv"><span>Active since</span><span>block ${e(a.h)}</span><span>Protocol owner</span><span class="mono brk">${e(a.owner)}</span>
     <span>Fee address</span><span class="mono brk">${e(a.fee)}</span>${(a.prices || []).map(([l, p], i, arr) => `<span>${i + 1 < arr.length ? `${l}–${arr[i + 1][0] - 1} characters` : `from ${l} characters`}</span><span>${coin(p)} ${unit()}</span>`).join('')}
+    ${t ? `<span>Prices</span><span>${e(untilText(t))}</span>` : ''}
     ${a.message ? `<span>Message</span><span>${e(a.message)}</span>` : ''}<span>Activation</span><span class="mono brk">${xa(`tx/${a.txid}`, e(a.txid))}</span></div>` : '<p class="muted">Not activated yet (see the top of the wallet).</p>'}
     <p class="muted small">${e(NETS[net()])}: up to ${e(st?.build?.opreturn_max)} bytes per OP_RETURN, ${e(st?.build?.opreturn_count)} per transaction${st?.build?.taproot ? ', larger commands in a Taproot envelope' : ''}. Height ${e(st?.height)}.</p>`;
-  act.innerHTML = a && a.owner === myAddr() ? `<div class="box" id="mbp1"><h2>Change the fees</h2>${X.feeFields(a.fee, a.prices, unit())}${btn('feego', 'Set fees', 'alt')}</div>` : '<div class="box"><p class="muted">Only the protocol owner changes the fees.</p></div>';
+  act.innerHTML = a && a.owner === myAddr() ? `<div class="box" id="mbp1"><h2>Change the fees</h2>${X.feeFields(a.fee, a.prices, unit())}${btn('feego', 'Set fees', 'alt')}${t ? '<p class="muted small">Every “Set fees” starts a new year, also with the same prices.</p>' : ''}</div>` : '<div class="box"><p class="muted">Only the protocol owner changes the fees.</p></div>';
   const b = act.querySelector('#mbp1');
   if (b) b.querySelector('#feego').onclick = async () => {
     try {

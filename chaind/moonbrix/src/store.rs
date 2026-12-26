@@ -14,8 +14,8 @@ pub type R<T> = Result<T, String>;
 pub const KEEP: u32 = 300;
 
 /// The rules a database was read with. Raise it with every change of what a command means: each node then reads its
-/// chain again from the activation on. 2: NFTs, DEX, folders (2026-12-25).
-pub const RULES: u32 = 2;
+/// chain again from the activation on. 2: NFTs, DEX, folders (2026-12-25). 3: the prices of the TLDs end after a year.
+pub const RULES: u32 = 3;
 
 pub fn e(x: chaind_core::kv::Error) -> String {
     x.to_string()

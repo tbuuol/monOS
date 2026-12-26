@@ -19,6 +19,9 @@
 //! - transactions: every one the mempool takes (ours from the RPC, or one a peer sent) is announced (inv) to every
 //!   peer that relays transactions and does not know it yet; getdata is answered with the witness when the flag asks
 //!   for it, without it otherwise. Transactions of others are asked for with the witness flag on SegWit chains.
+//! - what goes to several peers (announcements, a block made here, pings) is put into each peer's queue and written by
+//!   its own thread: a peer that takes nothing holds up neither the others nor the answer to sendrawtransaction
+//!   (2026-12-25: one did, for 67 s).
 //! - pings every 2 min; a peer silent for 20 min, or whose pong does not come within 20 min, is closed (Core).
 //!
 //! The checks stay where they were: headers (sync.rs), blocks (sync.rs check_raw + module), transactions (mempool.rs).
@@ -37,7 +40,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -50,7 +53,10 @@ const SILENT: Duration = Duration::from_secs(20 * 60);
 /// connecting out: the TCP connect and the handshake each
 const CONNECT: Duration = Duration::from_secs(5);
 const HANDSHAKE: Duration = Duration::from_secs(30);
+#[cfg(not(test))]
 const WRITE: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const WRITE: Duration = Duration::from_secs(4);
 /// at most this many outbound connection attempts at a time
 const CONNECTING: usize = 3;
 /// messages: blocks may be big, everything else is small (Core: MAX_PROTOCOL_MESSAGE_LENGTH 4,000,000)
@@ -62,6 +68,8 @@ const KNOWN_MAX: usize = 50_000;
 const ASKED_MAX: usize = 5_000;
 /// items in one inv/getdata
 const MAX_INV: usize = 50_000;
+/// Bytes that may wait for a peer that takes nothing; more is left out for it
+const QUEUE_MAX: usize = 8_000_000;
 /// Peers that must have seen us at the same address before we announce it (one alone could be wrong or lie).
 const SEEN_MIN: u32 = 2;
 /// Blocks the index may be behind the headers and the mempool still takes transactions.
@@ -138,10 +146,11 @@ pub struct Conn {
     /// wrong message is skipped. Only the peer itself, or TCP finding it gone (keepalive), ends the connection.
     pub keep: bool,
     w: Mutex<TcpStream>,
+    /// messages waiting for the writer thread, and their bytes (`post`)
+    queue: Mutex<(VecDeque<Arc<Vec<u8>>>, usize)>,
+    queued: Condvar,
     /// a second handle to the socket, for close(): it must not wait for a writer that holds `w`
     sh: TcpStream,
-    /// the thread reading this connection (it answers the peer): for a kept peer only it may wait to write
-    reader: Mutex<Option<std::thread::ThreadId>>,
     magic: [u8; 4],
     closed: AtomicBool,
     /// the peer sent something wrong: it rests (peers.rs)
@@ -163,23 +172,49 @@ pub struct Conn {
 }
 
 impl Conn {
+    /// Write a message and wait until the peer has taken it: only for the thread that reads this connection (answers).
     fn send(&self, cmd: &str, payload: &[u8]) -> bool {
-        if self.closed.load(Ordering::SeqCst) {
+        self.write(&encode_message(self.magic, cmd, payload))
+    }
+
+    /// Put a message (`encode_message`) into the peer's queue, without waiting for the peer: for every other thread.
+    /// false: closed, or too much is waiting for it already.
+    fn post(&self, m: &Arc<Vec<u8>>) -> bool {
+        let mut q = self.queue.lock().unwrap();
+        if self.is_closed() || (!q.0.is_empty() && q.1 + m.len() > QUEUE_MAX) {
             return false;
         }
-        let m = encode_message(self.magic, cmd, payload);
-        // a kept peer has no write timeout: its own reader waits for it; any other thread (pings, announcements to
-        // all) skips it while it is busy, so no other connection waits on it
-        let mut w = if self.keep && *self.reader.lock().unwrap() != Some(std::thread::current().id()) {
-            match self.w.try_lock() {
-                Ok(w) => w,
-                Err(_) => return false,
-            }
-        } else {
-            self.w.lock().unwrap()
-        };
-        let ok = w.write_all(&m).is_ok();
-        drop(w);
+        q.0.push_back(m.clone());
+        q.1 += m.len();
+        self.queued.notify_one();
+        true
+    }
+
+    /// The writer thread: writes the queue out until the connection ends.
+    fn write_queue(&self) {
+        loop {
+            let m = {
+                let mut q = self.queue.lock().unwrap();
+                loop {
+                    if self.is_closed() {
+                        return;
+                    }
+                    if let Some(m) = q.0.pop_front() {
+                        q.1 -= m.len();
+                        break m;
+                    }
+                    q = self.queued.wait(q).unwrap();
+                }
+            };
+            self.write(&m);
+        }
+    }
+
+    fn write(&self, m: &[u8]) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let ok = self.w.lock().unwrap().write_all(m).is_ok();
         if ok {
             self.bytes_out.fetch_add(m.len() as u64, Ordering::Relaxed);
         } else {
@@ -190,7 +225,12 @@ impl Conn {
 
     /// Close the connection (its reader ends and takes it out of the table).
     pub fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        {
+            // under the queue's lock, so that the writer cannot miss it between its look and its wait
+            let _q = self.queue.lock().unwrap();
+            self.closed.store(true, Ordering::SeqCst);
+            self.queued.notify_all();
+        }
         let _ = self.sh.shutdown(Shutdown::Both);
     }
 
@@ -420,6 +460,7 @@ impl Net {
         write_varint(&mut p, 1);
         p.extend_from_slice(&MSG_TX.to_le_bytes());
         p.extend_from_slice(&id.0);
+        let m = Arc::new(encode_message(self.magic, "inv", &p));
         let mut n = 0;
         for c in self.conns() {
             if Some(c.id) == from || !c.relay_txs || (mweb && c.services() & NODE_MWEB == 0) {
@@ -428,7 +469,7 @@ impl Net {
             if !c.known.lock().unwrap().insert(id) {
                 continue;
             }
-            if c.send("inv", &p) {
+            if c.post(&m) {
                 n += 1;
             }
         }
@@ -451,7 +492,8 @@ impl Net {
         let header = arcade_chain::Header::parse(raw.get(..80).ok_or("too short for a block")?.try_into().unwrap());
         let id = params.block_id(&header);
         crate::sync::check_raw(params, id, raw)?;
-        let n = self.conns().iter().filter(|p| p.send("block", raw)).count();
+        let m = Arc::new(encode_message(self.magic, "block", raw));
+        let n = self.conns().iter().filter(|p| p.post(&m)).count();
         self.log(&format!("block {} sent to {n} peers", id.to_hex()));
         Ok(n)
     }
@@ -627,7 +669,8 @@ impl Net {
             keep,
             w: Mutex::new(s),
             sh,
-            reader: Mutex::new(None),
+            queue: Mutex::new((VecDeque::new(), 0)),
+            queued: Condvar::new(),
             magic: self.magic,
             closed: AtomicBool::new(false),
             bad: AtomicBool::new(false),
@@ -644,6 +687,8 @@ impl Net {
             unconnecting: AtomicU32::new(0),
             blocks: Mutex::new(HashMap::new()),
         });
+        let w = c.clone();
+        std::thread::Builder::new().name(format!("{}-out", self.name)).spawn(move || w.write_queue()).map_err(|e| e.to_string())?;
         self.conns.lock().unwrap().push(c.clone());
         if self.stopping() {
             c.close();
@@ -655,7 +700,6 @@ impl Net {
 
     /// Read the peer's messages until the connection ends; then it leaves the table and its lease tells the book how it ended.
     fn read_loop(&self, c: &Arc<Conn>, mut r: TcpStream) {
-        *c.reader.lock().unwrap() = Some(std::thread::current().id());
         let end = loop {
             if self.stopping() || c.is_closed() {
                 break String::new();
@@ -961,7 +1005,7 @@ impl Net {
                     nonce = nonce.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1;
                     *c.ping.lock().unwrap() = Some((nonce, Instant::now()));
                     *c.last_ping.lock().unwrap() = Instant::now();
-                    c.send("ping", &nonce.to_le_bytes());
+                    c.post(&Arc::new(encode_message(self.magic, "ping", &nonce.to_le_bytes())));
                 }
             }
             self.recheck_waiting();
@@ -970,9 +1014,9 @@ impl Net {
             if tip != last_tip && tip + 6 >= chain.htip() {
                 let from = if tip > last_tip { (last_tip + 1).max(tip.saturating_sub(9)) } else { tip };
                 let ids: Vec<Hash256> = (from..=tip).filter_map(|h| chain.store.id_at(h)).collect();
-                let msg = inv_payload(MSG_BLOCK, &ids);
+                let m = Arc::new(encode_message(self.magic, "inv", &inv_payload(MSG_BLOCK, &ids)));
                 for c in self.conns() {
-                    c.send("inv", &msg);
+                    c.post(&m);
                 }
             }
             last_tip = tip;
@@ -1347,6 +1391,55 @@ mod tests {
         // and it stays ONE connection: no new one comes while it lives
         assert!(accept_within(&l, Duration::from_secs(2)).is_none());
         c.net.shutdown();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A peer that takes nothing any more (2026-12-25: one held up the answer to sendrawtransaction for 67 s, and all peers
+    /// after it): the answer and the other peers do not wait for it, neither for a transaction nor for a block
+    #[test]
+    fn a_hanging_peer_holds_up_neither_the_answer_nor_the_others() {
+        let ((la, a), (lb, b)) = (listener(), listener());
+        let (c, _mp, d) = chain("hang", &format!("peers={a}\noutbound=2\nblock_relay=0\n"));
+        let hs = c.net.spawn();
+        let mut hung = accept_within(&la, Duration::from_secs(5)).expect("our node connects");
+        shake(&mut hung, true);
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 0)));
+        // the second one comes in after it, so it stands behind it in every round
+        let port = lb.local_addr().unwrap().port();
+        drop(lb);
+        let lh = crate::listen::start(c.clone(), &format!("127.0.0.1:{port}"), vec![]).unwrap();
+        let mut good = TcpStream::connect(&b).unwrap();
+        good.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        good.write_all(&encode_message(P.magic, "version", &their_version(true, CORE_SERVICES))).unwrap();
+        wait_for(&mut good, "verack");
+        good.write_all(&encode_message(P.magic, "verack", &[])).unwrap();
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 1)));
+        // the first one reads nothing and its buffers are full
+        let conn = c.net.conns()[0].clone();
+        conn.sh.set_nonblocking(true).unwrap();
+        let mut full = 0;
+        while full < 5 {
+            let took = [65536, 1].iter().any(|n| (&conn.sh).write(&vec![0u8; *n]).is_ok());
+            full = if took { 0 } else { full + 1 };
+            if !took {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        conn.sh.set_nonblocking(false).unwrap();
+        let t = Instant::now();
+        let id = c.net.submit(&spend(Hash256([1; 32]), 9_000_000)).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(1), "the answer waited {:?}", t.elapsed());
+        assert_eq!(crate::listen::parse_inv(&wait_for(&mut good, "inv")), vec![(MSG_TX, id)]);
+        assert!(t.elapsed() < Duration::from_secs(2), "the other peer waited {:?}", t.elapsed());
+        // it is closed once the write has taken too long, and the next transaction goes out as before
+        assert!(until(WRITE * 3, || conn.is_closed()));
+        let id = c.net.submit(&spend(Hash256([2; 32]), 9_000_000)).unwrap();
+        assert_eq!(crate::listen::parse_inv(&wait_for(&mut good, "inv")), vec![(MSG_TX, id)]);
+        c.net.shutdown();
+        drop(lh);
         for h in hs {
             h.join().unwrap();
         }
