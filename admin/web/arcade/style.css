@@ -298,7 +298,7 @@ a.btn { display:inline-block; text-decoration:none; color:var(--bg0); background
   clip-path:polygon(9px 0, 100% 0, 100% calc(100% - 9px), calc(100% - 9px) 100%, 0 100%, 0 9px); }
 a.btnlink { color:var(--pri); font-size:.9rem; }
 .msg { margin-top:10px; font-size:.95rem; } .msg.err { color:var(--warn); } .msg.ok { color:var(--ok); } .msg.wait { color:var(--acc); }
-.tabs { display:flex; gap:4px; margin:0 0 12px; }
+.tabs { display:flex; flex-wrap:wrap; gap:4px; margin:0 0 12px; }
 .tabs button { flex:1; color:var(--muted); background:rgba(var(--pri-rgb), .06); box-shadow:none; padding:.5em .8em; font-size:.72rem;
   clip-path:polygon(7px 0, 100% 0, calc(100% - 7px) 100%, 0 100%); }
 .tabs button.on { color:var(--bg0); background:var(--pri); box-shadow:0 0 12px var(--pri); }
@@ -317,8 +317,12 @@ a.btnlink { color:var(--pri); font-size:.9rem; }
 .unit { font-size:1rem; color:var(--muted); font-weight:500; }
 .hidden { display:none !important; }
 .small { font-size:.9rem; }
-/* Gebuehren-Hinweis: feste Hoehe (3 Zeilen), damit das Formular bei jedem Block nicht springt (User 2026-12-02) */
-.feebox { height:4.2em; overflow:hidden; margin-bottom:.4em; } .mono { font-family:var(--mono); } .brk { word-break:break-all; }
+/* Gebuehren-Hinweis: mindestens 3 Zeilen hoch, damit das Formular bei jedem Block nicht springt (User 2026-12-02); eine Warnung
+   unter einer zu kleinen Gebuehr darf laenger sein und ist immer ganz zu lesen */
+.feebox { min-height:4.2em; margin-bottom:.4em; } .low { color:var(--acc); font-weight:600; }
+/* Unter einem Zahlenfeld steht, was die Seite liest ("= 5 DOGE"); die Zeile hat ihren Platz schon vorher (kit.js numLine) */
+.numline { min-height:1.5em; margin:3px 0 0; color:var(--muted); } .numline.bad { color:var(--warn); } .numline.quiet { min-height:0; }
+.numline.quiet:empty { display:none; } .mono { font-family:var(--mono); } .brk { word-break:break-all; }
 /* kurze Beschreibung: ganze Woerter, hoechstens 2 Zeilen, dann … (App-Liste rechts) */
 .clamp2 { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; overflow:hidden; overflow-wrap:break-word; }
 /* A1: Bestaetigungs-Karte und Passwort-Abfrage im selben Stil (statt Browser-Fenster) */
@@ -327,7 +331,9 @@ a.btnlink { color:var(--pri); font-size:.9rem; }
   clip-path:polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px); animation:askin .18s ease-out; }
 .ask label { margin-top:0; }
 .askt { margin:0 0 8px; font:var(--head-weight) 1.05rem var(--head); letter-spacing:.06em; color:var(--text); }
-.ask .kv { margin-bottom:4px; }
+.ask .kv { margin-bottom:4px; } .ask .kv > span { overflow-wrap:anywhere; }
+/* Gebuehr in der Karte aendern (kit.js feeRow) */
+.ask .inrow { max-width:15rem; margin:4px 0; } .ask [data-h] { display:block; }
 @keyframes askin { from { opacity:0; transform:translateY(-4px); } }
 .onlysmall { display:none; }
 
@@ -411,6 +417,7 @@ button.card:hover { filter:none; }
   .node { display:none; }
   .words { grid-template-columns:repeat(2, 1fr); }
   .kv { grid-template-columns:1fr; gap:2px; } .kv b { margin-top:8px; }
+  .tabs button { white-space:nowrap; }
   .onlysmall { display:flex; }
   .stats .v { font-size:1.15rem; }
 }
@@ -624,7 +631,7 @@ h4.oh { font-size:.85rem; margin-top:14px; color:var(--muted); text-transform:up
 .swapoffer p { margin:0; }
 .swapoffer .row { margin-top:8px; }
 .takecard:not(:empty) { margin-top:10px; padding:10px 12px; border-left:2px solid var(--pri); background:rgba(var(--pri-rgb), .05); }
-.swapform .row2 { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:8px; }
+.swapform .row2 { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:8px; align-items:start; }
 @media (max-width:520px) { .swapform .row2 { grid-template-columns:1fr; } .swapwin { padding:12px; } }
 
 /* ================================================================== Dicht wie der Monitor (Entwurf 2026-12-15)
@@ -913,6 +920,7 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 .nf-item { display:flex; gap:8px; align-items:flex-start; padding:8px 8px 8px 10px; margin:4px 0; border-left:3px solid var(--ok); background:rgba(0,0,0,.18); font-size:.9rem; }
 .nf-item.err { border-left-color:var(--warn); } .nf-item.wait { border-left-color:var(--acc); }
 .nf-item .nf-main { flex:1; min-width:0; overflow-wrap:anywhere; }
+.nf-item .nf-foot-t { display:block; margin-top:.25em; color:var(--muted); font-size:.82rem; }
 .nf-item .nf-t { display:block; margin-top:.25em; color:var(--muted); font:.68rem/1 var(--mono); }
 .nf-item .nf-rep { color:var(--muted); font-weight:400; }
 .nf-item .x { padding:0 .3em; background:none; color:var(--muted); box-shadow:none; clip-path:none; font:700 1.15rem/1 var(--body); }
@@ -942,6 +950,8 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 .li.prow { justify-content:flex-start; } .li.prow > .pwho { flex:1; min-width:0; display:flex; flex-direction:column; align-items:flex-start; text-align:left; padding:0; overflow-wrap:anywhere; }
 .pbio { white-space:pre-line; overflow-wrap:anywhere; }
 .note.wait { color:var(--acc); }
+/* "Not up to date": der alte Stand bleibt stehen, bis die Box wieder antwortet */
+.ostale { margin:0 0 .7em; }
 /* Datenfeld der Omni-Token (tokdata.js): Bilder, fremde Bilder im Rahmen, Kachelbild */
 .tdview:empty { display:none; }
 .tdpics.many { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap:6px; }
@@ -952,6 +962,9 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 .otk { position:relative; }
 .otpic { float:right; width:2.8rem; height:2.8rem; margin:0 0 .2em .6em; background:#01070d; box-shadow:inset 0 0 0 1px var(--edge-soft); }
 .otpic img { width:100%; height:100%; object-fit:contain; display:block; }
+/* eigene NFTs einer Property zum Anklicken, darunter ihre Knoepfe */
+.onftown p { margin:0 0 .5em; } .onftown .link.on { color:var(--acc); font-weight:700; }
+.onftdo { margin:.2em 0 .7em; } .onftdo:empty { display:none; }
 .onft { margin-bottom:.9em; } .onft .inrow { max-width:16rem; } .onft .inrow input { text-align:center; }
 
 /* ================================================================== MoonBrix (2026-12-25): Token, NFTs, DEX, Dateien */

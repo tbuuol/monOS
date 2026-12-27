@@ -2,6 +2,7 @@
 // Nur lesen, ohne Anmeldung. Alles kommt vom eigenen Dienst (omniexplorer, /omni-explorer/api/...). Die Seite hat dieselbe
 // Herkunft wie die Arcade: was von der Kette kommt, geht nur durch esc() in die Seite, nie als HTML.
 import * as TD from '/tokdata.js?v=2';
+import { back } from '/back.js?v=1';
 
 const BASE = '/omni-explorer';
 const NETS = {
@@ -15,11 +16,14 @@ export const esc = (v) => String(v ?? '').replace(/[&<>"'`]/g, (c) => `&#${c.cha
 let net = 'ltc', turn = 0, names = {}, state = {};   // state: {tip, filling} aus der letzten Antwort
 
 // ------------------------------------------------------------------ Holen, Verweise
+/** `gone`: gerade keine Antwort (Neustart, Netz weg): die Seite versucht es von selbst wieder */
+const gone = (text = 'No answer right now. This page tries again by itself.') => Object.assign(new Error(text), { gone: true });
 async function get(path) {
   let r;
-  try { r = await fetch(`${BASE}/api/${net}/${path}`, { headers: { Accept: 'application/json' } }); } catch { throw new Error('No connection. Please try again.'); }
+  try { r = await fetch(`${BASE}/api/${net}/${path}`, { headers: { Accept: 'application/json' } }); } catch { throw gone(); }
   const v = await r.json().catch(() => null);
-  if (!r.ok || !v) throw new Error(v?.error || 'The explorer does not answer right now. Please try again in a moment.');
+  if (!v) throw gone();
+  if (!r.ok) throw r.status >= 500 ? gone(v.error) : new Error(v.error || 'That did not work.');
   if (v.tip !== undefined) state = { tip: v.tip, filling: v.filling };
   return v;
 }
@@ -279,7 +283,9 @@ async function draw(quiet) {
     v = await page(at.arg, at.q);
     if (!still() || !v) return;
   } catch (err) {
-    if (!still() || quiet) return;
+    if (!still()) return;
+    if (quiet || err.gone) again(still, 5000);   // auch nach einem Fehler geht es von selbst weiter (F9)
+    if (quiet) { $('#tip').textContent = 'Not up to date: no answer right now, trying again …'; return; }
     main.classList.remove('busy');
     document.title = 'Omni Explorer';
     main.innerHTML = box('Nothing to show', `<p>${esc(err.message)}</p>`);
@@ -292,9 +298,12 @@ async function draw(quiet) {
   main.classList.remove('busy');
   if (!quiet) window.scrollTo(0, 0);
   v.ready?.(still);
+  if (v.live) again(still);
+}
+/** Was sich von selbst aendert (Start, Wartendes), alle 30 s neu, nur wenn jemand hinschaut */
+function again(still, wait = 30000) {
   clearTimeout(draw.timer);
-  // was sich von selbst aendert (Start, Wartendes), alle 30 s neu, nur wenn jemand hinschaut
-  if (v.live) draw.timer = setTimeout(function again() { if (!still()) return; if (document.hidden) draw.timer = setTimeout(again, 5000); else draw(true); }, 30000);
+  draw.timer = setTimeout(function next() { if (!still()) return; if (document.hidden) draw.timer = setTimeout(next, 5000); else draw(true); }, wait);
 }
 document.addEventListener('click', (e) => {
   const l = e.target.closest?.('a[href]');
@@ -306,4 +315,5 @@ document.addEventListener('click', (e) => {
 });
 window.addEventListener('popstate', () => draw());
 $('#search').onsubmit = (e) => { e.preventDefault(); const s = $('#q').value.trim(); if (s) { $('#q').blur(); go(url(`search?${new URLSearchParams({ q: s })}`)); } };
+back($('#arcade'));
 draw();

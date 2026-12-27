@@ -3,18 +3,32 @@
 html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; }
 body { display:flex; flex-direction:column; }
 .bar { display:flex; align-items:center; gap:12px; padding:8px 14px; background:var(--bar); border-bottom:1px solid var(--line); flex:none; }
-.bar a { color:var(--acc); text-decoration:none; }
+.bar a, .note a { color:var(--acc); text-decoration:none; }
 .bar .name { font-weight:600; } .bar .by, .bar .who { color:var(--muted); font-size:.85rem; } .bar .who { margin-left:auto; }
 main { flex:1; position:relative; min-height:0; }
 main iframe { position:absolute; inset:0; width:100%; height:100%; border:0; background:#fff; }
-.note { max-width:520px; margin:40px auto; padding:0 16px; color:var(--muted); text-align:center; }
+.note { max-width:520px; margin:40px auto; padding:0 16px; color:var(--muted); text-align:center; } .note button { margin-top:14px; }
+.bar .run { color:var(--acc); font-size:.85rem; }
 .bar .wallet { font-size:.85rem; color:var(--muted); display:none; align-items:center; gap:6px; }
 .bar .wallet.on { display:flex; }
-.bar button, .ask button { font:inherit; border-radius:6px; border:1px solid var(--line); background:#1a2633; color:var(--text); padding:3px 10px; cursor:pointer; }
+.bar button, .ask button, .note button, .told button { font:inherit; border-radius:6px; border:1px solid var(--line); background:#1a2633; color:var(--text); padding:3px 10px; cursor:pointer; }
 .ask { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(5,8,12,.72); z-index:2; padding:16px; }
-.ask .card { max-width:440px; width:100%; background:var(--bar); border:1px solid var(--line); border-radius:10px; padding:18px 20px; }
+.ask .card { max-width:440px; width:100%; max-height:100%; overflow:auto; background:var(--bar); border:1px solid var(--line); border-radius:10px; padding:18px 20px; }
 .ask h2 { margin:0 0 10px; font-size:1.1rem; }
 .ask p { margin:0 0 10px; color:var(--muted); }
+/* Die gemeinsame Bestaetigungs-Karte (../kit.js card): sie liegt in der Karte dieses Fensters */
+.ask .ask { position:static; display:block; padding:0; background:none; }
+.ask .askt { margin:0 0 10px; color:var(--text); font-size:1.1rem; font-weight:600; }
+.ask .warnline { padding:6px 10px; color:#ff8f7a; font-weight:600; border:1px solid #ff8f7a; border-radius:6px; }
+.ask .kv { display:grid; grid-template-columns:auto minmax(0, 1fr); gap:6px 14px; } .ask .kv b { color:var(--muted); font-weight:400; } .ask .kv span { overflow-wrap:anywhere; }
+.ask .small { font-size:.85rem; } .ask .muted { color:var(--muted); } .ask .low, .ask .numline.bad { color:#ffb45e; } .ask [data-h] { display:block; }
+.ask .numline { margin:4px 0 0; } .ask .numline:empty { display:none; }
+.ask .inrow { display:flex; gap:8px; align-items:center; max-width:15rem; margin:6px 0 4px; } .ask .inrow input { flex:1; min-width:0; font:inherit; padding:5px 8px; border-radius:6px; border:1px solid var(--line); background:#0b0f14; color:var(--text); }
+.ask button.link { padding:0; border:0; background:none; color:var(--acc); text-decoration:underline; }
+/* Was aus einer Zahlung wurde (window.js notice) */
+.told { position:absolute; z-index:3; top:12px; left:50%; transform:translateX(-50%); display:flex; gap:12px; align-items:flex-start; width:max-content; max-width:min(560px, calc(100% - 24px));
+  padding:10px 14px; background:var(--bar); border:1px solid var(--line); border-left:3px solid #58c98b; border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.5); }
+.told.bad { border-left-color:#ff8f7a; } .told button { flex:none; padding:0 6px; border:0; background:none; color:var(--muted); }
 .ask .row { display:flex; gap:10px; justify-content:flex-end; margin-top:14px; }
 .ask button.yes { background:var(--acc); color:#111; border-color:var(--acc); font-weight:600; }
 .ask input.pw { width:100%; font:inherit; padding:6px 8px; border-radius:6px; border:1px solid var(--line); background:#0b0f14; color:var(--text); }

@@ -115,9 +115,13 @@ export function makeDoors(X) {
     if (to.length < 20 || to.length > 64) throw new Error('that seller has no ARCADE address');
     if (!memo.startsWith('arcade-models ') || memo.length > 80) throw new Error('that seller named no memo');
     const who = (await modelOffers()).find((o) => o.arcade === seller);
-    const paid = await X.payCredit({ to, amount: amount.toFixed(8), memo, label: `credit for AI models at ${who && who.tag ? `@${clip(who.tag, 32)}` : `arcade ${seller.slice(0, 8)}`}` });
-    const told = await sellerSays(seller, { what: 'paid', txid: paid.txid }).then(() => true, () => false);
-    return { txid: paid.txid, fee: coins(paid.fee), paid: amount, pay_to: to, told, note: 'credited once the payment is in a block (about 2.5 minutes)' };
+    // zwischen Zahlung und Meldung darf dieses Fenster nicht zugehen: sonst ist bezahlt, aber nichts gutgeschrieben
+    const end = X.begin('Buying credit …');
+    try {
+      const paid = await X.payCredit({ to, amount: amount.toFixed(8), memo, label: `credit for AI models at ${who && who.tag ? `@${clip(who.tag, 32)}` : `arcade ${seller.slice(0, 8)}`}` });
+      const told = await sellerSays(seller, { what: 'paid', txid: paid.txid }).then(() => true, () => false);
+      return { txid: paid.txid, fee: coins(paid.fee), paid: amount, pay_to: to, told, note: 'credited once the payment is in a block (about 2.5 minutes)' };
+    } finally { end(); }
   }
   const MODEL_OPS = {
     offers: async () => (await modelOffers()).map((o) => ({ seller: o.arcade, here: false, tag: o.tag, name: o.name, linked: o.linked, out_of_reach: o.out_of_reach, at: o.at, pay_to: o.pay_to,

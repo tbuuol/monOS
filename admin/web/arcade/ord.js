@@ -5,13 +5,16 @@
 //   Mitte: Inscriptions (mit Vorschau) | Tokens (LTC-20 / BRC-20) | Runes | Names.
 //   Rechts: "Ord actions".
 // Vorschau: Text als Text, Bilder nur als <img> aus einer data:-URL (dort laufen keine Skripte), alles andere als Download.
+// Seit 2026-12-26 (Website-Plan, Paket 2): beide Seiten zeigen dieselben Daten; der letzte Stand bleibt stehen, bis der neue da
+// ist, und jedes Formular bleibt, wie es verlassen wurde. Die Gebuehr ist mit dem Vorschlag fuer den naechsten Block belegt.
 
 import * as W from './wallet.js?v=15';
 import * as T from './ordtx.js?v=3';
 import * as C from './crypto.js?v=17';
 import * as M from './blockmap.js?v=1';
+import * as KIT from './kit.js?v=1';
 
-let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, cw, curType, setType, chain, chainParams, setBusy, txLink)
+let X = null;   // Helfer aus app.js (api, esc, msg, toast, note, confirmCard, unlock, txLink, cw, cp, curType, setType, panel, acct, chain, chainParams, setBusy)
 export function setup(helpers) {
   X = helpers;
   if (X.note && !revealTimer) {
@@ -20,128 +23,213 @@ export function setup(helpers) {
   }
 }
 
-const st = {
-  sub: 'insc',      // insc | tok | runes | names
-  data: null,       // /api/ord/view
-  chain: '',
-  addr: '',
-  detail: null,     // gewaehlte Inscription (id)
+// Was wo offen ist, je Kette und Adresse: wer zurueckkommt, sieht es wieder (LW3, C13, C16)
+const views = new Map();   // "Kette Adresse" -> Ansicht
+const forms = new Map();   // Ansicht + Aktion -> der Kasten rechts, so wie er verlassen wurde
+const newView = (key = '', addr = '') => ({
+  key, addr, chain: key.split(' ')[0],
+  sub: 'insc',        // insc | tok | runes | names
+  detail: null,       // gewaehlte Inschrift (id)
+  data: null,         // /api/ord/view: der letzte Stand
+  at: 0,              // wann er kam
   loading: null,
-};
+  act: 'insc',        // die Aktion rechts
+  sendId: '',         // welche Inschrift "Send" meint
+  back: false,        // "Recover" soll gleich nachsehen
+  pending: null,      // Commit ist draussen, der Reveal noch nicht: signiert liegt er nur in diesem Tab
+  going: new Map(),   // Inschrift -> ihr Platz, als sie losgeschickt wurde
+});
+let st = newView();
+let paneEl = null, actEl = null;
+/** Beim Abmelden: nichts von diesem Konto bleibt */
+export function forget() { views.clear(); forms.clear(); previews.clear(); says.clear(); st = newView(); }
+
 const e = (v) => X.esc(v);
 const api = (op, body) => X.api(`/api/ord/${op}`, { chain: X.chain(), ...body });
 const SUBS = [['insc', 'Inscriptions'], ['tok', 'Tokens'], ['runes', 'Runes'], ['names', 'Names']];
 // Unser Ordinals-Explorer (2026-12-24) zeigt nur diese Ketten; auf den anderen (tPEP, tARC) bleibt es beim Text
 const XPL = { ltc: '', ltctest: '/tltc', btctest: '/tbtc' };
-const xa = (path, html) => (X.chain() in XPL ? `<a href="${e(`/ord-explorer${XPL[X.chain()]}/${path}`)}" target="_blank" rel="noopener">${html}</a>` : html);
-const previews = new Map();   // id -> Promise der Vorschau (je Kette)
+const xa = (path, html, chain = X.chain()) => (chain in XPL ? `<a href="${e(`/ord-explorer${XPL[chain]}/${path}`)}" target="_blank" rel="noopener">${html}</a>` : html);
+const paramsOf = (chain) => (X.chainParams()?.chains || []).find((c) => c.chain === chain) || null;
+const unitOf = (v) => v.data?.unit || paramsOf(v.chain)?.unit || '';
+const coin = (n, unit) => `${(n / 1e8).toFixed(8)} ${unit}`;
 
 function segwitAddr() { return (X.cw()?.addresses || []).find((a) => a.type === 'native') || null; }
+/** Kette und Adresse des Kontos uebernehmen -> die Adresse oder null */
+function use() {
+  const a = segwitAddr(), key = `${X.chain()} ${a?.address || ''}`;
+  if (st.key !== key) { st = views.get(key) || newView(key, a?.address || ''); views.set(key, st); }
+  return a;
+}
+function noAddr(el) {
+  el.innerHTML = X.curType() === 'native' ? '<p class="muted">Loading …</p>'
+    : '<p class="muted">Ordinals use the Native SegWit address of this account.</p><div class="row"><button type="button" class="alt dnative">Switch to Native SegWit</button></div>';
+  el.querySelector('.dnative')?.addEventListener('click', () => X.setType('native'));
+}
 
-/** Der Reiter (Mitte) */
+/** Schluessel dieses Kontos nur hier im Browser: SegWit (zahlt, empfaengt) und Taproot BIP86 (nur im Hintergrund) */
+function keys(v) {
+  const c = paramsOf(v.chain), words = X.acct().words;
+  const seg = W.keyFor(words, c, 'native'), tap = W.keyFor(words, c, 'taproot');
+  const k = { c, seg, segAddr: W.addressOf(c, 'native', seg), segScript: `0014${T.hex(seg.h160)}`, tap };
+  if (k.segAddr !== v.addr) throw new Error('This address does not match your words – nothing sent.');
+  return k;
+}
+/** The background Taproot address (BIP86): computed here from the words, kept nowhere */
+function tapAddr(v) { try { const k = keys(v); return W.addressOf(k.c, 'taproot', k.tap); } catch { return ''; } }
+
+// ------------------------------------------------------------------ Mitte
+/** Der Reiter (Mitte): erst der letzte Stand, dann still der neue */
 export function ordPane(el) {
   if (!el) return;
-  const a = segwitAddr();
-  if (X.chain() !== st.chain || (a?.address || '') !== st.addr) {
-    st.chain = X.chain(); st.addr = a?.address || ''; st.data = null; st.detail = null; previews.clear();
-  }
-  // unlocked or locked since the last load: load again (the Taproot hint needs the words)
-  if (st.data && st.withTap !== !!X.acct()) st.data = null;
+  paneEl = el;
+  const a = use();
   el.innerHTML = `<div class="tabs" id="dsub">${SUBS.map(([k, t]) => `<button type="button" data-s="${k}" class="${k === st.sub ? 'on' : ''}">${t}</button>`).join('')}</div><div id="dbody"></div>`;
   el.querySelectorAll('#dsub button').forEach((b) => { b.onclick = () => { st.sub = b.dataset.s; st.detail = null; ordPane(el); }; });
-  draw(el.querySelector('#dbody'));
+  const body = el.querySelector('#dbody');
+  if (!a || X.curType() !== 'native') { noAddr(body); return; }
+  if (st.data) draw(body); else body.innerHTML = '<p class="muted">Loading …</p>';
+  if (!st.data || Date.now() - st.at > 15_000) ask();
 }
-
-/** Nach neuem Block: Daten neu laden, nur bei Aenderung neu zeichnen */
+/** Nach neuem Block oder Guthaben: neu fragen; beide Seiten ziehen nach */
 export function ordRefresh(el) {
-  if (!el || !st.data) return ordPane(el);
-  const before = JSON.stringify(st.data);
-  load().then(() => { if (JSON.stringify(st.data) !== before) ordPane(el); }).catch(() => {});
+  if (!el) return;
+  const was = st, a = use();
+  if (st !== was || !el.querySelector('#dbody')) { ordPane(el); actionsPane(actEl); return; }
+  if (a && X.curType() === 'native') ask();
 }
-
-function load() {
-  const a = segwitAddr();
-  if (!a) return Promise.reject(new Error('no address'));
-  st.withTap = !!X.acct();
-  st.loading = api('view', { address: a.address, taproot: tapAddr() }).then((d) => { st.data = d; return d; }).finally(() => { st.loading = null; });
-  return st.loading;
+/** Den Stand dieser Adresse holen, eine Frage zugleich. Gezeichnet wird nur, was sich geaendert hat; antwortet der Knoten nicht,
+ *  bleibt der letzte Stand stehen (K2) */
+function ask(v = st) {
+  v.loading ??= api('view', { chain: v.chain, address: v.addr, taproot: tapAddr(v) }).then((d) => {
+    v.data = d; v.at = Date.now();
+    for (const [id, sat] of v.going) if ((d.inscriptions || []).find((i) => i.id === id)?.satpoint !== sat) v.going.delete(id);   // angekommen
+  }).then(() => null, (err) => err).then((err) => {
+    v.loading = null;
+    if (st !== v) return;
+    const body = paneEl?.isConnected ? paneEl.querySelector('#dbody') : null;
+    if (body) { if (err) silent(body, v, err); else draw(body); }
+    if (!err) shown(actEl)?._data?.();
+  });
+  return v.loading;
 }
-
-/** The background Taproot address (BIP86), only while unlocked: computed here from the words, kept nowhere */
-function tapAddr() {
-  if (!X.acct()) return '';
-  try { const k = keys(); return W.addressOf(k.c, 'taproot', k.tap); } catch { return ''; }
+/** Der Kasten, der rechts gerade zu sehen ist */
+const shown = (el) => (el?.isConnected ? el.querySelector(':scope > #dactbody') : null);
+/** Die Daten dieser Ansicht, notfalls erst holen */
+async function dataOf(v) {
+  if (!v.data) await ask(v);
+  if (!v.data) throw new Error('This arcade cannot read your inscriptions right now. Please try again in a moment.');
+  return v.data;
 }
-
-/** Hint above the view: coins on the background Taproot address (they belong on SegWit) */
-function tapHint(body, d) {
-  const t = d.taproot;
-  if (!t || !t.outputs) return;
-  const p = document.createElement('div');
-  p.className = 'msg wait';
-  p.innerHTML = `${(t.total / 1e8).toFixed(8)} ${e(d.unit)} in ${t.outputs} output${t.outputs === 1 ? '' : 's'} sit on your background Taproot address${t.carried ? ` (${t.carried} with inscriptions or runes)` : ''} – they belong on SegWit. <button type="button" class="link dtapback">Bring back to SegWit …</button>`;
-  p.querySelector('.dtapback').onclick = () => { act.k = 'rec'; act.recAuto = true; actionsPane(act.el); act.el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' }); };
+/** Nur zeichnen, wenn sich etwas geaendert hat -> true, wenn gezeichnet wurde */
+function put(body, html) {
+  body.querySelector(':scope > .ostale')?.remove();
+  if (body._html === html) return false;
+  body._html = html; body.innerHTML = html;
+  return true;
+}
+function silent(body, v, err) {
+  if (!v.data) { body._html = ''; body.innerHTML = `<p class="msg wait">${e(err.message)}</p>`; return; }
+  const p = body.querySelector(':scope > .ostale') || document.createElement('p');
+  p.className = 'msg wait small ostale';
+  p.textContent = `${err.message} This is the last state.`;
   body.prepend(p);
 }
-
 function draw(body) {
-  if (!body) return;
-  const a = segwitAddr();
-  if (!a || X.curType() !== 'native') {
-    body.innerHTML = X.cw()?.needs_unlock
-      ? '<p class="muted">Unlock first (in the account on the left).</p>'
-      : `<p class="muted">Ordinals use the Native SegWit address of this account.</p><div class="row"><button type="button" class="alt dnative">Switch to Native SegWit</button></div>`;
-    body.querySelector('.dnative')?.addEventListener('click', () => X.setType('native'));
-    return;
-  }
-  if (!st.data) {
-    body.innerHTML = '<p class="muted">Loading …</p>';
-    load().then(() => draw(body)).catch((err) => { body.innerHTML = `<p class="msg wait">${e(err.message)}</p>`; });
-    return;
-  }
+  if (!st.data) return;
   ({ insc: drawInsc, tok: drawTokens, runes: drawRunes, names: drawNames })[st.sub](body, st.data);
-  tapHint(body, st.data);
 }
+/** Hint above the view: coins on the background Taproot address (they belong on SegWit) */
+function tapHint(d) {
+  const t = d.taproot;
+  return !t || !t.outputs ? '' : `<div class="msg wait">${(t.total / 1e8).toFixed(8)} ${e(d.unit)} in ${t.outputs} output${t.outputs === 1 ? '' : 's'} sit on your background Taproot address${t.carried ? ` (${t.carried} with inscriptions or runes)` : ''} – they belong on SegWit. <button type="button" class="link dtapback">Bring back to SegWit …</button></div>`;
+}
+const wireHint = (body) => body.querySelector('.dtapback')?.addEventListener('click', () => { st.back = true; openAct('rec'); });
+/** Zu einer Aktion rechts gehen, am Handy auch in ihr Feld (C6) */
+function openAct(k) { st.act = k; actionsPane(actEl); X.panel('R'); actEl?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' }); }
 
 // ------------------------------------------------------------------ Inscriptions
+const nameText = (n) => (typeof n === 'string' ? n : n?.name || '');
+const mapHeight = (m) => String(m?.claim?.litemap_number ?? m?.claim?.bitmap_number ?? '');   // the index gives the claimed block as litemap_number (for .bitmap too)
+/** Was eine Inschrift ist und was mit ihr mitgeht (C9): Name, Block, Transfer. {t: Worte, open | used, note} */
+function what(i, d) {
+  if (i.name) return { t: `Name ${nameText(i.name)}`, note: 'The name goes along.' };
+  if (i.map) { const h = mapHeight((d.maps || []).find((m) => m.inscription_id === i.id)); return { t: h ? `Block ${h}${d.map_suffix || ''}` : 'Block claim', note: 'The block goes along.' }; }
+  const open = (d.transfers || []).find((x) => x.inscription_id === i.id);
+  if (open) return { t: `Transfer ${open.amount} ${open.tick}`, open: true, note: `${open.amount} ${open.tick} go to whoever gets it.` };
+  const j = says.get(`${d.chain} ${i.id}`), cut = (s) => String(s ?? '').slice(0, 40);
+  if (j?.op === 'transfer') return { t: `Transfer ${cut(j.amt)} ${cut(j.tick)}`, used: !!d.transfers, note: d.transfers ? 'This transfer is used or not valid: sending it moves no tokens.' : '' };
+  if (j?.op === 'deploy') return { t: `Deploy ${cut(j.tick)}`, note: String(j.self_mint) === 'true' ? `Whoever holds this inscription can mint ${cut(j.tick)}.` : '' };
+  if (j?.op === 'mint') return { t: `Mint ${cut(j.amt)} ${cut(j.tick)}`, note: 'The minted tokens stay with you: sending this inscription moves none.' };
+  return { t: '', note: '' };
+}
+const badge = (w, going) => (going ? ' <span class="tag wait">sending …</span>' : w.open ? ' <span class="tag ok">open</span>' : w.used ? ' <span class="tag">used</span>' : '');
+/** Neueste zuerst, verbrauchte Transfers am Ende */
+const ordered = (d) => (d.inscriptions || []).map((i) => ({ i, w: what(i, d) })).sort((a, b) => !!a.w.used - !!b.w.used || Number(b.i.number) - Number(a.i.number));
+
 function drawInsc(body, d) {
   if (st.detail) return drawDetail(body, d, st.detail);
-  const list = d.inscriptions || [];
-  if (!list.length) {
-    body.innerHTML = `<div class="empty"><p>No inscriptions on this address yet.</p><p class="muted">Inscribe something with “Ord actions”, or receive one at <span class="mono brk">${e(d.address)}</span>.</p></div>`;
-    return;
-  }
-  body.innerHTML = `<div class="dgrid">${list.map((i) => `<div class="dcard" role="button" tabindex="0" data-id="${e(i.id)}">
-      <div class="dprev" data-p="${e(i.id)}"><span class="muted small">${e(i.content_type || '?')}</span></div>
-      <div class="small"><b>#${e(i.number)}</b>${i.name ? ` · ${e(typeof i.name === 'string' ? i.name : i.name.name || '')}` : ''}${i.map ? ` · ${e(d.map_suffix.slice(1))}` : ''}</div>
-      <div class="muted small">Block ${e(i.height)}</div></div>`).join('')}</div>
-    <p class="muted small">${d.total} inscription${d.total === 1 ? '' : 's'} on ${xa(`address/${encodeURIComponent(d.address)}`, e(d.address))}${d.more ? ` (the first ${list.length} shown)` : ''}.</p>`;
+  const v = st, list = d.inscriptions || [];
+  const label = ({ i, w }) => `<b>#${e(i.number)}</b>${w.t ? ` · ${e(w.t)}` : ''}${badge(w, v.going.has(i.id))}`;
+  const page = () => `${tapHint(d)}${list.length ? `<div class="dgrid">${ordered(d).map((x) => `<div class="dcard" role="button" tabindex="0" data-id="${e(x.i.id)}">
+      <div class="dprev" data-p="${e(x.i.id)}"><span class="muted small">${e(x.i.content_type || '?')}</span></div>
+      <div class="small dwhat">${label(x)}</div>
+      <div class="muted small">Block ${e(x.i.height)}</div></div>`).join('')}</div>
+    <p class="muted small">${d.total} inscription${d.total === 1 ? '' : 's'} on ${xa(`address/${encodeURIComponent(d.address)}`, e(d.address))}${d.more ? ` (the first ${list.length} shown)` : ''}.</p>`
+    : `<div class="empty"><p>No inscriptions on this address yet.</p><p class="muted">Inscribe something with “Ord actions”, or receive one at <span class="mono brk">${e(d.address)}</span>.</p></div>`}`;
+  const html = page();
+  if (!put(body, html)) return;
+  wireHint(body);
   body.querySelectorAll('.dcard').forEach((c) => {
-    const open = () => { st.detail = c.dataset.id; drawInsc(body, d); };
+    const open = () => { st.detail = c.dataset.id; ordPane(paneEl); };
     c.onclick = open; c.onkeydown = (ev) => { if (ev.key === 'Enter') open(); };
   });
-  body.querySelectorAll('.dprev').forEach((p) => preview(p, p.dataset.p, false));
+  // die Vorschauen sagen auch, welche Transfers verbraucht sind: danach einmal beschriften und einreihen, ohne neu zu zeichnen
+  Promise.allSettled([...body.querySelectorAll('.dprev')].map((p) => preview(p, d.chain, p.dataset.p, false))).then(() => {
+    const now = page();
+    if (!body.isConnected || body._html !== html || now === html) return;
+    const grid = body.querySelector('.dgrid'), by = new Map([...grid.children].map((c) => [c.dataset.id, c]));
+    for (const x of ordered(d)) { const c = by.get(x.i.id); c.querySelector('.dwhat').innerHTML = label(x); grid.append(c); }
+    body._html = now;
+  });
 }
 
 function drawDetail(body, d, id) {
-  const i = (d.inscriptions || []).find((x) => x.id === id);
+  const i = (d.inscriptions || []).find((x) => x.id === id), v = st;
   if (!i) { st.detail = null; return drawInsc(body, d); }
-  body.innerHTML = `<div class="row"><button type="button" class="link dback">← All inscriptions</button></div>
+  const w = what(i, d);
+  const html = `${tapHint(d)}<div class="row"><button type="button" class="link dback">← All inscriptions</button></div>
     <div class="dbig" data-p="${e(id)}"><p class="muted">Loading …</p></div>
-    <dl class="kv"><dt>Number</dt><dd>#${e(i.number)}</dd><dt>ID</dt><dd class="mono brk">${xa(`inscription/${id}`, e(id))}</dd>
+    <dl class="kv"><dt>Number</dt><dd>#${e(i.number)}</dd>${w.t ? `<dt>What</dt><dd>${e(w.t)}${badge(w)}${w.note ? `<br><span class="muted small">${e(w.note)}</span>` : ''}</dd>` : ''}<dt>ID</dt><dd class="mono brk">${xa(`inscription/${id}`, e(id))}</dd>
     <dt>Type</dt><dd>${e(i.content_type || '?')}${i.delegate ? ' · delegate' : i.content_length != null ? ` · ${e(i.content_length)} bytes` : ''}</dd>${i.rune ? `<dt>Rune</dt><dd>${xa(`rune/${encodeURIComponent(i.rune)}`, e(i.rune))}</dd>` : ''}
-    <dt>Block</dt><dd>${xa(`block/${encodeURIComponent(i.height)}`, e(i.height))}</dd><dt>Location</dt><dd class="mono brk">${e(i.satpoint || '')}</dd>
-    ${i.name ? `<dt>Name</dt><dd>${e(typeof i.name === 'string' ? i.name : i.name.name || '')}</dd>` : ''}</dl>
-    <div class="row"><button type="button" class="alt dsend">Send this inscription …</button>${X.chain() in XPL ? xa(`inscription/${id}`, 'Open in the explorer') : ''}</div>`;
-  body.querySelector('.dback').onclick = () => { st.detail = null; drawInsc(body, d); };
-  body.querySelector('.dsend').onclick = () => { act.k = 'send'; act.sendId = id; actionsPane(act.el); act.el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' }); };
-  preview(body.querySelector('.dbig'), id, true);
+    <dt>Block</dt><dd>${xa(`block/${encodeURIComponent(i.height)}`, e(i.height))}</dd><dt>Location</dt><dd class="mono brk">${e(i.satpoint || '')}</dd></dl>
+    <div class="row">${v.going.has(id) ? '<span class="tag wait">sending … it leaves with the next block</span>' : '<button type="button" class="alt dsend">Send this inscription …</button>'}${d.chain in XPL ? xa(`inscription/${id}`, 'Open in the explorer') : ''}</div>`;
+  if (!put(body, html)) return;
+  wireHint(body);
+  body.querySelector('.dback').onclick = () => { st.detail = null; ordPane(paneEl); };
+  body.querySelector('.dsend')?.addEventListener('click', () => { st.sendId = id; openAct('send'); });
+  preview(body.querySelector('.dbig'), d.chain, id, true).then(() => { if (body.isConnected && body._html === html && st.detail === id) drawDetail(body, d, id); }, () => {});
 }
 
+const previews = new Map();   // "Kette Inschrift" -> Promise ihres Inhalts (er aendert sich nie)
+const says = new Map();       // "Kette Inschrift" -> was ihr Text ueber Token sagt ({op, tick, amt, …}), sonst null
+function content(chain, id) {
+  const key = `${chain} ${id}`;
+  if (!previews.has(key)) {
+    if (previews.size > 300) previews.delete(previews.keys().next().value);
+    previews.set(key, api('content', { chain, id }).then((c) => {
+      let j = null;
+      if (c.text != null && c.text.length < 1000) try { j = JSON.parse(c.text); } catch { /* gewoehnlicher Text */ }
+      says.set(key, j && typeof j === 'object' && /^(ltc-20|brc-20)$/i.test(j.p) ? j : null);
+      return c;
+    }).catch((err) => { previews.delete(key); throw err; }));
+  }
+  return previews.get(key);
+}
 /** Vorschau in `el`: Text (gekuerzt, wenn klein), Bild als <img>, sonst Download */
-function preview(el, id, big) {
-  if (!previews.has(id)) previews.set(id, api('content', { id }));
-  previews.get(id).then((c) => {
+async function preview(el, chain, id, big) {
+  try {
+    const c = await content(chain, id);
     if (!el.isConnected) return;
     if (c.too_large) { el.innerHTML = `<span class="muted small">${e(c.content_type)} · ${e(c.size)} bytes (too large for a preview)</span>`; return; }
     if (c.text != null) {
@@ -157,7 +245,7 @@ function preview(el, id, big) {
       return;
     }
     el.innerHTML = `<span class="muted small">${e(ct || '?')} · ${e(c.size)} bytes</span>${big ? ` <a href="data:application/octet-stream;base64,${e(c.base64)}" download="${e(id)}">Download</a>` : ''}`;
-  }).catch((err) => { if (el.isConnected) el.innerHTML = `<span class="muted small">${e(err.message)}</span>`; });
+  } catch (err) { if (el.isConnected) el.innerHTML = `<span class="muted small">${e(err.message)}</span>`; }
 }
 
 // ------------------------------------------------------------------ Tokens / Runes / Names
@@ -171,46 +259,46 @@ function amt(raw, dec) {
 
 function drawTokens(body, d) {
   const list = (d.tokens || []).filter((t) => t.total_balance !== '0' || t.balance !== '0');
-  if (!list.length) { body.innerHTML = `<div class="empty"><p>No ${e(d.token_name)} tokens on this address yet.</p></div>`; return; }
-  body.innerHTML = `<div class="list log">${list.map((t) => {
+  const html = `${tapHint(d)}${list.length ? `<div class="list log">${list.map((t) => {
     const dec = t.ticker_decimals;
     const trans = BigInt(t.balance || '0') - BigInt(t.available_balance || '0');
     return `<div class="li"><div><b>${xa(`token/${encodeURIComponent(t.tick)}`, e(t.tick))}</b></div><div class="small">Available <b>${e(amt(t.available_balance, dec))}</b>${trans > 0n ? ` · transferable ${e(amt(trans.toString(), dec))}` : ''}${t.prog_balance && t.prog_balance !== '0' ? ` · in BRC2.0 ${e(amt(t.prog_balance, dec))}` : ''}</div></div>`;
-  }).join('')}</div><p class="muted small">${e(d.token_name)}: available = can be inscribed as a transfer; transferable = waiting in transfer inscriptions.</p>`;
+  }).join('')}</div><p class="muted small">${e(d.token_name)}: available = can be inscribed as a transfer; transferable = waiting in transfer inscriptions.</p>`
+    : `<div class="empty"><p>No ${e(d.token_name)} tokens on this address yet.</p></div>`}`;
+  if (put(body, html)) wireHint(body);
 }
 
 function drawRunes(body, d) {
   const list = d.runes || [];
-  if (!list.length) { body.innerHTML = '<div class="empty"><p>No runes on this address yet.</p></div>'; return; }
   const pics = d.rune_pictures || {};   // rune -> inscription of its etching (its picture, or its name as text)
-  body.innerHTML = `<div class="list log">${list.map((r) => `<div class="li"><div class="picrow">${pics[r[0]] ? `<div class="drpic sm" data-pic="${e(pics[r[0]])}"></div>` : ''}<b>${xa(`rune/${encodeURIComponent(r[0])}`, e(r[0]))}</b></div><div class="small">${e(r[1])} ${e(r[2] || '')}</div></div>`).join('')}</div>`;
-  body.querySelectorAll('[data-pic]').forEach((p) => preview(p, p.dataset.pic, false));
+  const html = `${tapHint(d)}${list.length ? `<div class="list log">${list.map((r) => `<div class="li"><div class="picrow">${pics[r[0]] ? `<div class="drpic sm" data-pic="${e(pics[r[0]])}"></div>` : ''}<b>${xa(`rune/${encodeURIComponent(r[0])}`, e(r[0]))}</b></div><div class="small">${e(r[1])} ${e(r[2] || '')}</div></div>`).join('')}</div>`
+    : '<div class="empty"><p>No runes on this address yet.</p></div>'}`;
+  if (!put(body, html)) return;
+  wireHint(body);
+  body.querySelectorAll('[data-pic]').forEach((p) => preview(p, d.chain, p.dataset.pic, false));
 }
 
 function drawNames(body, d) {
-  const names = d.names || [];
-  const maps = d.maps || [];
-  if (!names.length && !maps.length) { body.innerHTML = '<div class="empty"><p>No names and no block claims on this address yet.</p></div>'; return; }
-  const nm = (n) => (typeof n === 'string' ? n : n?.name || '');
-  // the index gives the claimed block as litemap_number (for .bitmap too), not as a name
-  const h = (m) => String(m.claim?.litemap_number ?? m.claim?.bitmap_number ?? '');
-  const suffix = d.map_suffix || '.litemap';
-  body.innerHTML = `<div class="list log">${names.map((n) => `<div class="li"><div><b>${xa(`inscription/${encodeURIComponent(n.inscription_id)}`, e(nm(n.name)))}</b></div><div class="muted small mono brk">${e(n.inscription_id)}</div></div>`).join('')}
-    ${maps.map((m) => `<div class="li"><div class="picrow">${/^\d+$/.test(h(m)) ? `<div class="drpic sm bmap" data-h="${e(h(m))}"></div>` : ''}<b>${/^\d+$/.test(h(m)) ? xa(`map/${h(m)}`, e(`${h(m)}${suffix}`)) : '?'}</b></div><div class="muted small mono brk">${e(m.inscription_id)}</div></div>`).join('')}</div>`;
+  const names = d.names || [], maps = d.maps || [], suffix = d.map_suffix || '.litemap';
+  const html = `${tapHint(d)}${names.length || maps.length ? `<div class="list log">${names.map((n) => `<div class="li"><div><b>${xa(`inscription/${encodeURIComponent(n.inscription_id)}`, e(nameText(n.name)))}</b></div><div class="muted small mono brk">${e(n.inscription_id)}</div></div>`).join('')}
+    ${maps.map((m) => { const h = mapHeight(m), ok = /^\d+$/.test(h); return `<div class="li"><div class="picrow">${ok ? `<div class="drpic sm bmap" data-h="${e(h)}"></div>` : ''}<b>${ok ? xa(`map/${h}`, e(`${h}${suffix}`)) : '?'}</b></div><div class="muted small mono brk">${e(m.inscription_id)}</div></div>`; }).join('')}</div>`
+    : '<div class="empty"><p>No names and no block claims on this address yet.</p></div>'}`;
+  if (!put(body, html)) return;
+  wireHint(body);
   // the block pictures one after the other (each is a block read on the box)
-  (async () => { for (const el of body.querySelectorAll('.bmap')) await blockPicture(el, el.dataset.h).catch(() => {}); })();
+  (async () => { for (const el of body.querySelectorAll('.bmap')) await blockPicture(el, el.dataset.h, d.chain).catch(() => {}); })();
 }
 
 // ------------------------------------------------------------------ Block pictures (.litemap / .bitmap, blockmap.js)
 const blockAmounts = new Map();   // chain:height -> Promise of the amounts per transaction
 
 /** Draws block `height` of this chain into `el` (a .drpic box); returns the number of transactions */
-async function blockPicture(el, height) {
-  const key = `${X.chain()}:${height}`;
-  if (!blockAmounts.has(key)) blockAmounts.set(key, api('mapblock', { height: String(height) }).catch((err) => { blockAmounts.delete(key); throw err; }));
+async function blockPicture(el, height, chain = X.chain()) {
+  const key = `${chain}:${height}`;
+  if (!blockAmounts.has(key)) blockAmounts.set(key, api('mapblock', { chain, height: String(height) }).catch((err) => { blockAmounts.delete(key); throw err; }));
   const r = await blockAmounts.get(key);
   const c = document.createElement('canvas');
-  M.draw(c, r.values, M.COLOUR[X.chain()] || M.COLOUR.ltc);
+  M.draw(c, r.values, M.COLOUR[chain] || M.COLOUR.ltc);
   c.setAttribute('aria-label', `Block ${height}: ${r.values.length} transactions`);
   el.replaceChildren(c);
   return r.values.length;
@@ -218,22 +306,64 @@ async function blockPicture(el, height) {
 
 // ------------------------------------------------------------------ Aktionen (rechts)
 const ACTS = [['insc', 'Inscribe'], ['send', 'Send'], ['tok', 'Tokens'], ['name', 'Names'], ['rune', 'Runes'], ['rec', 'Recover']];
-const act = { k: 'insc', pending: null, sendId: '', el: null };   // pending: {offer, signed commit/reveal, content} bis der Reveal durch ist
+const DRAW = { insc: (b, v) => drawInscribe(b, v), send: (b, v) => drawSend(b, v), tok: (b, v) => drawTokenAct(b, v), name: (b, v) => drawNameAct(b, v), rune: (b, v) => drawRuneAct(b, v), rec: (b, v) => drawRecover(b, v) };
 
+/** Rechts: die gewaehlte Aktion. Jedes Formular wird einmal gebaut und danach nur weggelegt und wieder hingestellt: was getippt
+ *  oder ausgewaehlt ist und was gerade laeuft, bleibt (C16) */
 export function actionsPane(el) {
-  act.el = el;
+  if (el) actEl = el;
   if (!el || el.classList.contains('hidden')) return;
-  const a = segwitAddr();
-  if (!a || X.curType() !== 'native') { el.innerHTML = '<p class="muted">Ord actions use the Native SegWit address (switch on the left).</p>'; return; }
-  el.innerHTML = `<div class="tabs" id="dact">${ACTS.map(([k, t]) => `<button type="button" data-a="${k}" class="${k === act.k ? 'on' : ''}">${t}</button>`).join('')}</div><div id="dactbody"></div>`;
-  el.querySelectorAll('#dact button').forEach((b) => { b.onclick = () => { act.k = b.dataset.a; actionsPane(el); }; });
-  const body = el.querySelector('#dactbody');
-  if (act.k === 'insc') drawInscribe(body, a.address);
-  else if (act.k === 'send') drawSend(body, a.address);
-  else if (act.k === 'tok') drawTokenAct(body, a.address);
-  else if (act.k === 'name') drawNameAct(body, a.address);
-  else if (act.k === 'rec') drawRecover(body, a.address);
-  else drawRuneAct(body, a.address);
+  const a = use(), v = st;
+  if (!a || X.curType() !== 'native') { noAddr(el); return; }
+  el.innerHTML = `<div class="tabs" id="dact">${ACTS.map(([k, t]) => `<button type="button" data-a="${k}" class="${k === v.act ? 'on' : ''}">${t}</button>`).join('')}</div>`;
+  el.querySelectorAll('#dact button').forEach((b) => { b.onclick = () => { v.act = b.dataset.a; actionsPane(el); }; });
+  const key = `${v.key} ${v.act}`;
+  let f = forms.get(key);
+  if (!f) { f = document.createElement('div'); f.id = 'dactbody'; forms.set(key, f); DRAW[v.act](f, v); KIT.remember(f); }
+  el.append(f);
+  f._show();
+}
+const FEE = `<label for="dfee">Network fee (sat/vByte)</label><div class="inrow"><input id="dfee" inputmode="decimal" autocomplete="off"><button type="button" class="link hidden" id="dfeeuse">Use suggestion</button></div>
+    <p class="muted small feebox" id="dfeehint">Loading the fee level …</p>`;
+/** Der Kasten einer Aktion: Erklaerung, Felder, Gebuehr, Knopf. `go`: beim Klick; `data`: neue Daten (auch beim Wiederzeigen) */
+function form(box, v, help, fields, label, { go, data = null, show = null }) {
+  box.innerHTML = `<div class="obox"><p class="ohelp">${help}</p>${fields}
+    <p class="muted small" id="dpreview"></p>
+    ${FEE}
+    <div class="row"><button type="button" id="dgo">${e(label)}</button></div><div class="oresult" id="dres"></div></div>`;
+  const q = (s) => box.querySelector(s);
+  const fee = KIT.feeField({ input: q('#dfee'), hint: q('#dfeehint'), use: q('#dfeeuse'), chain: v.chain });
+  const f = { box, v, q, res: q('#dres'), btn: q('#dgo'),
+    /** die Gebuehr dieses Vorgangs (kit.js askFee), so wie sie im Feld steht */
+    fee: () => ({ rate: fee.rate(), level: fee.level() }),
+    /** in der Karte geaendert: das Feld zieht mit */
+    took: (x) => KIT.put(fee.input, String(x.rate)) };
+  f.btn.onclick = () => go(f);
+  box._data = () => data?.(f);
+  box._show = () => { fee.wake(); data?.(f); show?.(f); };
+  return f;
+}
+/** Ein Ablauf: der Knopf wartet, die Seite frischt so lange nicht auf, ein Fehler steht im Formular */
+async function run(f, work) {
+  if (f.btn.disabled) return null;
+  X.setBusy(true); f.btn.disabled = true; f.res.innerHTML = '';
+  try { return await work(); } catch (err) { X.msg(f.box, err.message); X.toast(err.message, 'err'); return null; } finally { X.setBusy(false); f.btn.disabled = false; }
+}
+/** Eine Karte mit aenderbarer Gebuehr -> true, 'again' (neu bauen) oder null (abgebrochen) */
+async function askCard(f, fee, title, lines, warn = '') {
+  const ok = await KIT.askFee(fee, (x) => X.confirmCard(f.box, title, lines, 'Sign and send', { chain: f.v.chain, warn, fee: x }));
+  if (!ok) X.msg(f.box, 'Cancelled. Nothing was sent.', 'muted'); else if (ok === 'again') f.took(fee);
+  return ok;
+}
+const sendOffer = (f, offer, hex) => KIT.sendTx('/api/ord/send', { chain: f.v.chain, offer, hex }, { chain: f.v.chain, note: (t) => X.msg(f.box, t, 'wait') });
+/** Gesendet: Satz im Formular und oben; `more`: Link in den eigenen Explorer */
+function done(f, text, r, fee, more = '') {
+  const t = `${r.found ? 'It went out' : 'Sent'}: ${text}. ${KIT.arrival(fee.rate, fee.level)}`, link = X.txLink(f.v.chain, r.txid), id = `${String(r.txid).slice(0, 16)}…`;
+  X.msg(f.box, '', 'muted');
+  f.res.innerHTML = `<p class="msg ok">${e(t)} ${more ? `${more} · ` : ''}${link ? `<a href="${e(link)}" target="_blank" rel="noopener noreferrer" class="mono">${e(id)}</a>` : `<span class="mono">${e(id)}</span>`}</p>`;
+  X.toast(t);
+  KIT.clear(f.box);
+  if (st === f.v && paneEl?.isConnected && paneEl.querySelector('#dbody')) draw(paneEl.querySelector('#dbody'));
 }
 
 function b64(bytes) {
@@ -242,63 +372,38 @@ function b64(bytes) {
   return btoa(s);
 }
 
-function drawInscribe(box, addr) {
-  const unit = X.cp?.()?.unit || (X.chain() === 'btctest' ? 'tBTC' : 'tLTC');
-  box.innerHTML = `<div class="obox">
-    <p class="ohelp">Writes a text or a file into the chain as an inscription. It arrives at your SegWit address <span class="mono brk">${e(addr)}</span>. Two transactions: a commit (pays) and a reveal (writes); both are built by the box and checked and signed here.</p>
-    <label class="ocheck"><input type="radio" name="dkind" value="text" checked> Text</label>
+function drawInscribe(box, v) {
+  const f = form(box, v, `Writes a text or a file into the chain as an inscription. It arrives at your SegWit address <span class="mono brk">${e(v.addr)}</span>. Two transactions: a commit (pays) and a reveal (writes); both are built by the box and checked and signed here.`,
+    `<label class="ocheck"><input type="radio" name="dkind" value="text" checked> Text</label>
     <label class="ocheck"><input type="radio" name="dkind" value="file"> File</label>
     <div id="dtextin"><label for="dtext">Text</label><textarea id="dtext" rows="5" spellcheck="false"></textarea></div>
     <div id="dfilein" class="hidden"><label for="dfile">File (up to about 397,000 bytes)</label><input type="file" id="dfile"></div>
-    <label for="dctype">Content type</label><input id="dctype" autocapitalize="none" spellcheck="false" value="text/plain;charset=utf-8">
-    <label for="dfee">Fee (sat/vByte)</label><div class="inrow"><input id="dfee" inputmode="decimal" value=""><button type="button" class="link hidden" id="dfeeuse">Use suggestion</button></div>
-    <p class="muted small feebox" id="dfeehint">Loading fee level …</p>
-    <div class="row"><button type="button" id="dgo">Inscribe …</button></div><div class="oresult" id="dres"></div></div>`;
+    <label for="dctype">Content type</label><input id="dctype" autocapitalize="none" spellcheck="false" value="text/plain;charset=utf-8">`, 'Inscribe …', {
+      go: async () => {
+        let body, ctype, fee;
+        try {
+          if (kind() === 'text') body = new TextEncoder().encode(f.q('#dtext').value);
+          else {
+            const file = f.q('#dfile').files?.[0];
+            if (!file) throw new Error('Please choose a file.');
+            body = new Uint8Array(await file.arrayBuffer());
+          }
+          if (!body.length) throw new Error('Nothing to inscribe.');
+          ctype = f.q('#dctype').value.trim();
+          if (!ctype) throw new Error('Please give a content type.');
+          fee = f.fee();
+        } catch (err) { return X.msg(box, err.message); }
+        await run(f, () => inscribe(f, ctype, body, fee));
+      },
+      show: () => { if (v.pending && !f.res.innerHTML && !f.btn.disabled) drawPending(f); },
+    });
   const kind = () => box.querySelector('input[name="dkind"]:checked').value;
   box.querySelectorAll('input[name="dkind"]').forEach((r) => { r.onchange = () => {
-    box.querySelector('#dtextin').classList.toggle('hidden', kind() !== 'text');
-    box.querySelector('#dfilein').classList.toggle('hidden', kind() !== 'file');
-    if (kind() === 'text') box.querySelector('#dctype').value = 'text/plain;charset=utf-8';
+    f.q('#dtextin').classList.toggle('hidden', kind() !== 'text');
+    f.q('#dfilein').classList.toggle('hidden', kind() !== 'file');
+    if (kind() === 'text') f.q('#dctype').value = 'text/plain;charset=utf-8';
   }; });
-  box.querySelector('#dfile').onchange = (ev) => { const f = ev.target.files?.[0]; if (f?.type) box.querySelector('#dctype').value = f.type; };
-  let min = 1;
-  X.api(`/api/feehint?chain=${X.chain()}`).then((h) => {
-    const fe = box.querySelector('#dfee');
-    if (!fe || !box.isConnected) return;
-    min = h.min || 1;
-    if (!fe.value) fe.value = String(min);
-    const sug = h.suggest;
-    box.querySelector('#dfeehint').textContent = `At least ${String(min)} sat/vByte.${h.note ? ` ${h.note}` : ''}${sug && sug > min ? ` Suggested: ${String(sug)} sat/vByte.` : ''}`;
-    if (sug && sug > min) { const u = box.querySelector('#dfeeuse'); u.classList.remove('hidden'); u.onclick = () => { fe.value = String(sug); }; }
-  }).catch(() => { const h = box.querySelector('#dfeehint'); if (h) h.textContent = 'No fee level – the minimum fee of the chain applies.'; });
-  box.querySelector('#dgo').onclick = async () => {
-    const res = box.querySelector('#dres');
-    try {
-      let body;
-      if (kind() === 'text') {
-        body = new TextEncoder().encode(box.querySelector('#dtext').value);
-      } else {
-        const f = box.querySelector('#dfile').files?.[0];
-        if (!f) throw new Error('Please choose a file.');
-        body = new Uint8Array(await f.arrayBuffer());
-      }
-      if (!body.length) throw new Error('Nothing to inscribe.');
-      const ctype = box.querySelector('#dctype').value.trim();
-      if (!ctype) throw new Error('Please give a content type.');
-      const rate = Number((box.querySelector('#dfee').value || String(min)).trim().replace(',', '.'));
-      if (!(rate >= min)) throw new Error(`The fee must be at least ${String(min)} sat/vByte (otherwise the node will not take it).`);
-      await inscribe(box, res, addr, ctype, body, rate, unit);
-    } catch (err) { X.msg(box, err.message); }
-  };
-  if (act.pending) drawPending(box.querySelector('#dres'));
-}
-
-/** Schluessel dieses Kontos nur hier im Browser: SegWit (zahlt, empfaengt) und Taproot BIP86 (nur im Hintergrund) */
-function keys() {
-  const c = X.cp(), words = X.acct().words;
-  const seg = W.keyFor(words, c, 'native');
-  const tap = W.keyFor(words, c, 'taproot');
-  return { c, seg, segAddr: W.addressOf(c, 'native', seg), segScript: `0014${T.hex(seg.h160)}`, tap };
+  f.q('#dfile').onchange = (ev) => { const x = ev.target.files?.[0]; if (x?.type) f.q('#dctype').value = x.type; };
 }
 
 /** Prueft das Angebot der Box gegen die eigene Rechnung, signiert Commit und Reveal. `parent`: id ...i0 einer eigenen
@@ -352,103 +457,94 @@ export function checkAndSignCommit(o, k, commit, withParent = false, dest = k.se
   return { commit: commitSigned, reveal: { hex: T.hex(T.serialize(rtx)), weight: w, txid: T.txid(rtx) } };
 }
 
-async function inscribe(box, res, addr, ctype, body, rate, unit, parent = null) {
-  X.setBusy(true);
-  const btn = box.querySelector('#dgo'); btn.disabled = true; res.innerHTML = '';
-  try {
-    if (!await X.unlock(box, 'To sign, I need your password (it signs the transaction):')) return;
-    const k = keys();
-    if (k.segAddr !== addr) throw new Error('This address does not match your words – nothing sent.');
+/** Commit und Reveal bauen lassen, pruefen, zeigen, signieren, senden. `what`: was die Karte unter "What" nennt */
+async function inscribe(f, ctype, body, fee, { parent = null, what: text = '' } = {}) {
+  const { box, v } = f, unit = unitOf(v), sat = (n) => coin(n, unit);
+  if (!await X.unlock(box)) return;
+  const k = keys(v), x = T.hex(T.xonly(k.tap.priv).x), data = b64(body);
+  for (;;) {   // aendert der Nutzer in der Karte die Gebuehr, wird mit ihr neu gebaut
     X.msg(box, 'The box builds commit and reveal …', 'wait');
-    const xk = T.xonly(k.tap.priv).x;
-    const o = await api('inscribe', { address: addr, x: T.hex(xk), content_type: ctype, body: b64(body), rate, ...(parent ? { parent } : {}) });
+    const o = await api('inscribe', { chain: v.chain, address: v.addr, x, content_type: ctype, body: data, rate: fee.rate, ...(parent ? { parent } : {}) });
     if ((o.parent || null) !== parent) throw new Error('The box answered with another parent than asked – nothing signed.');
     const s = checkAndSign(o, k, ctype, body, parent);
     X.msg(box, '', 'muted');
-    const coin = (v) => `${(v / 1e8).toFixed(8)} ${unit}`;
-    if (o.phase === 'reveal') {
-      const lines = [['What', `${ctype}, ${body.length.toLocaleString('en-GB')} bytes`], ['To', `${addr} (Native SegWit)`], ...parentLine(o, parent, coin),
-        ['Commit', `already there (${String(o.commit_txid).slice(0, 16)}…) – only the reveal is sent`], ['Reveal fee', coin(o.reveal.fee)],
-        ['Inscription output', `${coin(o.postage)} (stays yours)`], ['Inscription', o.inscription_id]];
-      if (!await X.confirmCard(box, 'Finish this inscription?', lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
-      act.pending = { o, s, chain: X.chain(), ctype, size: body.length, commitSent: o.commit_txid };
-      await sendReveal(res);
-      return;
+    // ein Commit fuer genau diesen Inhalt wartet schon: dann geht nur noch der Reveal hinaus, seine Gebuehr liegt darin bereit
+    const half = o.phase === 'reveal';
+    const lines = [['What', text || `${ctype}, ${body.length.toLocaleString('en-GB')} bytes`], ['To', `${v.addr} (Native SegWit)`], ...parentLine(o, parent, sat),
+      ...(half ? [['First part', `already there (${String(o.commit_txid).slice(0, 16)}…) – only the second part (reveal) is sent`], ['Reveal fee', `${sat(o.reveal.fee)}, already set aside`]]
+        : [['Fee', `${sat(o.commit.fee + o.reveal.fee)} for ${s.commit.vsize} + ${o.reveal_vsize} vByte`]]),
+      ['Inscription output', `${sat(o.postage)} (stays yours, carries the inscription)`],
+      ...(half ? [] : [['Total', sat(o.commit.fee + o.reveal.fee + o.postage)]]), ['Inscription', o.inscription_id]];
+    if (half) { if (!await X.confirmCard(box, 'Finish this inscription?', lines, 'Sign and send', { chain: v.chain })) { X.msg(box, 'Cancelled. Nothing was sent.', 'muted'); return; } } else {
+      const ok = await askCard(f, fee, 'Inscribe?', lines);
+      if (!ok) return;
+      if (ok === 'again') continue;
     }
-    const total = o.commit.fee + o.reveal.fee + o.postage;
-    const lines = [['What', `${ctype}, ${body.length.toLocaleString('en-GB')} bytes`], ['To', `${addr} (Native SegWit)`], ...parentLine(o, parent, coin),
-      ['Reveal size', `${s.reveal.weight.toLocaleString('en-GB')} WU of ${T.MAX_STANDARD_TX_WEIGHT.toLocaleString('en-GB')} (${o.reveal_vsize} vByte)`],
-      ['Commit fee', `${coin(o.commit.fee)} (${s.commit.vsize} vByte)`], ['Reveal fee', coin(o.reveal.fee)],
-      ['Inscription output', `${coin(o.postage)} (stays yours, carries the inscription)`],
-      ['Leaving your free coins', coin(total)], ['Inscription', o.inscription_id]];
-    if (!await X.confirmCard(box, 'Inscribe?', lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
-    act.pending = { o, s, chain: X.chain(), ctype, size: body.length, commitSent: false };
-    const r1 = await api('send', { offer: o.commit_offer, hex: s.commit.hex });
-    act.pending.commitSent = r1.txid;
-    await sendReveal(res);
-  } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
-}
-
-async function sendReveal(res) {
-  const p = act.pending;
-  try {
-    const r2 = await api('send', { offer: p.o.reveal_offer, hex: p.s.reveal.hex });
-    act.pending = null;
-    const link = X.txLink(p.chain, r2.txid);
-    res.innerHTML = `<p class="msg ok">Inscribed – waiting for the next block. Inscription <span class="mono brk">${e(p.o.inscription_id)}</span>${link ? ` <a href="${e(link)}" target="_blank" rel="noopener noreferrer">reveal</a>` : ''}</p>`;
-    X.toast('Inscription sent – waiting for the next block.');
-    st.data = null;
-  } catch (err) {
-    drawPending(res, err.message);
+    const p = v.pending = { o, s, fee, commit: half ? o.commit_txid : '', looked: true };
+    const end = KIT.begin('Inscribing …');   // zwischen Commit und Reveal nicht schliessen (LW2)
+    try {
+      if (!half) {
+        try { p.commit = (await sendOffer(f, o.commit_offer, s.commit.hex)).txid; } catch (err) {
+          if (!err.unsure) { v.pending = null; throw err; }
+          p.commit = err.txid; drawPending(f, err); return;
+        }
+      }
+      await sendReveal(f);
+    } finally { end(); }
+    return;
   }
 }
 
-/** Commit ist draussen, der Reveal noch nicht: hier nachholen (signiert liegt er nur in diesem Tab, nichts gespeichert) */
-function drawPending(res, why = '') {
-  const p = act.pending;
-  if (!p || !res) return;
-  res.innerHTML = `<p class="msg wait">The commit was sent (<span class="mono">${e(String(p.commitSent).slice(0, 16))}…</span>), the reveal not yet${why ? `: ${e(why)}` : ''}.</p>
-    <div class="row"><button type="button" id="dfinish">Finish reveal</button></div>
-    <p class="muted small">Keep this tab open until the reveal is sent. The coins of the commit are not lost: with the same words and the same content the reveal can be built again.</p>`;
-  res.querySelector('#dfinish').onclick = () => { if (p.o.reveal_offer) sendReveal(res); };
+/** Der zweite Teil. Er liegt fertig signiert in diesem Tab und geht nur auf Knopfdruck noch einmal hinaus */
+async function sendReveal(f) {
+  const { v } = f, p = v.pending, id = p.s.reveal.txid;
+  try {
+    // war beim letzten Mal ungewiss, ob er hinausging: erst nachsehen
+    const r = !p.looked && await KIT.wentOut(v.chain, id) ? { txid: id, found: true } : await sendOffer(f, p.o.reveal_offer, p.s.reveal.hex);
+    v.pending = null;
+    done(f, `inscription ${String(p.o.inscription_id).slice(0, 12)}…`, r, p.fee, v.chain in XPL ? xa(`inscription/${p.o.inscription_id}`, 'Open in the explorer', v.chain) : '');
+  } catch (err) { p.looked = !err.unsure; drawPending(f, err); }
+}
+
+/** Commit ist draussen, der Reveal noch nicht: hier nachholen */
+function drawPending(f, err = null) {
+  const p = f.v.pending;
+  if (!p) return;
+  const why = err ? ` ${e(err.message)}` : '', old = /offer unknown/.test(err?.raw || '');
+  X.msg(f.box, '', 'muted');
+  if (old) f.v.pending = null;   // die Box hat das Angebot vergessen: mit demselben Inhalt findet sie den ersten Teil wieder
+  f.res.innerHTML = `<p class="msg wait">The first part (commit <span class="mono">${e(String(p.commit).slice(0, 16))}…</span>) went out, the second part (reveal) is still missing.${old ? '' : why}</p>
+    ${old ? '<p class="small">Press the button above again with the same content: the page finds the first part and only sends the second one.</p>' : '<div class="row"><button type="button" id="dfinish">Send the second part</button></div>'}
+    <p class="muted small">Keep this tab open until it is sent. The coins of the first part are not lost: with the same content it can be finished, and “Recover” brings them back.</p>`;
+  f.res.querySelector('#dfinish')?.addEventListener('click', () => run(f, () => sendReveal(f)));
 }
 
 // ------------------------------------------------------------------ Send an inscription
-/** Gebuehrenfeld wie beim Senden von Muenzen: Vorschlag des Knotens, selbst einstellbar. -> () => Mindestsatz */
-function feeField(box, id) {
-  let min = 1;
-  X.api(`/api/feehint?chain=${X.chain()}`).then((h) => {
-    const fe = box.querySelector(`#${id}`);
-    if (!fe || !box.isConnected) return;
-    min = h.min || 1;
-    if (!fe.value) fe.value = String(min);
-    const sug = h.suggest;
-    box.querySelector(`#${id}hint`).textContent = `At least ${String(min)} sat/vByte.${h.note ? ` ${h.note}` : ''}${sug && sug > min ? ` Suggested: ${String(sug)} sat/vByte.` : ''}`;
-    if (sug && sug > min) { const u = box.querySelector(`#${id}use`); u.classList.remove('hidden'); u.onclick = () => { fe.value = String(sug); }; }
-  }).catch(() => { const h = box.querySelector(`#${id}hint`); if (h) h.textContent = 'No fee level – the minimum fee of the chain applies.'; });
-  return () => min;
-}
-const feeHtml = (id) => `<label for="${id}">Fee (sat/vByte)</label><div class="inrow"><input id="${id}" inputmode="decimal" value=""><button type="button" class="link hidden" id="${id}use">Use suggestion</button></div>
-    <p class="muted small feebox" id="${id}hint">Loading fee level …</p>`;
-function rateOf(box, id, min) {
-  const rate = Number((box.querySelector(`#${id}`).value || String(min)).trim().replace(',', '.'));
-  if (!(rate >= min)) throw new Error(`The fee must be at least ${String(min)} sat/vByte (otherwise the node will not take it).`);
-  return rate;
-}
-
-function drawSend(box, addr) {
-  const list = st.data?.inscriptions || [];
-  if (!list.length) { box.innerHTML = '<p class="muted">No inscriptions on your SegWit address to send.</p>'; return; }
-  if (!list.some((i) => i.id === act.sendId)) act.sendId = list[0].id;
-  box.innerHTML = `<div class="obox">
-    <p class="ohelp">Sends one inscription to another address. Only the output that carries it moves (with its ${e(st.data.unit)} value); the fee comes from your free coins.</p>
-    <label for="dsid">Inscription</label><select id="dsid">${list.map((i) => `<option value="${e(i.id)}"${i.id === act.sendId ? ' selected' : ''}>#${e(i.number)} · ${e(i.content_type || '?')}</option>`).join('')}</select>
-    <label for="dsto">To (Native SegWit address)</label><input id="dsto" autocapitalize="none" spellcheck="false">
-    ${feeHtml('dsfee')}
-    <div class="row"><button type="button" id="dsgo">Send …</button></div><div class="oresult" id="dsres"></div></div>`;
-  box.querySelector('#dsid').onchange = (ev) => { act.sendId = ev.target.value; };
-  const min = feeField(box, 'dsfee');
-  box.querySelector('#dsgo').onclick = () => sendInscription(box, addr, min);
+function drawSend(box, v) {
+  const f = form(box, v, `Sends one inscription to another address. Only the coin that carries it moves (with its ${e(unitOf(v))} value); the fee comes from your free coins.`,
+    `<p class="muted" id="dsnone">Loading …</p><div id="dsform"><label for="dsid">Inscription</label><select id="dsid"></select><p class="small muted" id="dswhat"></p>
+    <label for="dsto">To (Native SegWit address)</label><input id="dsto" autocapitalize="none" spellcheck="false"></div>`, 'Send …', { go: sendInscription, data: list });
+  /** Die Auswahl aus denselben Daten wie die Mitte (C13); was gerade hinausgeht, fehlt */
+  function list() {
+    const d = v.data, l = d ? ordered(d).filter(({ i }) => !v.going.has(i.id)) : [], sel = box.querySelector('#dsid');
+    const none = box.querySelector('#dsnone');
+    none.textContent = !d ? 'Loading …' : v.going.size && !l.length ? 'Your inscriptions are on their way out.' : 'No inscriptions on your SegWit address to send.';
+    none.classList.toggle('hidden', !!l.length); box.querySelector('#dsform').classList.toggle('hidden', !l.length);
+    box.querySelector('#dgo').disabled = !l.length;
+    const html = l.map(({ i, w }) => `<option value="${e(i.id)}">#${e(i.number)} · ${e(w.t || i.content_type || '?')}${w.open ? ' · open' : w.used ? ' · used' : ''}</option>`).join('');
+    if (sel._html !== html) { sel._html = html; sel.innerHTML = html; }
+    if (!l.some(({ i }) => i.id === v.sendId)) v.sendId = l[0]?.i.id || '';
+    sel.value = v.sendId;
+    box.querySelector('#dswhat').textContent = l.find(({ i }) => i.id === v.sendId)?.w.note || '';
+    // was in Texten steht (Transfer, Deploy …), kommt nach
+    const unread = l.filter(({ i, w }) => !w.t && /^text\//.test(i.content_type || '') && (i.content_length || 0) < 1000 && !says.has(`${v.chain} ${i.id}`));
+    if (unread.length && !box._reading) {
+      box._reading = true;
+      Promise.allSettled(unread.map(({ i }) => content(v.chain, i.id))).then(() => { box._reading = false; if (unread.some(({ i }) => says.get(`${v.chain} ${i.id}`))) list(); });
+    }
+  }
+  box.querySelector('#dsid').onchange = (ev) => { v.sendId = ev.target.value; list(); };
+  return f;
 }
 
 /** Inschriften und Runes gehen nur an Native SegWit (Nutzer 2026-12-22), nie an Legacy, P2SH oder Taproot -> Skript */
@@ -471,38 +567,42 @@ export function checkSend(o, k, c, satpoint, to) {
   return W.signMeasured(tx, k.seg, 'native');
 }
 
-async function sendInscription(box, addr, min) {
-  const res = box.querySelector('#dsres'), btn = box.querySelector('#dsgo');
+async function sendInscription(f) {
+  const { box, v, q } = f, id = v.sendId;
+  let ins, to, fee;
   try {
-    const id = act.sendId;
-    const ins = (st.data?.inscriptions || []).find((i) => i.id === id);
+    ins = (v.data?.inscriptions || []).find((i) => i.id === id);
     if (!ins) throw new Error('Please choose an inscription.');
-    const to = box.querySelector('#dsto').value.trim();
+    to = q('#dsto').value.trim();
     if (!to) throw new Error('Please give the recipient\'s address.');
     if (to.startsWith('@')) throw new Error('Inscriptions go to addresses only (no @name).');
-    ordTo(X.cp(), to);
-    if (to.toLowerCase() === addr.toLowerCase()) throw new Error('That is your own address.');
-    const rate = rateOf(box, 'dsfee', min());
-    X.setBusy(true); btn.disabled = true; res.innerHTML = '';
-    if (!await X.unlock(box, 'To sign, I need your password (it signs the transaction):')) return;
-    const k = keys();
-    if (k.segAddr !== addr) throw new Error('This address does not match your words – nothing sent.');
-    X.msg(box, 'The box builds the transaction …', 'wait');
-    const o = await api('send_offer', { address: addr, id, to, rate });
-    const signed = checkSend(o, k, X.cp(), ins.satpoint, to);
-    X.msg(box, '', 'muted');
-    const coin = (v) => `${(v / 1e8).toFixed(8)} ${o.unit}`;
-    const others = (o.inscriptions || []).filter((x) => x !== id);
-    const lines = [['Inscription', `#${ins.number} (${ins.content_type || '?'})`], ['To', to], ['Goes along', coin(o.value)],
-      ...(others.length ? [['Also in this output', `${others.length} more inscription${others.length === 1 ? '' : 's'} – they go along`]] : []),
-      ['Fee', `${coin(o.tx.fee)} (${signed.vsize} vByte, ${(o.tx.fee / signed.vsize).toFixed(2)} sat/vByte)`]];
-    if (!await X.confirmCard(box, 'Send inscription?', lines, 'Sign and send', others.length ? 'This output carries more than one inscription: all of them go to the recipient.' : '')) { X.msg(box, 'Cancelled.', 'muted'); return; }
-    const r = await api('send', { offer: o.offer, hex: signed.hex });
-    const link = X.txLink(X.chain(), r.txid);
-    res.innerHTML = `<p class="msg ok">Sent – waiting for the next block. ${link ? `<a href="${e(link)}" target="_blank" rel="noopener noreferrer" class="mono">${e(String(r.txid).slice(0, 16))}…</a>` : `<span class="mono">${e(r.txid)}</span>`}</p>`;
-    X.toast('Inscription sent – waiting for the next block.');
-    st.data = null;
-  } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
+    ordTo(paramsOf(v.chain), to);
+    if (to.toLowerCase() === v.addr.toLowerCase()) throw new Error('That is your own address.');
+    fee = f.fee();
+  } catch (err) { return X.msg(box, err.message); }
+  await run(f, async () => {
+    if (!await X.unlock(box)) return;
+    const k = keys(v), w = what(ins, v.data);
+    for (;;) {
+      X.msg(box, 'The box builds the transaction …', 'wait');
+      const o = await api('send_offer', { chain: v.chain, address: v.addr, id, to, rate: fee.rate });
+      const signed = checkSend(o, k, k.c, ins.satpoint, to);
+      X.msg(box, '', 'muted');
+      const others = (o.inscriptions || []).filter((x) => x !== id).length;
+      const lines = [['Inscription', `#${ins.number} · ${w.t || ins.content_type || '?'}${w.open ? ' · open' : ''}`], ...(w.note && !w.used ? [['With it', w.note]] : []), ['To', to], ['Coins along', coin(o.value, o.unit)],
+        ...(others ? [['Also on this coin', `${others} more inscription${others === 1 ? '' : 's'} – they go along`]] : []),
+        ['Fee', `${coin(o.tx.fee, o.unit)} for ${signed.vsize} vByte`]];
+      const warn = [others ? 'This coin carries more than one inscription: all of them go to the recipient.' : '', w.used ? w.note : ''].filter(Boolean).join(' ');
+      const ok = await askCard(f, fee, 'Send inscription?', lines, warn);
+      if (!ok) return;
+      if (ok === 'again') continue;
+      const r = await sendOffer(f, o.offer, signed.hex);
+      v.going.set(id, ins.satpoint);
+      done(f, `inscription #${ins.number}${w.t ? ` (${w.t})` : ''}`, r, fee);
+      box._data();
+      return;
+    }
+  });
 }
 
 // ------------------------------------------------------------------ Tokens (LTC-20 / BRC-20) and names: text inscriptions
@@ -542,128 +642,129 @@ export function tokenText(chain, op, f) {
 }
 
 const TEXT = 'text/plain;charset=utf-8';
-/** Shared end of every text action: fee field, then the normal inscribe (offer, own check, confirm card) */
-function textForm(box, help, fields, label) {
-  box.innerHTML = `<div class="obox"><p class="ohelp">${help}</p>${fields}
-    <p class="muted small" id="dpreview"></p>
-    ${feeHtml('dfee')}
-    <div class="row"><button type="button" id="dgo">${e(label)}</button></div><div class="oresult" id="dres"></div></div>`;
-  return feeField(box, 'dfee');
-}
-
-function drawTokenAct(box, addr) {
-  const chain = X.chain(), name = chain === 'btctest' ? 'BRC-20' : 'LTC-20';
-  if (!act.tokOp) act.tokOp = 'mint';
-  const min = textForm(box, `${name} tokens are text inscriptions. <b>Deploy</b> creates a ticker, <b>mint</b> takes from it, <b>transfer</b> inscribes an amount you then hand over with “Send” (the transfer counts when that inscription moves).`,
-    `<label for="dtop">Operation</label><select id="dtop">${['deploy', 'mint', 'transfer'].map((o) => `<option${o === act.tokOp ? ' selected' : ''}>${o}</option>`).join('')}</select>
+function drawTokenAct(box, v) {
+  const btc = v.chain === 'btctest', name = btc ? 'BRC-20' : 'LTC-20';
+  const f = form(box, v, `${name} tokens are text inscriptions. <b>Deploy</b> creates a ticker, <b>mint</b> takes from it, <b>transfer</b> inscribes an amount you then hand over with “Send” (the transfer counts when that inscription moves).`,
+    `<label for="dtop">Operation</label><select id="dtop">${['deploy', 'mint', 'transfer'].map((o) => `<option${o === 'mint' ? ' selected' : ''}>${o}</option>`).join('')}</select>
     <label for="dttick">Ticker</label><input id="dttick" autocapitalize="none" spellcheck="false">
     <div id="dtself" class="muted small hidden"></div>
     <div id="dtamt"><label for="dtamtin">Amount</label><input id="dtamtin" inputmode="decimal"></div>
     <div id="dtdep"><label for="dtmax">Maximum supply</label><input id="dtmax" inputmode="decimal">
     <label for="dtlim">Limit per mint (optional)</label><input id="dtlim" inputmode="decimal">
-    <label for="dtdec">Decimals (optional, 18 if empty)</label><input id="dtdec" inputmode="numeric"></div>`, 'Check and inscribe …');
+    <label for="dtdec">Decimals (optional, 18 if empty)</label><input id="dtdec" inputmode="numeric"></div>`, 'Check and inscribe …', { go: inscribeToken });
+  const q = f.q, tick = () => q('#dttick').value.trim();
+  for (const id of ['#dtamtin', '#dtmax', '#dtlim']) KIT.numLine(q(id), tick);
   const sync = () => {
-    act.tokOp = box.querySelector('#dtop').value;
-    box.querySelector('#dtamt').classList.toggle('hidden', act.tokOp === 'deploy');
-    box.querySelector('#dtdep').classList.toggle('hidden', act.tokOp !== 'deploy');
+    const op = q('#dtop').value;
+    q('#dtamt').classList.toggle('hidden', op === 'deploy');
+    q('#dtdep').classList.toggle('hidden', op !== 'deploy');
     // LTC-20: 5 bytes = self-mint (user 2026-12-20)
-    const n5 = chain !== 'btctest' && new TextEncoder().encode(box.querySelector('#dttick').value.trim()).length === 5;
-    const h = box.querySelector('#dtself');
-    h.classList.toggle('hidden', !n5);
-    h.textContent = act.tokOp === 'deploy'
+    const h = q('#dtself');
+    h.classList.toggle('hidden', btc || new TextEncoder().encode(tick()).length !== 5);
+    h.textContent = op === 'deploy'
       ? '5 bytes = self-mint: only whoever holds this deploy inscription can mint (each mint carries it as parent and gives it straight back). Maximum supply 0 = no limit.'
       : '5 bytes = self-mint: minting needs the deploy inscription of this ticker on your address; it goes along and comes straight back.';
   };
-  box.querySelector('#dtop').onchange = sync; box.querySelector('#dttick').oninput = sync; sync();
-  box.querySelector('#dgo').onclick = async () => {
-    try {
-      const op = act.tokOp, tick = box.querySelector('#dttick').value.trim();
-      const rate = rateOf(box, 'dfee', min());
-      X.msg(box, 'Asking the index …', 'wait');
-      const c = await api('check', { kind: 'ticker', key: tick });
-      let text, parent = null;
-      if (op === 'deploy') {
-        if (c.exists) throw new Error(`The ticker ${tick} exists already.`);
-        text = tokenText(chain, op, { tick, max: box.querySelector('#dtmax').value, lim: box.querySelector('#dtlim').value, dec: box.querySelector('#dtdec').value.trim() });
-      } else {
-        if (!c.exists) throw new Error(`There is no ticker ${tick}.`);
-        const t = c.ticker, dec = Number(t.ticker_decimals ?? 18);
-        // self-mint: a mint carries the deploy as parent (only its holder can); a transfer needs nothing extra
-        if ((t.is_self_mint === true || t.is_self_mint === 'true') && op === 'mint') {
-          parent = t.deploy_inscription_id;
-          if (!/^[0-9a-f]{64}i0$/.test(String(parent || ''))) throw new Error('The index gives no deploy inscription (…i0) for this self-mint ticker – not offered.');
-        }
-        text = tokenText(chain, op, { tick: t.original_tick || tick, amt: box.querySelector('#dtamtin').value, dec });
-        const want = units18(JSON.parse(text).amt, dec);
-        if (op === 'mint') {
-          if (BigInt(t.remaining_supply ?? '0') <= 0n) throw new Error('Everything of this ticker is minted.');
-          if (t.limit_per_mint != null && want > BigInt(t.limit_per_mint)) throw new Error(`At most ${amt(t.limit_per_mint, dec)} per mint.`);
-          if (want > BigInt(t.remaining_supply)) throw new Error(`Only ${amt(t.remaining_supply, dec)} left to mint.`);
-        } else {
-          const mine = (st.data?.tokens || []).find((x) => x.tick?.toLowerCase() === tick.toLowerCase());
-          if (!mine || want > BigInt(mine.available_balance || '0')) throw new Error(`You have ${mine ? amt(mine.available_balance, dec) : '0'} ${tick} available.`);
-        }
+  q('#dtop').onchange = sync; q('#dttick').oninput = () => { sync(); for (const id of ['#dtamtin', '#dtmax', '#dtlim']) if (q(id).value) KIT.put(q(id), q(id).value); }; sync();
+}
+async function inscribeToken(f) {
+  const { box, v, q } = f, chain = v.chain, op = q('#dtop').value, tick = q('#dttick').value.trim();
+  let fee, amount, max, lim;
+  try {
+    if (!tick) throw new Error('Please give the ticker.');
+    fee = f.fee();
+    if (op === 'deploy') { max = KIT.read(q('#dtmax')); lim = KIT.read(q('#dtlim')); if (!max) throw new Error('Please give the maximum supply.'); } else {
+      amount = KIT.read(q('#dtamtin'));
+      if (!amount) throw new Error('Please enter an amount.');
+    }
+  } catch (err) { return X.msg(box, err.message); }
+  await run(f, async () => {
+    X.msg(box, 'Asking the index …', 'wait');
+    const c = await api('check', { chain, kind: 'ticker', key: tick });
+    let text, parent = null;
+    if (op === 'deploy') {
+      if (c.exists) throw new Error(`The ticker ${tick} exists already.`);
+      text = tokenText(chain, op, { tick, max, lim, dec: q('#dtdec').value.trim() });
+    } else {
+      if (!c.exists) throw new Error(`There is no ticker ${tick}.`);
+      const t = c.ticker, dec = Number(t.ticker_decimals ?? 18);
+      // self-mint: a mint carries the deploy as parent (only its holder can); a transfer needs nothing extra
+      if ((t.is_self_mint === true || t.is_self_mint === 'true') && op === 'mint') {
+        parent = t.deploy_inscription_id;
+        if (!/^[0-9a-f]{64}i0$/.test(String(parent || ''))) throw new Error('The index gives no deploy inscription (…i0) for this self-mint ticker – not offered.');
       }
-      X.msg(box, '', 'muted');
-      box.querySelector('#dpreview').textContent = `Inscription text: ${text}`;
-      await inscribe(box, box.querySelector('#dres'), addr, TEXT, new TextEncoder().encode(text), rate, st.data?.unit || '', parent);
-    } catch (err) { X.msg(box, err.message); }
-  };
+      text = tokenText(chain, op, { tick: t.original_tick || tick, amt: amount, dec });
+      const want = units18(JSON.parse(text).amt, dec);
+      if (op === 'mint') {
+        if (BigInt(t.remaining_supply ?? '0') <= 0n) throw new Error('Everything of this ticker is minted.');
+        if (t.limit_per_mint != null && want > BigInt(t.limit_per_mint)) throw new Error(`At most ${amt(t.limit_per_mint, dec)} per mint.`);
+        if (want > BigInt(t.remaining_supply)) throw new Error(`Only ${amt(t.remaining_supply, dec)} left to mint.`);
+      } else {
+        const mine = ((await dataOf(v)).tokens || []).find((x) => x.tick?.toLowerCase() === tick.toLowerCase());
+        if (!mine || want > BigInt(mine.available_balance || '0')) throw new Error(`You have ${mine ? amt(mine.available_balance, dec) : '0'} ${tick} available.`);
+      }
+    }
+    X.msg(box, '', 'muted');
+    q('#dpreview').textContent = `Inscription text: ${text}`;
+    const j = JSON.parse(text);
+    await inscribe(f, TEXT, new TextEncoder().encode(text), fee, { parent, what: op === 'deploy' ? `Deploy ${j.tick}, maximum supply ${j.max}` : `${op === 'mint' ? 'Mint' : 'Transfer'} ${j.amt} ${j.tick}` });
+  });
 }
 
-function drawNameAct(box, addr) {
-  const chain = X.chain(), btc = chain === 'btctest';
-  const suffix = st.data?.map_suffix || (btc ? '.bitmap' : '.litemap');
-  if (!act.nameKind) act.nameKind = 'name';
-  const min = textForm(box, btc ? 'A name (SNS, e.g. <b>alice.sats</b>) or a block (<b>N.bitmap</b>): the first inscription of it wins. Free names and blocks are checked before you sign.'
+function drawNameAct(box, v) {
+  const btc = v.chain === 'btctest', suffix = () => v.data?.map_suffix || (btc ? '.bitmap' : '.litemap');
+  const kind = () => box.querySelector('input[name="dnk"]:checked').value;
+  const f = form(box, v, btc ? 'A name (SNS, e.g. <b>alice.sats</b>) or a block (<b>N.bitmap</b>): the first inscription of it wins. Free names and blocks are checked before you sign.'
     : 'A <b>.ltc</b> name or a block (<b>N.litemap</b>): the first inscription of it wins. Free names and blocks are checked before you sign.',
-  `<label class="ocheck"><input type="radio" name="dnk" value="name"${act.nameKind === 'name' ? ' checked' : ''}> Name</label>
-    <label class="ocheck"><input type="radio" name="dnk" value="map"${act.nameKind === 'map' ? ' checked' : ''}> Block (${e(suffix)})</label>
+  `<label class="ocheck"><input type="radio" name="dnk" value="name" checked> Name</label>
+    <label class="ocheck"><input type="radio" name="dnk" value="map"> Block (${e(suffix())})</label>
     <label for="dnkey" id="dnlabel"></label><input id="dnkey" autocapitalize="none" spellcheck="false">
-    <div id="dnmap" class="hidden"><div id="dnmappic" class="drpic hidden"></div><p class="muted small" id="dnmapst"></p></div>`, 'Check and inscribe …');
+    <div id="dnmap" class="hidden"><div id="dnmappic" class="drpic hidden"></div><p class="muted small" id="dnmapst"></p></div>`, 'Check and inscribe …', { go: async () => {
+      let key, text, fee;
+      const k = kind();
+      try {
+        key = f.q('#dnkey').value.trim().toLowerCase();
+        if (!key) throw new Error(k === 'map' ? 'Please give a block height.' : 'Please give a name.');
+        if (k === 'map') {
+          if (!/^(0|[1-9]\d{0,9})$/.test(key)) throw new Error('A block height (digits only).');
+          text = `${key}${suffix()}`;
+        } else {
+          if (!btc && !key.includes('.')) key = `${key}.ltc`;
+          if (/\s/.test(key)) throw new Error('A name has no spaces.');
+          text = key;
+        }
+        fee = f.fee();
+      } catch (err) { return X.msg(box, err.message); }
+      await run(f, async () => {
+        X.msg(box, 'Asking the index …', 'wait');
+        const c = await api('check', { chain: v.chain, kind: k, key: k === 'map' ? key : text });
+        if (!c.free) throw new Error(`${text} is taken already.`);
+        X.msg(box, '', 'muted');
+        f.q('#dpreview').textContent = `Inscription text: ${text} – free right now; the first one in a block wins.`;
+        await inscribe(f, TEXT, new TextEncoder().encode(text), fee, { what: `${k === 'map' ? 'Block' : 'Name'} ${text}` });
+      });
+    } });
   let wait = null;
   const sync = () => {
-    act.nameKind = box.querySelector('input[name="dnk"]:checked').value;
-    box.querySelector('#dnlabel').textContent = act.nameKind === 'map' ? 'Block height' : (btc ? 'Name (e.g. alice.sats)' : 'Name (e.g. alice.ltc)');
-    box.querySelector('#dnmap').classList.toggle('hidden', act.nameKind !== 'map');
-    clearTimeout(wait); wait = setTimeout(() => mapPreview(box), 350);
+    const map = kind() === 'map';
+    f.q('#dnlabel').textContent = map ? 'Block height' : (btc ? 'Name (e.g. alice.sats)' : 'Name (e.g. alice.ltc)');
+    f.q('#dnmap').classList.toggle('hidden', !map);
+    clearTimeout(wait); if (map) wait = setTimeout(() => mapPreview(box, v.chain), 350);
   };
   box.querySelectorAll('input[name="dnk"]').forEach((r) => { r.onchange = sync; });
-  box.querySelector('#dnkey').oninput = () => { if (act.nameKind === 'map') { clearTimeout(wait); wait = setTimeout(() => mapPreview(box), 350); } };
+  f.q('#dnkey').oninput = sync;
   sync();
-  box.querySelector('#dgo').onclick = async () => {
-    try {
-      let key = box.querySelector('#dnkey').value.trim().toLowerCase();
-      if (!key) throw new Error('Please fill in.');
-      const rate = rateOf(box, 'dfee', min());
-      let text;
-      if (act.nameKind === 'map') {
-        if (!/^(0|[1-9]\d{0,9})$/.test(key)) throw new Error('A block height (digits only).');
-        text = `${key}${suffix}`;
-      } else {
-        if (!btc && !key.includes('.')) key = `${key}.ltc`;
-        if (/\s/.test(key)) throw new Error('A name has no spaces.');
-        text = key;
-      }
-      X.msg(box, 'Asking the index …', 'wait');
-      const c = await api('check', { kind: act.nameKind, key: act.nameKind === 'map' ? key : text });
-      if (!c.free) throw new Error(`${text} is taken already.`);
-      X.msg(box, '', 'muted');
-      box.querySelector('#dpreview').textContent = `Inscription text: ${text} – free right now; the first one in a block wins.`;
-      await inscribe(box, box.querySelector('#dres'), addr, TEXT, new TextEncoder().encode(text), rate, st.data?.unit || '');
-    } catch (err) { X.msg(box, err.message); }
-  };
 }
 
 /** While typing a block height: the picture of that block, in a box of fixed size */
-function mapPreview(box) {
+function mapPreview(box, chain) {
   const key = box.querySelector('#dnkey')?.value.trim() || '', pic = box.querySelector('#dnmappic'), stt = box.querySelector('#dnmapst');
-  if (!pic || act.nameKind !== 'map') return;
+  if (!pic || box.querySelector('input[name="dnk"]:checked')?.value !== 'map') return;
   const off = (text, cls = 'muted small') => { pic.classList.add('hidden'); pic.replaceChildren(); stt.className = cls; stt.textContent = text; };
   if (!key) return off('Type a block height to see its picture.');
   if (!/^(0|[1-9]\d{0,9})$/.test(key)) return off('A block height (digits only).', 'msg err small');
   stt.className = 'muted small'; stt.textContent = 'Reading the block …';
-  blockPicture(pic, key).then((n) => {
+  blockPicture(pic, key, chain).then((n) => {
     if (box.querySelector('#dnkey')?.value.trim() !== key) return;
     pic.classList.remove('hidden');
     stt.className = 'muted small'; stt.textContent = `Block ${Number(key).toLocaleString('en-GB')}: ${n.toLocaleString('en-GB')} transaction${n === 1 ? '' : 's'}, one square each (bigger = more paid out).`;
@@ -691,100 +792,107 @@ export function checkMint(o, k, id) {
   return W.signMeasured(tx, k.seg, 'native');
 }
 
-/** Send: output 0 = the typed address, runestone = edict(id, amount -> 0) (+ pointer 1 to an own output), rest own */
-export function checkRuneSend(o, k, c, id, units, to) {
-  const tx = o.tx, outs = tx.outputs;
+/** Send: the first `kept` outputs give coins that also carry an inscription straight back to you, each with exactly its value (C2);
+ *  the output after them = the typed address, runestone = edict(id, amount -> there) (+ pointer to the own output behind it), rest own.
+ *  `held`: outpoints of your inscriptions as this page knows them */
+export function checkRuneSend(o, k, c, id, units, to, held = new Set()) {
+  const tx = o.tx, outs = tx.outputs, n = Number(o.kept || 0);
+  if (!Number.isInteger(n) || n < 0 || n > outs.length - 2) throw new Error('The offer of the box does not add up – nothing signed.');
   if (!tx.inputs.every((i) => i.script === k.segScript)) throw new Error('The box offered coins that are not on your SegWit address – nothing signed.');
-  if (outs[0]?.script !== ordTo(c, to)) throw new Error('Output 0 does not go to the address you typed – nothing signed.');
-  const { block, tx: n } = idOf(id);
-  const want = T.hex(T.runestone({ edicts: [{ block, tx: n, amount: units, output: 0 }], ...(o.rest ? { pointer: 1 } : {}) }));
+  for (let i = 0; i < n; i++) if (outs[i].script !== k.segScript || outs[i].value !== tx.inputs[i]?.amount) throw new Error('An inscription would not stay with you – nothing signed.');
+  if (tx.inputs.slice(n).some((i) => held.has(`${i.txid}:${i.vout}`))) throw new Error('A coin with an inscription would be spent – nothing signed.');
+  if (outs[n]?.script !== ordTo(c, to)) throw new Error('The runes would not go to the address you typed – nothing signed.');
+  const { block, tx: t } = idOf(id);
+  const want = T.hex(T.runestone({ edicts: [{ block, tx: t, amount: units, output: n }], ...(o.rest ? { pointer: n + 1 } : {}) }));
   if (outs[outs.length - 1]?.script !== want || outs[outs.length - 1].value !== 0) throw new Error('The runestone of the box does not send exactly this amount – nothing signed.');
-  if (o.rest && outs[1]?.script !== k.segScript) throw new Error('The rest of your runes would not come back to you – nothing signed.');
-  if (!outs.slice(1, -1).every((x) => x.script === k.segScript)) throw new Error('The change does not come back to you – nothing signed.');
+  if (o.rest && outs[n + 1]?.script !== k.segScript) throw new Error('The rest of your runes would not come back to you – nothing signed.');
+  if (!outs.slice(n + 1, -1).every((x) => x.script === k.segScript)) throw new Error('The change does not come back to you – nothing signed.');
   return W.signMeasured(tx, k.seg, 'native');
 }
 
-function drawRuneAct(box, addr) {
-  if (!act.runeOp) act.runeOp = 'mint';
-  const mine = st.data?.runes || [];
-  const min = textForm(box, 'Runes are fungible tokens in a transaction’s runestone. <b>Mint</b> takes one portion of an open rune; <b>send</b> moves an amount of yours to an address (the rest stays with you). Each rune output holds a small amount of coins of its own.',
-    `<label class="ocheck"><input type="radio" name="drop" value="mint"${act.runeOp === 'mint' ? ' checked' : ''}> Mint</label>
-    <label class="ocheck"><input type="radio" name="drop" value="send"${act.runeOp === 'send' ? ' checked' : ''}> Send</label>
-    <label class="ocheck"><input type="radio" name="drop" value="etch"${act.runeOp === 'etch' ? ' checked' : ''}> Etch (create a rune)</label>
-    <label for="drname">Rune (name or id)</label><input id="drname" autocapitalize="characters" spellcheck="false" list="drlist"><datalist id="drlist">${mine.map((r) => `<option value="${e(r[0])}">`).join('')}</datalist>
+function drawRuneAct(box, v) {
+  const op = () => box.querySelector('input[name="drop"]:checked').value;
+  const f = form(box, v, 'Runes are fungible tokens in a transaction’s runestone. <b>Mint</b> takes one portion of an open rune; <b>send</b> moves an amount of yours to an address (the rest stays with you). Each rune output holds a small amount of coins of its own.',
+    `<label class="ocheck"><input type="radio" name="drop" value="mint" checked> Mint</label>
+    <label class="ocheck"><input type="radio" name="drop" value="send"> Send</label>
+    <label class="ocheck"><input type="radio" name="drop" value="etch"> Etch (create a rune)</label>
+    <label for="drname">Rune (name or id)</label><input id="drname" autocapitalize="characters" spellcheck="false" list="drlist"><datalist id="drlist"></datalist>
     <div id="drsend"><label for="dramt">Amount</label><input id="dramt" inputmode="decimal"><label for="drto">To (Native SegWit address)</label><input id="drto" autocapitalize="none" spellcheck="false"></div>
     <div id="dretch"><div id="dretchopen" class="etchopen"></div><p class="muted small">Name: letters A–Z, • or . between words. Etching takes two steps: a commit now, the reveal after 6 blocks (this form finds the commit again by the name – nothing is stored).</p>
     <label for="drdiv">Decimals (0–38)</label><input id="drdiv" inputmode="numeric" value="0"><label for="drsym">Symbol (one character, optional)</label><input id="drsym" maxlength="2">
-    <label for="drpre">Premine (to you)</label><input id="drpre" inputmode="decimal"><label for="drper">Open minting: amount per mint</label><input id="drper" inputmode="decimal"><label for="drcap">Open minting: number of mints (cap)</label><input id="drcap" inputmode="numeric">${X.chain() === 'ltctest' ? `
+    <label for="drpre">Premine (to you)</label><input id="drpre" inputmode="decimal"><label for="drper">Open minting: amount per mint</label><input id="drper" inputmode="decimal"><label for="drcap">Open minting: number of mints (cap)</label><input id="drcap" inputmode="numeric">${v.chain === 'ltctest' ? `
     <label for="drpic">Picture (optional): id of an inscription there is</label><input id="drpic" autocapitalize="none" spellcheck="false" placeholder="…i0">
     <div id="drpicst" class="muted small">Empty: the rune gets its name as text. With an id: the rune shows that inscription (a delegate, as ord does – nothing is copied). Step 2 needs the same id again.</div>
-    <div id="drpicprev" class="drpic hidden"></div>` : ''}</div>`,
-  'Check …');
+    <div id="drpicprev" class="drpic hidden"></div>` : ''}</div>`, 'Check …', {
+      go: () => (op() === 'etch' ? etchGo(f) : runeGo(f, op())),
+      data: () => { const html = (v.data?.runes || []).map((r) => `<option value="${e(r[0])}">`).join(''), l = box.querySelector('#drlist'); if (l._html !== html) { l._html = html; l.innerHTML = html; } },
+      show: () => { if (op() === 'etch') loadEtchings(f); },
+    });
+  for (const id of ['#dramt', '#drpre', '#drper', '#drcap']) KIT.numLine(f.q(id));
   const sync = () => {
-    act.runeOp = box.querySelector('input[name="drop"]:checked').value;
-    box.querySelector('#drsend').classList.toggle('hidden', act.runeOp !== 'send');
-    box.querySelector('#dretch').classList.toggle('hidden', act.runeOp !== 'etch');
-    box.querySelector('#dgo').textContent = act.runeOp === 'etch' ? 'Check / continue …' : 'Check …';
-    if (act.runeOp === 'etch') loadEtchings(box, addr, min);
+    f.q('#drsend').classList.toggle('hidden', op() !== 'send');
+    f.q('#dretch').classList.toggle('hidden', op() !== 'etch');
+    f.btn.textContent = op() === 'etch' ? 'Check / continue …' : 'Check …';
+    if (op() === 'etch' && box.isConnected) loadEtchings(f);
   };
   box.querySelectorAll('input[name="drop"]').forEach((r) => { r.onchange = sync; }); sync();
-  const pic = box.querySelector('#drpic');
-  if (pic) { let t; pic.oninput = () => { clearTimeout(t); t = setTimeout(() => checkPicture(box), 400); }; }
-  box.querySelector('#dgo').onclick = () => (act.runeOp === 'etch' ? etchGo(box, addr, min) : runeGo(box, addr, min));
+  const pic = f.q('#drpic');
+  if (pic) { let t; pic.oninput = () => { clearTimeout(t); t = setTimeout(() => checkPicture(box, v.chain), 400); }; }
 }
 
-async function runeGo(box, addr, min) {
-  const res = box.querySelector('#dres'), btn = box.querySelector('#dgo');
+async function runeGo(f, op) {
+  const { box, v, q } = f, chain = v.chain, unit = unitOf(v), name = q('#drname').value.trim();
+  let to = '', amountText = '', fee;
   try {
-    const name = box.querySelector('#drname').value.trim();
     if (!name) throw new Error('Please give the rune.');
-    const rate = rateOf(box, 'dfee', min());
-    const op = act.runeOp;
-    let to = '', amountText = '';
     if (op === 'send') {
-      to = box.querySelector('#drto').value.trim();
-      amountText = box.querySelector('#dramt').value.trim();
+      amountText = KIT.read(q('#dramt'));
+      if (!amountText) throw new Error('Please enter an amount.');
+      to = q('#drto').value.trim();
       if (!to) throw new Error('Please give the recipient\'s address.');
       if (to.startsWith('@')) throw new Error('Runes go to addresses only (no @name).');
-      ordTo(X.cp(), to);
+      ordTo(paramsOf(chain), to);
     }
-    X.setBusy(true); btn.disabled = true; res.innerHTML = '';
+    fee = f.fee();
+  } catch (err) { return X.msg(box, err.message); }
+  await run(f, async () => {
     X.msg(box, 'Asking the index …', 'wait');
-    const info = await api('check', { kind: 'rune', key: name });
-    const ent = info.entry || {}, div = Number(ent.divisibility || 0), sym = ent.symbol && ent.symbol !== '\u0000' ? ent.symbol : '';
-    if (op === 'mint' && info.mintable !== true) throw new Error(`${ent.spaced_rune || name} cannot be minted now.`);
+    const info = await api('check', { chain, kind: 'rune', key: name });
+    const ent = info.entry || {}, div = Number(ent.divisibility || 0), sym = ent.symbol && ent.symbol !== '\u0000' ? ent.symbol : '', rune = ent.spaced_rune || name;
+    if (op === 'mint' && info.mintable !== true) throw new Error(`${rune} cannot be minted now.`);
     const units = op === 'send' ? runeUnits(amountText, div) : 0n;
     if (op === 'send' && units === 0n) throw new Error('The amount must be above 0.');
-    if (!await X.unlock(box, 'To sign, I need your password (it signs the transaction):')) return;
-    const k = keys();
-    if (k.segAddr !== addr) throw new Error('This address does not match your words – nothing sent.');
-    X.msg(box, 'The box builds the transaction …', 'wait');
-    const coin = (v) => `${(v / 1e8).toFixed(8)} ${st.data?.unit || ''}`;
-    let o, signed, lines, title;
-    if (op === 'mint') {
-      o = await api('rune_mint', { address: addr, rune: info.id, rate });
-      if (o.id !== info.id) throw new Error('The box offered another rune – nothing signed.');
-      signed = checkMint(o, k, info.id);
-      const per = fmtRune(ent.terms?.amount, div);
-      title = 'Mint rune?';
-      lines = [['Rune', `${ent.spaced_rune} ${sym} (${info.id})`], ['You get', `${per} ${ent.spaced_rune}`], ['To', `${addr} (Native SegWit)`],
-        ['Rune output', `${coin(o.postage)} (stays yours, carries the runes)`], ['Fee', `${coin(o.tx.fee)} (${signed.vsize} vByte)`]];
-    } else {
-      o = await api('rune_send', { address: addr, rune: info.id, amount: amountText, to, rate });
-      if (o.id !== info.id || o.amount !== units.toString()) throw new Error('The box offered another rune or amount – nothing signed.');
-      signed = checkRuneSend(o, k, X.cp(), info.id, units, to);
-      title = 'Send runes?';
-      lines = [['Rune', `${ent.spaced_rune} ${sym} (${info.id})`], ['Amount', `${amountText} ${ent.spaced_rune}`], ['To', to],
-        ['Coins along', `${coin(o.postage)} to the recipient${o.rest ? `, ${coin(o.postage)} with your rest` : ''}`], ['Fee', `${coin(o.tx.fee)} (${signed.vsize} vByte)`]];
+    if (!await X.unlock(box)) return;
+    const k = keys(v), held = op === 'send' ? new Set(((await dataOf(v)).inscriptions || []).map((i) => String(i.satpoint).split(':').slice(0, 2).join(':'))) : null;
+    for (;;) {
+      X.msg(box, 'The box builds the transaction …', 'wait');
+      let o, signed, lines, sent;
+      if (op === 'mint') {
+        o = await api('rune_mint', { chain, address: v.addr, rune: info.id, rate: fee.rate });
+        if (o.id !== info.id) throw new Error('The box offered another rune – nothing signed.');
+        signed = checkMint(o, k, info.id);
+        sent = `mint of ${fmtRune(ent.terms?.amount, div)} ${rune}`;
+        lines = [['Rune', `${rune} ${sym} (${info.id})`], ['You get', `${fmtRune(ent.terms?.amount, div)} ${rune}`], ['To', `${v.addr} (Native SegWit)`],
+          ['Rune output', `${coin(o.postage, unit)} (stays yours, carries the runes)`]];
+      } else {
+        o = await api('rune_send', { chain, address: v.addr, rune: info.id, amount: amountText, to, rate: fee.rate });
+        if (o.id !== info.id || o.amount !== units.toString()) throw new Error('The box offered another rune or amount – nothing signed.');
+        signed = checkRuneSend(o, k, k.c, info.id, units, to, held);
+        sent = `${amountText} ${rune}`;
+        lines = [['Rune', `${rune} ${sym} (${info.id})`], ['Amount', `${KIT.fmt(amountText)} ${rune}`], ['To', to],
+          ['Coins along', `${coin(o.postage, unit)} to the recipient${o.rest ? `, ${coin(o.postage, unit)} with your rest` : ''}`],
+          ...(o.kept ? [['Stays with you', `the inscription${o.kept === 1 ? '' : 's'} on the same coin${o.kept === 1 ? '' : 's'} (for example the rune’s own)`]] : [])];
+      }
+      lines.push(['Fee', `${coin(o.tx.fee, unit)} for ${signed.vsize} vByte`]);
+      X.msg(box, '', 'muted');
+      const ok = await askCard(f, fee, op === 'mint' ? 'Mint rune?' : 'Send runes?', lines);
+      if (!ok) return;
+      if (ok === 'again') continue;
+      const r = await sendOffer(f, o.offer, signed.hex);
+      done(f, sent, r, fee, chain in XPL ? xa(`rune/${encodeURIComponent(rune)}`, 'Open the rune in the explorer', chain) : '');
+      return;
     }
-    X.msg(box, '', 'muted');
-    if (!await X.confirmCard(box, title, lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
-    const r = await api('send', { offer: o.offer, hex: signed.hex });
-    const link = X.txLink(X.chain(), r.txid);
-    res.innerHTML = `<p class="msg ok">Sent – waiting for the next block. ${link ? `<a href="${e(link)}" target="_blank" rel="noopener noreferrer" class="mono">${e(String(r.txid).slice(0, 16))}…</a>` : `<span class="mono">${e(r.txid)}</span>`}</p>`;
-    X.toast(`${op === 'mint' ? 'Mint' : 'Runes'} sent – waiting for the next block.`);
-    st.data = null;
-  } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
+  });
 }
 
 /** Smallest units -> text with `div` places (display only; a JSON number above 2^53 is shown as the index sent it) */
@@ -834,20 +942,18 @@ export function delegateValue(id) {
 }
 
 /** While typing the picture id: does the inscription exist here? Then show it, in a box of fixed size */
-function checkPicture(box) {
+function checkPicture(box, chain) {
   const id = box.querySelector('#drpic').value.trim(), st2 = box.querySelector('#drpicst'), pv = box.querySelector('#drpicprev');
-  if (!id) { st2.className = 'muted small'; st2.textContent = 'Empty: the rune gets its name as text.'; pv.classList.add('hidden'); pv.replaceChildren(); return; }
-  if (!PIC_ID.test(id)) { st2.className = 'msg err small'; st2.textContent = 'Not an inscription id (64 hex characters, i, a number).'; pv.classList.add('hidden'); pv.replaceChildren(); return; }
+  const off = (text, cls) => { st2.className = cls; st2.textContent = text; pv.classList.add('hidden'); pv.replaceChildren(); };
+  if (!id) return off('Empty: the rune gets its name as text.', 'muted small');
+  if (!PIC_ID.test(id)) return off('Not an inscription id (64 hex characters, i, a number).', 'msg err small');
   st2.className = 'muted small'; st2.textContent = 'Looking …';
-  api('content', { id }).then((c) => {
-    if (box.querySelector('#drpic')?.value.trim() !== id) return;
+  const same = () => box.querySelector('#drpic').value.trim() === id;
+  content(chain, id).then((c) => {
+    if (!same()) return;
     st2.className = 'msg ok small'; st2.textContent = `Found: ${c.content_type || '?'} · ${Number(c.size || 0).toLocaleString('en-GB')} bytes`;
-    pv.classList.remove('hidden'); preview(pv, id, false);
-  }).catch((err) => {
-    if (box.querySelector('#drpic')?.value.trim() !== id) return;
-    st2.className = 'msg err small'; st2.textContent = /no such/.test(err.message) ? 'There is no such inscription on this chain.' : err.message;
-    pv.classList.add('hidden'); pv.replaceChildren();
-  });
+    pv.classList.remove('hidden'); preview(pv, chain, id, false);
+  }).catch((err) => { if (same()) off(/no such/.test(err.raw || err.message) ? 'There is no such inscription on this chain.' : err.message, 'msg err small'); });
 }
 
 /** Commit: own inputs, output 0 = our own commit script for this name, rest own. Reveal: that commit -> own POSTAGE + our runestone */
@@ -883,18 +989,18 @@ function signReveal(k, commit, tx) {
 // account is unlocked in a tab, the page sends it itself once the box says the commit is old enough - and only if the
 // box offers exactly this transaction (same txid). The box never holds it and never sends it on its own.
 const REVEAL_SEQ = 5;
-let revealTimer = null, revealBusy = false;
+let revealTimer = null;
 const revealId = (chain, commit) => `reveal:${chain}:${commit}`;
 
-function presignReveal(o, k, plan, form, addr, rate, commitTxid) {
+function presignReveal(o, k, plan, form, v, rate, commitTxid) {
   if (!X.note?.ready()) return;
   try {
     const commit = T.commitFor(k.tap.priv, plan.ct, plan.body, plan.tags);
     const value = o.tx.outputs[0].value;
     const tx = { version: 2, locktime: 0, inputs: [{ txid: commitTxid, vout: 0, sequence: REVEAL_SEQ, amount: value }], outputs: [{ value: o.postage, script: k.segScript }, { value: 0, script: plan.stone }] };
     const s = signReveal(k, commit, tx);
-    X.note.add({ id: revealId(X.chain(), commitTxid), kind: 'wait', type: 'reveal', text: `${o.rune}: reveal signed, sends itself after 6 blocks`,
-      data: { chain: X.chain(), rune: o.rune, commit: commitTxid, hex: s.hex, txid: s.txid, form, address: addr, x: T.hex(T.xonly(k.tap.priv).x), rate, state: 'pending' } });
+    X.note.add({ id: revealId(v.chain, commitTxid), kind: 'wait', type: 'reveal', text: `${o.rune}: reveal signed, sends itself after 6 blocks`,
+      data: { chain: v.chain, rune: o.rune, commit: commitTxid, hex: s.hex, txid: s.txid, form, address: v.addr, x: T.hex(T.xonly(k.tap.priv).x), rate, state: 'pending' } });
   } catch (err) { X.toast(`The reveal could not be signed in advance (${err.message}) – “Finish etching” does it by hand.`, 'err'); }
 }
 
@@ -922,33 +1028,41 @@ const REVEAL = {
   opened() { setTimeout(revealTick, 1500); },
 };
 
-async function revealTick() {
-  if (revealBusy || !X?.note?.ready()) return;
+/** Einer nach dem anderen und immer nur aus einem Tab dieses Browsers: sonst schickten zwei Tabs denselben Reveal */
+let revealBusy = false;
+function revealTick() {
+  if (revealBusy || !X?.note?.ready() || !X.note.all('reveal').some((i) => i.data.state === 'pending')) return;
   revealBusy = true;
+  const work = async (lock) => { if (lock !== null) for (const i of X.note.all('reveal')) if (i.data.state === 'pending') await revealOne(i); };
+  (navigator.locks ? navigator.locks.request('arcade-reveal', { ifAvailable: true }, work) : work()).catch(() => {}).finally(() => { revealBusy = false; });
+}
+async function revealOne(i) {
+  const d = i.data;
   try {
-    for (const i of X.note.all('reveal')) {
-      const d = i.data;
-      if (d.state !== 'pending') continue;
-      try {
-        const et = await api('etchings', { chain: d.chain });
-        const c = (et.etchings || []).find((x) => x.id === `${d.commit}:0`);
-        if (!c) { if (Date.now() - i.t > 10 * 60_000) X.note.update(i.id, { kind: 'info', data: { ...d, state: 'gone' } }); continue; }
-        if (c.name_taken) { X.note.update(i.id, { kind: 'err', data: { ...d, state: 'stopped', error: `${d.rune} was etched by someone else meanwhile – nothing sent. Bring the commit back with “Check Taproot”.` } }); continue; }
-        const left = Number(c.blocks_left ?? et.needed);
-        if (c.state !== 'ready' || left > 0) { if (d.left !== left || d.error) X.note.update(i.id, { data: { ...d, left, error: '' } }); continue; }
-        const o = await api('etch', { chain: d.chain, address: d.address, x: d.x, ...d.form, rate: d.rate });
-        if (o.phase !== 'reveal') continue;
-        // exactly the signed transaction (txid covers inputs, sequence, outputs and so the fee)
-        if (T.txid(revealTx(o.tx)) !== d.txid) {
-          X.note.update(i.id, { kind: 'err', data: { ...d, state: 'stopped', error: 'The box offers another reveal than the one you signed – nothing sent. “Finish etching” shows it to you.' } });
-          continue;
-        }
-        const r = await X.api('/api/ord/send', { chain: d.chain, offer: o.offer, hex: d.hex });
-        revealDone(d.chain, d.commit, r.txid, 'auto');
-        X.toast(`${d.rune}: reveal sent by itself – the rune exists after the next block.`);
-      } catch (err) { X.note.update(i.id, { data: { ...d, error: err.message } }); }
+    const et = await api('etchings', { chain: d.chain });
+    const c = (et.etchings || []).find((x) => x.id === `${d.commit}:0`);
+    if (!c) {
+      if (Date.now() - i.t < 10 * 60_000) return;
+      // der Commit ist ausgegeben: war es dieser Reveal (die Antwort beim Senden ging verloren) oder etwas anderes?
+      const t = await X.api(`/api/txstate?chain=${encodeURIComponent(d.chain)}&txid=${d.txid}`);
+      if (t.known) return revealDone(d.chain, d.commit, d.txid, 'auto');
+      X.note.update(i.id, { kind: 'info', data: { ...d, state: 'gone' } });
+      return;
     }
-  } finally { revealBusy = false; }
+    if (c.name_taken) { X.note.update(i.id, { kind: 'err', data: { ...d, state: 'stopped', error: `${d.rune} was etched by someone else meanwhile – nothing sent. Bring the commit back with “Recover”.` } }); return; }
+    const left = Number(c.blocks_left ?? et.needed);
+    if (c.state !== 'ready' || left > 0) { if (d.left !== left || d.error) X.note.update(i.id, { data: { ...d, left, error: '' } }); return; }
+    const o = await api('etch', { chain: d.chain, address: d.address, x: d.x, ...d.form, rate: d.rate });
+    if (o.phase !== 'reveal') return;
+    // exactly the signed transaction (txid covers inputs, sequence, outputs and so the fee)
+    if (T.txid(revealTx(o.tx)) !== d.txid) {
+      X.note.update(i.id, { kind: 'err', data: { ...d, state: 'stopped', error: 'The box offers another reveal than the one you signed – nothing sent. “Finish etching” shows it to you.' } });
+      return;
+    }
+    const r = await KIT.sendTx('/api/ord/send', { chain: d.chain, offer: o.offer, hex: d.hex }, { chain: d.chain });
+    revealDone(d.chain, d.commit, r.txid, 'auto');
+    X.toast(`${d.rune}: reveal sent by itself – the rune exists after the next block.`);
+  } catch (err) { X.note.update(i.id, { data: { ...d, error: err.message } }); }
 }
 
 /**
@@ -956,80 +1070,81 @@ async function revealTick() {
  * commit is 6 blocks old a "Finish etching" button that takes the noted form - nothing to type again. Refreshes once a
  * minute while the Etch tab is open; signing still needs the password.
  */
-function loadEtchings(box, addr, min) {
-  const el = box.querySelector('#dretchopen');
-  if (!el) return;
+function loadEtchings(f) {
+  const el = f.q('#dretchopen'), v = f.v;
   clearTimeout(el._t);
-  api('etchings', {}).then((o) => {
+  api('etchings', { chain: v.chain }).then((o) => {
     if (!el.isConnected) return;
     const list = o.etchings || [];
-    if (!list.length) { el.replaceChildren(); return; }
-    el.innerHTML = `<p class="muted small">Your unfinished etchings:</p>` + list.map((c, i) => {
-      const f = c.form || {}, left = Number(c.blocks_left ?? o.needed), ready = c.state === 'ready' && left === 0 && !c.name_taken;
-      const stt = c.name_taken ? 'the name was etched by someone else – only bringing back is left (Check Taproot)'
+    const html = !list.length ? '' : `<p class="muted small">Your unfinished etchings:</p>` + list.map((c, i) => {
+      const x = c.form || {}, left = Number(c.blocks_left ?? o.needed), ready = c.state === 'ready' && left === 0 && !c.name_taken;
+      const stt = c.name_taken ? 'the name was etched by someone else – only bringing back is left (Recover)'
+        : c.state === 'unseen' ? 'this arcade does not see the commit right now – it can still arrive'
         : c.state !== 'ready' ? 'commit waits for its block'
         : left > 0 ? `commit ${Number(c.confirmations || 0)} of ${o.needed} blocks – about ${left} more` : 'ready for step 2';
-      const pre = X.note?.get(revealId(X.chain(), String(c.id).split(':')[0]))?.data?.state === 'pending';
-      return `<div class="etchrow">${f.picture ? `<div class="drpic sm" data-pic="${e(f.picture)}"></div>` : ''}<div class="etchtxt"><b>${e(f.rune || '?')}</b>${f.symbol ? ` ${e(f.symbol)}` : ''}<br><span class="${ready ? 'msg ok' : 'muted'} small">${e(stt)}${pre ? ' · reveal signed, sends itself' : ''}</span></div>
+      const pre = X.note?.get(revealId(v.chain, String(c.id).split(':')[0]))?.data?.state === 'pending';
+      return `<div class="etchrow">${x.picture ? `<div class="drpic sm" data-pic="${e(x.picture)}"></div>` : ''}<div class="etchtxt"><b>${e(x.rune || '?')}</b>${x.symbol ? ` ${e(x.symbol)}` : ''}<br><span class="${ready ? 'msg ok' : 'muted'} small">${e(stt)}${pre ? ' · reveal signed, sends itself' : ''}</span></div>
         <button type="button" data-fin="${i}"${ready ? '' : ' disabled'}>Finish etching …</button></div>`;
     }).join('');
-    el.querySelectorAll('[data-pic]').forEach((p) => preview(p, p.dataset.pic, false));
-    el.querySelectorAll('[data-fin]').forEach((b) => { b.onclick = () => etchRun(box, addr, list[Number(b.dataset.fin)].form, min).then(() => loadEtchings(box, addr, min)); });
-  }).catch(() => { if (el.isConnected) el.replaceChildren(); }).finally(() => {
-    if (el.isConnected && act.runeOp === 'etch') el._t = setTimeout(() => loadEtchings(box, addr, min), 60_000);
+    if (el._html === html) return;
+    el._html = html; el.innerHTML = html;
+    el.querySelectorAll('[data-pic]').forEach((p) => preview(p, v.chain, p.dataset.pic, false));
+    el.querySelectorAll('[data-fin]').forEach((b) => { b.onclick = () => etchRun(f, list[Number(b.dataset.fin)].form).then(() => loadEtchings(f)); });
+  }).catch(() => { /* der letzte Stand bleibt stehen */ }).finally(() => {
+    if (el.isConnected && f.box.querySelector('input[name="drop"]:checked').value === 'etch') el._t = setTimeout(() => loadEtchings(f), 60_000);
   });
 }
 
-function etchGo(box, addr, min) {
-  const v = (id) => box.querySelector(id).value;
-  const pic = box.querySelector('#drpic')?.value.trim() || '';
-  return etchRun(box, addr, { rune: v('#drname'), divisibility: v('#drdiv').trim(), symbol: v('#drsym'), premine: v('#drpre'), amount: v('#drper'), cap: v('#drcap'), ...(pic ? { picture: pic } : {}) }, min);
+function etchGo(f) {
+  const q = f.q, pic = q('#drpic')?.value.trim() || '';
+  let x;
+  try {
+    x = { rune: q('#drname').value, divisibility: q('#drdiv').value.trim(), symbol: q('#drsym').value, premine: KIT.read(q('#drpre')), amount: KIT.read(q('#drper')), cap: KIT.read(q('#drcap')), ...(pic ? { picture: pic } : {}) };
+  } catch (err) { return X.msg(f.box, err.message); }
+  return etchRun(f, x);
 }
 
 /** Etch with this form (from the Runes tab, or from a note of an unfinished etching in Recover) */
-async function etchRun(box, addr, form, min) {
-  const res = box.querySelector('#dres'), btn = box.querySelector('#dgo');
-  try {
-    const plan = etchPlan(form);
-    const rate = rateOf(box, 'dfee', min());
-    X.setBusy(true); btn.disabled = true; res.innerHTML = '';
-    if (!await X.unlock(box, 'To sign, I need your password (it signs the transaction):')) return;
-    const k = keys();
-    if (k.segAddr !== addr) throw new Error('This address does not match your words – nothing sent.');
-    X.msg(box, 'Asking the box …', 'wait');
-    const o = await api('etch', { address: addr, x: T.hex(T.xonly(k.tap.priv).x), ...form, rate });
-    const coin = (n) => `${(n / 1e8).toFixed(8)} ${o.unit}`;
-    if (o.phase === 'wait') {
+async function etchRun(f, x) {
+  const { box, res, v } = f;
+  let plan, fee;
+  try { plan = etchPlan(x); fee = f.fee(); } catch (err) { return X.msg(box, err.message); }
+  await run(f, async () => {
+    if (!await X.unlock(box)) return;
+    const k = keys(v), s = (t) => String(t ?? '').trim();
+    for (;;) {
+      X.msg(box, 'Asking the box …', 'wait');
+      const o = await api('etch', { chain: v.chain, address: v.addr, x: T.hex(T.xonly(k.tap.priv).x), ...x, rate: fee.rate }), sat = (n) => coin(n, o.unit);
+      if (o.phase === 'wait') {
+        X.msg(box, '', 'muted');
+        res.innerHTML = `<p class="msg wait">The commit for ${e(o.rune)} is sent (<span class="mono">${e(String(o.commit_txid).slice(0, 16))}…</span>): ${o.confirmations} of 6 blocks – about ${o.blocks_left} more. Then press “Check / continue” again (also after a reload: same name).</p>`;
+        return;
+      }
+      const signed = checkEtch(o, k, plan), first = o.phase === 'commit';
       X.msg(box, '', 'muted');
-      res.innerHTML = `<p class="msg wait">The commit for ${e(o.rune)} is sent (<span class="mono">${e(String(o.commit_txid).slice(0, 16))}…</span>): ${o.confirmations} of 6 blocks – about ${o.blocks_left} more. Then press “Check / continue” again (also after a reload: same name).</p>`;
+      const lines = [['Rune', `${o.rune}${s(x.symbol) ? ` ${s(x.symbol)}` : ''}`], ['Decimals', String(x.divisibility || 0)], ['Premine to you', s(x.premine) ? KIT.fmt(s(x.premine)) : '0'],
+        ['Open minting', s(x.amount) ? `${KIT.fmt(s(x.amount))} per mint, ${KIT.fmt(s(x.cap))} mints` : 'none (fixed supply)'],
+        ['Picture', plan.picture ? `${plan.picture.slice(0, 12)}…${plan.picture.slice(-4)} (delegate)` : 'the name as text']];
+      if (first) {
+        const later = o.tx.outputs[0].value - o.postage;   // die Gebuehr des zweiten Schritts liegt im Commit bereit
+        lines.push(['Fee', `${sat(o.tx.fee + later)} for both steps`], ['Rune output', `${sat(o.postage)} (stays yours)`], ['Total', sat(o.tx.fee + o.tx.outputs[0].value)],
+          ['Then', X.note?.ready() ? 'the reveal is signed now as well and sends itself after 6 blocks while you are signed in (you can stop it)' : 'wait 6 blocks, then step 2 (reveal) with this form']);
+        const ok = await askCard(f, fee, 'Etch – step 1 of 2: commit?', lines);
+        if (!ok) return;
+        if (ok === 'again') continue;
+      } else {
+        lines.push(['Commit', `${o.confirmations} blocks old`], ['Reveal fee', `${sat(o.tx.fee)}, already set aside`], ['Rune output', `${sat(o.postage)} to ${v.addr} (premine + ${plan.picture ? 'the picture inscription' : 'the name inscription'})`]);
+        if (!await X.confirmCard(box, 'Etch – step 2 of 2: reveal?', lines, 'Sign and send', { chain: v.chain })) { X.msg(box, 'Cancelled. Nothing was sent.', 'muted'); return; }
+      }
+      const r = await sendOffer(f, o.offer, signed.hex);
+      if (first) presignReveal(o, k, plan, x, v, fee.rate, r.txid);
+      else revealDone(v.chain, o.tx.inputs[0].txid, r.txid, 'hand');
+      done(f, first ? `the commit for ${o.rune} (step 1 of 2)` : `the etching of ${o.rune}`, r, fee);
+      if (first) res.insertAdjacentHTML('beforeend', `<p class="small">${X.note?.get(revealId(v.chain, r.txid)) ? 'The reveal is signed too and sends itself after 6 blocks while you are signed in (see the notifications at the top).' : 'After 6 blocks “Finish etching” under Runes → Etch turns on for step 2 (nothing to type again).'}</p>`);
+      if (f.q('#dretchopen')) setTimeout(() => { if (f.q('#dretchopen').isConnected) loadEtchings(f); }, 3000);
       return;
     }
-    const signed = checkEtch(o, k, plan);
-    X.msg(box, '', 'muted');
-    const terms = form.amount.trim() ? `${form.amount.trim()} per mint, ${form.cap.trim()} mints` : 'none (fixed supply)';
-    const lines = [['Rune', `${o.rune}${form.symbol.trim() ? ` ${form.symbol.trim()}` : ''}`], ['Decimals', String(form.divisibility || 0)], ['Premine to you', form.premine.trim() || '0'], ['Open minting', terms],
-      ['Picture', plan.picture ? `${plan.picture.slice(0, 12)}…${plan.picture.slice(-4)} (delegate)` : 'the name as text']];
-    let title;
-    if (o.phase === 'commit') {
-      title = 'Etch – step 1 of 2: commit?';
-      lines.push(['Commit', `${coin(o.tx.outputs[0].value)} (pays the reveal later; stays recoverable)`], ['Commit fee', `${coin(o.tx.fee)} (${signed.vsize} vByte)`], ['Then', X.note?.ready() ? 'the reveal is signed now as well and sends itself after 6 blocks while you are signed in (you can stop it)' : 'wait 6 blocks, then step 2 (reveal) with this form']);
-    } else {
-      title = 'Etch – step 2 of 2: reveal?';
-      lines.push(['Commit', `${o.confirmations} blocks old`], ['Reveal fee', coin(o.tx.fee)], ['Rune output', `${coin(o.postage)} to ${addr} (premine + ${plan.picture ? 'the picture inscription' : 'the name inscription'})`]);
-    }
-    if (!await X.confirmCard(box, title, lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
-    const r = await api('send', { offer: o.offer, hex: signed.hex });
-    if (o.phase === 'commit') presignReveal(o, k, plan, form, addr, rate, r.txid);
-    else revealDone(X.chain(), o.tx.inputs[0].txid, r.txid, 'hand');
-    const link = X.txLink(X.chain(), r.txid);
-    const txl = link ? `<a href="${e(link)}" target="_blank" rel="noopener noreferrer" class="mono">${e(String(r.txid).slice(0, 16))}…</a>` : `<span class="mono">${e(r.txid)}</span>`;
-    res.innerHTML = o.phase === 'commit'
-      ? `<p class="msg wait">Commit sent ${txl}. ${X.note?.get(revealId(X.chain(), r.txid)) ? 'The reveal is signed too and sends itself after 6 blocks while you are signed in (see the notifications at the top) – or use “Finish etching” above.' : 'In 6 blocks “Finish etching” above turns on for step 2 (nothing to type again).'}</p>`
-      : `<p class="msg ok">Etching sent ${txl} – ${e(o.rune)} exists after the next block.</p>`;
-    X.toast(o.phase === 'commit' ? 'Commit sent – step 2 after 6 blocks.' : 'Etching sent – waiting for the next block.');
-    if (box.querySelector('#dretchopen')) setTimeout(() => loadEtchings(box, addr, min), 3000);
-    st.data = null;
-  } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
+  });
 }
 
 // ------------------------------------------------------------------ Recover: one button, the box finds what is on Taproot
@@ -1054,35 +1169,34 @@ export function checkRecover(o, k) {
   return { hex: T.hex(T.serialize(rtx)), vsize: Math.ceil(w / 4), txid: T.txid(rtx) };
 }
 
-function drawRecover(box, addr) {
-  const min = textForm(box, 'No coins should stay on Taproot (it is only used in the background). “Check Taproot” looks at your background Taproot address and at commits the box started for you (inscriptions, etchings) whose second step never came – and offers what can be done.',
-    '', 'Check Taproot');
-  const res = box.querySelector('#dres'), btn = box.querySelector('#dgo');
-  const coin = (n, unit) => `${(n / 1e8).toFixed(8)} ${e(unit)}`;
-  const check = async () => {
-    try {
-      X.setBusy(true); btn.disabled = true; res.innerHTML = '';
-      if (!await X.unlock(box, 'To look at your Taproot key, I need your password:')) return;
-      const k = keys();
-      if (k.segAddr !== addr) throw new Error('This address does not match your words – nothing sent.');
+function drawRecover(box, v) {
+  const f = form(box, v, 'No coins should stay on Taproot (it is only used in the background). “Check Taproot” looks at your background Taproot address and at commits the box started for you (inscriptions, etchings) whose second step never came – and offers what can be done.',
+    '', 'Check Taproot', { go: check, show: () => { if (v.back) { v.back = false; check(); } } });
+  const { res } = f;
+  async function check() {
+    await run(f, async () => {
+      if (!await X.unlock(box)) return;
+      const k = keys(v);
       X.msg(box, 'Looking …', 'wait');
-      const o = await api('taproot', { address: addr, x: T.hex(T.xonly(k.tap.priv).x) });
+      const o = await api('taproot', { chain: v.chain, address: v.addr, x: T.hex(T.xonly(k.tap.priv).x) });
       X.msg(box, '', 'muted');
       drawFound(o, k);
-    } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
-  };
-  const drawFound = (o, k) => {
-    const rows = [];
-    const ready = [];
+    });
+  }
+  function drawFound(o, k) {
+    const rows = [], ready = [], sat = (n) => coin(n, e(o.unit));
     if (o.key.outputs) {
       ready.push('key');
-      rows.push(`<div class="dfound"><p><b>Background Taproot address</b>: ${coin(o.key.total, o.unit)} in ${o.key.outputs} output${o.key.outputs === 1 ? '' : 's'}${o.key.carried ? ` (${o.key.carried} with inscriptions or runes – they come along)` : ''}.</p>
+      rows.push(`<div class="dfound"><p><b>Background Taproot address</b>: ${sat(o.key.total)} in ${o.key.outputs} output${o.key.outputs === 1 ? '' : 's'}${o.key.carried ? ` (${o.key.carried} with inscriptions or runes – they come along)` : ''}.</p>
         <div class="row"><button type="button" class="alt" data-back="key">Bring back to SegWit</button></div></div>`);
     }
     for (const c of o.commits) {
-      const what = c.kind === 'etch' ? `Unfinished etching <b>${e(c.form?.rune || '?')}</b>` : `Unfinished inscription: ${e(c.content_type || '?')}, ${Number(c.size || 0).toLocaleString('en-GB')} bytes`;
+      const name = c.kind === 'etch' ? `Unfinished etching <b>${e(c.form?.rune || '?')}</b>` : `Unfinished inscription: ${e(c.content_type || '?')}, ${Number(c.size || 0).toLocaleString('en-GB')} bytes`;
       const short = e(String(c.id).slice(0, 12));
-      if (c.state !== 'ready') { rows.push(`<div class="dfound"><p>${what} – commit <span class="mono">${short}…</span> waits for its block. Check again after the next block.</p></div>`); continue; }
+      if (c.state !== 'ready') {
+        rows.push(`<div class="dfound"><p>${name} – commit <span class="mono">${short}…</span> ${c.state === 'unseen' ? 'is not seen by this arcade right now. It can still arrive; check again later.' : 'waits for its block. Check again after the next block.'}</p></div>`);
+        continue;
+      }
       ready.push(c.id);
       let note = '', finish = '';
       if (c.kind === 'etch') {
@@ -1092,52 +1206,54 @@ function drawRecover(box, addr) {
       } else {
         finish = `<button type="button" data-ins="${e(c.id)}">Finish inscription … (choose the file)</button>`;
       }
-      rows.push(`<div class="dfound"><p>${what} – ${coin(c.value, o.unit)} in commit <span class="mono">${short}…</span>.${note}</p>
+      rows.push(`<div class="dfound"><p>${name} – ${sat(c.value)} in commit <span class="mono">${short}…</span>.${note}</p>
         <div class="row">${finish}<button type="button" class="alt" data-back="${e(c.id)}">Bring back to SegWit</button></div></div>`);
     }
     if (!rows.length) { res.innerHTML = '<p class="msg ok">Nothing on Taproot – all on SegWit.</p>'; return; }
     if (ready.length > 1) rows.push(`<div class="row"><button type="button" class="alt" data-all="1">Bring all back to SegWit</button></div>`);
     res.innerHTML = rows.join('') + '<input type="file" id="dinsfile" class="hidden">';
-    res.querySelectorAll('[data-back]').forEach((b) => { b.onclick = () => bringBack([b.dataset.back], o); });
-    res.querySelector('[data-all]')?.addEventListener('click', () => bringBack(ready, o));
-    res.querySelectorAll('[data-etch]').forEach((b) => { b.onclick = () => { const c = o.commits.find((x) => x.id === b.dataset.etch); etchRun(box, addr, c.form, min); }; });
+    res.querySelectorAll('[data-back]').forEach((b) => { b.onclick = () => bringBack([b.dataset.back]); });
+    res.querySelector('[data-all]')?.addEventListener('click', () => bringBack(ready));
+    res.querySelectorAll('[data-etch]').forEach((b) => { b.onclick = () => { const c = o.commits.find((x) => x.id === b.dataset.etch); etchRun(f, c.form); }; });
     res.querySelectorAll('[data-ins]').forEach((b) => {
       b.onclick = () => {
         const c = o.commits.find((x) => x.id === b.dataset.ins), fi = res.querySelector('#dinsfile');
         fi.value = '';
         fi.onchange = async () => {
           const file = fi.files?.[0]; if (!file) return;
+          let body, fee;
           try {
-            const body = new Uint8Array(await file.arrayBuffer());
+            body = new Uint8Array(await file.arrayBuffer());
             if (T.hex(T.commitFor(k.tap.priv, c.content_type, body).scriptPubKey) !== c.script) throw new Error(`That file is not the content of this commit (it was ${c.content_type}, ${c.size} bytes).`);
-            await inscribe(box, res, addr, c.content_type, body, rateOf(box, 'dfee', min()), o.unit);
-          } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); }
+            fee = f.fee();
+          } catch (err) { return X.msg(box, err.message); }
+          await run(f, () => inscribe(f, c.content_type, body, fee));
         };
         fi.click();
       };
     });
-  };
-  const bringBack = async (items, found) => {
-    try {
-      const rate = rateOf(box, 'dfee', min());
-      X.setBusy(true); btn.disabled = true;
-      if (!await X.unlock(box, 'To sign, I need your password (it signs the transaction):')) return;
-      const k = keys();
-      X.msg(box, 'Asking the box …', 'wait');
-      const o = await api('recover', { address: addr, x: T.hex(T.xonly(k.tap.priv).x), items, rate });
-      const s = checkRecover(o, k);
-      X.msg(box, '', 'muted');
-      const lines = [['From', `${o.tx.inputs.length} Taproot output${o.tx.inputs.length === 1 ? '' : 's'}`], ['Back to', `${addr} (Native SegWit)`],
-        ['Amount', coin(o.tx.outputs[0].value, found.unit)], ['Fee', `${coin(o.tx.fee, found.unit)} (${s.vsize} vByte)`],
-        ...(o.carried ? [['Carried along', `${o.carried} output${o.carried === 1 ? '' : 's'} with inscriptions or runes – they come to your SegWit address too`]] : [])];
-      if (!await X.confirmCard(box, 'Bring back to SegWit?', lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
-      const r = await api('send', { offer: o.offer, hex: s.hex });
-      const link = X.txLink(X.chain(), r.txid);
-      res.innerHTML = `<p class="msg ok">Sent back to SegWit – waiting for the next block. ${link ? `<a href="${e(link)}" target="_blank" rel="noopener noreferrer" class="mono">${e(String(r.txid).slice(0, 16))}…</a>` : `<span class="mono">${e(r.txid)}</span>`}</p>`;
-      X.toast('Coins sent back to SegWit – waiting for the next block.');
-      st.data = null;
-    } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
-  };
-  btn.onclick = check;
-  if (act.recAuto) { act.recAuto = false; check(); }
+  }
+  async function bringBack(items) {
+    let fee;
+    try { fee = f.fee(); } catch (err) { return X.msg(box, err.message); }
+    await run(f, async () => {
+      if (!await X.unlock(box)) return;
+      const k = keys(v), unit = unitOf(v);
+      for (;;) {
+        X.msg(box, 'Asking the box …', 'wait');
+        const o = await api('recover', { chain: v.chain, address: v.addr, x: T.hex(T.xonly(k.tap.priv).x), items, rate: fee.rate });
+        const s = checkRecover(o, k);
+        X.msg(box, '', 'muted');
+        const lines = [['From', `${o.tx.inputs.length} Taproot output${o.tx.inputs.length === 1 ? '' : 's'}`], ['Back to', `${v.addr} (Native SegWit)`],
+          ['Amount', coin(o.tx.outputs[0].value, unit)], ['Fee', `${coin(o.tx.fee, unit)} for ${s.vsize} vByte`],
+          ...(o.carried ? [['Carried along', `${o.carried} output${o.carried === 1 ? '' : 's'} with inscriptions or runes – they come to your SegWit address too`]] : [])];
+        const ok = await askCard(f, fee, 'Bring back to SegWit?', lines);
+        if (!ok) return;
+        if (ok === 'again') continue;
+        const r = await sendOffer(f, o.offer, s.hex);
+        done(f, `${coin(o.tx.outputs[0].value, unit)} back to your SegWit address`, r, fee);
+        return;
+      }
+    });
+  }
 }

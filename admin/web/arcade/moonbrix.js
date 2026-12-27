@@ -5,6 +5,7 @@
 //
 // Field forms: str = varint length + UTF-8, var = LEB128 (7 bits, low first), ip = 4 bytes, id = 32 bytes in the order a
 // txid is shown, key = 33 bytes (compressed), addr = kind of address + its hash (Addr in wire.rs).
+import { read } from './kit.js?v=1';
 
 const te = new TextEncoder();
 export const MARKER = te.encode('MB');
@@ -149,11 +150,11 @@ export function p2pkh(sha256, addr, pkh) {
 
 /** "1.5" with `dec` places -> the smallest units as BigInt (user 2026-12-25: divisible 1 = 0.00000001, else 1 = 1) */
 export function units(text, dec) {
-  const m = /^(\d+)(?:[.,](\d+))?$/.exec(String(text ?? '').trim());
-  if (!m) throw new Error('Please enter an amount.');
-  const f = m[2] ?? '';
+  const t = read(String(text ?? ''));   // "5,000" is never silently 5 (kit.js)
+  if (!t) throw new Error('Please enter an amount.');
+  const [a, b = ''] = t.split('.'), f = b.replace(/0+$/, '');
   if (f.length > dec) throw new Error(dec ? `At most ${dec} places after the point.` : 'Whole pieces only: this token cannot be divided.');
-  const v = BigInt(m[1]) * 10n ** BigInt(dec) + BigInt((f + '0'.repeat(dec)).slice(0, dec) || '0');
+  const v = BigInt(a) * 10n ** BigInt(dec) + BigInt((f + '0'.repeat(dec)).slice(0, dec) || '0');
   if (v < 1n || v > 0xffffffffffffffffn) throw new Error(v < 1n ? 'The amount must be more than 0.' : 'This amount is too large.');
   return v;
 }

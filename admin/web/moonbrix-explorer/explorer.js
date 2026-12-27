@@ -4,6 +4,7 @@
 // esc() in die Seite, nie als HTML. Bilder erst nach einem Klick oder mit "Show pictures"; HTML nur in einem Rahmen ohne eigene
 // Herkunft, immer einzeln gestartet.
 import * as TD from '/tokdata.js?v=2';
+import { back } from '/back.js?v=1';
 
 const BASE = '/moonbrix-explorer';
 // Eine Kette erscheint erst, wenn MoonBrix dort aktiviert ist: welche das sind, sagt der Dienst (/api/status)
@@ -22,11 +23,14 @@ let net = 'kot', nets = ['kot'], turn = 0, names = {}, state = {}, pics = false;
 try { pics = localStorage.getItem('mb-pictures') === 'on'; } catch { /* gesperrter Speicher: aus */ }
 
 // ------------------------------------------------------------------ Holen, Verweise
+/** `gone`: gerade keine Antwort (Neustart, Netz weg): die Seite versucht es von selbst wieder */
+const gone = (text = 'No answer right now. This page tries again by itself.') => Object.assign(new Error(text), { gone: true });
 async function load(u) {
   let r;
-  try { r = await fetch(u, { headers: { Accept: 'application/json' } }); } catch { throw new Error('No connection. Please try again.'); }
+  try { r = await fetch(u, { headers: { Accept: 'application/json' } }); } catch { throw gone(); }
   const v = await r.json().catch(() => null);
-  if (!r.ok || !v) throw new Error(v?.error || 'The explorer does not answer right now. Please try again in a moment.');
+  if (!v) throw gone();
+  if (!r.ok) throw r.status >= 500 ? gone(v.error) : new Error(v.error || 'That did not work.');
   return v;
 }
 async function get(path, q = {}) {
@@ -392,7 +396,8 @@ async function draw(quiet) {
     if (!still() || !v) return;
   } catch (err) {
     if (!still()) return;
-    if (quiet) { again(still); return; }
+    if (quiet || err.gone) again(still, 5000);   // auch nach einem Fehler geht es von selbst weiter
+    if (quiet) { $('#tip').textContent = 'Not up to date: no answer right now, trying again …'; return; }
     main.classList.remove('busy');
     document.title = 'MoonBrix Explorer';
     main.onclick = null;
@@ -410,8 +415,9 @@ async function draw(quiet) {
   if (v.live) again(still);
 }
 /** Was sich von selbst aendert, alle 30 s neu, nur wenn jemand hinschaut */
-function again(still) {
-  draw.timer = setTimeout(function next() { if (!still()) return; if (document.hidden) draw.timer = setTimeout(next, 5000); else draw(true); }, 30000);
+function again(still, wait = 30000) {
+  clearTimeout(draw.timer);
+  draw.timer = setTimeout(function next() { if (!still()) return; if (document.hidden) draw.timer = setTimeout(next, 5000); else draw(true); }, wait);
 }
 
 // ------------------------------------------------------------------ Bilder an und aus
@@ -441,4 +447,5 @@ document.addEventListener('click', (e) => {
 window.addEventListener('popstate', () => draw());
 $('#search').onsubmit = (e) => { e.preventDefault(); const s = $('#q').value.trim(); if (s) { $('#q').blur(); go(url(`search?${new URLSearchParams({ q: s })}`)); } };
 load(`${BASE}/api/status`).then((l) => { nets = l.map((x) => x.id); drawNets(); }).catch(() => {});
+back($('#arcade'));
 draw();

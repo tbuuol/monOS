@@ -33,7 +33,7 @@ async function ring(r) {
   const el = document.createElement('div');
   el.className = 'toast ring'; el.setAttribute('role', 'alertdialog'); el.setAttribute('aria-label', `${who} is ringing you`);
   el.innerHTML = `<div class="rgt"><b>${X.esc(who)}</b> is ringing you in <b>${X.esc(app.name)}</b>${r.line ? `<p>${X.esc(r.line)}</p>` : ''}
-    <div class="row tight"><a class="btn" href="/app/?id=${encodeURIComponent(app.card)}&ring=${encodeURIComponent(r.id)}" target="_blank" rel="noopener">Open</a><button type="button" class="alt">Not now</button></div></div>`;
+    <div class="row tight"><a class="btn" href="${X.esc(app.url || `/app/?id=${app.card}`)}&ring=${encodeURIComponent(r.id)}" target="_blank" rel="noopener">Open</a><button type="button" class="alt">Not now</button></div></div>`;
   el.querySelector('a').onclick = () => { X.opened(app); setTimeout(() => done(r.id), 0); };
   el.querySelector('button').onclick = () => done(r.id);
   X.box().appendChild(el);

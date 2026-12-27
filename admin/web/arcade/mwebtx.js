@@ -8,7 +8,7 @@
 // Range-Proofs, Schnorr-Signaturen und Pedersen kommen aus secp256k1-zkp selbst (mweb.wasm, mwebzkp.js). Die
 // Schluessel bleiben in diesem Browser.
 import * as Z from './mwebzkp.js?v=1';
-import * as M from './mwebcore.js?v=3';
+import * as M from './mwebcore.js?v=4';
 import * as C from './crypto.js?v=17';
 
 const { big, b32, G, N, mul, ser, point, mod, le64, u64le, u32le } = M._t;
@@ -163,6 +163,9 @@ export function build({ keys, coins, outs, fee, pegin = null, pegouts = [] }) {
 export function mwebOnlyTx(wrapped) {
   return cat(u32le(2), new Uint8Array([0, 8, 0, 0]), wrapped, u32le(0));
 }
+
+/** Die Nummer einer reinen MWEB-Transaktion (CTransaction::ComputeHash: BLAKE3 ihrer MWEB-Bytes) */
+export const mwebTxid = (mweb) => C.bytesToHex(M.blake3(mweb).reverse());
 
 /** Peg-in: die signierte normale Transaktion (hex) bekommt den MWEB-Teil (Flag |= 8, vor der Sperrzeit) */
 export function attachMweb(rawHex, wrapped) {
