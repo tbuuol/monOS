@@ -363,6 +363,10 @@ pub(crate) fn post_batch(port: &str, path: &str, calls: &[(&str, Value)]) -> Res
 /// Senden auch, wenn der eigene Index hoechstens so viele Bloecke zurueckliegt (User 2026-12-02: "mit 6 Bloecken und
 /// Hinweis"); eine inzwischen ausgegebene Muenze lehnt das Netz ab, verloren geht nichts.
 const SEND_LAG: u64 = 6;
+/// Fehlen dem Index nur die neuesten Bloecke? (indexed, tip) aus own_stage
+fn near((h, tip): (u64, u64)) -> bool {
+    tip.saturating_sub(h) <= SEND_LAG
+}
 
 /// Stand eines eigenen Knotens: Ok(()) wenn synchron, sonst Err((indexed, tip))
 fn own_stage(net: &str, port: &str) -> Result<Result<(), (u64, u64)>, String> {
@@ -615,35 +619,29 @@ fn wallet_row(c: &Value, addrs: &Value) -> Option<Value> {
         match src {
             Src::Own(port) => match own_stage(&net, port) {
                 Err(e) => items.extend(ns.iter().map(|(t, a, _)| json!({"type": t, "address": a, "ready": false, "error": plain(&net, &e)}))),
-                // Index zieht nach (User 2026-12-02): den Kontostand bis zur indizierten Hoehe trotzdem zeigen; "ready"
-                // bleibt false (Senden erst, wenn synchron). Liefert der Knoten keine Muenzen: nur der Fortschritt.
-                Ok(Err((h, tip))) => {
+                // Index zieht nach (User 2026-12-02): den Kontostand bis zur indizierten Hoehe trotzdem zeigen. Fehlen ihm nur die
+                // neuesten Bloecke (SEND_LAG), ist die Kette "ready" wie sonst auch, die Seite sagt mit height/tip klein, dass
+                // sie gerade gelesen werden (Website-Plan 2026-12-26, I2). Sonst nicht (Senden erst danach); nennt der Knoten dann
+                // keine Muenzen: nur der Fortschritt.
+                Ok(stage) => {
+                    let behind = stage.err();
+                    let ready = behind.is_none_or(near);
                     for (t, a, _) in &ns {
-                        match own_coins(&net, port, a, p) {
+                        let mut item = match own_coins(&net, port, a, p) {
                             Ok(cs) => {
                                 let (confirmed, unconfirmed, young, least) = own_sums(&cs, pegout_maturity_of(p));
-                                let mut item = json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip, "confirmed": confirmed, "unconfirmed": unconfirmed, "immature": unripe_sats(&cs), "coins": cs.len(),
-                                    "sendable": tip.saturating_sub(h) <= SEND_LAG});
+                                let mut item = json!({"type": t, "address": a, "ready": ready, "confirmed": confirmed, "unconfirmed": unconfirmed, "immature": unripe_sats(&cs), "coins": cs.len()});
                                 maturing_fields(&mut item, young, least, pegout_maturity_of(p));
                                 held_fields(&mut item, &cs, &net);
-                                items.push(item);
+                                item
                             }
-                            Err(_) => items.push(json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip})),
+                            Err(_) if behind.is_some() => json!({"type": t, "address": a, "ready": false}),
+                            Err(e) => json!({"type": t, "address": a, "ready": false, "error": plain(&net, &e)}),
+                        };
+                        if let Some((h, tip)) = behind {
+                            (item["height"], item["tip"]) = (json!(h), json!(tip));
                         }
-                    }
-                }
-                Ok(Ok(())) => {
-                    for (t, a, _) in &ns {
-                        match own_coins(&net, port, a, p) {
-                            Ok(cs) => {
-                                let (confirmed, unconfirmed, young, least) = own_sums(&cs, pegout_maturity_of(p));
-                                let mut item = json!({"type": t, "address": a, "ready": true, "confirmed": confirmed, "unconfirmed": unconfirmed, "immature": unripe_sats(&cs), "coins": cs.len()});
-                                maturing_fields(&mut item, young, least, pegout_maturity_of(p));
-                                held_fields(&mut item, &cs, &net);
-                                items.push(item);
-                            }
-                            Err(e) => items.push(json!({"type": t, "address": a, "ready": false, "error": plain(&net, &e)})),
-                        }
+                        items.push(item);
                     }
                 }
             },
@@ -787,8 +785,18 @@ struct Hint {
     at: Option<Instant>,
     v: Value,
     asking: Option<Instant>,
+    /// der letzte mit einem Wert
+    good: Option<(Instant, Value)>,
 }
 impl Hint {
+    /// Eine neue Antwort. Eine kurze Luecke (ein Reorg, eine Verbindung weniger, ein Neustart des Knotens) nimmt den Vorschlag
+    /// nicht gleich weg: 2 Minuten lang gilt der letzte
+    fn took(&mut self, v: Value, now: Instant) {
+        let last = self.good.take().filter(|g| v["incomplete"] == true && now.duration_since(g.0).as_secs() < 120);
+        self.good = last.or_else(|| (!v["suggest"].is_null()).then(|| (now, v.clone())));
+        self.v = self.good.as_ref().map_or(v, |g| g.1.clone());
+        (self.at, self.asking) = (Some(now), None);
+    }
     /// Gilt er noch? Die Seite fragt alle 15 s (Nutzer 2026-12-26). Eigener Mempool: 10 s. Geliehene Kette: 60 s, denn dort zaehlt
     /// jede Frage an einen Teiler gegen unsere 10 Pakete je Minute (share.rs); ohne Antwort nach 15 s noch einmal.
     fn holds(&self, src: Src) -> bool {
@@ -819,9 +827,10 @@ pub fn fee_hint(net: &str) -> Value {
         h.asking = Some(Instant::now());
     }
     let v = hint_now(net, src, min);
-    let h = Hint { at: Some(Instant::now()), v: v.clone(), asking: None };
-    H.lock().unwrap().insert(net.to_string(), h);
-    v
+    let mut m = H.lock().unwrap();
+    let h = m.entry(net.to_string()).or_default();
+    h.took(v, Instant::now());
+    h.v.clone()
 }
 
 /// Der Vorschlag einer anderen Arcade ist nur ihr Wort: ab dem 50fachen der Mindestgebuehr gilt er als Irrtum (B-08). Er steht
@@ -832,6 +841,21 @@ fn lent_hint(s: f64, min: f64) -> Value {
         return json!({"min": min, "suggest": min, "note": format!("The arcade sharing this chain names {s:.0} sat/vByte, which looks wrong – the minimum fee is preset.")});
     }
     json!({"min": min, "suggest": ((s.max(min)) * 10.0).ceil() / 10.0, "note": format!("The sharer's estimate for the next 2 blocks: {s:.1} sat/vByte.")})
+}
+
+/// Warum unser Mempool gerade nichts darueber sagt, was der naechste Block nimmt; None: er hoert mit. Es fehlen nur die neuesten
+/// Bloecke: er sagt noch dasselbe wie eben (I2). Nach einem Neustart kommt erst zurueck, was vorher wartete (I5).
+fn deaf(info: Option<&Value>, stage: Option<Result<(), (u64, u64)>>) -> Option<&'static str> {
+    let (Some(info), Some(stage)) = (info, stage) else { return Some("the node does not answer right now") };
+    if stage.is_err_and(|at| !near(at)) {
+        Some("the node's index is still building")
+    } else if info["relay_peers"].as_u64().unwrap_or(0) == 0 {
+        Some("it has no relay connection right now")
+    } else if info["loaded"] == false {
+        Some("it fills up again after a restart")
+    } else {
+        None
+    }
 }
 
 /// Eigener Knoten - der naechste Block nachgebaut (Platz: Mindest); geliehen - estimatesmartfee des Teilers fuer 2 Bloecke
@@ -845,12 +869,9 @@ fn hint_now(net: &str, src: Src, min: f64) -> Value {
             Err(e) => json!({"min": min, "note": plain(net, &e)}),
         },
         Src::Own(port) => {
-            // nur ein Mempool, der mithoert, sagt etwas: Relay-Verbindungen da und der Index fertig (sonst nimmt der Knoten
-            // keine fremden Transaktionen an). Sonst kein Wert, sondern der Hinweis (User 2026-12-01).
-            let info = share_rpc(port, "getmempoolinfo", json!([])).unwrap_or(Value::Null);
-            let synced = own_stage(net, port).map(|r| r.is_ok()).unwrap_or(false);
-            if info["relay_peers"].as_u64().unwrap_or(0) == 0 || !synced {
-                let why = if !synced { "the node's index is still building" } else { "it has no relay connection right now" };
+            // nur ein Mempool, der mithoert, sagt etwas. Sonst kein Wert, sondern der Hinweis (User 2026-12-01).
+            let info = share_rpc(port, "getmempoolinfo", json!([]));
+            if let Some(why) = deaf(info.as_ref().ok(), own_stage(net, port).ok()) {
                 return json!({"min": min, "incomplete": true, "note": format!("Our mempool is incomplete ({why}) – no reliable suggestion.")});
             }
             own_hint(port, min, round)
@@ -892,7 +913,7 @@ pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, Stri
     match src {
         Src::Own(port) => match own_stage(net, port).map_err(|e| plain(net, &e))? {
             Ok(()) => own_coins(net, port, address, p),
-            Err((h, tip)) if tip.saturating_sub(h) <= SEND_LAG => own_coins(net, port, address, p),
+            Err(at) if near(at) => own_coins(net, port, address, p),
             Err(_) => Err("The index of this chain is still building.".into()),
         }
         .map_err(|e| plain(net, &e)),
@@ -932,7 +953,7 @@ pub(crate) fn coins_at(net: &str, addresses: &[String]) -> Result<Vec<Value>, St
         Src::Own(_) if net == crate::arc::NET => Err("not kept for this chain".into()),
         Src::Own(port) => {
             match own_stage(net, port)? {
-                Err((h, tip)) if tip.saturating_sub(h) > SEND_LAG => return Err("The index of this chain is still building.".into()),
+                Err(at) if !near(at) => return Err("The index of this chain is still building.".into()),
                 _ => {}
             }
             let r = share_rpc(port, "getaddresscoins", json!([addresses]))?;
@@ -1296,6 +1317,44 @@ mod tests {
         assert_eq!(l.iter().map(|c| c["txid"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "y", "x"]);
         assert_eq!(add_change(&mut l, 5_000, || Err("silent".into())), Err("silent".to_string()));
         assert_eq!(l.len(), 3);
+    }
+
+    /// Bis zu 6 Bloecke zurueck ist alles wie sonst; sonst nennt der Hinweis den wahren Grund (I2, I5)
+    #[test]
+    fn a_mempool_that_hears_suggests_a_fee_and_the_newest_blocks_may_be_missing() {
+        let info = |peers: u64, loaded: Value| json!({"relay_peers": peers, "loaded": loaded});
+        let all = info(3, json!(true));
+        for (stage, want) in [(Ok(()), None), (Err((94, 100)), None), (Err((93, 100)), Some("the node's index is still building"))] {
+            assert_eq!(deaf(Some(&all), Some(stage)), want);
+        }
+        assert_eq!(deaf(Some(&info(3, json!(false))), Some(Ok(()))), Some("it fills up again after a restart"));
+        assert_eq!(deaf(Some(&info(3, Value::Null)), Some(Ok(()))), None, "a node that does not say it");
+        assert_eq!(deaf(Some(&info(0, json!(true))), Some(Ok(()))), Some("it has no relay connection right now"));
+        for silent in [deaf(None, Some(Ok(()))), deaf(Some(&all), None)] {
+            assert_eq!(silent, Some("the node does not answer right now"));
+        }
+    }
+
+    /// Eine Luecke von weniger als 2 Minuten sieht niemand; wer etwas Neues weiss, gilt sofort
+    #[test]
+    fn a_short_gap_keeps_the_last_suggestion() {
+        let (t0, s) = (Instant::now(), std::time::Duration::from_secs);
+        let gap = json!({"min": 1.0, "incomplete": true, "note": "…"});
+        let mut h = Hint::default();
+        h.took(gap.clone(), t0);
+        assert_eq!(h.v, gap, "nothing to keep");
+        h.took(json!({"min": 1.0, "suggest": 4.0}), t0);
+        for at in [10, 119] {
+            h.took(gap.clone(), t0 + s(at));
+            assert_eq!((h.v["suggest"].as_f64(), h.at), (Some(4.0), Some(t0 + s(at))));
+        }
+        h.took(gap.clone(), t0 + s(120));
+        assert_eq!(h.v, gap);
+        h.took(json!({"min": 1.0, "suggest": 2.0}), t0 + s(130));
+        h.took(json!({"min": 1.0, "suggest": 9.0}), t0 + s(140));
+        assert_eq!(h.v["suggest"], 9.0);
+        h.took(json!({"min": 1.0, "note": "the sharer is silent"}), t0 + s(150));
+        assert!(h.v["suggest"].is_null() && h.good.is_none());
     }
 
     /// Aus dem eigenen Index: Gemintes erst ab der Reife, wartend Ausgegebenes gar nicht
