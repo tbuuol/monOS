@@ -1182,7 +1182,7 @@ function drawKonto() {
     body = '<p class="muted">For this chain the page needs your key once to derive your addresses.</p><div class="row"><button type="button" class="alt" id="unl">Unlock</button></div>';
   } else if (a.ready) {
     body = `<p class="big">${pep(a.confirmed)} <span class="unit">${esc(w.unit)}</span></p>
-      <p class="muted">available on this address${a.unconfirmed ? ` · +${pep(a.unconfirmed)} pending` : ''}</p>
+      <p class="muted">available on this address${a.unconfirmed ? ` · +${pep(a.unconfirmed)} pending` : ''}${newestLeft(a)}</p>
       ${a.immature ? `<p class="muted">+${pep(a.immature)} ${esc(w.unit)} mined, not mature yet (can be sent later)</p>` : ''}
       ${a.maturing ? `<p class="muted">+${pep(a.maturing)} ${esc(w.unit)} from an MWEB peg-out, maturing (${esc(a.maturing_confirmations)}/${esc(a.pegout_maturity)} confirmations) – can be sent after ${esc(a.pegout_maturity)}</p>` : ''}
       ${heldLine(a, w.unit)}${asOf(w)}`;
@@ -1196,7 +1196,7 @@ function drawKonto() {
     const at = esc((a.height || 0).toLocaleString('en-US'));
     const bal = a.confirmed != null ? `<p class="big">${pep(a.confirmed)} <span class="unit">${esc(w.unit)}</span></p>
       <p class="muted">available on this address${a.unconfirmed ? ` · +${pep(a.unconfirmed)} pending` : ''}</p>` : '';
-    body = `${bal}<p class="muted small">Index catching up … ${pct}% · block ${at} of ${esc((a.tip || 0).toLocaleString('en-US'))}</p><progress max="100" value="${pct}"></progress>${a.confirmed != null ? `<p class="muted small">${a.kept ? 'This is your last known balance here, it' : `As of block ${at},`} may still change.${a.sendable ? ' Coins from the latest blocks may be missing; if one is already spent, the network refuses it and nothing is lost.' : ' Sending works again once the index is at most 6 blocks behind.'}</p>` : ''}`;
+    body = `${bal}<p class="muted small">Index catching up … ${pct}% · block ${at} of ${esc((a.tip || 0).toLocaleString('en-US'))}</p><progress max="100" value="${pct}"></progress>${a.confirmed != null ? `<p class="muted small">${a.kept ? 'This is your last known balance here, it' : `As of block ${at}, it`} may still change. Sending works again once the index is at most 6 blocks behind.</p>` : ''}`;
   }
   const multi = (w.addresses || []).length > 1;
   const total = multi && w.total != null ? totalLine(w) : '';
@@ -1205,6 +1205,12 @@ function drawKonto() {
     w.source === 'borrowed' ? '<p class="msg warn">Inscriptions are not recognized on borrowed chains: a coin that carries one looks like any other coin here and can be spent when you send.</p>' : ''}`;
   if ($('#unl')) $('#unl').onclick = async () => { busyNow = true; const ok = await unlock($('#acctbox'), 'Password to derive your addresses on all chains:'); busyNow = false; if (ok) { await loadWallets(); walletArea(); } };
   stats([['Available', a?.confirmed != null ? pep(a.confirmed) : '–', w.unit], ['Total', w.total != null ? pep(w.total + mwBal()) : '–', w.unit], ['Source', w.source === 'borrowed' ? 'borrowed' : 'this arcade', ''], ['Network', w.testnet ? 'Testnet' : 'Mainnet', '']]);
+}
+/** Es fehlen nur die neuesten Bloecke (bis zu LAG): alles bleibt, wie es ist, und in der Zeile unter dem Betrag steht, dass sie
+ *  gerade gelesen werden */
+function newestLeft(a) {
+  const n = a.tip ? a.tip - a.height : 0;
+  return n > 0 ? ` · reading the newest ${n > 1 ? `${n} blocks` : 'block'} …` : '';
 }
 // MWEB-Guthaben (Satoshi), sobald in diesem Tab gescannt; sonst 0
 function mwBal() {
@@ -1379,7 +1385,7 @@ async function loadWallets() {
   // erst jetzt ist das Konto offen (direkt nach der Anmeldung): Names-Box und erste Schritte standen noch auf "unlock"
   if (accOpen() !== open) { namesBox(); firstSteps(); }
   const before = $('#kbody')?.dataset.sig, w = cw(), a = curAddr();
-  const sig = JSON.stringify([w?.total, w?.total_unconfirmed, w?.note, w?.as_of, w?.needs_unlock, a?.ready, a?.confirmed, a?.unconfirmed, a?.immature, a?.maturing, a?.maturing_confirmations, a?.held, a?.held_unchecked, a?.status, a?.address, a?.error, a?.sendable, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
+  const sig = JSON.stringify([w?.total, w?.total_unconfirmed, w?.note, w?.as_of, w?.needs_unlock, a?.ready, a?.confirmed, a?.unconfirmed, a?.immature, a?.maturing, a?.maturing_confirmations, a?.held, a?.held_unchecked, a?.status, a?.address, a?.error, !a?.tip ? 0 : a.ready ? newestLeft(a) : Math.floor((100 * (a.height || 0)) / a.tip)]);
   if (before !== sig) {
     drawKonto(); drawRecv();
     if ($('#kbody')) $('#kbody').dataset.sig = sig;
@@ -1395,7 +1401,7 @@ async function loadWallets() {
 let coinsRun = 0, coinsTurn = 0, coinsAsked = 0;
 const coinsSeen = new Map();   // "Kette Adresse" -> letzte Antwort, nur in diesem Tab
 const forgetWallet = () => { wallets = null; walletsAt = 0; coinsSeen.clear(); spots.clear(); };
-const LAG = 6;                 // so weit darf der Index beim Senden zurueckliegen (Box: SEND_LAG)
+const LAG = 6;                 // so weit darf der Index zurueckliegen, ohne dass etwas anders ist (Box: SEND_LAG)
 /** Die Liste nur neu zeichnen, wenn sie sich geaendert hat */
 /** Nur zeichnen, was sich geaendert hat: sonst springt die Liste und Markiertes geht verloren */
 const putHtml = (el, html) => { if (el._html !== html) { el.innerHTML = html; el._html = html; } };
@@ -1433,11 +1439,12 @@ async function loadCoins() {
 /** Die Liste zeichnen; `why`: warum es gerade keine neue gibt */
 function drawCoins(el, r, address, why = '') {
   const n = (x) => esc(Number(x).toLocaleString('en-US'));
+  const late = r?.height != null && r.tip - r.height > LAG;
   const top = why ? `<p class="msg wait">${esc(why)}</p>`
-    : r.height != null ? `<p class="msg wait small">Index catching up: block ${n(r.height)} of ${n(r.tip)}. The newest coins may still be missing here.</p>` : '';
+    : late ? `<p class="msg wait small">Index catching up: block ${n(r.height)} of ${n(r.tip)}. The newest coins may still be missing here.</p>` : '';
   if (!r) return putHtml(el, top);
-  const unit = curUnit(), near = r.height == null || r.tip - r.height <= LAG;
-  MG.draw($('#coinmerge'), near && acct ? { chain: curChain, address, type: curType() } : null, near ? r.coins : []);
+  const unit = curUnit();
+  MG.draw($('#coinmerge'), !late && acct ? { chain: curChain, address, type: curType() } : null, late ? [] : r.coins);
   if (!r.coins.length) {
     return putHtml(el, `${top}<div class="empty"><p>No coins on this address yet.</p><p class="muted">Share it (right, Receive) – or pick another address type above.</p></div>`);
   }
@@ -1500,7 +1507,7 @@ const sentText = (what, r, rate, lv) => `${r.found ? 'It went out' : 'Sent'}: ${
 /** Kann die gewaehlte Adresse gerade senden, und wenn nicht: warum */
 function sendState() {
   // auch mit Geld, das noch auf seinen Block wartet: eigenes Wechselgeld nimmt die Box schon, bei fremdem sagt sie den Grund (D4)
-  const a = curAddr(), can = !!((a?.ready || a?.sendable) && (a.confirmed > 0 || a.unconfirmed > 0));
+  const a = curAddr(), can = !!(a?.ready && (a.confirmed > 0 || a.unconfirmed > 0));
   // antwortet der Knoten nicht, steht hier sein Grund und nicht "no balance" (K2)
   return { can, why: can ? '' : !a ? 'Loading your balance …' : a.error || (!a.ready && a.confirmed ? 'Sending works again once the index is at most 6 blocks behind.' : !a.ready && a.status) || 'Sending works once this address has a balance.' };
 }
