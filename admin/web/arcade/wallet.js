@@ -8,7 +8,10 @@
 // Dogecoin 3, DigiByte 20, Pepecoin 3434 (von den Pepecoin-Entwicklern angemeldet), Luckycoin 790 (Nutzer: 790, nicht 743),
 // Bellscoin 762, Wojakcoin 20760, Shibacoin 4474, Junkcoin 2013. Ohne Eintrag (Kotia, Flopcoin): 3. Die frueheren Adressen
 // mit 3 (wie arcade-v1) gibt es nicht mehr (Nutzer: "die alten Adressen fliegen raus").
-// Pepecoin-Testnet Legacy = m/44'/1'/0'/0/0 = die Konto-Adresse.
+//
+// Wallet und Account (Nutzer 2026-12-27): 12 Woerter = ein Wallet = eine Person mit einem Namen. Die letzte Zahl des Pfads ist der
+// Account, auf allen Ketten und Adresstypen gleich: 0 = "Account 1" (alle Adressen von vorher), 1 = "Account 2", … Jede Funktion
+// hier nimmt darum ein Account-Objekt {words, n} und wirft bei blossen Woertern: sonst liefe ein vergessener Aufruf still ueber Account 1.
 //
 // Signieren: Legacy wie bisher (crypto.js signTx, mit Kotias Zeitfeld); SegWit nach BIP143 (Signatur-Hash) und BIP144
 // (Serialisierung mit Witness). Die Box prueft danach, dass es die angebotene Transaktion ist; ungueltige Signaturen nimmt
@@ -24,13 +27,10 @@ const PURPOSE = { legacy: 44, nested: 49, native: 84, taproot: 86 };
 const SLIP44 = { btc: 0, ltc: 2, doge: 3, dgb: 20, main: 3434, lky: 790, bel: 762, wjk: 20760, shic: 4474, jkc: 2013, kot: 10 };
 
 export function coinType(c) { return c.coin ?? (c.testnet ? 1 : SLIP44[c.chain] ?? 3); }
-// Ketten mit eigenem, festem Pfad statt BIP44 (nur Legacy). Leer: Kotia nahm kurz m/0'/0'/0' (Web-Wallet des
-// Kotia-Entwicklers), seit 2026-12-01 auf Wunsch des Nutzers die Electrum-Variante m/44'/10'/0'/0/0 (SLIP44.kot).
-const FIXED = {};
-/** Der Ableitungspfad eines Typs auf einer Kette */
-export function pathOf(c, type) {
-  if (!c.testnet && FIXED[c.chain]) return FIXED[c.chain];
-  return `m/${PURPOSE[type]}'/${coinType(c)}'/0'/0/0`;
+/** Der Ableitungspfad eines Typs auf einer Kette; `n`: der Account, ab 0 */
+export function pathOf(c, type, n) {
+  if (!Number.isInteger(n) || n < 0 || n > 0x7fffffff) throw new Error('Internal error: no account number.');
+  return `m/${PURPOSE[type]}'/${coinType(c)}'/0'/0/${n}`;
 }
 /** Welche Typen eine Kette hat (c: {chain, segwit, hrp, ...} von /api/chainparams) */
 export function typesOf(c) { return c.segwit && c.hrp ? TYPES : ['legacy']; }
@@ -80,15 +80,19 @@ const b58 = (version, payload) => {
   return s;
 };
 
-const rootOf = (words) => C.HDKey.fromMasterSeed(C.mnemonicToSeed(C.normalizeWords(words)));
+/** Die Wurzel eines Wallets. Nur mit einem Account-Objekt (siehe oben) */
+function rootOf(a) {
+  if (typeof a?.words !== 'string' || !Number.isInteger(a.n)) throw new Error('Internal error: no account given.');
+  return C.HDKey.fromMasterSeed(C.mnemonicToSeed(C.normalizeWords(a.words)));
+}
 const keyOf = (k) => ({ priv: k.privateKey, pub: C.bytesToHex(k.publicKey), h160: C.hash160(k.publicKey), pubBytes: k.publicKey });
-/** Der Schluessel eines Typs auf einer Kette: {priv, pub (hex), h160 (bytes)} */
-export function keyFor(words, c, type) { return keyOf(rootOf(words).derive(pathOf(c, type))); }
+/** Der Schluessel des Accounts `a` ({words, n}) fuer einen Typ auf einer Kette: {priv, pub (hex), h160 (bytes)} */
+export function keyFor(a, c, type) { return keyOf(rootOf(a).derive(pathOf(c, type, a.n))); }
 
-/** Alle Schluessel eines anderen Coin-Types auf den Plaetzen 0..slots-1 (alte Arcade-Adressen, oldaddr.js), in einem
- *  Durchgang: [{type, path, address, key}] */
-export function keysAt(words, c, coin, slots, types) {
-  const root = rootOf(words), out = [];
+/** Alle Schluessel eines Wallets unter einem anderen Coin-Type auf den Plaetzen 0..slots-1 (alte Arcade-Adressen, oldaddr.js), in
+ *  einem Durchgang: [{type, path, address, key}] */
+export function keysAt(a, c, coin, slots, types) {
+  const root = rootOf(a), out = [];
   for (const type of types) {
     const base = `m/${PURPOSE[type]}'/${coin}'/0'/0`, node = root.derive(base);
     for (let i = 0; i < slots; i++) {
@@ -128,10 +132,12 @@ export function scriptOf(type, key) {
   throw new Error(`no script for address type ${type}`);
 }
 
-/** Alle Adressen eines Kontos: {chain: {legacy, nested?, native?, taproot?}} (nur oeffentliche Teile). Jede Stufe eines Pfads
+/** Alle Adressen des Accounts `a`: {chain: {legacy, nested?, native?, taproot?}} (nur oeffentliche Teile). Jede Stufe eines Pfads
  *  wird nur einmal gerechnet (Ladezeiten, Nutzer 2026-12-26): die Test-Ketten haben denselben Pfad, m/44' alle zusammen */
-export function allAddresses(words, chains) {
-  const steps = new Map([['m', rootOf(words)]]), keys = new Map(), out = {};
+export function allAddresses(a, chains) { return addressesOf(a, chains, [a.n])[0]; }
+/** Dasselbe fuer mehrere Accounts eines Wallets (Namensmenue, Wiederfinden auf einem neuen Geraet), die Stufen zusammen */
+export function addressesOf(a, chains, numbers) {
+  const steps = new Map([['m', rootOf(a)]]), keys = new Map();
   const node = (path) => {
     if (!steps.has(path)) {
       const cut = path.lastIndexOf('/'), s = path.slice(cut + 1);
@@ -139,18 +145,21 @@ export function allAddresses(words, chains) {
     }
     return steps.get(path);
   };
-  const at = (c, t) => {
-    const path = pathOf(c, t);
+  const at = (c, t, n) => {
+    const path = pathOf(c, t, n);
     if (!keys.has(path)) keys.set(path, keyOf(node(path)));
     return addressOf(c, t, keys.get(path));
   };
-  for (const c of chains) {
-    const a = {};
-    for (const t of typesOf(c)) a[t] = at(c, t);
-    if (c.chain === 'ltc' || c.chain === 'ltctest') a.taproot = at(c, 'taproot');
-    out[c.chain] = a;
-  }
-  return out;
+  return numbers.map((n) => {
+    const out = {};
+    for (const c of chains) {
+      const all = {};
+      for (const t of typesOf(c)) all[t] = at(c, t, n);
+      if (c.chain === 'ltc' || c.chain === 'ltctest') all.taproot = at(c, 'taproot', n);
+      out[c.chain] = all;
+    }
+    return out;
+  });
 }
 
 // ------------------------------------------------------------------ Signieren
@@ -275,9 +284,11 @@ export function signInputs(tx, keys) {
 
 /** Das Konto auf der Heimat Kotia (Nutzer 2026-12-19): der Schluessel der Kotia-Wallet (m/44'/10'/0'/0/0 wie
  *  Electrum-Kotia), nicht mehr der fruehere Konto-Pfad m/44'/1'/0'/0/0. Anmeldung, MoonBrix-Absender (IPs, Nachrichten,
- *  Wallet-Beweise) und Gebuehren laufen ueber diese Adresse; der Anmelde-Schluessel (login) bleibt. */
-export function homeAccount(words, pkh) {
-  const a = C.fullAccount(words);
-  const k = keyFor(words, { chain: 'kot', testnet: false }, 'legacy');
-  return { ...a, priv: k.priv, pub: k.pub, address: C.address(k.pubBytes, pkh) };
+ *  Wallet-Beweise) und Gebuehren laufen ueber diese Adresse; der Anmelde-Schluessel (login) bleibt. Das ist Account 1 (n = 0). */
+export function homeAccount(words, pkh) { return account({ ...C.fullAccount(words), n: 0 }, 0, pkh); }
+/** Account `n` desselben Wallets: eigener Schluessel und eigene Adresse auf Kotia. Anmeldung (login) und Nachrichten (msg) gehoeren
+ *  zum Wallet und tragen keine Nummer */
+export function account(a, n, pkh) {
+  const k = keyFor({ words: a.words, n }, { chain: 'kot', testnet: false }, 'legacy');
+  return { ...a, n, priv: k.priv, pub: k.pub, address: C.address(k.pubBytes, pkh) };
 }

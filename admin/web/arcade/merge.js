@@ -2,9 +2,9 @@
 // dieselbe Adresse zurueck, je Transaktion bleibt ein Coin. Die Box baut die Pakete (/api/chainmerge), diese Seite prueft
 // jedes gegen die eigene Adresse, signiert, misst die Groesse und rechnet daraus die Gebuehr; gesendet wird erst nach EINER
 // Bestaetigung fuer alle zusammen, ueber /api/chainsend. Coins mit Inscription oder Runes und unreife bleiben liegen.
-import * as W from './wallet.js?v=15';
+import * as W from './wallet.js?v=16';
 import * as T from './ordtx.js?v=3';
-import * as K from './kit.js?v=1';
+import * as K from './kit.js?v=2';
 
 let X = null;   // Helfer aus app.js (api, esc, pep, msg, toast, confirmCard, unlock, acct, chainParams, setBusy, changed)
 export function setup(x) { X = x; }
@@ -70,8 +70,8 @@ export const feeOf = (vsize, inputs, rate, kind) => Math.ceil((vsize + Math.ceil
 async function merge(box, at, fee, took) {
   if (!await X.unlock(box)) return false;
   X.msg(box, 'Building the transactions …', 'wait');
-  const c = (X.chainParams()?.chains || []).find((x) => x.chain === at.chain), key = W.keyFor(X.acct().words, c, at.type);
-  if (W.addressOf(c, at.type, key) !== at.address) throw new Error('This address does not match your words – nothing sent.');
+  const c = (X.chainParams()?.chains || []).find((x) => x.chain === at.chain), key = W.keyFor(X.acct(), c, at.type);
+  if (W.addressOf(c, at.type, key) !== at.address) throw new Error('This address does not belong to the open account – nothing sent.');
   const script = T.scriptOf(c, at.address);
   const now = await X.api(`/api/coins?chain=${encodeURIComponent(at.chain)}&addr=${encodeURIComponent(at.address)}`);
   const held = new Set(now.coins.filter((x) => x.held).map((x) => `${x.txid}:${x.vout}`));

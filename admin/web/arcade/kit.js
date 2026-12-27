@@ -10,7 +10,7 @@
 //   watchVersion               "A new version is ready"
 import { bytesToHex, hexToBytes, sha256 } from './crypto.js?v=17';
 
-let X = null;   // Helfer aus app.js: api, esc, chain(net) -> {name, unit, testnet} oder null, live(id, Meldung oder null), full() (Speicher voll)
+let X = null;   // Helfer aus app.js: api, esc, chain(net) -> {name, unit, testnet} oder null, live(id, Meldung oder null), full() (Speicher voll), mine(Adresse) -> eigener Account oder leer
 export function setup(x) { X = x; }
 const e = (v) => X.esc(v);
 
@@ -192,10 +192,14 @@ async function stayAwake() {
   } catch { lock = null; /* der Browser kann oder will es nicht */ }
 }
 document.addEventListener('visibilitychange', stayAwake);
+/** Was gerade laeuft, in einem Satz; '' wenn nichts laeuft */
+export function runningText() {
+  const all = [...runs.values()], main = all.filter((r) => !r.inner), l = main.length ? main : all;   // eine Zahlung mitten in einem Kauf ist kein zweiter Vorgang
+  return l.length ? `${l.at(-1).text}${l.length > 1 ? ` (and ${l.length - 1} more)` : ''}` : '';
+}
 function showRuns() {
   if (runs.size) { window.addEventListener('beforeunload', leaving); stayAwake(); } else { window.removeEventListener('beforeunload', leaving); lock?.release().catch(() => {}); }
-  const all = [...runs.values()], main = all.filter((r) => !r.inner), l = main.length ? main : all;   // eine Zahlung mitten in einem Kauf ist kein zweiter Vorgang
-  X.live('run', l.length ? { kind: 'wait', text: `${l.at(-1).text}${l.length > 1 ? ` (and ${l.length - 1} more)` : ''}`, foot: 'Keep this tab open until it is done.' } : null);
+  X.live('run', runs.size ? { kind: 'wait', text: runningText(), foot: 'Keep this tab open until it is done.' } : null);
 }
 /** Ein Vorgang beginnt; zurueck kommt die Funktion, die ihn beendet (mit .say(Text) aendert sich, was im Kopf steht).
  *  `inner`: ein Schritt, der meist in einem groesseren Vorgang steckt */
@@ -250,6 +254,11 @@ export function whenGone(d, f) {
 /** Fliesst auf dieser Kette echtes Geld? Was die Box nicht als Testnetz nennt, gilt als echt */
 export const isReal = (chain) => !!chain && !X.chain(chain)?.testnet;
 let cards = 0;
+// Gehoert die Karte zu einem laufenden Vorgang (eine App aus mehreren Zahlungen, ein Kauf, der noch zu bezahlen ist), dann bricht ein
+// Wechsel ihn nicht ab: seine Maske ist weg, die Karte steht oben rechts weiter (Nutzer 2026-12-27: was laeuft, bleibt bei dem
+// Account, der es angefangen hat). Erst wenn das Wallet zugeht, ist sie abgelehnt (dropCards)
+const float = (d) => { const o = document.querySelector('#toasts'); if (o) o.append(d); return !!o; };
+export function dropCards() { document.querySelectorAll('.ask').forEach((d) => { d.dataset.drop = '1'; d.remove(); }); }
 /** Fragt nach und liefert true, false oder {rate, second}: dann hat der Nutzer eine Gebuehr geaendert, und die Karte muss neu
  *  gebaut werden. `opt`: ein Warnsatz, oder {chain, warn, fee: {rate, level}, second: {key, rate, level}} – mit `chain` kommt die
  *  rote Karte bei echtem Geld von selbst (C4); mit `fee` laesst sich die Gebuehr in der Zeile "Fee" aendern, mit `second` eine
@@ -257,20 +266,22 @@ let cards = 0;
 export function card(box, title, lines, ok = 'Send', opt = '') {
   const o = typeof opt === 'string' ? { warn: opt } : opt || {}, real = isReal(o.chain), id = `ask${++cards}`;
   const warns = [real ? `REAL MONEY on ${X.chain(o.chain)?.name || o.chain}. What is sent cannot be undone – check everything carefully.` : '', o.warn || ''].filter(Boolean);
-  box.querySelector('.ask')?.remove();
+  const before = box.querySelector('.ask'), inRun = [...runs.values()].some((r) => !r.inner);
+  if (before) { before.dataset.drop = '1'; before.remove(); }
   return new Promise((resolve) => {
     const d = document.createElement('div');
     const fees = [o.fee && { ...o.fee, key: 'Fee', name: 'rate' }, o.second && { ...o.second, name: 'second' }].filter(Boolean).map((f) => ({ ...f, text: lines.find(([k]) => k === f.key)?.[1] || '', open: null }));
     d.className = `ask confirm${warns.length ? ' danger' : ''}`;
     d.setAttribute('role', 'alertdialog');
     d.setAttribute('aria-labelledby', id);
-    d.innerHTML = `${warns.map((w) => `<p class="warnline">${e(w)}</p>`).join('')}<p class="askt" role="heading" aria-level="3" id="${id}">${e(title)}</p>${lines.length ? `<div class="kv">${lines.map(([k, v]) => `<b>${e(k)}</b><span${fees.some((f) => f.key === k) ? ` data-feerow="${e(k)}"` : ''}>${e(v)}</span>`).join('')}</div>` : ''}
+    d.innerHTML = `${warns.map((w) => `<p class="warnline">${e(w)}</p>`).join('')}<p class="askt" role="heading" aria-level="3" id="${id}">${e(title)}</p>${lines.length ? `<div class="kv">${lines.map(([k, v]) => `<b>${e(k)}</b><span${fees.some((f) => f.key === k) ? ` data-feerow="${e(k)}"` : ''}>${e(X.mine?.(v) ? `${X.mine(v)} (${v})` : v)}</span>`).join('')}</div>` : ''}
       <div class="row"><button type="button" class="yes">${e(ok)}</button><button type="button" class="alt no">Cancel</button></div>`;
-    box.querySelector('h2') ? box.querySelector('h2').after(d) : box.prepend(d);
+    const loose = !box.isConnected && inRun && float(d);
+    if (!loose) box.querySelector('h2') ? box.querySelector('h2').after(d) : box.prepend(d);
     const yes = d.querySelector('.yes'), no = d.querySelector('.no');
     const done = (v) => { shown(); d.remove(); document.removeEventListener('keydown', key); resolve(v); };
-    const key = (ev) => { if (ev.key === 'Escape') done(false); };
-    const shown = whenGone(d, () => done(false));
+    const key = (ev) => { if (ev.key === 'Escape' && (!d.closest('#toasts') || d.contains(document.activeElement))) done(false); };
+    const shown = whenGone(d, () => { if (!inRun || d.dataset.drop || !float(d)) done(false); });
     document.addEventListener('keydown', key);
     const other = (f) => f.open && Number(num(f.open.input.value).v) !== f.rate;   // im offenen Gebuehrenfeld steht etwas anderes
     yes.onclick = () => {
@@ -281,6 +292,7 @@ export function card(box, title, lines, ok = 'Send', opt = '') {
     };
     no.onclick = () => done(false);
     for (const f of fees) feeRow(d.querySelector(`[data-feerow="${f.key}"]`), f, (x) => { f.open = x; }, () => { yes.textContent = fees.some(other) ? 'Update fee' : ok; }, () => yes.click());
+    if (loose) return;   // sie kam von selbst: den Fokus nimmt sie niemandem weg
     (real ? no : yes).focus();   // bei echtem Geld schickt die Eingabetaste nichts ab (F7)
     d.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   });
@@ -341,7 +353,11 @@ export async function wentOut(chain, txid, sure = true) {
  *  `hex`: die Transaktion; `txid`: ihre Nummer, wenn sie schon feststeht (MWEB: `sure` false, denn dort verschwindet eine
  *  Transaktion mit ihrem Block); `note`: wohin der Zwischenstand geschrieben wird. */
 export async function sendTx(path, body, { chain, hex = body.hex, txid = '', sure = true, note = null }) {
+  const who = X.who?.();
+  if (gate) await gate;
+  if (X.who?.() !== who) throw Object.assign(new Error(`${MOVED} ${NOT_SENT}`), { moved: true });   // unterschrieben hat noch das vorige Wallet
   const end = begin('Sending a payment …', true);
+  onWay += 1;
   try {
     let id = txid;
     if (!id) try { id = txidOf(hex, chain === 'kot'); } catch { id = ''; }
@@ -354,7 +370,19 @@ export async function sendTx(path, body, { chain, hex = body.hex, txid = '', sur
       if (r === false) throw Object.assign(new Error('Not sent. Nothing went out, you can try again.'), { txid: id });
       throw Object.assign(new Error('It is not sure whether this payment went out. Look at your coins before you send again.'), { unsure: true, txid: id });
     }
-  } finally { end(); }
+  } finally { end(); setTimeout(() => { onWay -= 1; }); }   // erst danach: wer sendete, hat sich bis dahin gemerkt, was daraus wurde
+}
+let onWay = 0, gate = null;
+export const MOVED = 'Another wallet was opened in the meantime.';
+/** Ein anderes Wallet oeffnen (`f`). Was unterwegs ist, kommt erst an, und wer es sendete, merkt sich noch im alten Wallet, was daraus
+ *  wurde (marks): sonst wuerde ein Teil einer grossen Datei zweimal bezahlt. Bis `f` fertig ist, geht nichts Neues hinaus */
+export async function still(f) {
+  let open;
+  gate = new Promise((ok) => { open = ok; });
+  try {
+    for (const until = Date.now() + 60e3; onWay; await new Promise((ok) => setTimeout(ok, 50))) if (Date.now() > until) throw new Error('A payment is still on its way. Please try again in a moment.');
+    return await f();
+  } finally { gate = null; open(); }
 }
 
 // ------------------------------------------------------------------ Merker je Konto, verschluesselt (PCD4, PCD6)

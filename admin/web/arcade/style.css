@@ -173,6 +173,7 @@ a { color:var(--pri); }
 .side, .core { display:flex; flex-direction:column; }
 .scroll { flex:1; min-height:0; overflow:auto; padding:clamp(12px, 1.1vw, 20px); display:flex; flex-direction:column; gap:clamp(14px, 1.6vh, 24px);
   scrollbar-width:thin; scrollbar-color:rgba(var(--pri-rgb), .35) transparent; }
+.scroll > div:empty { display:none; }
 .scroll::-webkit-scrollbar { width:4px; } .scroll::-webkit-scrollbar-thumb { background:rgba(var(--pri-rgb), .35); }
 
 /* ------------------------------------------------------------------ Kopfleiste */
@@ -230,6 +231,24 @@ h1 em { font-style:normal; color:var(--pri); }
 .who b { color:var(--ok); text-shadow:0 0 10px var(--ok); font-size:1.02rem; }
 .clock b { font-size:clamp(1rem, 1vw + .3rem, 1.55rem); }
 .who small, .clock small { font:.7rem var(--mono); color:var(--muted); letter-spacing:.12em; }
+/* Angemeldet ist der Name der Knopf fuer Accounts und Wallets; das Menue haengt am body wie das der Bereiche (accounts.js, 2026-12-27) */
+.whobtn { display:flex; align-items:baseline; gap:.7em; max-width:22rem; padding:.5em .95em; color:var(--muted); background:rgba(0,0,0,.25); box-shadow:inset 0 0 0 1px var(--edge-soft);
+  clip-path:none; line-height:1.15; letter-spacing:0; text-transform:none; }
+.whobtn:hover, .whobtn[aria-expanded="true"] { box-shadow:inset 0 0 0 1px var(--edge); filter:none; }
+.whobtn b { min-width:0; overflow:hidden; text-overflow:ellipsis; } .whobtn small, .whobtn .caret { flex:none; }
+.whobtn .caret { align-self:center; font-size:.9em; color:var(--ok); } .whobtn[aria-expanded="true"] .caret { transform:rotate(180deg); }
+.accmenu { position:fixed; z-index:60; width:min(22.5rem, calc(100vw - 16px)); overflow-y:auto; overscroll-behavior:contain; padding:4px 0; background:var(--bg1); border:1px solid var(--edge);
+  box-shadow:0 8px 24px rgba(0,0,0,.5); scrollbar-width:thin; scrollbar-color:rgba(var(--pri-rgb), .35) transparent; }
+.accmenu h3 { margin:0; padding:10px 16px 6px; font:var(--head-weight) .72rem var(--head); letter-spacing:.16em; text-transform:uppercase; color:var(--pri); overflow-wrap:anywhere; }
+.accmenu button { display:block; width:100%; padding:9px 16px; text-align:left; color:var(--text); background:none; box-shadow:none; clip-path:none; font:var(--head-weight) .95rem/1.25 var(--head); letter-spacing:.03em; text-transform:none; }
+.accmenu button:hover, .accmenu button:focus-visible { background:rgba(var(--pri-rgb), .14); outline:none; filter:none; }
+.accmenu .ama { display:grid; grid-template-columns:minmax(0, 1fr) auto; column-gap:14px; align-items:center; }
+.ama small { grid-row:2; font:.76rem var(--mono); color:var(--muted); } .ama span { grid-column:2; grid-row:1 / span 2; font:.9rem var(--mono); color:var(--muted); white-space:nowrap; }
+.accmenu .ama.on { background:rgba(var(--pri-rgb), .18); } .ama.on b { color:var(--pri); }
+.accmenu .amp { color:var(--acc); }
+.amw, .amr { padding-bottom:4px; border-bottom:1px solid var(--edge-soft); } .amr { padding-top:4px; } .amr:last-child { padding-bottom:0; border-bottom:0; }
+.aml { display:flex; align-items:center; gap:4px; padding:8px 16px; } .aml span { flex:1; font:.7rem var(--mono); color:var(--muted); letter-spacing:.12em; text-transform:uppercase; }
+.accmenu .aml button { width:auto; padding:.45em 1em; font-size:.82rem; color:var(--muted); } .accmenu .aml button.on { color:var(--bg0); background:var(--pri); }
 /* etwas Luft zwischen Uhr und Stil-Schalter (2026-12-08) */
 .switch { margin-left:clamp(8px, 1vw, 18px); display:flex; padding:3px; gap:3px; border:1px solid var(--edge-soft); background:rgba(0,0,0,.25);
   clip-path:polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px); }
@@ -335,7 +354,6 @@ a.btnlink { color:var(--pri); font-size:.9rem; }
 /* Gebuehr in der Karte aendern (kit.js feeRow) */
 .ask .inrow { max-width:15rem; margin:4px 0; } .ask [data-h] { display:block; }
 @keyframes askin { from { opacity:0; transform:translateY(-4px); } }
-.onlysmall { display:none; }
 
 /* ------------------------------------------------------------------ Listen, Nachrichten, Karten */
 .list { display:flex; flex-direction:column; }
@@ -383,10 +401,11 @@ button.card:hover { filter:none; }
 /* ------------------------------------------------------------------ mittlere Breiten */
 @media (max-width:1200px) {
   .app { grid-template-columns:minmax(calc(240rem / 18.2167), 24%) minmax(0, 1fr) minmax(calc(260rem / 18.2167), 26%); }  /* Mitte breiter, Seiten mit der Schrift */
-  .who { display:none; }
+  .clock, .who:not(:has(.whobtn)) { display:none; }
 }
 @media (max-width:980px) and (min-width:701px) {
-  .clock { display:none; }
+  .top .switch { display:none; }
+  .navmenu .navtheme { display:flex; }
   .modes button { padding:.5em .8em; letter-spacing:.1em; }
 }
 
@@ -399,10 +418,16 @@ button.card:hover { filter:none; }
   .foot { display:none; }
   .lamp span { display:none; }
   .top { flex-wrap:wrap; gap:8px 10px; padding:10px 12px; }
-  .brand { flex:1; }
-  .sub, .clock, .who { display:none; }
-  .navsel { order:3; width:100%; margin:0; }
-  .navbtn { width:100%; }
+  .brand { flex:1 0 calc(100% - 4.6rem); }
+  .top h1 { font-size:min(1.15rem, 4.4vw); letter-spacing:.12em; }
+  .sub, .clock, .hdr-right:not(:has(.whobtn)) { display:none; }
+  .navsel { order:3; flex:1 1 6rem; min-width:0; margin:0; }
+  .navbtn { width:100%; min-width:0; }
+  .hdr-right { order:4; min-width:0; max-width:60%; } .who { min-width:0; }
+  .whobtn { display:grid; grid-template-columns:minmax(0, 1fr) auto; gap:0 .7em; width:100%; padding:.3em .8em; text-align:left; } .whobtn b { font-size:.95rem; } .whobtn small { grid-row:2; }
+  .whobtn .caret { grid-column:2; grid-row:1 / span 2; }
+  .toasts { top:calc(7rem + env(safe-area-inset-top)); }
+  .accmenu { width:auto; } .accmenu button { padding:12px 16px; } .accmenu .aml button { padding:.7em 1.1em; }
   .top .switch { display:none; }
   .navmenu .navtheme { display:flex; }
   .modes { order:3; width:100%; margin:0; overflow-x:auto; scrollbar-width:none; }
@@ -415,10 +440,9 @@ button.card:hover { filter:none; }
   #pl, #pm, #pr { grid-area:main; display:none; }
   body[data-panel="L"] #pl, body[data-panel="M"] #pm, body[data-panel="R"] #pr { display:flex; }
   .node { display:none; }
-  .words { grid-template-columns:repeat(2, 1fr); }
+  .words { grid-template-columns:repeat(2, 1fr); } .stay { grid-template-columns:minmax(0, 1fr); }
   .kv { grid-template-columns:1fr; gap:2px; } .kv b { margin-top:8px; }
   .tabs button { white-space:nowrap; }
-  .onlysmall { display:flex; }
   .stats .v { font-size:1.15rem; }
 }
 @media (prefers-reduced-motion:reduce) { .glitch::before, .glitch::after, .tk, .emblem .spin, .live::before, .lamp i, .ask, .toast { animation:none !important; }
@@ -445,19 +469,19 @@ button.sm { padding:.45em .9em; font-size:.72rem; }
 .lamp.wait span { color:var(--acc); }
 .lamp.bad i { background:var(--warn); box-shadow:0 0 8px var(--warn); }
 .lamp.bad span { color:var(--warn); }
-.who .out { display:block; margin-left:auto; padding:0; font-size:.78rem; }
 
 /* A2: Meldungen oben rechts */
-.toasts { position:fixed; z-index:60; top:max(14px, env(safe-area-inset-top)); right:14px; width:min(380px, calc(100vw - 28px)); display:flex; flex-direction:column; gap:8px; pointer-events:none; }
+.toasts { position:fixed; z-index:60; top:4.6rem; right:14px; width:min(380px, calc(100vw - 28px)); display:flex; flex-direction:column; gap:8px; pointer-events:none; }
 .toast { pointer-events:auto; display:flex; align-items:flex-start; gap:10px; padding:10px 12px 10px 14px; color:var(--text); font-size:.98rem;
   background:linear-gradient(160deg, rgba(var(--pri-rgb), .16), var(--panel) 70%), var(--bg0); border:1px solid var(--edge-soft); border-left:3px solid var(--ok);
   -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px); box-shadow:0 6px 26px rgba(0,0,0,.45);
   clip-path:polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px); animation:toastin .22s ease-out; transition:opacity .3s, transform .3s; }
 .toast.err { border-left-color:var(--warn); } .toast.wait { border-left-color:var(--acc); }
 .toast span { flex:1; } .toast.out { opacity:0; transform:translateX(16px); }
+.toasts .ask { pointer-events:auto; margin:0; max-height:calc(100vh - 7rem); overflow-y:auto; background:linear-gradient(160deg, rgba(var(--pri-rgb), .16), var(--panel) 70%), var(--bg0); box-shadow:0 6px 26px rgba(0,0,0,.6); } .toasts .ask.danger { background:linear-gradient(160deg, rgba(255,90,60,.2), var(--panel) 70%), var(--bg0); }
 .toast.ask-seal { flex-wrap:wrap; border-left-color:var(--acc); } .toast.ask-seal span { flex-basis:100%; } .toast.ask-seal button { padding:4px 12px; }
 .toast.ring { border-left-color:var(--pri); } .toast.ring .rgt { flex:1; min-width:0; overflow-wrap:anywhere; } .toast.ring p { margin:.3em 0 0; color:var(--muted); } .toast.ring .row { margin-top:8px; }
-.toast .x { padding:0 .3em; background:none; color:var(--muted); box-shadow:none; clip-path:none; font:700 1.2rem/1 var(--body); }
+.toast .x, .firststeps .x { padding:0 .3em; background:none; color:var(--muted); box-shadow:none; clip-path:none; font:700 1.2rem/1 var(--body); }
 @keyframes toastin { from { opacity:0; transform:translateX(16px); } }
 .tk b.ok { color:var(--ok); } .tk b.err { color:var(--warn); }
 
@@ -472,12 +496,13 @@ button.sm { padding:.45em .9em; font-size:.72rem; }
 /* B: Erste Schritte, QR */
 .steps { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:8px; }
 .steps li { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:8px 10px; background:var(--field); border-left:2px solid var(--edge-soft); }
-.steps .ck { width:1.7em; height:1.7em; flex:none; display:grid; place-items:center; font:700 .8rem var(--mono); color:var(--pri); border:1px solid var(--pri); transform:rotate(45deg); }
-.steps .ck { line-height:1; } .steps li > .ck { text-indent:0; }
+.steps .ck { position:relative; z-index:0; width:1.7em; height:1.7em; flex:none; display:grid; place-items:center; font:700 .8rem/1 var(--mono); color:var(--pri); }
+.steps .ck::before { content:''; position:absolute; inset:.1em; z-index:-1; border:1px solid currentColor; transform:rotate(45deg); }   /* nur die Raute ist gedreht, nicht das Zeichen darin */
 .steps .st { flex:1; min-width:9em; }
-.steps li.done { border-left-color:var(--ok); } .steps li.done .ck { color:var(--bg0); background:var(--ok); border-color:var(--ok); }
+.steps li.done { border-left-color:var(--ok); } .steps li.done .ck { color:var(--bg0); } .steps li.done .ck::before { background:var(--ok); border-color:var(--ok); }
 .steps li.done .st { color:var(--muted); text-decoration:line-through; text-decoration-color:rgba(var(--pri-rgb), .4); }
 .steps li.wait { border-left-color:var(--acc); }
+.firststeps .x { margin-left:.4em; } .firststeps li { align-items:flex-start; } .firststeps .row { margin:.5em 0 .2em; } .firststeps .inrow { margin:.4em 0 .2em; } .firststeps .st p { margin:.2em 0 0; }
 .qrbox { width:min(200px, 70%); margin:10px auto; padding:8px; background:#fff; box-shadow:0 0 18px rgba(var(--pri-rgb), .35); }
 .qrbox svg { display:block; width:100%; height:auto; }
 
@@ -528,6 +553,21 @@ button.li.conv.new .tag { color:var(--acc); border-color:var(--acc); }
 
 /* E: 12 Woerter angezeigt */
 .shown { margin-top:12px; }
+/* Anmelden (signin.js, 2026-12-27): Vorschlaege beim Tippen, drei Woerter antippen, zwei Wege fuer das Passwort. Die Zeilen haben ihren
+   Platz schon vorher, damit beim Tippen nichts springt */
+.signin textarea { font-size:1.1rem; line-height:1.6; }
+#wdm { min-height:3em; }
+.chips.wsug { min-height:2.5em; margin:8px 0 0; } .chips.wsug button { padding:.35em .8em; font:1rem var(--mono); letter-spacing:0; text-transform:none; color:var(--pri); }
+.picks { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:14px 0 6px; } .picks button { padding:.9em; font:1.1rem var(--mono); letter-spacing:.02em; text-transform:none; }
+.stay { display:grid; grid-template-columns:1fr 1fr; gap:10px 18px; margin-top:16px; } .stay button { width:100%; } .stay p { margin:.6em 0 0; }
+.pwask .inrow { max-width:none; margin:0; }
+/* "Your wallets" (accounts.js): eine Zeile anklicken, darunter erscheinen ihre Knoepfe */
+.wals .wal { flex-wrap:wrap; gap:8px 12px; } .wal .row { margin:0; }
+.wal .walp { flex:1 1 100%; display:flex; align-items:baseline; gap:.8em; padding:2px 0; text-align:left; color:var(--text); background:none; box-shadow:none; clip-path:none; font:500 1rem var(--body); letter-spacing:0; text-transform:none; }
+.walp b { min-width:0; overflow-wrap:anywhere; } .walp .tag { margin-left:auto; } .walp:hover { filter:none; } .walp:hover b, .wal.on .walp b { color:var(--pri); }
+/* Eigene Accounts unter "To" */
+.chips.own { align-items:center; margin:6px 0 0; } .chips.own:empty { display:none; } .chips.own button { text-transform:none; letter-spacing:.02em; }
+.box.slim p { margin:0; }
 
 
 
@@ -664,7 +704,6 @@ button.card.bar { flex-direction:row; align-items:stretch; min-height:0; }
 
 @media (min-width:701px) and (orientation:landscape) {
   .wideonly { display:revert !important; }
-  .narrowonly { display:none !important; }
   /* Massstab wie Monitor: 16 px bei 1920x1000, flachere/schmalere Fenster kleiner, nie unter 11 px */
   html { font-size:clamp(11px, min(.834vw, 1.6vh), 16px); }
   .app { gap:8px; padding:8px; }
@@ -702,10 +741,6 @@ button.card.bar { flex-direction:row; align-items:stretch; min-height:0; }
   body[data-view="in"] .ctile.bl { bottom:10px; left:10px; } body[data-view="in"] .ctile.br { bottom:10px; right:10px; }
   body[data-view="in"] .ctile.tr, body[data-view="in"] .ctile.br { text-align:right; background:linear-gradient(270deg, rgba(var(--pri-rgb), .14), rgba(var(--pri-rgb), .03)); }
   body[data-view="in"] .ctile.tr .v { color:var(--acc); text-shadow:0 0 8px rgba(var(--acc-rgb), .6); }
-  /* Neues Konto / Passwort vergessen: Formular oben, ohne Emblem und Kacheln */
-  body[data-view="in"] #pm:not(:has(.hero-box)) .gate, body[data-view="in"] #pm:not(:has(.hero-box)) .ctile { display:none !important; }
-  body[data-view="in"] #pm:not(:has(.hero-box)) #M { justify-content:flex-start; }
-  body[data-view="in"] #pm:not(:has(.hero-box)) #pane { width:min(100%, 40rem); }
   body[data-view="in"] .prevfoot, body[data-view="in"] #preview > .muted.small { margin-top:.4em; }
 
   /* Apps: Mitte ueber die volle Hoehe, rechts oben Details, darunter Zuletzt + Hinweis */
@@ -716,11 +751,6 @@ button.card.bar { flex-direction:row; align-items:stretch; min-height:0; }
   body[data-view="apps"] .appart { aspect-ratio:16 / 8; margin:.2em 0 .5em; }
   body[data-view="apps"] .about { font-size:.92rem; margin:.3em 0; }
 }
-.steps { list-style:none; margin:0; padding:0; counter-reset:st; display:flex; flex-direction:column; gap:.55em; }
-.steps li { counter-increment:st; display:grid; grid-template-columns:2em minmax(0, 1fr); column-gap:.7em; }
-.steps li::before { content:counter(st, decimal-leading-zero); grid-row:span 2; font:var(--head-weight) 1.1rem/1.2 var(--head); color:var(--acc); text-shadow:0 0 8px rgba(var(--acc-rgb), .5); }
-.steps b { font-family:var(--head); letter-spacing:.05em; }
-.steps span { color:var(--muted); font-size:.88rem; line-height:1.3; }
 @media (min-width:701px) and (orientation:landscape) { .bar .ph, .bar .ph.img { width:10.5rem; } }
 
 /* ================================================================== Kontrollraum-Teile wie im Monitor (2026-12-16) */
@@ -755,7 +785,6 @@ button.mbar:hover { filter:none; color:var(--text); }
 .applog .lg { display:grid; grid-template-columns:4.2em minmax(0, 1fr) auto auto; gap:.8em; padding:.18em 0; border-bottom:1px solid rgba(var(--pri-rgb), .07); }
 .applog .t { color:var(--pri); } .applog .n { color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .applog .b { color:var(--muted); } .applog .w { color:var(--acc); }
-.row.two button { flex:1; }
 /* Leisten: Name + Daten in einer Zeile */
 .pn { display:flex; align-items:baseline; justify-content:space-between; gap:.8em; min-width:0; }
 .pn b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -798,7 +827,11 @@ button.mbar:hover { filter:none; color:var(--text); }
   body[data-view="in"] #pm { container-type:size; }
   body[data-view="in"] .gate { position:absolute; inset:.6rem; display:block !important; pointer-events:none; overflow:visible; }
   body[data-view="in"] #pane { width:min(23rem, 37cqmin); }
-  body[data-view="in"] #pane > .box.hero-box { padding:.8rem 1rem .9rem; background:rgba(1, 9, 16, .78); }
+  body[data-view="in"] #pane > .box { padding:.8rem 1rem .9rem; background:rgba(1, 9, 16, .78); }
+  /* die Masken der Anmeldung stehen an derselben Stelle in derselben Breite: ein Schritt weiter, und nichts springt */
+  body[data-view="in"] .signin .words, body[data-view="in"] .stay { grid-template-columns:repeat(2, minmax(0, 1fr)); } body[data-view="in"] .stay { grid-template-columns:minmax(0, 1fr); gap:10px; }
+  body[data-view="in"] .signin .row > button:first-child { flex:1; } body[data-view="in"] .signin .row.split > button { flex:none; }
+  body[data-view="in"] .chips.wsug { min-height:4.4em; align-content:flex-start; }
   /* Eck-Kacheln in die Ecken eingepasst: Schraege zur Mitte, Balken unten (wie Monitor) */
   body[data-view="in"] .ctile { width:min(16rem, 27cqw); padding:.5em 2.2em .55em 1em; gap:.15em; border:0; }
   body[data-view="in"] .ctile.tr, body[data-view="in"] .ctile.br { padding:.5em 1em .55em 2.2em; }
@@ -901,10 +934,9 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 .drpic.sm { width:3rem; height:3rem; margin:0; flex:none; }
 
 /* Bleibende Meldungen: Feld oben in der Mitte (nur sichtbar, solange eine offen ist), Zahl rechts, Liste beim Darueberfahren */
-.top { position:relative; }
-.notif { position:absolute; left:50%; top:50%; transform:translate(-50%, -50%); z-index:70; }
+.notif { flex:0 999 auto; min-width:0; max-width:30rem; margin-left:auto; z-index:70; }   /* wird es eng, gibt sie zuerst nach, nicht der Titel */
 .notif.hidden { display:none; }
-.nf-btn { display:flex; align-items:center; gap:.55em; max-width:min(34vw, 30rem); padding:.32em .5em .32em .7em; background:var(--bg0); color:var(--text);
+.nf-btn { display:flex; align-items:center; gap:.55em; max-width:100%; padding:.32em .5em .32em .7em; background:var(--bg0); color:var(--text);
   box-shadow:inset 0 0 0 1px var(--edge-soft); font:.78rem/1.2 var(--body); letter-spacing:.02em; text-transform:none; clip-path:polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px); }
 .nf-btn .nf-dot { flex:none; width:.55em; height:.55em; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok); }
 .notif.wait .nf-dot { background:var(--acc); box-shadow:0 0 8px var(--acc); } .notif.err .nf-dot { background:var(--warn); box-shadow:0 0 8px var(--warn); }
@@ -927,20 +959,15 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 .nf-item .nf-acts { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; } .nf-item .nf-acts button { padding:.25em .6em; font-size:.75rem; }
 .nf-foot { text-align:right; padding:2px 4px 0; } .nf-foot .link { font-size:.75rem; }
 @media (max-width:700px), (orientation:portrait) {
-  .notif { position:static; transform:none; order:2; }
-  .nf-btn { max-width:none; padding:.3em .45em; }
+  .notif { order:2; }
+  .nf-btn { padding:.3em .45em; }
   .nf-btn .nf-last { display:none; }
 }
+@media (max-width:340px) { .top h1 { font-size:4.1vw; } }   /* die Zahl der Meldungen steht rechts daneben */
 @media (prefers-reduced-motion:reduce) { .notif.ping .nf-btn { animation:none; } }
 /* Blockbild einer .litemap / .bitmap (blockmap.js) und Runenbild in den Listen (2026-12-20): Canvas fuellt die feste Box, Bild links vom Namen */
 .drpic canvas { width:100%; height:100%; display:block; }
 .picrow { display:flex; align-items:center; gap:.6em; min-width:0; }
-
-/* Erste Schritte der Arcade-Ebene (arc.js): Zeile mit Zeichen, Text und Knopf; die spaetere .steps-Regel oben zieht die Liste sonst als Raster auseinander */
-.steps.arcsteps li { display:flex; align-items:center; gap:10px; }
-.steps.arcsteps li::before { content:none; }
-.steps.arcsteps .st { color:var(--text); }
-.steps.arcsteps li.done .st { color:var(--muted); }
 
 /* Leute (arc.js people, 2026-12-23): Bild oder Anfangsbuchstabe vor dem Namen */
 .face { flex:none; display:grid; place-items:center; width:2.4rem; height:2.4rem; border-radius:50%; overflow:hidden; background:rgba(var(--pri-rgb), .16); box-shadow:inset 0 0 0 1px var(--edge-soft); color:var(--pri); font:var(--head-weight) 1.05rem/1 var(--head); }

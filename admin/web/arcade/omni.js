@@ -7,9 +7,9 @@
 //     (Halter / Herausgeber), Property fest eingestellt; ohne Token: Token anlegen, alles senden, auf dem DEx kaufen, Daten.
 //   Senden wie bisher: die Box prueft wie OmniLite, baut die Transaktion und laesst sie im Trockenlauf pruefen, der
 //   Browser signiert (Schluessel bleiben hier), /api/chainsend.
-import * as W from './wallet.js?v=15';
+import * as W from './wallet.js?v=16';
 import * as TD from './tokdata.js?v=2';
-import * as KIT from './kit.js?v=1';
+import * as KIT from './kit.js?v=2';
 
 let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, acct, cp, cw, curType, setType, panel, setBusy, txLink, chainParams)
 export function setup(helpers) { X = helpers; TD.setup(helpers, () => NET); }
@@ -743,7 +743,7 @@ function field(f, addr) {
     case 'fee': h = `${lbl}<select id="${id}">${addrs().filter((a) => a.address !== addr).map((a) => `<option value="${e(a.address)}">${e(W.TYPE_NAMES[a.type])} · ${e(a.address)}${a.confirmed != null ? ` · ${(Number(a.confirmed) / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 })} tLTC` : ''}</option>`).join('')}</select>${help}`; break;
     case 'date': h = `${lbl}<input id="${id}" type="datetime-local">${help}`; break;
     case 'hex': h = `${lbl}<textarea id="${id}" rows="3" autocapitalize="none" spellcheck="false"></textarea>${help}`; break;
-    default: h = `${lbl}<input id="${id}" autocapitalize="none" spellcheck="false" value="${e(v)}"${f.kind === 'int' ? ' inputmode="numeric"' : f.kind === 'amt' ? ' inputmode="decimal"' : ''}>${help}`;
+    default: h = `${lbl}<input id="${id}" autocapitalize="none" spellcheck="false" value="${e(v)}"${f.kind === 'int' ? ' inputmode="numeric"' : f.kind === 'amt' ? ' inputmode="decimal"' : ''}>${f.kind === 'to' ? `<div class="chips own" id="${id}-own"></div>` : ''}${help}`;
   }
   return `<div class="ofld" data-k="${f.k}">${h}</div>`;
 }
@@ -809,6 +809,7 @@ async function drawForm(host, addr, act, spot = null) {
   box.addEventListener('change', (ev) => { keep(ev); if (act.onchange) act.onchange(box, ev); sync(box, act); });
   sync(box, act);
   for (const x of act.f.filter((x) => x.kind === 'amt')) KIT.numLine($f(`of-${x.k}`), x.coin ? site().unit : '');
+  if (act.k !== 'freeze') for (const x of act.f.filter((x) => x.kind === 'to')) X.own($f(`of-${x.k}-own`), $f(`of-${x.k}`), NET, tokenType());
   box._fee = KIT.feeField({ input: $f('ofee'), hint: $f('ofeehint'), use: $f('ofeeuse'), chain: NET });
   const mf = $f('of-minacceptfee');
   if (mf && !mf.value) KIT.level(NET).catch(() => null).then((lv) => { if (mf.isConnected && !mf.value) { mf.value = acceptMinFee(lv?.min || 1); mf.dispatchEvent(new Event('input')); } });
@@ -892,7 +893,7 @@ function values(box, act) {
 
 async function submit(box, addr, act, b) {
   const btns = [...box.querySelectorAll('button[data-b]')], res = box.querySelector('.oresult');
-  const title = b.title || act.t, net = NET, main = site().main, fee = {};
+  const title = b.title || act.t, net = NET, main = site().main, fee = {}, who = X.acct();   // `who`: der Account bleibt bis zum Ende derselbe
   let fn, params;
   try {
     const v = b.bare ? {} : values(box, act);
@@ -906,8 +907,8 @@ async function submit(box, addr, act, b) {
     if (!b.bare) for (const f of act.f) if (f.kind === 'insc' && params[f.k]) params[f.k] = await knownInsc(params[f.k]);
     if (!await X.unlock(box)) return;
     await KIT.feeFor(net, fee);
-    // die Schluessel aller Adressen dieses Kontos auf der Kette (Absender, Gebuehren-Adresse): nur hier im Browser
-    const keys = myKeys(net);
+    // die Schluessel aller Adressen dieses Accounts auf der Kette (Absender, Gebuehren-Adresse): nur hier im Browser
+    const keys = myKeys(net, who);
     if (!keys[addr]) throw new Error('This address does not match your words – nothing sent.');
     // der oeffentliche Schluessel der Absender-Adresse: nur fuer Class B (er steht zuerst in jedem Multisig-Ausgang)
     const req = { ...params, fn, fromaddress: addr, pubkey: keys[addr].key.pub, chain: net };
@@ -939,11 +940,11 @@ async function submit(box, addr, act, b) {
       if (fn === 'dexpay') r = await payNow(net, addr, params.toaddress, params.propertyid, units8(params.amount), offer, signed, note);
       else r = await KIT.sendTx('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: net }, { chain: net, note });
     } catch (err) {
-      if (clB && err.unsure && err.txid) notes.add({ chain: net, txid: err.txid, fn });   // ging sie doch hinaus, holt man die Betraege damit zurueck
+      if (clB && err.unsure && err.txid) notes.add({ chain: net, txid: err.txid, fn, n: who.n });   // ging sie doch hinaus, holt man die Betraege damit zurueck
       throw err;
     }
     X.msg(box, '', 'muted');
-    if (clB) notes.add(r.reclaim_note || { chain: net, txid: r.txid, fn });
+    if (clB) notes.add({ ...(r.reclaim_note || { chain: net, txid: r.txid, fn }), n: who.n });
     const when = KIT.arrival(fee.rate, fee.level, 'It counts');
     res.innerHTML = `<p class="msg ok">Sent. ${e(when)} ${txo(r.txid)}</p>`;
     X.toast(`${title}: sent. ${when}`);
@@ -957,7 +958,7 @@ async function submit(box, addr, act, b) {
         res.insertAdjacentHTML('beforeend', `<p class="msg err">Reclaiming the multisig outputs did not go through: ${e(err.message)} This browser keeps the transaction ID – Tools → Reclaim multisig outputs.</p>`);
       }
     }
-    if (auto) autoPay(net, r.txid, addr, auto, fee.own ? { rate: fee.rate, own: true } : {}, res);
+    if (auto) autoPay(net, r.txid, addr, who, auto, fee.own ? { rate: fee.rate, own: true } : {}, res);
     if (/^issuance/.test(fn)) waitNew(net, st.key, r.txid, params.name, fn !== 'issuancefixed' ? 'grant' : null);
   } catch (err) { X.msg(box, err.message); X.toast(loc(err.message, net), 'err'); } finally { run?.(); X.setBusy(false); btns.forEach((x) => { x.disabled = false; }); }
 }
@@ -992,12 +993,13 @@ async function waitNew(net, key, txid, name, act) {
   }
 }
 
-/** Die Schluessel aller Adressen dieses Kontos auf der Kette (nur hier im Browser, nur entsperrt) */
-function myKeys(net) {
-  const c = (X.chainParams()?.chains || []).find((x) => x.chain === net), acct = X.acct(), keys = {};
-  if (!acct || !c) throw new Error('The page is locked.');
+/** Die Schluessel aller Adressen des Accounts `who` auf der Kette (nur hier im Browser, nur solange sein Wallet offen ist) */
+function myKeys(net, who) {
+  const c = (X.chainParams()?.chains || []).find((x) => x.chain === net), keys = {};
+  if (!X.acct() || !c) throw new Error('The page is locked.');
+  if (X.acct().words !== who.words) throw new Error('Another wallet is open in this tab now – nothing sent.');
   for (const t of W.typesOf(c)) {
-    const k = W.keyFor(acct.words, c, t);
+    const k = W.keyFor(who, c, t);
     keys[W.addressOf(c, t, k)] = { key: k, type: t };
   }
   return keys;
@@ -1097,16 +1099,17 @@ export function checkDexPay(offer, signed, plan, toPay, rate, net = NET) {
 }
 
 /** Nach dem Senden des Accepts: alle 30 s nachsehen; steht er gueltig im Block und ist die Reservierung offen, bauen,
- *  pruefen, signieren, senden. Das geht auch, waehrend eine andere Kette offen ist. Gesperrt, abgemeldet, ein anderes Konto (nur
- *  die Zahlung des Kaeufers zaehlt, D25), Reservierung weg oder teurer: nichts gezahlt, gesagt. `fee`: leer = der Vorschlag von dann */
-async function autoPay(net, acceptTxid, addr, plan, fee, res) {
-  const s = site(net), unit = s.unit, who = X.acct()?.login.pubkey, gives = s.main ? 'asks you to pay' : 'pays';
+ *  pruefen, signieren, senden. Das geht auch, waehrend eine andere Kette oder ein anderer Account offen ist: bezahlt wird mit `who`, der
+ *  reserviert hat (nur seine Zahlung zaehlt, D25). Gesperrt, abgemeldet, ein anderes Wallet, Reservierung weg oder teurer: nichts
+ *  gezahlt, gesagt. `fee`: leer = der Vorschlag von dann */
+async function autoPay(net, acceptTxid, addr, who, plan, fee, res) {
+  const s = site(net), unit = s.unit, gives = s.main ? 'asks you to pay' : 'pays';
   const run = KIT.begin(`Your purchase on ${s.chain} waits for its block, then this page ${s.main ? 'asks you to pay' : 'pays by itself'}`);
   const line = document.createElement('p');
   res.append(line);
   const say = (text, cls = 'wait', html = '') => { line.className = `msg ${cls}`; line.innerHTML = `${e(text)}${html}`; if (cls !== 'wait') X.toast(text, cls === 'ok' ? undefined : 'err'); };
   const later = 'Use “Pay …” in the tab Omnilayer.', other = () => (!X.acct() ? `The page was locked – nothing paid. Unlock it and use “Pay …” in the tab Omnilayer.`
-    : X.acct().login.pubkey !== who ? 'Another account is open in this tab now – nothing paid. Sign in with the account that reserved and use “Pay …” in the tab Omnilayer.' : '');
+    : X.acct().words !== who.words ? 'Another wallet is open in this tab now – nothing paid. Open the wallet that reserved and use “Pay …” in the tab Omnilayer.' : '');
   say(`Waiting for the reservation to be in a block – then the page ${gives} at most ${sat8(plan.max)} ${unit} to ${plan.seller}.`);
   let errors = 0;
   try {
@@ -1126,7 +1129,7 @@ async function autoPay(net, acceptTxid, addr, plan, fee, res) {
         await stillOwed(net, addr, plan.seller, plan.propertyid, toPay);
         const now = `Reservation in block ${t.block} – ${s.main ? `please confirm the payment of ${sat8(toPay)} ${unit}` : `paying ${sat8(toPay)} ${unit} …`}`;
         say(now); run.say(now);
-        const keys = myKeys(net);
+        const keys = myKeys(net, who);
         let offer, signed;
         for (let ok = 'again'; ok === 'again';) {
           await KIT.feeFor(net, fee);
@@ -1173,12 +1176,12 @@ export function checkReclaim(o, txid, keys) {
 }
 
 // Notizen der Class-B-Rueckholung (Plan 2026-12-16): je Konto verschluesselt in diesem Browser (kit.js marks), nur Kette,
-// txid, Funktion, Zeitpunkt; hoechstens NOTES_MAX offen. Absender-Adresse und Schluessel stehen ohnehin in der
-// Transaktion: beim Zurueckholen probiert der Browser seine Legacy- und P2SH-Schluessel dieser Kette.
+// txid, Funktion, Zeitpunkt und welcher Account sie schickte (n, ohne = Account 1); hoechstens NOTES_MAX offen. Absender-Adresse und
+// Schluessel stehen ohnehin in der Transaktion: beim Zurueckholen probiert der Browser dessen Legacy- und P2SH-Schluessel.
 const NOTES_MAX = 20;
 const notes = {
   list: (net = NET) => KIT.marks.all('reclaim').map(([, n]) => n).filter((n) => n.chain === net),
-  add: (n) => KIT.marks.set('reclaim', `${n.chain} ${n.txid}`, { chain: n.chain, txid: n.txid, fn: n.fn || '', created: n.created || Math.floor(Date.now() / 1000) }),
+  add: (n) => KIT.marks.set('reclaim', `${n.chain} ${n.txid}`, { chain: n.chain, txid: n.txid, fn: n.fn || '', n: n.n || 0, created: n.created || Math.floor(Date.now() / 1000) }),
   drop: (net, txid) => KIT.marks.set('reclaim', `${net} ${txid}`, null),
 };
 KIT.marks.adopt((id) => {   // bis v147 lagen sie offen da
@@ -1220,7 +1223,9 @@ async function drawReclaims(body, out) {
       X.setBusy(true); b.disabled = true;
       try {
         if (!await X.unlock(list)) return;
-        const back = await reclaimOne(n.chain, n.txid, myKeys(n.chain));
+        const who = X.all().find((a) => a.n === (n.n || 0));
+        if (!who) throw new Error(`This one belongs to Account ${n.n + 1}. Open it in the menu at the top first (“+ Add account”).`);
+        const back = await reclaimOne(n.chain, n.txid, myKeys(n.chain, who));
         msg.innerHTML = `<span class="msg ok">Reclaimed ${(back.value / 1e8).toFixed(8)} tLTC – ${txa(back.txid, n.chain)}</span>`;
         b.closest('.row').remove();
       } catch (err) { msg.innerHTML = `<span class="msg err">${e(err.message)}</span>`; } finally { X.setBusy(false); b.disabled = false; }
