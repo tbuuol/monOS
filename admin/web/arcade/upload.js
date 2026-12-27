@@ -7,11 +7,11 @@
 // Grosse Dateien (Plan 2026-12-25, Paket 5): putFile teilt sie auf - eine Transaktion teilt die Coins auf, dann je Teil ein
 // Befehl 14, zuletzt der Kopf (15). Senden ueber das Mesh fuer Ketten ohne eigenen Knoten (hier laufen alle drei selbst).
 import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=15';
+import * as W from './wallet.js?v=16';
 import * as T from './ordtx.js?v=3';
-import * as D from './ord.js?v=19';
-import * as MB from './moonbrix.js?v=5';
-import * as K from './kit.js?v=1';
+import * as D from './ord.js?v=20';
+import * as MB from './moonbrix.js?v=6';
+import * as K from './kit.js?v=2';
 
 let X = null;
 export function setup(ctx) { X = ctx; }
@@ -19,25 +19,27 @@ export function setup(ctx) { X = ctx; }
 export const CHAINS = [['kot', 'Kotia'], ['ltctest', 'Litecoin Testnet'], ['btctest', 'Bitcoin Testnet'], ['ltc', 'Litecoin'], ['btc', 'Bitcoin']];
 
 const cpOf = (net) => (X.chainParams()?.chains || []).find((c) => c.chain === net) || null;
-/** Absender auf der Kette: Kotia = das Konto, sonst die Native-SegWit-Adresse (wie Ordinals) */
-function keysOf(net) {
-  if (net === 'kot') return { addr: X.acct().address };
+/** Absender auf der Kette: Kotia = der Account selbst, sonst seine Native-SegWit-Adresse (wie Ordinals). Ohne `by` immer Account 1:
+ *  Dateien, Apps und TLDs gehoeren zum Namen (Website-Plan Paket 4) */
+function keysOf(net, by = X.acct()) {
+  if (net === 'kot') return { addr: by.address };
   const c = cpOf(net);
   if (!c) throw new Error(`${net}: no chain parameters`);
-  const words = X.acct().words;
-  const seg = W.keyFor(words, c, 'native'), tap = W.keyFor(words, c, 'taproot');
+  const seg = W.keyFor(by, c, 'native'), tap = W.keyFor(by, c, 'taproot');
   return { c, seg, tap, addr: W.addressOf(c, 'native', seg), segAddr: W.addressOf(c, 'native', seg), segScript: `0014${C.bytesToHex(seg.h160)}` };
 }
 
-/** Die Absender-Adresse auf `net` (Kotia: das Konto, sonst die Native-SegWit-Adresse) */
-export function senderOn(net) { return keysOf(net).addr; }
+/** Die Absender-Adresse auf `net` (Kotia: der Account, sonst seine Native-SegWit-Adresse) */
+export function senderOn(net, by) { return keysOf(net, by).addr; }
 
-/** Wer angefangen hat, macht auch weiter (D25): ist inzwischen ein anderes Konto in diesem Tab offen oder ist er gesperrt, haelt
- *  der Vorgang an. -> Funktion, die dann wirft */
-function sameOwner() {
+/** Wer angefangen hat, macht auch weiter (D25): ist inzwischen ein anderes Wallet in diesem Tab offen oder ist er gesperrt, haelt
+ *  der Vorgang an. Ein anderer Account desselben Wallets stoert nicht. -> Funktion, die dann wirft */
+function sameOwner(what) {
   const who = X.acct()?.login.pubkey;
-  return () => { if (!who || X.acct()?.login.pubkey !== who) throw new Error(X.acct() ? 'Another account is open in this tab now.' : 'The page was locked.'); };
+  return () => { if (!who || X.acct()?.login.pubkey !== who) throw halted(what); };
 }
+/** Der Satz dazu nennt `what`, denn er erscheint im anderen Wallet */
+const halted = (what, how = 'What is already on the chain stays there.') => Object.assign(new Error(`“${what}” stopped: ${X.acct() ? 'another wallet was opened' : 'the page was locked'}. ${how}`), { moved: true });
 const nameOf = (net) => (net === 'kot' ? 'Kotia' : cpOf(net)?.name || net), unitOf = (net) => (net === 'kot' ? 'KOT' : cpOf(net)?.unit || net);
 const coins = (net, v) => `${K.fmt((v / 1e8).toFixed(8))} ${unitOf(net)}`;
 /** Der Commit zu einem MoonBrix-Umschlag (derselbe Leaf wie chaind mb_outputs: <x> OP_CHECKSIG OP_FALSE OP_IF "MB" ...) */
@@ -53,12 +55,13 @@ function mbCommit(priv, payload) {
  *  `opts.pay`: [{to, value}] Zahlungen in derselben Transaktion (TLD-Claim), nur ueber OP_RETURN (Nutzer 2026-12-20). Sonst
  *  geht nichts an andere: wen der Befehl meint, steht in ihm selbst (Feld `to`, Nutzer 2026-12-25).
  *  `opts.parent`: eigene unbestaetigte Transaktion, deren Wechselgeld diese ausgibt (steht im Block danach; Name-Claim wie
- *  auf Kotia); `opts.ask === false`: der Nutzer hat diesen Schritt schon mit dem vorigen bestaetigt. `opts.fee`: siehe kit.js feeFor */
+ *  auf Kotia); `opts.ask === false`: der Nutzer hat diesen Schritt schon mit dem vorigen bestaetigt. `opts.fee`: siehe kit.js feeFor.
+ *  `opts.by`: welcher Account sendet (sonst Account 1) */
 export async function sendCmd(net, box, cmd, what, lines, opts = {}) {
-  const pay = opts.pay || [], parent = opts.parent || '', ask = opts.ask !== false, fee = opts.fee || {};
-  if (net === 'kot') { const r = await X.mbSend(box, cmd, { what, lines, pay, parent, ask, fee, warn: opts.warn }); return r && r.txid; }
+  const pay = opts.pay || [], parent = opts.parent || '', ask = opts.ask !== false, fee = opts.fee || {}, by = opts.by || X.acct();
+  if (net === 'kot') { const r = await X.mbSend(box, cmd, { what, lines, pay, parent, ask, fee, warn: opts.warn, by }); return r && r.txid; }
   await K.feeFor(net, fee);
-  const k = keysOf(net);
+  const k = keysOf(net, by), from = X.accountRow?.(by) || [];
   if (cmd.to && cmd.to === k.segScript) throw new Error('This is your own address.');
   const payload = MB.encode(cmd), coin = (v) => coins(net, v);
   const put = (offer, hex) => K.sendTx('/api/ord/send', { chain: net, offer, hex }, { chain: net, note: (t) => X.msg(box, t, 'wait') });
@@ -88,11 +91,11 @@ export async function sendCmd(net, box, cmd, what, lines, opts = {}) {
       go = async () => {
         if (o.phase === 'commit') await put(o.commit_offer, s.commit.hex);
         try { return await put(o.reveal_offer, s.reveal.hex); } catch (err) {
-          throw Object.assign(new Error(`${err.message} The first of two transactions is out. Do the same again: then only the second one is sent.`), { unsure: err.unsure, txid: err.txid });
+          throw Object.assign(new Error(`${err.moved ? K.MOVED : err.message} The first of two transactions is out. Do the same again: then only the second one is sent.`), { unsure: err.unsure, txid: err.txid, moved: err.moved });
         }
       };
     }
-    const ok = !ask || await K.askFee(fee, (f) => X.confirmCard(box, what, [...lines, ['Chain', nameOf(net)], ...rows], 'Sign and send', { chain: net, warn: opts.warn, fee: f }));
+    const ok = !ask || await K.askFee(fee, (f) => X.confirmCard(box, what, [...lines, ...from, ['Chain', nameOf(net)], ...rows], 'Sign and send', { chain: net, warn: opts.warn, fee: f }));
     if (!ok) return null;
     if (ok !== 'again') return (await go()).txid;
   }
@@ -114,7 +117,7 @@ export function refusal(net, txid) {
 }
 /** Warten, bis MoonBrix den Befehl gelesen hat (die naechste Transaktion braucht bestaetigte Coins) */
 async function waitFor(net, box, label, check, txid) {
-  const same = sameOwner(), refused = refusal(net, txid), end = K.begin(`${label}: waiting for its block`);
+  const same = sameOwner(label), refused = refusal(net, txid), end = K.begin(`${label}: waiting for its block`);
   try {
     for (let n = 0; n < 240; n++) {
       same();
@@ -217,7 +220,7 @@ async function put(net, box, f, what, fee) {
   if (!f.data.length) throw new Error(`${f.name} is empty.`);
   if (n > MOST) throw new Error(`${f.name}: ${num(f.data.length)} bytes – at most ${num(fileMax(net))} are possible.`);
   if (n === 1) return sendCmd(net, box, { cmd: 'inscribe', mime: f.mime, name: f.name, data: f.data }, what, [['File', `${f.name} (${f.mime}, ${num(f.data.length)} bytes)`]], { fee });
-  const same = sameOwner(), k = keysOf(net), sha = shaOf(f.data), parts = Array.from({ length: n }, (_, i) => f.data.subarray(i * P, (i + 1) * P)), hashes = parts.map(shaOf);
+  const same = sameOwner(f.name), k = keysOf(net), sha = shaOf(f.data), parts = Array.from({ length: n }, (_, i) => f.data.subarray(i * P, (i + 1) * P)), hashes = parts.map(shaOf);
   const old = begun.find(net, sha), rec = old || { net, sha, part: P, split: '', parts: Array(n).fill(null) };
   /** Welche Teile stehen schon in einem Block: derselbe Inhalt, vom selben Absender (sonst gilt der Kopf nicht) */
   const there = async () => {
@@ -282,7 +285,10 @@ async function put(net, box, f, what, fee) {
     begun.drop(rec);
     X.msg(box, `${f.name} is on the chain.`, 'ok');
     return id;
-  } catch (e) { throw new Error(`${e.message} Nothing is lost: pick the same file again to continue where it stopped.`); } finally { run(); }
+  } catch (e) {
+    const go = 'pick the same file again to continue where it stopped.';
+    throw Object.assign(e.moved ? halted(f.name, `Nothing is lost: go back to the wallet it belongs to and ${go}`) : new Error(`${e.message} Nothing is lost: ${go}`), { begun: true });
+  } finally { run(); }
 }
 async function sendPart(net, box, data, fee, same) {
   for (let t = 0; ; t++) {
@@ -343,7 +349,7 @@ export async function draw(el, pick, { back = null, rate = null } = {}) {
   el.querySelector('#upgo').onclick = async (ev) => {
     const box = el.querySelector('#upbox'), b = ev.currentTarget;
     b.disabled = true; jobs += 1;
-    try { await publish(box, rate); } catch (e) { X.msg(box, e.message); X.toast(e.message, 'err'); } finally { b.disabled = false; jobs -= 1; }
+    try { await publish(box, rate); } catch (err) { const e = err.moved && !err.begun ? halted(textOf(box, 'upn')) : err; X.msg(box, e.message); X.toast(e.message, 'err'); } finally { b.disabled = false; jobs -= 1; }
   };
 }
 
@@ -370,7 +376,7 @@ async function publish(box, rate) {
     play: ids.play, cover: ids.cover || '', icon: ids.icon || '', rights: MB.rightsBits(rightsList) });
   if (!await X.unlock(box, 'To publish I need your password (it signs):')) return;
   // Alles pruefen, BEVOR die erste Datei bezahlt ist (D8): der ganze Befehl laesst sich schreiben, und die IP gehoert einem noch
-  const any = '0'.repeat(64), same = sameOwner(), own = rate?.(net), fee = own ? { rate: own, own: true } : {};   // Gebuehrenfeld des MoonBrix-Reiters
+  const any = '0'.repeat(64), same = sameOwner(name), own = rate?.(net), fee = own ? { rate: own, own: true } : {};   // Gebuehrenfeld des MoonBrix-Reiters
   const cmd = app({ play: any, cover: cover && any, icon: icon && any });
   MB.encode(cmd);
   if (!((await mb(net, 'mb_owner', [keysOf(net).addr]))?.ips || []).some((x) => x.tld === tld && x.ip === ip)) throw new Error(`${ip}.${tld} is not yours any more.`);

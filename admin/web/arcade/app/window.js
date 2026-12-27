@@ -12,7 +12,7 @@
 //   swap     arcade.swap.trade: Tausch zwischen zwei @name-Spielern im selben Raum, eine Transaktion (trade.rs)
 import { makeMedia } from './media.js?v=1';
 import { makeDoors } from './doors.js?v=2';
-import * as K from '../kit.js?v=1';
+import * as K from '../kit.js?v=2';
 import { back } from '../back.js?v=1';
 const $ = (s) => document.querySelector(s);
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -35,14 +35,16 @@ const media = makeMedia({
 $('#onairstop').onclick = () => media.stopEverything();
 
 /** Eine Frage an die Box. Fehler sind Saetze (kit.js say) und tragen `status`, `lost` (das kam nicht von der Box) und `unsure`
- *  (niemand weiss, ob eine Sendung hinausging) */
+ *  (niemand weiss, ob eine Sendung hinausging). Jede nennt das Wallet, dem dieses Fenster gehoert (siehe hold) */
 async function call(url, body) {
-  const opt = body === undefined ? { cache: 'no-store', credentials: 'same-origin' }
-    : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+  const named = account ? { 'X-Wallet': account.pubkey.slice(0, 16) } : {};
+  const opt = body === undefined ? { cache: 'no-store', credentials: 'same-origin', headers: named }
+    : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...named }, body: JSON.stringify(body) };
   let r, j = null;
   try { r = await fetch(url, opt); j = await r.json(); } catch { /* unten */ }
   if (!j || typeof j !== 'object') throw Object.assign(new Error('The arcade is restarting or cannot be reached right now.'), { status: r?.status || 0, lost: true, unsure: body !== undefined });
   if (r.ok) return j;
+  if (r.status === 409 && j.wallet) { hold(true); throw Object.assign(new Error('Another wallet is open in this browser now. Nothing was done.'), { status: 409 }); }
   const raw = String(j.error || `HTTP ${r.status}`);
   throw Object.assign(new Error(K.say(raw)), { status: r.status, raw, unsure: !!j.unsure || /offer unknown|^this request is (sent|approved|already)/.test(raw) });
 }
@@ -67,6 +69,23 @@ function instead(text, button, act) {
   if (button) { b.type = 'button'; b.textContent = button; b.onclick = act; p.append(document.createElement('br'), b); }
   $('#stage').replaceChildren(p);
 }
+// Alle Tabs teilen sich eine Sitzung. Wird in einem Arcade-Tab ein anderes Wallet geoeffnet, gilt sie ab da fuer jenes; diese App gehoert
+// noch dem vorigen. Sie steht dann still, und die Box lehnt ab, was von hier kommt: so landet nichts im falschen (Website-Plan Paket 4).
+// Geht ihr Wallet wieder auf, laeuft sie weiter; nach dem Neuladen spielt das andere
+let held = null;
+function hold(on) {
+  if (!on) { held?.remove(); held = null; return; }
+  if (held || !account || !frame) return;
+  const add = (tag, text, cls = '') => { const x = document.createElement(tag); x.textContent = text; x.className = cls; return x; };
+  const c = add('div', '', 'card'), row = add('div', '', 'row'), b = add('button', 'Reload', 'yes');
+  held = add('div', '', 'ask');
+  b.type = 'button'; b.onclick = () => location.reload();
+  row.append(b);
+  c.append(add('h2', 'Another wallet is open now'), add('p', `This app was opened by ${$('#who').textContent}. Nothing is saved until that wallet is open again in the Arcade tab.`),
+    add('p', 'Reload to go on with the wallet that is open now.'), row);
+  held.append(c); $('#stage').append(held);
+  b.focus();
+}
 back($('.back'));
 // Krypto erst bei Bedarf, dann auf die Heimat-Chain der Arcade gestellt (Adressform, Signatur-Praefix: crypto.js setHome)
 let HOMEP = null;   // /api/home (Kotia)
@@ -81,21 +100,19 @@ async function loadC() {
 // Die Box hat keine Nutzerdatenbank: die 12 Woerter liegen versiegelt (Passwort des Arcade-Tabs) in diesem Browser.
 // Dieses Fenster ist ein eigener Tab: es nimmt den Block aus seinem sessionStorage, sonst aus "Remember on this device"
 // (IndexedDB), sonst fragt es den offenen Arcade-Tab ueber BroadcastChannel – im selben Browser, nie ueber das Netz.
+// Oeffnen, auch mit mehreren Wallets darin, kann ihn vault.js.
 const SEAL = 'arcade-sealed';
-const idbGet = () => new Promise((res) => {
-  try {
-    const o = indexedDB.open('arcade', 1);
-    o.onupgradeneeded = () => o.result.createObjectStore('kv');
-    o.onerror = () => res(null);
-    o.onsuccess = () => { try { const r = o.result.transaction('kv', 'readonly').objectStore('kv').get(SEAL); r.onsuccess = () => res(r.result || null); r.onerror = () => res(null); } catch { res(null); } };
-  } catch { res(null); }
-});
+let vaultNew = false;   // im Arcade-Tab hat sich der Tresor geaendert (anderes Passwort, ein Wallet mehr): die Kopie hier ist aelter
 // Sicherheits-Fix 2026-12-21 (A-W03): der Arcade-Tab gibt den Block erst heraus, wenn man dort "Allow" klickt. Er meldet
 // sich sofort mit "asking" (dann wartet dieses Fenster bis 2 Minuten); ohne Meldung in 1,5 s ist kein Arcade-Tab offen.
-async function sealedBlob(note) {
-  try { const b = JSON.parse(sessionStorage.getItem(SEAL) || 'null'); if (b) return b; } catch { /* weiter */ }
-  const kept = await idbGet();
+async function sealedBlob(V, note) {
+  const own = V.tab();
+  if (own && !vaultNew) return own;
+  const kept = await V.kept();
   if (kept) return kept;
+  return await askTab(note) || own;
+}
+function askTab(note) {
   return new Promise((res, rej) => {
     try {
       const bc = new BroadcastChannel('arcade-seal'), q = Math.random().toString(36).slice(2);
@@ -123,15 +140,20 @@ async function localId() {
   C = C || await loadC();
   return C.bytesToHex(C.sha256(new TextEncoder().encode(`arcade-local:${account.pubkey}`))).slice(0, 24);
 }
-// Wer sich in einem Arcade-Tab abmeldet, ist es auch hier (app.js others.out): die Kopie der Woerter geht, die App haelt an
+// Was in den Arcade-Tabs geschieht (app.js others): wer sich dort abmeldet, ist es auch hier, und die Kopie der Woerter geht;
+// oeffnet jemand ein anderes Wallet, steht die App still
 try {
   new BroadcastChannel('arcade-seal').onmessage = async ({ data: d }) => {
-    if (d?.q !== 'out' || !account || d.acct !== await localId()) return;
+    if (d?.q === 'vault') { vaultNew = true; return; }
+    if (!['in', 'out'].includes(d?.q) || !account) return;
+    const mine = await localId();
+    if (d.q === 'in') return hold(d.acct !== mine);
+    if (!(d.ids || [d.acct]).includes(mine)) return;
     try { sessionStorage.removeItem(SEAL); } catch { /* egal */ }
     account = acct = cert = ringCert = null;
     walletOn = false; showWallet();
     leaveRooms();
-    frame = null;
+    frame = held = null;
     $('#who').textContent = 'Signed out';
     instead('You signed out in the Arcade tab, so this app was closed here too.', 'Open it as a guest', () => location.reload());
   };
@@ -178,6 +200,29 @@ async function storage(m) {
   else throw new Error('unknown op');
   if (!localSave(items)) throw new Error('this browser keeps nothing for the page');
   return {};
+}
+
+/** Wer hier als Gast gespielt hat und jetzt angemeldet ist, kann seinen Stand mitnehmen (Website-Plan A13). Was das Konto in dieser App
+ *  schon hat, wird nie ungefragt ersetzt; nach einem Nein fragt erst ein neuer Gast-Stand wieder. -> ein Satz, wenn es nicht ging */
+async function guestProgress() {
+  const items = localItems(), keys = Object.keys(items), no = `arcade-app-no:${appInfo.id}`;
+  if (!keys.length) return '';
+  C = C || await loadC();
+  const print = C.bytesToHex(C.sha256(new TextEncoder().encode(JSON.stringify(items)))).slice(0, 16), store = `/api/storage/${page}`;
+  try { if (localStorage.getItem(no) === print) return ''; } catch { return ''; }
+  let there;
+  try { there = Object.keys((await get(store)).items || {}); } catch { return ''; }   // beim naechsten Mal
+  const name = appInfo.name || 'this app', who = $('#who').textContent;
+  const take = there.length
+    ? !await card('Which progress do you want to keep?', [`You played ${name} here as a guest, and your account ${who} has progress of its own.`, 'Only one of them can be in your account.'], 'Keep my account’s', 'Take the guest’s')
+    : await card('Take your guest progress with you?', [`You played ${name} here as a guest. That progress can move into your account ${who}. Then it is there on every device.`], 'Take it with me', 'Not now');
+  try {
+    if (!take) { localStorage.setItem(no, print); return ''; }
+    for (const k of keys) await post(store, { op: 'set', key: k, value: items[k] });
+    for (const k of there) if (!Object.hasOwn(items, k)) await post(store, { op: 'remove', key: k });
+    localStorage.removeItem(localKey()); localStorage.removeItem(no);
+    return '';
+  } catch (e) { return `Your guest progress could not be moved completely: ${e.message} It is still in this browser, and the question comes back next time.`; }
 }
 
 // ------------------------------------------------------------------ Raeume (arcade.realtime)
@@ -739,22 +784,21 @@ const pep = (s) => (s / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
 async function unlockWith(pw, note) {
   if (acct) return acct;
   C = C || await loadC();
-  const me = await get('/api/me');
-  const blob = await sealedBlob(note);
+  const V = await import('../vault.js?v=1'), W = await import('../wallet.js?v=16');
+  const me = await get('/api/me'), blob = await sealedBlob(V, note), id = await localId();
   if (!blob) throw new Error('Open the Arcade page in this browser and sign in with your 12 words first (or unlock it there).');
-  let words;
-  try { words = await C.arcadeOpen(blob, pw); } catch { throw new Error('The password is wrong.'); }
-  // das Kotia-Konto (wallet.js homeAccount, Nutzer 2026-12-19: Electrum-Pfad 44'/10')
-  const W = await import('../wallet.js?v=15');
-  let a = W.homeAccount(words, HOMEP.pkh);
+  // im Block koennen mehrere Wallets liegen: gemeint ist das angemeldete, sein Account 1 (wallet.js homeAccount, Electrum-Pfad 44'/10')
+  const one = (await V.read(blob, pw)).list.find((x) => x.id === id);
+  if (!one) throw new Error('The wallet that is signed in is not kept in this browser. Open the Arcade tab and sign in with its 12 words again.');
+  let a = W.homeAccount(one.words, HOMEP.pkh);
   if (a.address !== me.address) throw new Error('These words do not belong to the signed-in account.');
   // eine App auf tPEP oder tARC: gespielt und gesendet wird mit dem Wallet ihrer Kette (44'/1', Nutzer 2026-12-22)
   if (ownNet()) {
-    const k = W.keyFor(words, { chain: appInfo.chain, testnet: true }, 'legacy');
+    const k = W.keyFor(a, { chain: appInfo.chain, testnet: true }, 'legacy');
     a = { ...a, priv: k.priv, pub: k.pub, address: (me.apps || {})[appInfo.chain] || '' };
     if (!a.address) throw new Error('Reload the Arcade tab and sign in again: this app needs your wallet of its own chain.');
   }
-  try { sessionStorage.setItem(SEAL, JSON.stringify(blob)); } catch { /* egal */ }
+  V.setTab(blob); vaultNew = false;
   acct = a;
   return acct;
 }
@@ -1047,7 +1091,7 @@ async function allowed(kind) {
 async function arcMod() {
   if (!AR) {
     AR = (async () => {
-      const m = await import('../arc.js?v=10');
+      const m = await import('../arc.js?v=11');
       arcMe = await get('/api/arc/me');
       let params = null;
       m.setup({ api: call, esc, pep, me: () => ({ arc: arcMe }), acct: () => acct, loadParams: async () => (params ??= await get('/api/chainparams')), msg() {}, toast() {}, setBusy() {},
@@ -1541,9 +1585,9 @@ const doors = makeDoors({
   /** Der ARCADE-Schluessel des Spielers (m/44'/1'/0'/0/0), nach dem Ja der Karte schon offen */
   async arcadeKey() {
     if (!acct && !await this.one(() => keyCard('Unlock your words', [`${appInfo.name || 'This app'} asks a service in your name.`], 'Unlock', 'No'))) throw new Error('Cancelled.');
-    const W = await import('../wallet.js?v=15');
+    const W = await import('../wallet.js?v=16');
     me ??= await get('/api/arc/me');
-    return { C, key: W.keyFor(acct.words, { chain: 'arctest', testnet: true }, 'legacy'), address: me.address };
+    return { C, key: W.keyFor(acct, { chain: 'arctest', testnet: true }, 'legacy'), address: me.address };
   },
   async payCredit(q) { await withWallet(); return sentOf((await post('/api/svcpay', { card: id, ...q })).id); },
   /** wie /r/send der Seite, mit derselben Karte; die Antwort kommt erst nach ihr */
@@ -1578,7 +1622,7 @@ async function moonbrixDoor(m) {
   try { return await moonbrixSend(m, ticker, int); } finally { sendBusy = false; }
 }
 async function moonbrixSend(m, ticker, int) {
-  const MB = await import('../moonbrix.js?v=5');
+  const MB = await import('../moonbrix.js?v=6');
   const p = await mbRead('mb_property', [ticker]);
   if (!p) throw new Error(`there is no ${ticker}`);
   const to = String(m.to || '').trim();
@@ -1682,7 +1726,7 @@ async function start() {
   document.title = `${app.name} · LiteWorldsQuest monOS`;
   $('#name').textContent = app.name;
   $('#by').textContent = `by ${maker()}`;
-  $('#who').textContent = account ? `${account.tag || account.guest || 'signed in'}` : 'Guest: progress saved only in this browser, wallet off';
+  $('#who').textContent = account ? account.tag || `${account.address.slice(0, 6)}…${account.address.slice(-4)}` : 'Guest: progress saved only in this browser, wallet off';
   // Apps auf tPEP und tARC kennen einen unter seinem @namen (ARCADE), nicht unter dem Kotia-Namen
   if (account && ownNet()) get('/api/arc/me').then((m) => { if (m.tag) $('#who').textContent = `@${m.tag}`; }).catch(() => {});
   // Angemeldet: Zustimmung lesen und das Betrachter-Ticket fuer diese Seite holen (die Seite sieht damit nur etwas,
@@ -1698,11 +1742,13 @@ async function start() {
       catch (e) { notice(`The app still sees your wallet: ${e.message}`, true); }
     };
   }
+  const said = account ? await guestProgress() : '';
   frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-scripts allow-pointer-lock');
   frame.setAttribute('allow', 'fullscreen');
   // ohne Ticket (Gast) nennt sich die Seite selbst: so weiss die Box, auf welcher Kette sie fragt
   frame.src = `/content/${page}?v=${encodeURIComponent(ticket || page)}`;
   $('#stage').replaceChildren(frame);
+  if (said) notice(said, true);
 }
 start();

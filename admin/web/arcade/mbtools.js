@@ -7,17 +7,22 @@
 //
 // Einfacher Name (Nutzer 2026-12-19): Name eingeben -> auf der oeffentlichen TLD "lwq" die naechste freie IP
 // ab 1.0.0.1 claimen (9), nach dem Block der IP den Namen geben (11). Grenze 1 IP je Adresse (MoonBrix-Vorgabe).
+//
+// Accounts (Website-Plan Paket 4): Namen, TLDs, Dateien, Apps und neue Token gehoeren dem Wallet und liegen auf Account 1. Token und
+// NFTs halten, verschicken und handeln kann jeder Account fuer sich: dafuer bekommt mbtoken.js den offenen.
 
-import * as U from './upload.js?v=19';
+import * as U from './upload.js?v=20';
 import * as T from './ordtx.js?v=3';
-import * as K from './mbtoken.js?v=3';
-import * as KIT from './kit.js?v=1';
+import * as K from './mbtoken.js?v=4';
+import * as KIT from './kit.js?v=2';
+import * as MB from './moonbrix.js?v=6';
 
 let X = null;
 export function setup(ctx) {
   X = ctx;
   // Token, NFTs und DEX (mbtoken.js) mit den Helfern von hier
-  K.setup(ctx, { net, kot, unit, unitOn, name: () => NETS[net()], mb, on, myAddr, addrOn, target, toScript, send, sendOn, field, btn, val, showInscription, xa, feeHere, refusal: U.refusal,
+  K.setup(ctx, { net, kot, unit, unitOn, name: () => NETS[net()], mb, on, myAddr: openAddr, mainAddr: myAddr, addrOn, target, toScript,
+    send: (box, c, what, lines, opts) => send(box, c, what, lines, { by: X.pot(), ...opts }), sendOn, field, btn, val, showInscription, xa, feeHere, refusal: U.refusal,
     redraw: (s) => { panes.forEach((p, k) => { if (p.h && k.endsWith(` ${s}`)) p.h = -1; }); if (sub === s) tick(true); }, busy: working });
 }
 
@@ -30,7 +35,7 @@ const cpOf = (n) => (X.chainParams()?.chains || []).find((c) => c.chain === n) |
 const unitOn = (n) => (n === 'kot' ? X.HU : cpOf(n)?.unit || n), unit = () => unitOn(net());
 const coin = (v) => (kot() ? X.pep(v) : `${(v / 1e8).toFixed(8).replace(/\.?0+$/, '')}`);
 function ready() {
-  U.setup({ api: X.api, esc: X.esc, msg: X.msg, toast: X.toast, confirmCard: X.confirmCard, unlock: X.unlock, mbSend: X.mbSend, acct: X.acct, chainParams: X.chainParams });
+  U.setup({ api: X.api, esc: X.esc, msg: X.msg, toast: X.toast, confirmCard: X.confirmCard, unlock: X.unlock, mbSend: X.mbSend, acct: X.acct, accountRow: X.accountRow, chainParams: X.chainParams });
 }
 
 // Der Gebuehrensatz fuer alle MoonBrix-Befehle einer Kette (Nutzer 2026-12-25 und 26, seitdem auch auf Kotia): vorausgefuellt mit
@@ -48,13 +53,14 @@ function rateBox() {
   KIT.feeField({ input: el.querySelector('#mbr'), hint: el.querySelector('#mbrh'), use: el.querySelector('#mbruse'), chain: n, changed: (v) => { if (v) rates.set(n, v); else rates.delete(n); } });
   return el;
 }
-/** Die eigene Adresse auf der Kette: Kotia = das Konto; sonst die SegWit-Adresse (nur entsperrt bekannt) oder null */
-const myAddr = () => addrOn(net());
-function addrOn(n) {
-  if (n === 'kot') return X.me()?.address || null;
-  if (!X.acct() || !cpOf(n)) return null;
+/** Die eigene Adresse auf der Kette, von Account 1 (`openAddr`: vom offenen): Kotia = der Account; sonst seine SegWit-Adresse; null,
+ *  solange die Seite gesperrt ist oder die Kettenparameter fehlen */
+const myAddr = () => addrOn(net()), openAddr = () => addrOn(net(), X.pot());
+function addrOn(n, by = X.acct()) {
+  if (n === 'kot') return by?.address || null;
+  if (!by || !cpOf(n)) return null;
   ready();
-  return U.senderOn(n);
+  return U.senderOn(n, by);
 }
 
 export const PUBLIC_TLD = 'lwq';   // Nutzer 2026-12-19: die oeffentliche TLD von LiteWorlds ist .lwq
@@ -122,7 +128,7 @@ async function sendOn(n, box, c, what, lines, opts) {
   return await U.sendCmd(n, box, c, what, lines, opts) || null;
 }
 
-/** Einen Befehl senden; ok -> Meldung, und der Kasten faengt wieder leer an. `opts`: pay, parent, warn, fee */
+/** Einen Befehl senden; ok -> Meldung, und der Kasten faengt wieder leer an. `opts`: pay, parent, warn, fee, by (sonst Account 1) */
 async function send(box, c, what, lines, opts = {}) {
   return working(async () => {
     try {
@@ -163,7 +169,7 @@ let wait = null, waitTimer = null;
 const CLAIM_EVERY = 10e3, CLAIM_MOST = 3600e3;
 const fullName = (w) => `${w.name}.${PUBLIC_TLD}`;
 /** Der wartende Claim dieses Kontos auf `on` (sonst null) */
-export function claiming(on = net()) { return wait && wait.net === on && wait.addr === (on === 'kot' ? X.me()?.address : myAddr()) ? wait : null; }
+export function claiming(on = net()) { return wait && wait.net === on && wait.addr === addrOn(on) ? wait : null; }
 export const claimText = (w) => `${fullName(w)} is on its way – yours with the next block (IP ${w.ip}).`;
 function watchClaim(w) {
   clearTimeout(waitTimer);
@@ -173,7 +179,7 @@ function watchClaim(w) {
 function claimEnd(text, kind) { clearTimeout(waitTimer); wait = null; X.toast(text, kind); X.named(); }
 async function claimTick(w) {
   if (wait !== w) return;
-  if (!X.me() || Date.now() - w.at > CLAIM_MOST) { clearTimeout(waitTimer); wait = null; if (X.me()) X.named(); return; }
+  if (!X.acct() || Date.now() - w.at > CLAIM_MOST) { clearTimeout(waitTimer); wait = null; if (X.acct()) X.named(); return; }
   const ask = (x) => X.mb('mb_ip', [PUBLIC_TLD, x], w.net === 'kot' ? undefined : w.net);
   const v = await ask(w.ip);
   if (wait !== w || !v) return;
@@ -183,16 +189,21 @@ async function claimTick(w) {
   if (wait === w && other && other.owner !== w.addr) claimEnd(`${fullName(w)} went to someone else. ${w.ip}.${PUBLIC_TLD} is yours: pick another name.`, 'err');
 }
 
-/** Name eingeben -> freie IP auf .lwq claimen und im selben Block benennen. `box` bekommt die Meldungen. */
-export async function claimName(box, raw, onNet) {
+/** Name eingeben -> freie IP auf .lwq claimen und im selben Block benennen. `box` bekommt die Meldungen.
+ *  `opts` (nur Kotia, ganz neues Wallet): `coins` {amount, get()} holt vorher die Coins vom Faucet, alles in einem Block und mit einer
+ *  Bestaetigung; `parent`: die eigene Zahlung, die noch auf ihren Block wartet und schon bezahlen soll */
+export async function claimName(box, raw, onNet, opts = {}) {
   const was = X.chain;
   if (onNet !== undefined) X.chain = () => onNet;   // die Namen-Box links meint immer Kotia
   let going = false;
-  try { going = await working(() => claimOn(box, raw)); } finally { X.chain = was; }
+  try { going = await claimNow(box, raw, opts); } finally { X.chain = was; }
   if (going) X.named();
 }
+/** Ein Name in einem Rutsch sind zwei Zahlungen (mit dem Faucet drei), und die zweite geht ohne Frage hinaus: solange kann niemand
+ *  das Wallet wechseln, sonst bezahlte sie das falsche */
+const claimNow = (...a) => working(async () => { X.setBusy(true); try { return await claimOn(...a); } finally { X.setBusy(false); } });
 /** -> true, wenn ein Claim jetzt auf seinen Block wartet */
-async function claimOn(box, raw) {
+async function claimOn(box, raw, { coins = null, parent = '' } = {}) {
   const name = String(raw || '').trim().toLowerCase();
   if (!okName(name)) return X.msg(box, 'A name has 1–32 of a–z, 0–9, - and _.');
   const now = claiming();
@@ -214,8 +225,9 @@ async function claimOn(box, raw) {
     // (Spec: Befehle gelten in der Reihenfolge der Transaktionen) -> Neuladen verliert nichts (Nutzer 2026-12-19)
     ip = await nextFreeIp(PUBLIC_TLD);
     const fee = feeHere();   // gilt fuer beide
-    const r = await send(box, { cmd: 'ipClaim', tld: PUBLIC_TLD, ip }, `Get ${name}.${PUBLIC_TLD}?`,
-      [['Transaction 1', `claim the free IP ${ip}.${PUBLIC_TLD}`], ['Transaction 2', `name it “${name}” – sent right after this one without asking again (about the same fee), both in the same block`]], { fee });
+    const r = coins ? await withCoins(box, name, ip, fee, coins)
+      : await send(box, { cmd: 'ipClaim', tld: PUBLIC_TLD, ip }, `Get ${name}.${PUBLIC_TLD}?`,
+        [['Transaction 1', `claim the free IP ${ip}.${PUBLIC_TLD}`], ['Transaction 2', `name it “${name}” – sent right after this one without asking again (about the same fee), both in the same block`]], { fee, parent });
     if (!r || !r.txid) return;
     const w = { net: net(), addr: me, name, ip, at: Date.now() };
     watchClaim(w);
@@ -232,6 +244,29 @@ async function claimOn(box, raw) {
   X.msg(box, '', 'muted');
   if (await send(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, `Name ${ip}.${PUBLIC_TLD} “${name}”?`, [['IP', `${ip}.${PUBLIC_TLD} → ${name}.${PUBLIC_TLD}`]])) {
     X.msg(box, `${name}.${PUBLIC_TLD} – yours with the next block.`, 'ok');
+  }
+}
+
+/** Coins vom Faucet holen und mit ihnen gleich die IP claimen: das Wechselgeld bezahlt danach den Namen -> {txid} des Claims oder null */
+async function withCoins(box, name, ip, fee, coins) {
+  const one = { cmd: 'ipClaim', tld: PUBLIC_TLD, ip }, full = `${name}.${PUBLIC_TLD}`;
+  const size = [one, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }].reduce((a, c) => a + 210 + MB.encode(c).length, 0);   // je Transaktion ein Eingang
+  await KIT.feeFor(net(), fee);
+  for (let ok = 'again'; ok === 'again';) {
+    const cost = Math.ceil(size * fee.rate);
+    if (cost + 1e6 > coins.amount) throw new Error('The network fee is too high for the free coins.');
+    ok = await KIT.askFee(fee, (f) => X.confirmCard(box, `Get ${full} for free?`, [['You get', `${coin(coins.amount)} ${unit()} from the faucet`], ['Your name', `${full} (IP ${ip})`],
+      ['Fee', `about ${coin(cost)} ${unit()} for two transactions, paid from these coins`], ['Left for you', `about ${coin(coins.amount - cost)} ${unit()}`]], 'Get it free', { fee: f }));   // ohne die rote Echtgeld-Warnung: bezahlt wird nur aus dem Geschenk
+    if (!ok) return null;
+  }
+  X.msg(box, 'Getting your free coins …', 'wait');
+  const got = await coins.get();
+  X.msg(box, 'Your coins are on their way. Requesting your name …', 'wait');
+  for (let n = 1; ; n++) {
+    try { return await sendRaw(box, one, { parent: got.txid, ask: false, fee }); } catch (err) {
+      if (n < 4 && /not in the mempool/.test(err.message)) { await new Promise((r) => { setTimeout(r, 1500); }); continue; }   // der Knoten hat die Zahlung noch nicht einsortiert
+      throw new Error(`Your ${coin(coins.amount)} ${unit()} are on their way, but the name could not be requested yet (${err.message}). Enter it again after the next block.`);
+    }
   }
 }
 
@@ -297,11 +332,14 @@ export function draw(view, act) {
   }
   view.innerHTML = `<div class="chips" id="mbsub">${SUBS.map(([k, t]) => `<button type="button" data-s="${k}" class="${k === sub ? 'on' : ''}">${t}</button>`).join('')}</div>`;
   view.querySelectorAll('[data-s]').forEach((b) => { b.onclick = () => { sub = b.dataset.s; draw(view, act); }; });
-  const fn = { names, tlds, tok: K.tokens, nft: K.nfts, dex: K.dex, files, apps, proto }[sub], key = `${net()} ${myAddr()} ${sub}`;
+  const fn = { names, tlds, tok: K.tokens, nft: K.nfts, dex: K.dex, files, apps, proto }[sub], each = ['tok', 'nft', 'dex'].includes(sub), key = `${net()} ${each ? openAddr() : myAddr()} ${sub}`;
   if (!kot()) X.loadParams().catch(() => {});
   const old = panes.get(key)?.h ? panes.get(key) : null, p = old || { v: document.createElement('div'), a: document.createElement('div'), h: 0 };
   panes.set(key, p);
   cur = { view, act, p, fn };
+  if (!each && X.pot().n) {   // ein anderer Account ist offen: was hier steht, gehoert dem Wallet
+    view.insertAdjacentHTML('beforeend', '<p class="muted small">Names, TLDs, files and apps belong to the whole wallet. They live on Account 1, and it pays for them.</p>');
+  }
   view.append(p.v);
   act.replaceChildren(...(sub === 'proto' ? [] : [rateBox()]), p.a);
   if (old) return tick();
@@ -342,7 +380,7 @@ async function names(v, act) {
       } catch (err) { nnm.className = 'msg err small'; nnm.textContent = err.message; }
     }, 350);
   };
-  act.querySelector('#nngo').onclick = () => working(() => claimOn(act.querySelector('#mbn1'), nn.value)).then((going) => { if (going) X.named(); }, (err) => X.msg(act.querySelector('#mbn1'), err.message));
+  act.querySelector('#nngo').onclick = () => claimNow(act.querySelector('#mbn1'), nn.value).then((going) => { if (going) X.named(); }, (err) => X.msg(act.querySelector('#mbn1'), err.message));
   act.querySelector('#ipxgo').onclick = async () => {
     const box = act.querySelector('#mbn2'), s = val(box, 'ipx').toLowerCase();
     const m2 = /^(\d{1,3}(?:\.\d{1,3}){3})\.([a-z0-9-]+)$/.exec(s);
@@ -520,7 +558,7 @@ async function files(v, act, quiet) {
       X.toast(`${f.name} – sent. ${KIT.arrival(fee.rate, fee.level, 'It counts')}`);
       box.querySelector('#ffid').textContent = `id: ${id}`;
       if (act.querySelector('#fid')) act.querySelector('#fid').value = id;
-    } catch (err) { X.msg(box, err.message); } finally { go.disabled = false; } });
+    } catch (err) { X.msg(box, err.message); if (err.begun || !box.isConnected) X.toast(err.message, 'err'); } finally { go.disabled = false; } });
   };
   if (!ips.length) return;
   const box = b2(), on = [['On', `${ip}.${tld}`]];

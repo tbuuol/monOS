@@ -11,8 +11,8 @@
 // Seit 2026-12-26 (Website-Plan, Paket 2): vor dem Sperren wird alles geprueft, auch das KOT fuer die Annahme; eine Karte nennt beide
 // Gebuehren (vorbelegt mit dem Vorschlag fuer den naechsten Block, aenderbar). Der letzte Stand bleibt stehen, bis der neue da ist.
 import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=15';
-import * as K from './kit.js?v=1';
+import * as W from './wallet.js?v=16';
+import * as K from './kit.js?v=2';
 
 let X = null;          // Hilfen aus app.js (setup)
 let ov = null;         // letzte Antwort von /api/swaps
@@ -149,11 +149,12 @@ function heightOf(net) {
 }
 
 // ------------------------------------------------------------------ eigene Adressen
+// Immer Account 1 (Nutzer 2026-12-27): ein Angebot gehoert zum Namen, und die Box prueft die Coins bei dessen Besitzer
 // Auszahlungen: Native SegWit auf tLTC/tBTC, sonst Legacy (auf Kotia die Konto-Adresse)
 function payTo(net) {
   const c = params(net);
   const type = segwit(net) && c.segwit && c.hrp ? 'native' : 'legacy';
-  const key = W.keyFor(X.acct().words, c, type);
+  const key = W.keyFor(X.acct(), c, type);
   const address = W.addressOf(c, type, key);
   const script = type === 'native' ? cat(Uint8Array.of(0x00, 0x14), key.h160) : cat(Uint8Array.of(0x76, 0xa9, 0x14), key.h160, Uint8Array.of(0x88, 0xac));
   return { address, script: hex(script) };
@@ -166,7 +167,7 @@ function payFrom(net, need) {
   const a = list[0];
   if (!a) throw new Error(`Your coins on ${chainOf(net).name} cannot be read right now. Nothing was locked, please try again in a minute.`);
   if (a.confirmed < need) throw new Error(`Not enough confirmed coins on ${chainOf(net).name}: you need ${coins(need)} ${chainOf(net).unit} plus the fee on one address.`);
-  const key = W.keyFor(X.acct().words, c, a.type);
+  const key = W.keyFor(X.acct(), c, a.type);
   if (W.addressOf(c, a.type, key) !== a.address) throw new Error('An address does not match your words – nothing signed.');
   return { address: a.address, type: a.type, key };
 }
@@ -207,6 +208,7 @@ const slow = (fee) => (fee.level && fee.rate < fee.level.start ? SLOW : '');
 /** Eine Sperre bauen (messen, dann genau bezahlen) und pruefen. scriptFor(t) prueft die Zeitsperre, die die Box nennt, und rechnet
  *  daraus das Skript selbst. -> {r, hex, fee, vout} */
 async function buildLock(body, net, rate, scriptFor, value) {
+  if (X.other()) await X.loadWallets();   // ein anderer Account ist offen: die Guthaben von Account 1 holt dann niemand sonst
   const from = net === ACC ? null : payFrom(net, value);
   const sign = (r) => { if (from) return W.signMeasured(r.tx, from.key, r.kind); const h = C.signTx(r.tx, X.acct()); return { hex: h, vsize: h.length / 2 }; };
   let fee = 0, r, signed;
@@ -285,12 +287,35 @@ async function subscribe(ask) {
   await X.api('/api/swaps/push', sub.toJSON());
   return true;
 }
-// nach dem Anmelden still erneuern (die Box kennt das Abo dann sicher)
-let pushChecked = false;
+// Eingeschaltet wird nur durch einen Klick, je Wallet und Browser (Merker "push:on": 1 an, 0 aus). Still erneuert wird nur, was hier
+// eingeschaltet ist: "Turn off" bleibt aus, und die Box erfaehrt nie von selbst, dass zwei Wallets im selben Browser liegen
+let pushChecked = false, renewing = null;
 async function renewPush() {
-  if (pushChecked || !pushable() || Notification.permission !== 'granted') return;
+  if (pushChecked || !pushable() || Notification.permission !== 'granted' || !K.marks.ready()) return;
   pushChecked = true;
-  try { await subscribe(false); } catch { /* egal */ }
+  const want = K.marks.get('push', 'on');
+  if (want == null ? !(ov.push && X.alone()) : !want) return;   // ohne Merker, aber an: von vor Paket 4
+  try { if (await subscribe(false) && want == null) K.marks.set('push', 'on', 1); } catch { /* egal */ }
+}
+const APPLE = () => /iPhone|iPad/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+/** Fuer den Bereich Account: {on: hier an} | {can: laesst sich einschalten, why} | {why: warum nicht} | {off: hier gibt es keine Swaps} */
+export async function pushState() {
+  if (!ov) await load();
+  await renewing;
+  if (!ov.enabled) return { off: true };
+  if (!pushable()) return { why: APPLE() ? 'On an iPhone or iPad this needs the page as an app: Share → Add to Home Screen. Open it from there, sign in, then turn them on here.' : 'This browser cannot receive notifications.' };
+  if (Notification.permission === 'denied') return { why: 'Your browser blocks notifications from this page. Allow them in the browser’s settings for this site, then come back.' };
+  if (ov.push && K.marks.get('push', 'on') === 1 && Notification.permission === 'granted') return { on: true };
+  return { can: true, why: ov.push ? 'On in another browser of yours. You can turn them on here as well.' : '' };
+}
+/** An oder aus, fuer dieses Wallet in diesem Browser. -> ein Satz, wenn dazu noch etwas zu sagen ist */
+export async function setPush(on) {
+  if (on) { await subscribe(true); K.marks.set('push', 'on', 1); await load(); return ''; }
+  const sub = await (await navigator.serviceWorker.getRegistration('/'))?.pushManager.getSubscription();
+  if (sub) await X.api('/api/swaps/unpush', { endpoint: sub.endpoint });
+  K.marks.set('push', 'on', 0);
+  await load();
+  return !ov.push && (ov.open_offer || ov.mine.some((x) => x.active)) ? 'You have an offer or a swap running: look here often enough not to miss your turn.' : '';
 }
 
 // ------------------------------------------------------------------ Daten
@@ -298,7 +323,7 @@ export async function load() {
   const who = X.acct(), r = await X.api('/api/swaps');
   if (who !== X.acct()) return ov;   // inzwischen abgemeldet
   ov = { ...r, mine: r.mine || [] };
-  renewPush();
+  renewing = renewPush();
   return ov;
 }
 
@@ -365,7 +390,7 @@ export function accountSection(el) {
 function drawSection(err = null) {
   if (!ov) return;
   if (!ov.enabled) { put(secEl, ''); return; }
-  if (put(secEl, `<div class="swapsec"><button type="button" class="alt" id="swapopen">Atomic swap</button>${ov.mine.filter(shown).map(card).join('')}</div>`)) {
+  if (put(secEl, `<div class="swapsec"><button type="button" class="alt" id="swapopen">Atomic swap</button>${X.other() ? `<p class="muted small">${FIRST}</p>` : ''}${ov.mine.filter(shown).map(card).join('')}</div>`)) {
     secEl.querySelector('#swapopen').onclick = () => openMask();
     wire(secEl);
   }
@@ -546,7 +571,7 @@ function howText() {
   <p>The taker of an offer creates the secret. Whoever collects first has to publish S on the chain – and with that S the other side can collect too. That is what makes it atomic.</p>
   <h3>Who does what</h3>
   <ol class="timeline">
-    <li><b>Maker (A) posts an offer</b> on the Kotia chain (MoonBrix): “I give n of coin x for m of coin y”, a minimum time d<sub>min</sub> (${lim.dmin}–${lim.dmax} h) and how long the offer is valid (at most 7 days). One open offer per person for now. A needs an @name and notifications switched on.</li>
+    <li><b>Maker (A) posts an offer</b> on the Kotia chain (MoonBrix): “I give n of coin x for m of coin y”, a minimum time d<sub>min</sub> (${lim.dmin}–${lim.dmax} h) and how long the offer is valid (at most 7 days). One open offer per person for now. A needs a name and notifications switched on.</li>
     <li><b>Taker (B) accepts</b> – the box first sends A a silent check notification; only if A’s browser answers within 30 seconds (or A is online right now) can B go on. In one step B picks the time d ≥ d<sub>min</sub>, <b>locks m of coin y</b> on a swap address for A (time lock T<sub>B</sub> ≈ 2·d + 2 hours), signs the refund in advance, and writes the acceptance to the Kotia chain. B’s browser computes the secret S from B’s words; it never leaves the browser before B collects.</li>
     <li><b>A locks n of coin x</b> on a swap address for B (time lock T<sub>A</sub> ≈ d hours) after B’s lock has its confirmations – within 2 hours of the acceptance, otherwise the swap lapses and B gets a refund. A’s browser signs in advance: A’s refund, and A’s collection of B’s coins (still without S).</li>
     <li><b>B collects</b> A’s coins with S (at least one hour before T<sub>A</sub>). The box sees S.</li>
@@ -566,14 +591,16 @@ function howText() {
   <p>No fee for the arcade. You pay the normal network fees: the lock on your chain, the offer/acceptance on Kotia (KOT), and the fee of the collection or refund, which is taken from the coins you receive.</p>`;
 }
 
+const FIRST = 'Swaps run through Account 1: its coins are used, and what you get arrives there.';
 function drawPush(el) {
-  if (!put(el, ov.push ? '<p class="msg ok small">Notifications are on for this account.</p>'
-    : `<p class="msg muted small">Notifications are off. A swap needs them – you must be reachable.</p>
+  const who = X.other() ? `<p class="msg wait small">${FIRST}</p>` : '';
+  if (!put(el, ov.push ? `${who}<p class="msg ok small">Notifications are on for this wallet.</p>`
+    : `${who}<p class="msg muted small">Notifications are off. A swap needs them – you must be reachable.</p>
     <div class="row"><button type="button">Turn on notifications</button></div>`) || ov.push) return;
   const b = el.querySelector('button');
   b.onclick = async () => {
     b.disabled = true;
-    try { await subscribe(true); X.toast('Notifications are on.'); await fresh(); } catch (err) { X.msg(el, err.message); b.disabled = false; }
+    try { await setPush(true); X.toast('Notifications are on.'); await fresh(); } catch (err) { X.msg(el, err.message); b.disabled = false; }
   };
 }
 

@@ -6,8 +6,8 @@
 // "Mono was here" (nur Kotia). Preise in LTC, Vorschlag 1 / 0,1 / 0,01 / 0,001 (Nutzer), im Formular aenderbar.
 // Gesendet wird erst, wenn MoonBrix die Kette bis zur Spitze gelesen hat: vorher ist nicht sicher, dass noch keine
 // andere Aktivierung steht.
-import * as U from './upload.js?v=19';
-import * as K from './kit.js?v=1';
+import * as U from './upload.js?v=20';
+import * as K from './kit.js?v=2';
 
 let X = null;
 export function setup(ctx) { X = ctx; }
@@ -87,7 +87,7 @@ async function showSender(box, n) {
 }
 
 function ready() {
-  U.setup({ api: X.api, esc: X.esc, msg: X.msg, toast: X.toast, confirmCard: X.confirmCard, unlock: X.unlock, mbSend: X.mbSend, acct: X.acct, chainParams: X.chainParams });
+  U.setup({ api: X.api, esc: X.esc, msg: X.msg, toast: X.toast, confirmCard: X.confirmCard, unlock: X.unlock, mbSend: X.mbSend, acct: X.acct, accountRow: X.accountRow, chainParams: X.chainParams });
 }
 
 function stateText(n, h, tip, caught) {

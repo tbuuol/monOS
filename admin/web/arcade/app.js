@@ -7,27 +7,34 @@
 // das Wichtigste in die Mitte; eigene Bestaetigungs-Karte, Meldungen oben rechts, Werteleiste ueberall, Statuslaempchen,
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
 import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=15';
-import * as O from './omni.js?v=22';
-import * as S from './swap.js?v=8';
-import * as D from './ord.js?v=19';
-import * as U from './upload.js?v=19';
-import * as MT from './mbtools.js?v=24';
+import * as W from './wallet.js?v=16';
+import * as O from './omni.js?v=23';
+import * as S from './swap.js?v=9';
+import * as D from './ord.js?v=20';
+import * as U from './upload.js?v=20';
+import * as MT from './mbtools.js?v=25';
 import { qrSvg } from './qr.js?v=1';
-import * as MB from './moonbrix.js?v=5';
-import * as N from './notify.js?v=4';
-import * as MBL from './mbltc.js?v=22';
-import * as MW from './mweb.js?v=12';
+import * as MB from './moonbrix.js?v=6';
+import * as N from './notify.js?v=5';
+import * as MBL from './mbltc.js?v=23';
+import * as MW from './mweb.js?v=13';
 import * as OT from './ordtx.js?v=3';
 import * as RI from './rings.js?v=2';
-import * as OA from './oldaddr.js?v=3';
-import * as MG from './merge.js?v=3';
-import * as K from './kit.js?v=1';
+import * as OA from './oldaddr.js?v=4';
+import * as MG from './merge.js?v=4';
+import * as K from './kit.js?v=2';
+import * as V from './vault.js?v=1';
+import * as SI from './signin.js?v=1';
+import * as AC from './accounts.js?v=1';
 // die Fassung dieser Seite, wie sie in index.html steht: daran merkt ein offener Tab, dass es eine neuere gibt (LW7)
 const VERSION = Number(new URL(import.meta.url).searchParams.get('v') || 0);
-// Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home)
-const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-C.setHome(HOME);
+// Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home). Gefragt wird beim Laden, gebraucht erst beim
+// Anmelden: antwortet die Box gerade nicht, steht die Seite trotzdem sofort da (A17)
+let HOME = null, homeRun = null;
+async function needHome() {
+  if (!HOME) await (homeRun ??= api('/api/home').then((h) => { HOME = h; C.setHome(h); }).finally(() => { homeRun = null; }));
+  return HOME;
+}
 const HU = 'KOT';                  // Einheit der Heimat
 const HN = 'Kotia';                // ihr Name
 const ACC = 'kot';                 // das Konto der Arcade in der Kettenliste (/api/wallets "account")
@@ -39,7 +46,12 @@ let A = null;                      // arc.js, sobald gebraucht
 
 const $ = (s) => document.querySelector(s);
 const P = { L: $('#L'), M: $('#M'), R: $('#R') };   // Inhalte der drei Panels
-let acct = null;      // entsperrtes Konto (nur in diesem Tab): {words, priv, pub, address, login, msg}
+let acct = null;      // das offene Wallet = sein Account 1 (nur in diesem Tab): {words, n: 0, priv, pub, address, login, msg}
+// Der offene Account (Nutzer 2026-12-27): derselbe wie `acct`, oder Account 2, 3 … desselben Wallets mit eigenem Schluessel und
+// eigenen Adressen. Name, Nachrichten, Anmeldung, TLDs, Dateien, Apps, Faucet und Tausch laufen immer ueber `acct`
+let pot = null;
+const pots = new Map();   // Nummer -> Account, damit derselbe auch dasselbe Objekt bleibt
+const potOf = (n) => { if (!n) return acct; if (!pots.has(n)) pots.set(n, W.account(acct, n, HOME.pkh)); return pots.get(n); };
 let timer = null, quickTimer = null;
 const draft = { to: '' };   // halb geschriebener Empfaenger einer neuen Nachricht
 const talks = new Map();    // Gespraech ('' = Posteingang, '+' = neues) -> halb geschriebene Nachricht, nur in diesem Tab (E10)
@@ -47,67 +59,47 @@ const emptyInbox = () => ({ mine: [], seen: new Set(), wait: new Map(), told: ne
 let inbox = emptyInbox();   // entschluesselte Nachrichten (nur in diesem Tab)
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 N.setup({ esc });   // Sicherheits-Fix 2026-12-20 (A-W01): Meldungstexte escapen
-K.setup({ api, esc, live: N.live, full: N.full, chain: (net) => (wallets?.wallets || []).find((w) => w.chain === net) || (chainParams?.chains || []).find((c) => c.chain === net) || (net === ACC ? { chain: ACC, name: HN, unit: HU, testnet: false } : null) });
+K.setup({ api, esc, who: () => acct?.login.pubkey, live: N.live, full: N.full, mine: (address) => AC.nameOf(address), chain: (net) => (wallets?.wallets || []).find((w) => w.chain === net) || (chainParams?.chains || []).find((c) => c.chain === net) || (net === ACC ? { chain: ACC, name: HN, unit: HU, testnet: false } : null) });
+SI.setup({ esc, msg });
 const pep = (s) => (Number(s || 0) / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 });
 const store = {   // nur kleine Merker dieses Browsers (zuletzt geoeffnete Apps); Fehler egal
   get(k, d) { try { return JSON.parse(localStorage.getItem(k) || 'null') ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* egal */ } },
 };
 
-// Anmeldung ohne Nutzerdatenbank (Plan 2026-12-16): die 12 Woerter liegen offen nur im RAM (acct); mit dem Passwort
-// dieses Tabs versiegelt (arcadeSeal: PBKDF2-SHA512 600 000, AES-256-GCM) im sessionStorage (Neuladen = gesperrt, das
-// Passwort entsperrt; Tab zu = weg) und nur auf Wunsch ("Remember on this device") in IndexedDB. Nie im Browser-
-// Speicher: die Woerter offen, Schluessel, Adressen. Das App-Fenster (eigener Tab) bekommt den versiegelten Block
-// ueber BroadcastChannel – im selben Browser, nie ueber das Netz.
-const SEAL = 'arcade-sealed';
-const idb = (mode, fn) => new Promise((res) => {
-  try {
-    const o = indexedDB.open('arcade', 1);
-    o.onupgradeneeded = () => o.result.createObjectStore('kv');
-    o.onerror = () => res(null);
-    o.onsuccess = () => {
-      try { const t = o.result.transaction('kv', mode), r = fn(t.objectStore('kv')); t.oncomplete = () => res(r && 'result' in r ? r.result : null); t.onerror = () => res(null); } catch { res(null); }
-    };
-  } catch { res(null); }
-});
-const sealed = {
-  tab() { try { return JSON.parse(sessionStorage.getItem(SEAL) || 'null'); } catch { return null; } },
-  setTab(b) { try { sessionStorage.setItem(SEAL, JSON.stringify(b)); } catch { /* egal */ } },
-  kept: async () => (await idb('readonly', (st) => st.get(SEAL))) || null,
-  keep: (b) => idb('readwrite', (st) => st.put(b, SEAL)),
-  /** Den Block dieses Tabs vergessen, den gemerkten nur, wenn er zu diesem Konto gehoert: ein anderes, das hier gemerkt ist, bleibt (A1) */
-  async forget(id, ct) {
-    try { sessionStorage.removeItem(SEAL); } catch { /* egal */ }
-    const k = await sealed.kept();
-    if (k && (k.id ? k.id === id : k.sealed === ct)) await idb('readwrite', (st) => st.delete(SEAL));
-  },
-  any: async () => sealed.tab() || await sealed.kept(),
-};
-/** Zu welchem Konto ein versiegelter Block gehoert, steht als Hash dabei (localId): so gilt "Sign out" in allen Tabs genau
- *  fuer dieses Konto, und eine Anmeldung ersetzt kein anderes ungefragt */
-const mark = (blob, a) => ({ ...blob, id: localId(a) });
+// Anmeldung ohne Nutzerdatenbank (Plan 2026-12-16): die 12 Woerter liegen offen nur im RAM (acct), versiegelt mit dem Passwort
+// dieses Tabs im Tresor (vault.js). Das App-Fenster (eigener Tab) bekommt den versiegelten Block ueber BroadcastChannel – im
+// selben Browser, nie ueber das Netz.
 // Die anderen Tabs und App-Fenster dieses Browsers (BroadcastChannel, nie ueber das Netz):
 //   {q:'sealed', id, tab?}  bittet um den versiegelten Block. Sicherheits-Fix 2026-12-21 (A-W03, Nutzer: Rueckfrage): er geht erst
 //                           nach "Allow" in diesem Tab hinaus. Sofort geht nur "asking" zurueck, damit der andere warten kann
 //   {q:'here', id}          ist ein Tab angemeldet? -> {a:'here', id}
-//   {q:'out', acct, ct}     dieses Konto wurde abgemeldet: jeder Tab vergisst seine Kopie (PAE1)
+//   {q:'running', id}       laeuft in einem Tab gerade etwas? -> {a:'running', id, text}
+//   {q:'out', acct, ids, ct} diese Wallets wurden abgemeldet oder entfernt: jeder Tab vergisst seine Kopie (PAE1)
+//   {q:'in', acct}          dieses Wallet ist jetzt angemeldet: Tabs mit denselben Woertern gehen mit, App-Fenster halten an
+//   {q:'vault', n}          in einem Tab kam ein Wallet dazu oder das Passwort ist neu. n: sein Block, verschlossen mit dem Schluessel des
+//                           Tresors: aufmachen kann das nur ein Tab, der ihn schon entsperrt hat
 const others = (() => {
-  let bc = null, asking = null;   // die offene Rueckfrage (nur eine zugleich)
+  let bc = null, asking = null;   // die offene Rueckfrage: {id, fromTab, timer} (nur eine zugleich)
   try { bc = new BroadcastChannel('arcade-seal'); } catch { /* ohne Kanal fragt das App-Fenster nach den 12 Woertern */ }
   const waits = new Map();        // Nummer -> Funktion, die eine Antwort bekommt
   function askHere(id, fromTab) {
+    // wer fragt, hat inzwischen neu geladen und fragt noch einmal: dieselbe Karte, die Antwort geht an die neue Frage
+    if (asking && asking.fromTab === fromTab) { asking.id = id; bc.postMessage({ a: 'asking', id }); return; }
     if (asking) { bc.postMessage({ a: 'denied', id }); return; }
+    const q = asking = { id, fromTab };
     bc.postMessage({ a: 'asking', id });
     const t = document.createElement('div');
     t.className = 'toast ask-seal';
     t.setAttribute('role', 'alertdialog');
     t.innerHTML = `<span>${fromTab ? 'Another arcade tab in this browser wants to use your account (locked with the password of this tab). Allow it only if you just opened it.' : 'An app window in this browser asks for your account (locked with the password of this tab). Allow it only if you just opened an app.'}</span><button type="button" class="yes">Allow</button><button type="button" class="alt no">Deny</button>`;
-    const done = (yes) => {
-      clearTimeout(asking); asking = null; t.remove();
-      const b = sealed.tab();
-      bc.postMessage(yes === true && acct && b ? { a: 'sealed', id, blob: b } : { a: yes === 'timeout' ? 'timeout' : 'denied', id });
+    const done = async (yes) => {
+      clearTimeout(q.timer); asking = null; t.remove();
+      // ein App-Fenster bekommt nur das offene Wallet, ein zweiter Tab alle
+      const b = yes === true && acct ? fromTab ? V.tab() : await V.only(localId()) : null;
+      bc.postMessage(b ? { a: 'sealed', id: q.id, blob: b } : { a: yes === 'timeout' ? 'timeout' : 'denied', id: q.id });
     };
-    asking = setTimeout(() => done('timeout'), 115000);
+    q.timer = setTimeout(() => done('timeout'), 115000);
     t.querySelector('.yes').onclick = () => done(true);
     t.querySelector('.no').onclick = () => done(false);
     $('#toasts').prepend(t);
@@ -123,8 +115,11 @@ const others = (() => {
     if (!d) return;
     if (d.a) { waits.get(d.id)?.(d); return; }
     if (d.q === 'out') { leftElsewhere(d).catch(() => {}); return; }
-    if (typeof d.id !== 'string' || !acct || !sealed.tab()) return;
+    if (d.q === 'vault') { hearing = hearing.then(() => vaultNews(d.n)).catch(() => {}); return; }
+    if (d.q === 'in') { follow(String(d.acct)); return; }
+    if (typeof d.id !== 'string' || !acct || !V.tab()) return;
     if (d.q === 'here') bc.postMessage({ a: 'here', id: d.id.slice(0, 40) });
+    if (d.q === 'running' && K.running()) bc.postMessage({ a: 'running', id: d.id.slice(0, 40), text: K.runningText() });
     if (d.q === 'sealed') askHere(d.id.slice(0, 40), !!d.tab);
   };
   /** Fragen und auf eine Antwort warten; `f` sagt, welche Antwort das Ende ist */
@@ -141,19 +136,44 @@ const others = (() => {
     here: () => ask({ q: 'here' }, 500, () => true),
     /** Den versiegelten Block des anderen Tabs holen (dort "Allow") -> Block, 'denied' oder null */
     seal: () => ask({ q: 'sealed', tab: true }, 1500, (d) => (d.a === 'asking' ? 'wait' : d.a === 'sealed' ? d.blob : d.a === 'timeout' ? null : 'denied')),
-    out: (id, ct) => bc?.postMessage({ q: 'out', acct: id, ct }),
+    /** Laeuft in einem anderen Tab gerade etwas? -> was, oder null */
+    running: () => ask({ q: 'running' }, 300, (d) => d.text || 'Something'),
+    out: (ids, ct = '') => bc?.postMessage({ q: 'out', acct: ids[0], ids, ct }),
+    signedIn: () => bc?.postMessage({ q: 'in', acct: localId() }),
+    vault: (n) => bc?.postMessage({ q: 'vault', n }),
   };
 })();
-/** In einem anderen Tab hat sich dieses Konto abgemeldet: hier bleibt auch nichts stehen */
-async function leftElsewhere({ acct: id, ct }) {
-  const b = sealed.tab(), mineToo = acct ? localId() === id : !!b && (b.id ? b.id === id : b.sealed === ct);
-  if (!mineToo) return;
-  await wipe(id, b?.sealed || ct);
-  toast('Signed out in another tab.');
-  start();
+let hearing = Promise.resolve();
+async function vaultNews(n) {
+  const r = await V.heard(n);
+  if (r === 'password') return relock();
+  if (!r) await V.reread();
+  walletsChanged();
 }
-// Merker dieses Browsers je Konto (App-Zustimmungen, Rueckhol-Notizen): Schluessel = Hash, nie Adresse oder Schluessel
-const localId = (a = acct) => (a ? C.bytesToHex(C.sha256(new TextEncoder().encode(`arcade-local:${a.login.pubkey}`))).slice(0, 24) : '');
+/** In einem anderen Tab gilt jetzt ein neues Passwort: dieser hier sperrt, sobald nichts mehr laeuft. Es gibt immer nur eines */
+function relock() {
+  if (!acct) return;
+  if (switching || busyNow || K.running()) { setTimeout(relock, 1000); return; }
+  V.leave(); closeWallet();
+  lockPane(V.tab(), 'The password was changed in another tab. Please use the new one.');
+}
+/** In einem anderen Tab wurden Wallets abgemeldet oder entfernt: hier bleibt von ihnen auch nichts stehen */
+async function leftElsewhere({ acct: id, ids, ct }) {
+  const gone = Array.isArray(ids) ? ids : [id], b = V.tab();
+  if (!acct) {   // gesperrt: den Block aendern kann nur, wer ihn oeffnet
+    if (!b) return;
+    const of = V.idsOf(b);
+    if (of.length ? of.every((x) => gone.includes(x)) : b.sealed === ct) { await V.forget(gone, ct); hasSeal = false; toast('Signed out in another tab.'); start(); } else if (of.some((x) => gone.includes(x))) V.strike(gone);
+    return;
+  }
+  const left = V.wallets().filter((w) => !gone.includes(w.id));
+  if (left.length === V.wallets().length) return;
+  if (!left.length) { await wipe(gone, ct); toast('Signed out in another tab.'); start(); return; }
+  await V.remove(gone);
+  if (!gone.includes(localId())) walletsChanged(); else if (!switching && !following) await openWallet(left[0].id);
+}
+// Merker dieses Browsers je Wallet (App-Zustimmungen, Rueckhol-Notizen): Schluessel = Hash, nie Adresse oder Schluessel
+const localId = (a = acct) => (a ? V.idOf(a.login.pubkey) : '');
 const grants = { get: (a = acct) => store.get(`arcade-grants:${localId(a)}`, {}), set: (g) => store.set(`arcade-grants:${localId()}`, g) };
 // Anklingeln (rings.js, wie arcade-v1): je App ein Schalter, nur auf der Arcade-Ebene (dort steht das Adressbuch) und nur bei
 // Apps auf tARC und tPEP. Gemerkt nur in diesem Browser, je Konto.
@@ -163,8 +183,10 @@ const ringSync = () => RI.set(!!(me && acct && isArc() && A && me.arc?.address &
 RI.setup({ esc, apps: () => loadApps(), allowed: (card) => !!ringing.get()[card], box: () => $('#toasts'), opened: (a) => recent(appKey(a)),
   known: async (address, tag) => { await A.poll(); return A.contactOf(address, tag); },
   get: async (path) => { const r = await fetch(path, { cache: 'no-store', credentials: 'same-origin' }); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); } });
-// Anzeige-Name: die IP, die das Konto am laengsten haelt (name.tld, MoonBrix), sonst guest<Nummer> (von der Box)
-const myName = () => (!me ? '' : isArc() ? (me.arc?.tag ? `@${me.arc.tag}` : me.guest || me.arc?.guest || 'guest') : me.held || me.guest);
+// Anzeige-Name: der Name, den das Konto am laengsten haelt (name.tld, MoonBrix), in der Arcade-Ebene sein @name. Ohne einen steht dort
+// der Anfang seiner Adresse; "guest" heisst nur, wer nicht angemeldet ist (A19)
+const myName = () => (!me ? '' : (isArc() ? me.arc?.tag && `@${me.arc.tag}` : me.held) || shortOf((isArc() ? me.arc?.address : me.address) || '') || 'Your account');
+const shortOf = (a) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : '');
 let layer = store.get('arcade-layer', 'kotia') === 'arcade' ? 'arcade' : 'kotia';
 const isArc = () => layer === 'arcade';
 const layerName = () => (isArc() ? 'ARCADE' : HN);
@@ -173,12 +195,13 @@ const layerUnit = () => (isArc() ? 'tARC' : HU);
 function subline() { $('#sub').textContent = `monOS · ${isArc() ? 'Account in the Arcade network · ARCADE testnet' : `Account on ${HN}`}`; }
 /** Die Wahl auf der Anmelde- und der Entsperr-Seite */
 const layerChoice = () => `<div class="tabs layer" role="group" aria-label="Layer">${[['kotia', 'Kotia'], ['arcade', 'Arcade']].map(([k, t]) => `<button type="button" data-l="${k}" aria-pressed="${layer === k}" class="${layer === k ? 'on' : ''}">${t}</button>`).join('')}</div><p class="muted small" id="layt"></p>`;
-function layerWire() {
+function layerWire(fresh = false) {
   const show = () => {
     document.querySelectorAll('.layer button').forEach((b) => { b.classList.toggle('on', b.dataset.l === layer); b.setAttribute('aria-pressed', String(b.dataset.l === layer)); });
-    $('#layt').textContent = isArc() ? 'Your @name and messenger of the Arcade network, wallet starts with tARC.' : 'Your name.tld and messenger on Kotia, wallet starts with KOT.';
+    // wer neu ist, soll vorher wissen, dass es fuer tARC hier keinen Faucet gibt (A9)
+    $('#layt').textContent = !isArc() ? 'Your name.tld and messenger on Kotia, wallet starts with KOT.' : `Your @name and messenger of the Arcade network, wallet starts with tARC.${fresh ? ' New here? tARC only comes from someone who has some. Kotia starts with free coins, and you can switch at any time.' : ''}`;
     if ($('#layh')) $('#layh').textContent = `${layerName()} · ${layerUnit()}`;
-    if ($('#layn')) $('#layn').textContent = layerName();
+    if ($('#layn')) { $('#layn').textContent = layerName(); $('#laynet').textContent = isArc() ? 'testnet' : 'mainnet'; }
     subline();
     ticker();
   };
@@ -186,19 +209,18 @@ function layerWire() {
   show();
 }
 /** Was die Arcade-Ebene braucht: ihre Datei und den Stand auf der ARCADE-Chain (me.arc) */
-const arcFile = () => import('./arc.js?v=10');
+const arcFile = () => import('./arc.js?v=11');
 async function loadArc(m) {
   if (!isArc()) return m;
   if (!A) {
     const a = await arcFile();
-    a.setup({ api, esc, pep, msg, toast, confirmCard, copy, loadParams, layout, showPanel, stats, P, me: () => me, acct: () => acct,
+    a.setup({ api, esc, pep, msg, toast, confirmCard, copy, loadParams, layout, showPanel, stats, P, me: () => me, acct: () => acct, account1: () => !pot?.n,
       setBusy: (on) => { busyNow = on; }, reload: () => home(), opened: () => store.get('arcade-recent-apps', []).length > 0,
       arrived: (n) => { if (area() !== 'msgs') { unread += n; navMenu(area()); } toast(n === 1 ? 'New message' : `${n} new messages`); },
       pay: (to) => { curChain = ARC; store.set(chainKey(), curChain); draft4(ARC).to = to; sendName = ''; focusAmount = true; location.hash = 'wallet'; } });
     A = a;
   }
   try { m.arc = await A.load(); } catch (e) { if (e.status === 401) throw e; m.arc = { ...(me?.arc?.address ? me.arc : {}), error: e.message }; }
-  if (!m.guest) m.arc.guest = 'guest';
   return m;
 }
 // Bei der Box anmelden: Unterschrift mit dem Konto-Schluessel und mit der Kotia-Adresse ueber dieselbe Zufallszahl
@@ -206,8 +228,10 @@ async function loadArc(m) {
 /** Die Sitzung liegt im Cookie, und das haben alle Tabs gemeinsam: meldet sich nebenan ein anderes Konto an, antwortet die Box
  *  hier fuer jenes. Dann ist dieser Tab gesperrt, statt Fremdes zu zeigen */
 const foreign = (m) => !!(acct && m?.pubkey && m.pubkey !== acct.login.pubkey);
+let leaving = null;   // eine alte Sitzung wird gerade beendet (boot): erst danach kommt die neue
 async function signIn(a) {
-  const t = W.keyFor(a.words, { chain: 'test', testnet: true }, 'legacy');
+  await leaving;
+  const t = W.keyFor(a, { chain: 'test', testnet: true }, 'legacy');
   const ch = await api('/api/challenge');
   await api('/api/login', { pubkey: a.login.pubkey, address: a.address, coinpub: a.pub, nonce: ch.nonce,
     sig: C.signLogin(a.login.secret, ch.message), coinsig: C.signMessage(a.priv, ch.message),
@@ -233,10 +257,13 @@ async function askTwice(once) {
 // neu an und fragt dasselbe noch einmal (A10); gleichzeitige Fragen teilen sich die Anmeldung. Ausgefuehrt war davon nichts.
 let relog = null;
 const LOST = 'The arcade is restarting or cannot be reached right now.';
+// Jede Anfrage nennt ihr Wallet (Paket 4): die Sitzung im Cookie haben alle Tabs gemeinsam, und nichts darf im falschen landen.
+// Ist es nicht mehr das angemeldete, lehnt die Box ab (409), und dieser Tab geht mit (follow)
+const NOWALLET = /^\/api\/(login|logout|challenge|home)$/, SWITCHED = K.MOVED;
 async function api(path, body, again = false) {
-  const reads = body === undefined || ASKS.test(path);
-  const opt = body === undefined ? { cache: 'no-store', credentials: 'same-origin' }
-    : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+  const reads = body === undefined || ASKS.test(path), who = acct, named = who && !NOWALLET.test(path) ? { 'X-Wallet': who.login.pubkey.slice(0, 16) } : {};
+  const opt = body === undefined ? { cache: 'no-store', credentials: 'same-origin', headers: named }
+    : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...named }, body: JSON.stringify(body) };
   // `began`: der Anfang der Antwort ist da
   const once = async (signal, began) => { const r = await fetch(path, { ...opt, signal }); began?.(); return [r, await r.text()]; };
   // Anmelden und Senden warten ohne Grenze; nach 15 s steht wenigstens da, worauf
@@ -244,6 +271,8 @@ async function api(path, body, again = false) {
   let r, text, j = null;
   try { [r, text] = await (reads ? askTwice(once) : once()); } catch { /* unten */ } finally { if (slow) { clearTimeout(slow); N.live('slow', null); } }
   try { if (r) j = JSON.parse(text); } catch { /* kein JSON: das kam nicht von der Box, sondern vom Webserver davor (K1) */ }
+  // was fuer das vorige Wallet kommt, zeigt niemand mehr an; was gesendet wurde, meldet sich trotzdem
+  if (reads && who && acct !== who) throw Object.assign(new Error(SWITCHED), { status: 409, moved: true });
   if (!j || typeof j !== 'object') {
     lamp('bad', 'Arcade unreachable');
     throw Object.assign(new Error(LOST), { status: r?.status || 0, lost: true, unsure: !reads });
@@ -258,6 +287,7 @@ async function api(path, body, again = false) {
       await relog;
       if (acct === a) return api(path, body, true);
     }
+    if (r.status === 409 && j.wallet) { if (acct === who) follow(V.idOf(j.wallet)); throw Object.assign(new Error(reads ? SWITCHED : 'Another wallet is open in this browser now. Nothing was done.'), { status: 409, moved: true }); }
     const raw = String(j.error || `HTTP ${r.status}`), old = /offer unknown/.test(raw);
     // "offer unknown": beim zweiten Anlauf weg, weil die Box neu startete; sonst kann die Zahlung schon draussen sein (kit.js sendTx)
     const e = new Error(old && again ? 'The arcade was restarted in the meantime. Nothing was sent. Please build it again.' : K.say(raw));
@@ -269,13 +299,19 @@ async function api(path, body, again = false) {
   if (here) lamp('ok', 'Chain in sync');
   return j;
 }
-function msg(el, text, cls = 'err') { const m = el.querySelector(':scope > .msg') || el.appendChild(document.createElement('p')); m.className = `msg ${cls}`; m.textContent = text; }
+function msg(el, text, cls = 'err') {
+  if (text === SWITCHED) return;
+  // die Maske des Vorgangs ist nicht mehr da, oder gleich nicht mehr: ein anderer Tab hat das Wallet gewechselt (dann bleibt es im Meldungsfeld des alten)
+  if (text && (cls === 'err' && following || !el.isConnected && !['wait', 'ok'].includes(cls) && (K.running() || text.startsWith(SWITCHED)))) toast(text, cls === 'err' ? 'err' : 'ok');
+  const m = el.querySelector(':scope > .msg') || el.appendChild(document.createElement('p')); m.className = `msg ${cls}`; m.textContent = text;
+}
 function busy(btn, on) { if (btn) btn.disabled = on; }
 
 // ------------------------------------------------------------------ A2: Meldungen oben rechts (+ ins Laufband)
 const events = [];   // die letzten Meldungen fuers Laufband
 function toast(text, kind = 'ok') {
-  events.unshift({ text, kind }); events.length = Math.min(events.length, 3);
+  if (text === SWITCHED || (events[0]?.text === text && Date.now() - events[0].at < 2000)) return;
+  events.unshift({ text, kind, at: Date.now() }); events.length = Math.min(events.length, 3);
   // entsperrt: ein Fehler bleibt im Feld oben in der Mitte stehen (dort wegklicken); hier nur kurz
   const kept = kind === 'err' && N.ready() && !!N.add({ kind: 'err', text });
   ticker();
@@ -321,7 +357,7 @@ function askPassword(box, why) {
 }
 
 // ------------------------------------------------------------------ Rahmen: Modus-Reiter, Panels, Laufband, Uhr
-const AREAS = [['wallet', 'Wallet'], ['msgs', 'Messages'], ['apps', 'Apps'], ['arcade', 'Arcade']];
+const AREAS = [['wallet', 'Wallet'], ['msgs', 'Messages'], ['apps', 'Apps'], ['arcade', 'Account']];
 // in der Arcade-Ebene dazu die Leute: Profil, Suche, Folgen (arc.js)
 const areas = () => (isArc() ? [...AREAS.slice(0, 2), ['people', 'People'], ...AREAS.slice(2)] : AREAS);
 let me = null;          // letzte Antwort von /api/me
@@ -420,21 +456,24 @@ function showPanel(k) {
   document.body.dataset.panel = k;
   $('#ptabs').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.p === k));
 }
-// Kopfleiste rechts: wer, Guthaben, Abmelden klein daneben (E)
+// Kopfleiste rechts: wer. Dahinter liegen alle Accounts und Wallets, Ebene, Sperren und Abmelden (accounts.js, Paket 4)
 function head() {
-  $('#who').innerHTML = me
-    ? `<b>${esc(myName())}</b>${isArc() ? (me.arc?.tag ? '' : '<small>no @name yet</small>') : me.held ? '' : '<small>no IP yet</small>'}<button type="button" class="link out" id="hdrout">Sign out</button>`
-    : hasSeal ? '<b>Locked</b><small>your password opens it</small>' : '<b>Guest</b><small>not signed in</small>';
-  if ($('#hdrout')) $('#hdrout').onclick = () => { showPanel('M'); askOut(P.M.querySelector('.box') || P.M); };
+  const el = $('#who');
+  if (me && acct) {
+    const none = isArc() ? !me.arc?.tag && 'no @name yet' : !me.held && 'no name yet', at = pot.n ? `Account ${pot.n + 1}` : none || (AC.top() ? 'Account 1' : '');
+    const html = `<button type="button" class="whobtn" id="whobtn" aria-haspopup="menu" aria-expanded="false" title="Accounts and wallets"><b>${esc(myName())}</b>${at ? `<small>${esc(at)}</small>` : ''}<span class="caret" aria-hidden="true">▾</span></button>`;
+    if (el._html !== html) { el.innerHTML = html; el._html = html; AC.button($('#whobtn')); }
+  } else { el.innerHTML = el._html = hasSeal ? '<b>Locked</b><small>your password opens it</small>' : '<b>Guest</b><small>not signed in</small>'; }
   ticker();
 }
 // Laufband: nur was die Seite ohnehin weiss, die letzten Meldungen vorne
 function ticker() {
   const it = events.map((e) => `<b class="${e.kind}">${esc(e.text)}</b>`);
   if (me) {
-    it.push(`Account <b>${esc(myName())}</b>${isArc() ? (me.arc?.tag ? '' : ' (no @name yet)') : me.held ? '' : ' (no IP yet)'}`);
+    it.push(`${pot?.n ? `<b>${esc(myName())}</b> · Account <b>${pot.n + 1}</b>` : `Account <b>${esc(myName())}</b>${isArc() ? (me.arc?.tag ? '' : ' (no @name yet)') : me.held ? '' : ' (no name yet)'}`}`);
     // ein Knoten, der nicht antwortet, ist kein leeres Konto (K2, G8)
-    if (isArc()) { if (me.arc?.address) it.push(me.arc.error ? 'Balance <b>–</b> (the ARCADE node is not answering right now)' : `Balance <b>${pep(me.arc.confirmed)}</b> tARC${me.arc.unconfirmed ? ` · pending <b>${pep(me.arc.unconfirmed)}</b>` : ''}`); }
+    if (pot?.n) { const w = wallets?.wallets?.find((x) => x.chain === (isArc() ? ARC : ACC)); it.push(w?.total != null ? `Balance <b>${pep(w.total)}</b> ${layerUnit()}${w.total_unconfirmed ? ` · pending <b>${pep(w.total_unconfirmed)}</b>` : ''}` : 'Balance <b>loading …</b>'); }
+    else if (isArc()) { if (me.arc?.address) it.push(me.arc.error ? 'Balance <b>–</b> (the ARCADE node is not answering right now)' : `Balance <b>${pep(me.arc.confirmed)}</b> tARC${me.arc.unconfirmed ? ` · pending <b>${pep(me.arc.unconfirmed)}</b>` : ''}`); }
     else it.push(silent(me) ? `Balance <b>–</b> (${esc(HN)} is not answering right now)` : accOpen() ? `Balance <b>${pep(me.confirmed)}</b> ${HU}${me.unconfirmed ? ` · pending <b>${pep(me.unconfirmed)}</b>` : ''}` : acct ? 'Balance <b>loading …</b>' : 'Wallet <b>locked</b> – unlock it in the wallet');
     it.push(unread ? `Messages <b>${unread}</b> new` : 'Messages: nothing new');
   } else {
@@ -454,7 +493,10 @@ function clock() {
 clock();
 setInterval(clock, 1000);
 
-window.addEventListener('hashchange', () => { if (me) openArea(); else if (area() === 'apps') guest(); });
+window.addEventListener('hashchange', () => {
+  if (me) openArea(); else if (acct) return;
+  else if (area() === 'apps' && location.hash) guest(); else if (document.body.dataset.view === 'apps') boot();   // ein Gast geht zurueck: die Startseite (A12)
+});
 
 // Werteleiste unten in der Mitte (A3), fuer jeden Bereich: [Titel, Wert, Einheit]
 function stats(list) {
@@ -540,7 +582,7 @@ function gateSvg(apps) {
 function start() {
   stopTimers();
   me = null;
-  sealed.any().then((b) => { if (!!b !== hasSeal) { hasSeal = !!b; if (!me) { head(); navMenu('in'); } } });
+  V.any().then((b) => { if (!!b !== hasSeal) { hasSeal = !!b; if (!me) { head(); navMenu('in'); } } });
   if (location.hash) { try { window.history.replaceState(null, '', location.pathname); } catch { /* egal */ } }
   layout('in', ['Info', 'Sign in', 'Apps']);
   P.L.innerHTML = `<div class="box"><h2>This arcade <span class="hx" id="layh">${esc(layerName())} · ${esc(layerUnit())}</span></h2><div class="gauges" id="gg"><p class="muted small">Loading …</p></div></div>
@@ -549,20 +591,17 @@ function start() {
       <span>Keys</span><b>only in your browser</b>
       <span>Box keeps</span><b>nothing about you</b>
       <span>Other arcades</span><b>same 12 words work</b></div></div>
-    <div class="box wideonly"><h2>New here?</h2><div class="row two"><button type="button" class="alt" id="tosignup2">New 12 words</button><button type="button" class="alt" id="toguest2">Play as guest</button></div></div>
     <div class="box"><h2>Makers <span class="hx" id="mkN"></span></h2><div class="mbars" id="mk"></div></div>
     <div class="box fill"><h2>App log <span class="hx">version · app · maker</span></h2><div class="applog" id="alog"></div></div>`;
   P.M.innerHTML = `<div class="gate wideonly" id="gate" aria-hidden="true"></div>
-    <div class="ctile tl wideonly"><span class="k">Network <b>testnet</b></span><span class="v" id="layn">${esc(layerName())}</span><i class="bar"><i class="w100"></i></i></div>
+    <div class="ctile tl wideonly"><span class="k">Network <b id="laynet"></b></span><span class="v" id="layn">${esc(layerName())}</span><i class="bar"><i class="w100"></i></i></div>
     <div class="ctile tr wideonly"><span class="k"><b id="ctState">checking</b> System</span><span class="v" id="ctSys">…</span><i class="bar"><i class="w100"></i></i></div>
     <div class="ctile bl wideonly"><span class="k">Apps <b id="ctBox">–</b></span><span class="v" id="ctApps">–</span><i class="bar"><i id="ctAppsBar" class="w5"></i></i></div>
     <div class="ctile br wideonly"><span class="k"><b id="ctWal">–</b> With wallet</span><span class="v" id="ctWalN">–</span><i class="bar"><i id="ctWalBar" class="w5"></i></i></div>
     <div id="pane"></div>`;
   P.R.innerHTML = '<div class="box"><h2>What is here <span class="hx" id="prevN"></span></h2><div id="preview"><p class="muted">Loading …</p></div></div>';
-  $('#tosignup2').onclick = () => words(C.newWords());
-  $('#toguest2').onclick = () => { location.hash = 'apps'; };
   gateState();
-  signinPane();
+  startPane();
   appsPreview();
 }
 // rechte obere Kachel folgt dem Statuslaempchen unten rechts
@@ -600,66 +639,62 @@ async function appsPreview() {
   $('#asguest').onclick = () => { location.hash = 'apps'; };
 }
 
-function signinPane() {
-  $('#pane').innerHTML = `<div class="box hero-box"><h2>Sign in</h2>${layerChoice()}
-    <p class="muted small">Your 12 words are your account – wallet, names and messages, at every arcade. They stay in this browser.</p>
-    <label for="wd">Your 12 words</label><textarea id="wd" rows="3" autocomplete="off" autocapitalize="none" spellcheck="false"></textarea>
-    <div class="row"><button type="button" id="go" class="wide">Next</button></div>
-    <div class="row split"><button type="button" class="link" id="neww">No words yet? Get 12 new ones</button>${hasSeal ? '<button type="button" class="link" id="tolock">Back to “Unlock”</button>' : ''}</div></div>
-    <div class="box narrowonly"><h2>New here?</h2><p class="muted">Get 12 new words, write them down, set a password for this tab.</p>
-    <div class="row"><button type="button" class="alt" id="tosignup">New 12 words</button><button type="button" class="alt" id="toguest">Play as guest</button></div></div>`;
-  layerWire();
-  $('#neww').onclick = $('#tosignup').onclick = () => words(C.newWords());
-  $('#toguest').onclick = () => { location.hash = 'apps'; };
-  if ($('#tolock')) $('#tolock').onclick = () => boot();
-  const go = () => {
-    const box = $('#go').closest('.box'), w = C.normaliseWords($('#wd').value);
-    if (!C.validWords(w)) return msg(box, 'Your 12 words are not right (spelling or order).');
-    $('#wd').value = '';
-    passwordPane(w);
-  };
-  $('#go').onclick = go;
-  $('#wd').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } };
-  if (!matchMedia('(max-width:700px), (orientation:portrait)').matches) $('#wd').focus();
+// Zurueck geht beim Anmelden genau einen Schritt, auch mit der Zurueck-Taste von Browser und Handy (A12): jeder Schritt steht
+// im Verlauf, und die Funktion hier zeichnet den davor
+const steps = [];
+if (window.history.state?.step) window.history.replaceState(null, '');   // mitten in einer Maske neu geladen: ihre Schritte gibt es nicht mehr
+function stepIn(back) { steps.push(back); window.history.pushState({ step: steps.length }, ''); }
+const stepOut = () => window.history.back();
+window.addEventListener('popstate', (e) => { let f = null; while (steps.length > (e.state?.step || 0)) f = steps.pop(); f?.(); });
+/** Am Ziel: die Schritte verschwinden wieder aus dem Verlauf. Fertig, sobald der Browser dort steht (hoechstens eine Sekunde) */
+function stepsDone() {
+  const n = steps.length;
+  steps.length = 0;
+  if (!n) return Promise.resolve();
+  return new Promise((ok) => { window.addEventListener('popstate', () => ok(), { once: true }); setTimeout(ok, 1000); window.history.go(-n); });
 }
 
-// Passwort fuer diesen Tab: versiegelt die Woerter im Browser (sessionStorage, auf Wunsch IndexedDB), dann anmelden
-function passwordPane(w) {
+/** Die Startseite: ein neues Konto oder die 12 Woerter (A14) */
+function startPane() {
   showPanel('M');
-  $('#pane').innerHTML = `<div class="box"><h2>Password for this tab</h2>
-    <p class="muted">It locks your 12 words in this browser: after a reload the page is locked and this password opens it. When you close the tab, you sign in with your 12 words again.</p>
-    <label for="pw">Password (at least ${C.MIN_PASSWORD} characters – a few words in a row work well)</label><input id="pw" type="password" autocomplete="new-password">
-    <label for="pw2">Repeat password</label><input id="pw2" type="password" autocomplete="new-password">
-    <label class="ocheck"><input type="checkbox" id="keep"> Remember on this device</label>
-    <p class="muted small">Off by default. With it, your words stay here encrypted even after you close the tab – anyone who gets to this device can try passwords against them, so use a strong one. Signing out deletes them.</p>
-    <div class="row"><button type="button" id="go">Sign in</button><button type="button" class="alt" id="back">Back</button></div></div>`;
-  $('#back').onclick = () => start();
-  const go = async () => {
-    const box = $('#go').closest('.box'), pw = $('#pw').value;
-    if ([...pw].length < C.MIN_PASSWORD) return msg(box, `The password needs at least ${C.MIN_PASSWORD} characters.`);
-    if (pw !== $('#pw2').value) return msg(box, 'The passwords do not match.');
-    busy($('#go'), true);
-    try {
-      const a = W.homeAccount(w, HOME.pkh), old = [sealed.tab(), await sealed.kept()].find((b) => b && b.id !== localId(a));
-      // hier liegt schon ein anderes Konto: seine Woerter werden erst nach einem Ja ersetzt, und erst wenn die Anmeldung steht (A1)
-      if (old && !await confirmCard(box, 'Replace the account that is locked in this browser?', [], 'Replace it', { warn: old.id
-        ? 'This browser still holds the locked 12 words of another account. They are replaced by the ones you just entered. Do you have the others on paper?'
-        : 'This browser still holds locked 12 words. They are replaced by the ones you just entered. If they belong to another account: do you have them on paper?' })) { msg(box, 'Nothing was changed.', 'muted'); busy($('#go'), false); return; }
-      msg(box, 'Locking your words in this browser (a few seconds) …', 'wait');
-      const blob = mark(await C.arcadeSeal(a.words, pw), a);
-      if (await C.arcadeOpen(blob, pw) !== a.words) throw new Error('Encryption failed.');
-      msg(box, 'Signing in …', 'wait');
-      await signIn(a);
-      sealed.setTab(blob);
-      if ($('#keep').checked) await sealed.keep(blob); else await idb('readwrite', (st) => st.delete(SEAL));
-      forgetWallet();
-      acct = a; hasSeal = true;
-      toast('Signed in');
-      home();
-    } catch (e) { msg(box, e.message); busy($('#go'), false); }
-  };
-  $('#go').onclick = go; $('#pw2').onkeydown = (e) => { if (e.key === 'Enter') go(); };
-  $('#pw').focus();
+  $('#pane').innerHTML = `<div class="box hero-box"><h2>Sign in</h2>${layerChoice()}
+    <p class="muted small">12 words are your account: wallet, name and messages, at every arcade. They stay in this browser.</p>
+    <div class="row"><button type="button" class="wide" id="neww">Create account</button></div>
+    <div class="row"><button type="button" class="wide alt" id="havew">I have 12 words</button></div>
+    <div class="row split"><button type="button" class="link" id="toguest">Play as guest</button>${hasSeal ? '<button type="button" class="link" id="tolock">Back to “Unlock”</button>' : ''}</div></div>`;
+  layerWire(true);
+  $('#neww').onclick = () => { stepIn(startPane); newWords($('#pane'), passwordPane); };
+  $('#havew').onclick = () => { stepIn(startPane); haveWords($('#pane'), passwordPane); };
+  $('#toguest').onclick = () => { location.hash = 'apps'; };
+  if ($('#tolock')) $('#tolock').onclick = () => boot();
+}
+/** 12 neue Woerter zeigen und pruefen, dann `next(Woerter)`; auch fuer "+ Add wallet" */
+function newWords(el, next) { SI.fresh(el, { words: C.newWords(), back: stepOut, step: stepIn, got: next }); }
+/** 12 Woerter eintippen, dann `next(Woerter)`. Zurueck zeigt sie wieder, wie sie dastanden */
+function haveWords(el, next, text = '') { SI.enter(el, { text, back: stepOut, got: (w) => { stepIn(() => haveWords(el, next, w)); next(w); } }); }
+/** Das Passwort fuer diesen Tab, dann anmelden */
+function passwordPane(w) { SI.choose($('#pane'), { back: stepOut, done: (pw, keep, box) => signUp(w, pw, keep, box) }); }
+async function signUp(w, pw, keep, box) {
+  await needHome();
+  const a = W.homeAccount(w, HOME.pkh), id = localId(a);
+  // hier liegen schon andere Woerter: ersetzt werden sie erst nach einem Ja, und erst wenn die Anmeldung steht (A1)
+  const old = [V.tab(), await V.kept()].filter((b) => b && (!V.idsOf(b).length || V.idsOf(b).some((x) => x !== id)))[0];
+  if (old) {
+    const n = V.idsOf(old).filter((x) => x !== id).length;
+    const what = n > 1 ? `the locked 12 words of ${n} other wallets` : n ? 'the locked 12 words of another wallet' : 'locked 12 words';
+    if (!await confirmCard(box, 'Replace what is locked in this browser?', [], 'Replace it', { warn: `This browser still holds ${what}. They are replaced by the ones you just entered. Do you have them on paper?${n ? ' To keep both, cancel, unlock with your password and use “+ Add wallet”.' : ''}` })) return msg(box, 'Nothing was changed.', 'muted');
+  }
+  msg(box, 'Locking your words in this browser …', 'wait');
+  const v = await V.create([a.words], pw);
+  msg(box, 'Signing in …', 'wait');
+  await signIn(a);
+  V.take(v);
+  await (keep ? V.keep() : V.unkeep());
+  enterWallet(a, 0);
+  others.signedIn();
+  await stepsDone();
+  toast('Signed in');
+  home();
 }
 
 // Gesperrt (nach dem Neuladen, oder "gemerkt" auf diesem Geraet): das Passwort oeffnet die Woerter wieder
@@ -672,7 +707,8 @@ function lockPane(blob, why = '') {
     <label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password">
     <div class="row"><button type="button" id="go" class="wide">Unlock</button></div>
     <div class="row split"><button type="button" class="link" id="other">Sign in with 12 words instead</button></div></div>`;
-  P.R.innerHTML = '<div class="box"><h2>Forgot the password?</h2><p class="muted">Sign in with your 12 words again and set a new one.</p></div>';
+  const many = V.idsOf(blob).length;
+  P.R.innerHTML = `<div class="box"><h2>Forgot the password?</h2><p class="muted">Sign in with your 12 words again and set a new one.${many > 1 ? ` This browser holds ${many} wallets: afterwards add the others again with their 12 words.` : ''}</p></div>`;
   layerWire();
   $('#other').onclick = () => start();   // geloescht wird hier nichts (A1)
   if (why) msg($('#go').closest('.box'), why, 'muted');
@@ -685,15 +721,21 @@ function lockPane(blob, why = '') {
       const asked = api('/api/me').catch(() => null);   // null: keine Sitzung (mehr)
       loadParams().catch(() => {});
       if (isArc()) arcFile().catch(() => {});
-      let words;
-      try { words = await C.arcadeOpen(blob, $('#pw').value); } catch { throw new Error('The password is wrong.'); }
-      const a = W.homeAccount(words, HOME.pkh);
-      if (blob.id !== localId(a)) { const was = blob.sealed; blob = mark(blob, a); if ((await sealed.kept())?.sealed === was) await sealed.keep(blob); }   // aeltere Bloecke tragen ihr Konto noch nicht
+      const v = await V.read(blob, $('#pw').value).catch(async (e) => {   // nebenan wurde das Passwort geaendert, als dieser Tab gesperrt war
+        const k = await V.kept();
+        if (!k || k.salt === blob.salt || !V.idsOf(k).some((x) => V.idsOf(blob).includes(x))) throw e;
+        return V.read(k, $('#pw').value);
+      });
+      await needHome();
       let m = await asked;
+      // welches Wallet: das angemeldete (die Sitzung haben alle Tabs gemeinsam), sonst das zuletzt benutzte
+      const at = [m?.pubkey && V.idOf(m.pubkey), lastOpen.tab().id, lastOpen.any().id].map((id) => v.list.find((x) => x.id === id)).find(Boolean) || v.list[0];
+      const a = W.homeAccount(at.words, HOME.pkh);
       if (!m || m.pubkey !== a.login.pubkey || m.address !== a.address || !(m.apps && m.apps.test)) { await signIn(a); m = null; }   // alte Sitzung (Konto 44'/1' vor S4) -> neu anmelden
-      sealed.setTab(blob);
-      forgetWallet();
-      acct = a;
+      V.take(v);
+      if (v.block !== blob && (await V.kept())?.sealed === blob.sealed) await V.keep(); else await V.reread();   // aeltere Bloecke tragen ihr Wallet noch nicht; und nebenan kann eines dazugekommen sein
+      enterWallet(a, lastOpen.account(localId(a)));
+      if (!m) others.signedIn();
       home(m);
     } catch (e) { msg(box, e.message); busy($('#go'), false); }
   };
@@ -705,13 +747,13 @@ function lockPane(blob, why = '') {
 // angemeldet, bleibt dessen Sitzung stehen (A2/E3: frueher meldete ein zweiter Tab den ersten ab); wenn nicht, eine alte
 // Sitzung beenden und anmelden
 async function boot() {
-  const blob = await sealed.any();
+  const blob = await V.any();
   hasSeal = !!blob;
   if (blob) return lockPane(blob);
   me = null;
-  if (await others.here()) { lamp('ok', 'connected'); return area() === 'apps' && location.hash ? guest() : otherTab(); }
-  await api('/api/logout', {}).then(() => lamp('ok', 'ready'), () => {});   // gruen erst nach einer echten Antwort (K1)
-  return area() === 'apps' && location.hash ? guest() : start();
+  if (area() === 'apps' && location.hash) guest(); else start();   // sofort; der Rest laeuft daneben (A17)
+  if (await others.here()) { lamp('ok', 'connected'); if (!acct && $('#havew')) otherTab(); return; }
+  if (!acct) leaving = api('/api/logout', {}).then(() => lamp('ok', 'ready'), () => {});   // gruen erst nach einer echten Antwort (K1)
 }
 /** Ein zweiter Tab: das Konto von nebenan benutzen (dort "Allow", hier das Passwort) oder andere Woerter eingeben */
 function otherTab() {
@@ -732,55 +774,156 @@ function otherTab() {
     const b = await others.seal();
     if (!box.isConnected) return;
     if (!b || b === 'denied') { busy($('#usehere'), false); return msg(box, b ? 'The other tab said no.' : 'The other tab did not answer. Is it still open?'); }
-    sealed.setTab(b);
+    V.setTab(b);
     lockPane(b, 'Now the password of the other tab.');
-  };
-}
-
-// Neue 12 Woerter: einmal zeigen, drei davon pruefen, dann das Passwort fuer diesen Tab
-function words(w) {
-  const list = w.split(' '), ask = [1, 5, 9];
-  layout('in', ['Info', 'Your words', 'Check']);
-  P.L.innerHTML = `<div class="box"><h2>New account</h2><p class="muted">These 12 words are your account at every arcade. Once you are in, you can claim ${isArc() ? 'an @name' : 'an IP as your name'}.</p></div>`;
-  P.M.innerHTML = `<div class="box warnbox"><h2>Write down these 12 words</h2>
-    <p>On paper. You can look at them again later with your password (under Arcade). With them you get into your account at any arcade. Whoever has them has your account – and without them it is gone.</p>
-    <div class="words">${list.map((x) => `<span>${esc(x)}</span>`).join('')}</div>
-    <div class="row onlysmall"><button type="button" class="alt" id="tocheck">Continue to check</button></div></div>`;
-  P.R.innerHTML = `<div class="box"><h2>Check</h2>${ask.map((i) => `<label>Word ${i + 1}</label><input data-i="${i}" autocomplete="off" autocapitalize="none" spellcheck="false">`).join('')}
-    <div class="row"><button type="button" id="ok">Next</button><button type="button" class="alt" id="back">Back</button></div></div>`;
-  $('#tocheck').onclick = () => showPanel('R');
-  $('#back').onclick = () => start();
-  $('#ok').onclick = () => {
-    const box = $('#ok').closest('.box');
-    for (const inp of P.R.querySelectorAll('input[data-i]')) if (inp.value.trim().toLowerCase() !== list[+inp.dataset.i]) return msg(box, `Word ${+inp.dataset.i + 1} is not right.`);
-    layout('in', ['Info', 'Password', 'Apps']);
-    P.M.innerHTML = '<div id="pane"></div>';
-    passwordPane(w);
   };
 }
 
 // ------------------------------------------------------------------ Angemeldet: vier Bereiche
 let againT = null;
-/** Nebenan hat sich ein anderes Konto angemeldet: die Sitzung gehoert jetzt jenem */
+// Wo zuletzt gearbeitet wurde: {id: Wallet (Hash), n: {Wallet: Account-Nummer}}, je Tab und fuer den Browser
+const lastOpen = {
+  tab() { try { return JSON.parse(sessionStorage.getItem('arcade-open') || 'null') || {}; } catch { return {}; } },
+  any: () => store.get('arcade-open', {}),
+  account(id) { return lastOpen.tab().n?.[id] ?? lastOpen.any().n?.[id] ?? 0; },
+  put(id, n) {
+    const add = (o) => ({ id, n: { ...o.n, [id]: n } });
+    try { sessionStorage.setItem('arcade-open', JSON.stringify(add(lastOpen.tab()))); } catch { /* egal */ }
+    store.set('arcade-open', add(lastOpen.any()));
+  },
+  forget(ids) {
+    const cut = (o) => ({ id: ids.includes(o.id) ? '' : o.id, n: Object.fromEntries(Object.entries(o.n || {}).filter(([k]) => !ids.includes(k))) });
+    try { sessionStorage.setItem('arcade-open', JSON.stringify(cut(lastOpen.tab()))); } catch { /* egal */ }
+    store.set('arcade-open', cut(lastOpen.any()));
+  },
+};
+let wantN = null;       // der Account, den home() zeigt, sobald die Merker dieses Wallets offen sind
+/** Ab jetzt ist dieses Wallet offen; gezeigt wird es mit home() */
+function enterWallet(a, n) { forgetWallet(); pots.clear(); acct = pot = a; wantN = n; hasSeal = true; }
+
+// ---- Wechsel (Nutzer 2026-12-27): alle Wallets liegen im selben Tresor, darum ohne Passwort. Die Sitzung bei der Box haben alle
+// Tabs dieses Browsers gemeinsam: sie zeigen immer dasselbe Wallet, der Account kann in jedem Tab ein anderer sein
+let switching = false, following = null;
+/** Ein anderes Wallet aus dem Tresor oeffnen. Erst die Anmeldung, dann alles auf einmal: scheitert sie, bleibt das alte offen.
+ *  `n`: der Account (sonst der letzte dort), `signed`: ein anderer Tab hat es schon angemeldet */
+async function openWallet(id, { n = null, signed = false } = {}) {
+  const words = V.wordsOf(id), was = acct;
+  if (!acct || switching || !words || id === localId()) return false;
+  switching = true;
+  document.querySelectorAll('.app .ask').forEach((x) => x.remove());   // eine offene Rueckfrage ist damit abgebrochen
+  N.live('wallet', { kind: 'wait', text: 'Opening the other wallet …' });
+  try {
+    const a = W.homeAccount(words, HOME.pkh);
+    return await K.still(async () => {
+      if (!signed) await signIn(a);
+      if (acct !== was) return false;   // inzwischen gesperrt
+      closeWallet();
+      P.M.innerHTML = '<div class="box"><p class="muted">Opening the other wallet …</p></div>';
+      enterWallet(a, n ?? lastOpen.account(id));
+      if (!signed) others.signedIn();
+      await home();   // danach ist auch das Meldungsfeld des neuen Wallets da: was angehalten hat, sagt es dort
+      return true;
+    });
+  } catch (e) { toast(`The other wallet could not be opened. ${e.message}`, 'err'); return false; } finally { switching = false; N.live('wallet', null); }
+}
+/** Vor einem Wechsel: eine offene Rueckfrage ist abgebrochen. Wird hier gerade etwas gebaut oder gesendet, geht das vor -> false */
+async function quiet() {
+  document.querySelectorAll('.app .ask').forEach((x) => x.remove());
+  for (let i = 0; busyNow && i < 20; i++) await new Promise((ok) => setTimeout(ok, 25));   // wer fragte, raeumt noch auf
+  if (busyNow) toast('Please wait until the current step is done.', 'wait');
+  return !busyNow;
+}
+/** Der Nutzer will ein anderes Wallet: laeuft hier oder in einem anderen Tab noch etwas, erst nachfragen. `box`: wo gefragt wird */
+async function askWallet(id, opt = {}) {
+  if (!await quiet()) return false;
+  const busyText = K.running() ? K.runningText() : await others.running();
+  if (busyText) {
+    const box = P.M.querySelector('.box') || P.M;
+    showPanel('M');
+    if (!await confirmCard(box, 'Open the other wallet now?', [['Still running', busyText]], 'Switch anyway', { warn: 'What is still running belongs to the wallet that is open now. It may stop halfway: what is already sent stays sent.' })) return false;
+  }
+  return openWallet(id, opt);
+}
+/** Ein anderer Tab hat ein anderes Wallet angemeldet. Kennt dieser Tab dessen Woerter, geht er mit; sonst sperrt er. Fremdes zeigt
+ *  er nie. Was hier noch laeuft, nimmt die Box ohnehin nicht mehr an: es haelt an und sagt es */
+async function follow(id) {
+  if (!acct || switching || following === id) return;
+  following = id === localId() ? null : id;
+  if (!following) return;
+  await hearing;
+  await V.reread();
+  const go = () => {
+    if (following !== id) return;
+    if (!acct || id === localId()) { following = null; return; }
+    document.querySelectorAll('.app .ask').forEach((x) => x.remove());
+    if (switching || busyNow) { setTimeout(go, 1000); return; }
+    following = null;
+    if (V.wordsOf(id)) openWallet(id, { signed: true }); else lockedByOther();
+  };
+  go();
+}
+/** Einen anderen Account desselben Wallets oeffnen: keine Anmeldung, nur andere Adressen. Was noch laeuft, bleibt bei dem
+ *  Account, der es angefangen hat */
+function openAccount(n) {
+  if (!acct || !Number.isInteger(n) || n < 0 || n > AC.top()) return;
+  if (n !== pot.n) {
+    const was = document.body.dataset.view === 'wallet' && $('#acctbox') ? spot() : null;
+    if (was) keepSpots(was, MR);
+    pot = potOf(n);
+    lastOpen.put(localId(), n);
+    // der Entwurf beim Senden bleibt stehen, nur nicht an sich selbst; "All" galt dem anderen Account
+    for (const d of Object.values(drafts)) { if (AC.nameOf(d.to) === `Account ${n + 1}`) d.to = ''; if (d.all) Object.assign(d, { all: false, amount: '' }); }
+    wallets = walletsOf.get(pot.address) || null;
+    document.querySelectorAll('.app .ask').forEach((x) => x.remove());
+    head();
+  }
+  if (area() !== 'wallet') { location.hash = 'wallet'; return; }
+  if (!me || document.body.dataset.view !== 'wallet') return;
+  walletArea();
+  P.M.scrollTop = P.R.scrollTop = 0;
+  backToSpots(spot());
+}
+/** Kotia oder Arcade, ohne Neuladen und ohne Passwort (Nutzer 2026-12-26, Frage 8) */
+async function openLayer(l) {
+  if (l === layer || !acct || !await quiet()) return;
+  layer = l; store.set('arcade-layer', l);
+  curChain = startChain();
+  subline();
+  P.L.innerHTML = '';   // links steht je Ebene etwas anderes: der Rahmen faengt neu an
+  if (location.hash === '#people') { try { window.history.replaceState(null, '', '#wallet'); } catch { /* egal */ } }
+  await home();
+}
+/** In der Liste der Wallets hat sich etwas geaendert (auch in einem anderen Tab) */
+function walletsChanged() {
+  head();
+  if ($('#wallist')) AC.drawList();
+  if ($('#acctn')) accountTag();
+}
+const accountTag = () => { $('#acctn').textContent = AC.top() ? `Account ${pot.n + 1}` : ''; };
+/** Nebenan ist ein Wallet angemeldet, dessen Woerter dieser Tab nicht hat */
 async function lockedByOther() {
-  const b = await sealed.any();
-  me = null; acct = null; forgetWallet();
+  const b = await V.any();
+  V.leave(); closeWallet();
   if (b) lockPane(b, 'Another account signed in in another tab of this browser. Your password brings this one back.'); else start();
 }
 /** `got`: die Antwort von /api/me, wenn sie gerade erst kam (Entsperren) */
 async function home(got = null) {
   stopTimers();
   if (!acct) return boot();
+  const who = acct;
   if (!N.ready()) await N.open(acct.words, localId()).catch(() => {});
   const params = loadParams().catch(() => {});
   if (!K.marks.ready()) await K.marks.open(acct.words, localId()).catch(() => {});
+  if (acct !== who) return;
+  if (wantN != null) { pot = potOf(Math.min(wantN, AC.top())); wantN = null; lastOpen.put(localId(), pot.n); }
   try {
     const m = got || await api('/api/me');
-    if (foreign(m)) return lockedByOther();
+    if (foreign(m)) return follow(V.idOf(m.pubkey));
     me = keepName(await loadArc(m)); await params;
   } catch (e) {
+    if (acct !== who || e.status === 409) return;   // ein anderes Wallet ist offen: follow() macht weiter
     // die Box kennt das Konto nicht mehr und nimmt auch die Anmeldung nicht an: sperren. Alles andere geht vorbei (K5)
-    if (e.refused || e.status === 401) { me = null; acct = null; return boot(); }
+    if (e.refused || e.status === 401) { V.leave(); closeWallet(); return boot(); }
     me = null;
     layout('wallet', ['Info', 'Connection', '–']);
     P.M.innerHTML = `<div class="box"><h2>No connection</h2><p class="msg err">${esc(e.message)}</p><p class="muted" id="againt">Trying again by itself …</p><div class="row"><button type="button" id="again">Try now</button></div></div>`;
@@ -800,16 +943,17 @@ const sigOf = (m) => JSON.stringify([m.held, m.pending, m.confirmed, m.unconfirm
  *  jeder Wechsel erst auf /api/me); `ask`: danach still nachfragen */
 function openArea(ask = true) {
   stopTimers();
+  steps.length = 0;   // eine angefangene Maske ("+ Add wallet") ist verlassen
   const a = area();
   if (!wallets && a !== 'wallet') loadWallets();   // Kopfzeile: Guthaben erst, wenn die Adressen abgeleitet sind
   if (a === 'msgs') unread = 0;
-  ({ wallet: walletArea, msgs: isArc() ? A.area : msgsArea, people: () => A.people(), apps: appsArea, arcade: arcadeArea })[a]();
+  ({ wallet: walletArea, msgs: isArc() ? A.area : msgsArea, people: () => A.people(), apps: appsArea, arcade: accountArea })[a]();
   backToSpots(a);
   pulse = async () => {
     if (resting()) return;
     try {
       const got = await api('/api/me');
-      if (foreign(got)) return lockedByOther();
+      if (foreign(got)) return follow(V.idOf(got.pubkey));
       const now = keepName(await loadArc(got));
       const sig = sigOf(now), changed = sig !== meSig;
       me = now;
@@ -834,7 +978,7 @@ function openArea(ask = true) {
 // Nichts gefragt wird, solange der Tab nicht zu sehen ist, eine Rueckfrage offen steht oder gerade gesendet wird
 let freshTimer = null, pulse = null, backAt = 0;
 function stopTimers() { clearInterval(timer); clearInterval(quickTimer); clearInterval(freshTimer); }
-const resting = () => document.hidden || busyNow || !!document.querySelector('.ask');
+const resting = () => document.hidden || busyNow || !!document.querySelector('.app .ask');
 function freshen() {
   if (!me || !acct || resting()) return;
   if (area() !== 'wallet' || !$('#chainsel')) { if (!wallets && !walletsRun) loadWallets(); return; }
@@ -870,7 +1014,8 @@ function guest() {
 const chainKey = () => (isArc() ? 'arcade-chain-arc' : 'arcade-chain');
 const startChain = () => (isArc() ? store.get(chainKey(), ARC) : ((c) => (c === 'test' || c === 'arctest' ? ACC : c))(store.get(chainKey(), ACC)));
 let curChain = startChain();
-let wallets = null;       // letzte Antwort von /api/wallets
+let wallets = null;       // letzte Antwort von /api/wallets fuer den offenen Account
+const walletsOf = new Map();   // Kotia-Adresse eines Accounts -> seine letzte Antwort: beim Wechseln steht sie sofort da
 let chainParams = null;   // /api/chainparams
 // Testnet oder echtes Geld: sagt die Box je Kette ("testnet", aus TESTNETS in admin/src/wallets.rs); unbekannt = echtes Geld
 const cw = () => (wallets?.wallets || []).find((w) => w.chain === curChain) || null;
@@ -911,7 +1056,7 @@ if (!['coins', 'tokens', 'ord', 'mb'].includes(coinTab)) coinTab = 'coins';
 let omniReady = false;
 let ordReady = false;
 let mtReady = false;
-MW.setup({ api, esc, acct: () => acct, changed: () => {
+MW.setup({ api, esc, acct: () => pot, top: () => AC.top(), found: (chain, n) => AC.found(chain, n), changed: () => {
   if (area() !== 'wallet' || !MW.CHAINS.includes(curChain) || !$('#kbody')) return;
   drawKonto();
   if (isMw()) drawCoinsMw();
@@ -925,11 +1070,11 @@ function coinTabs() {
   if (!['coins', 'tokens', 'ord', 'mb'].includes(coinTab) || (!hasTokens() && coinTab === 'tokens') || (!hasOrd() && coinTab === 'ord') || (!hasMb() && coinTab === 'mb')) coinTab = 'coins';
   if (!omniReady) {
     omniReady = true;
-    O.setup({ api, esc, msg, toast, confirmCard, unlock, txLink, cw, curType, setType, panel: showPanel, acct: () => acct, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; } });
+    O.setup({ api, esc, msg, toast, confirmCard, unlock, txLink, cw, curType, setType, panel: showPanel, acct: () => pot, all: () => AC.accounts(), own: AC.own, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; } });
   }
   if (!ordReady) {
     ordReady = true;
-    D.setup({ api, esc, msg, toast, note: N, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; } });
+    D.setup({ api, esc, msg, toast, note: N, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, pot: () => pot, all: () => AC.accounts(), own: AC.own, openAccount, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; } });
   }
   const show = () => {
     const tok = coinTab === 'tokens';
@@ -958,12 +1103,12 @@ function mtSetup() {
   if (mtReady) return;
   mtReady = true;
   MT.setup({ mb, mbSend, named: namedNow, esc, msg, toast, pep, HU, me: () => me, kotAddress, p2pkhScript, feeFields, readFees, priceLines, dustFor, checkDust, ACC,
-    api, confirmCard, unlock, loadParams, localId: () => localId(), acct: () => acct, chainParams: () => chainParams, chain: () => curChain, panel: showPanel,
+    api, confirmCard, unlock, loadParams, localId: () => localId(), acct: () => acct, pot: () => pot, accountRow, own: AC.own, openAccount, chainParams: () => chainParams, chain: () => curChain, panel: showPanel, setBusy: (on) => { busyNow = on; },
     uploadDraw: (el, pick, rate) => publishForm(el, pick, { rate }) });
 }
 /** Die Maske "Publish an app" (upload.js); `rate`: das Gebuehrenfeld des MoonBrix-Reiters, sonst gilt der Vorschlag (D11) */
 async function publishForm(el, pick, { rate = null, back = null } = {}) {
-  U.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, chainParams: () => chainParams });
+  U.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, accountRow, chainParams: () => chainParams });
   try { await loadParams(); } catch (e) { return toast(e.message, 'err'); }
   await U.draw(el, pick, { back, rate });
 }
@@ -998,22 +1143,31 @@ function coinTabsRefresh() {
 // Atomic Swaps (Testnet, swap.js): in der Account-Box nur der Knopf "Atomic swap" und – solange Muenzen gesperrt
 // sind – die Swap-Adressen mit Stand und naechstem Schritt; die Maske (Erklaerung, Angebote, neues Angebot) liegt darueber.
 let swapReady = false;
+function swapSetup() {
+  if (swapReady) return;
+  swapReady = true;
+  S.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, wallets: () => (pot?.n ? walletsOf.get(acct.address) : wallets), loadWallets: loadFirst, other: () => !!pot?.n, alone: () => V.wallets().length < 2, chainParams: () => chainParams, openAccount,
+    setBusy: (on) => { busyNow = on; }, busy: () => busyNow });
+}
 function swapSection() {
-  if (!swapReady) {
-    swapReady = true;
-    S.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, wallets: () => wallets, chainParams: () => chainParams,
-      setBusy: (on) => { busyNow = on; }, busy: () => busyNow });
-  }
+  swapSetup();
   if (!busyNow && !document.getElementById('swapmask')) S.accountSection($('#swapsec'));
+}
+/** Die Guthaben von Account 1, auch wenn gerade ein anderer offen ist: ueber ihn laeuft jeder Tausch */
+async function loadFirst() {
+  const who = acct;
+  if (!pot?.n) { await loadWallets(); return; }
+  const got = await api('/api/wallets', { addrs: await myAddrs(who) });
+  if (acct === who) walletsOf.set(who.address, got);
 }
 // Ist das Konto (Kotia) entsperrt: der Browser hat seine Adresse aus den Woertern abgeleitet und sie passt zum Konto?
 function accOpen() {
   const w = (wallets?.wallets || []).find((x) => x.chain === ACC);
-  return !!(me && w && !w.needs_unlock && (w.addresses || []).some((a) => a.type === 'legacy' && a.address === me.address));
+  return !!(me && pot && w && !w.needs_unlock && (w.addresses || []).some((a) => a.type === 'legacy' && a.address === pot.address));
 }
 
 // Rollstelle je Kette, Adresstyp und Reiter
-const spot = () => `wallet ${curChain} ${curType()} ${curChain === ACC ? kotTab : coinTab}`, MR = ['M', 'R'];
+const spot = () => `wallet ${pot?.n || 0} ${curChain} ${curType()} ${curChain === ACC ? kotTab : coinTab}`, MR = ['M', 'R'];
 /** Eine andere Kette oder ein anderer Adresstyp: der Rahmen bleibt stehen, jedes Feld zeigt sofort den letzten Stand dieses Tabs
  *  und fragt still nach (LW3). `change` stellt die Wahl um */
 function walletSwitch(change) {
@@ -1031,11 +1185,11 @@ function walletArea() {
   // schon hier: links bleibt der Rahmen stehen, Mitte und rechts werden neu gebaut und gleich aus dem Gemerkten gefuellt
   const stay = document.body.dataset.view === 'wallet' && !!$('#acctbox');
   if (!stay) { layout('wallet', ['Wallet', 'Coins', 'Send'], 'L');
-  P.L.innerHTML = `<div id="mbact"></div><div id="mbltc"></div><div id="mbrenew"></div><div class="box" id="acctbox"><h2>Wallet</h2>
+  P.L.innerHTML = `<div id="mbltc"></div><div id="mbrenew"></div><div id="steps"></div><div class="box" id="acctbox"><h2>Wallet <span class="hx" id="acctn"></span></h2>
       <label id="chainlbl">Chain</label><div id="chainsel" class="csel"></div>
       <div class="chips" id="types"></div>
       <div id="kbody"></div><p class="msg wait small hidden" id="stale"></p><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
-    <div id="oldbox"></div><div id="faucet"></div><div id="names"></div><div id="steps"></div>`; }
+    <div id="oldbox"></div><div id="faucet"></div><div id="names"></div>`; }
   P.M.innerHTML = `<div class="box">${hasTabs() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button>${hasTokens() ? '<button type="button" data-t="tokens">Omnilayer</button>' : ''}${hasOrd() ? '<button type="button" data-t="ord">Ordinals</button>' : ''}${hasMb() ? '<button type="button" data-t="mb">MoonBrix</button>' : ''}</div>` : ''}
       <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coinmerge"></div><div id="coins"><p class="muted">Loading …</p></div>
       <p class="muted small" id="coinsnote">The unspent coins of the selected address.</p></div>
@@ -1044,6 +1198,7 @@ function walletArea() {
     <div class="box"><h2>Receive</h2><div id="recv"></div></div>`;
   $('#kbody').dataset.sig = '';
   if (stay) { $('#mbltc').innerHTML = ''; $('#mbrenew').innerHTML = ''; }   // Karten des Protokoll-Besitzers gehoeren zu einer Kette
+  accountTag();
   drawChainSelect();
   drawTypes();
   drawKonto();
@@ -1053,7 +1208,6 @@ function walletArea() {
   sendFormChain();
   if (hasTabs()) coinTabs(); else if (stay) { const pt = (k, t) => { const b = $('#ptabs').querySelector(`[data-p="${k}"]`); if (b) b.textContent = t; }; pt('M', 'Coins'); pt('R', 'Send'); }
   oldBox();
-
   firstSteps();
   swapSection();
   if (focusAmount && $('#sendform') && ($('#pam') || $('#cam'))) {
@@ -1062,19 +1216,18 @@ function walletArea() {
   }
   namesBox();
   faucetBox();
-  actCard();
   ltcActCard();
   renewCard();
 }
 
 // Coins von den alten Arcade-Adressen (oldaddr.js, Nutzer 2026-12-25): der Kasten erscheint nur, wenn dort etwas liegt
 function oldBox() {
-  MG.setup({ api, esc, pep, msg, toast, confirmCard, unlock, acct: () => acct, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; },
+  MG.setup({ api, esc, pep, msg, toast, confirmCard, unlock, acct: () => pot, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; },
     changed: () => { setTimeout(() => { if (area() === 'wallet' && !busyNow) { loadWallets(); loadCoins(); } }, 3000); } });
-  OA.setup({ api, esc, pep, msg, toast, confirmCard, unlock, txLink, acct: () => acct, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; },
+  OA.setup({ api, esc, pep, msg, toast, confirmCard, unlock, txLink, acct: () => acct, off: () => !!pot?.n, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; },
     changed: () => { setTimeout(() => { if (area() === 'wallet' && !busyNow) loadWallets(); }, 5000); } });
   OA.draw();
-  if (wallets) OA.look();   // beim ersten Mal erst nach den Guthaben (loadWallets): das Ableiten haelt die Seite kurz auf
+  if (wallets && !pot.n) OA.look();   // beim ersten Mal erst nach den Guthaben (loadWallets): das Ableiten haelt die Seite kurz auf
 }
 
 // Wallet nach einem neuen Block auffrischen, ohne die Bereiche neu aufzubauen: Konto, Verlauf/Sammlung bzw. Muenzen und die
@@ -1085,7 +1238,6 @@ function walletRefresh() {
   if ($('#coins') && !coinsRun) loadCoins();
   if (!$('#names')?.contains(document.activeElement)) namesBox();
   faucetBox();
-  if (!$('#mbact')?.contains(document.activeElement)) actCard();
   if (!$('#mbltc')?.contains(document.activeElement)) ltcActCard();
   if (!$('#mbrenew')?.contains(document.activeElement)) renewCard();
   firstSteps();
@@ -1252,7 +1404,7 @@ function drawRecv() {
   if (isMw()) return drawRecvMw(el, w);
   const addr = ownAddr();
   if (!addr) { el.innerHTML = `<p class="muted">Loading …</p>`; return; }
-  const held = isArc() ? A.paysTags(curChain) && me.arc?.tag && `@${me.arc.tag}` : curChain === ACC && me.held;
+  const held = pot.n ? '' : isArc() ? A.paysTags(curChain) && me.arc?.tag && `@${me.arc.tag}` : curChain === ACC && me.held;
   el.innerHTML = `<p class="muted">Your ${esc(w?.name || cp()?.name || curChain)} address (${esc(typeName(curType()))})${held ? ` – or simply ${esc(held)}` : ''}.</p>
     <div class="qrbox" id="qr"></div><p class="addr" id="myaddr">${esc(addr)}</p>
     <div class="row"><button type="button" class="alt" id="copy">Copy address</button>${held ? `<button type="button" class="alt" id="copytag">Copy ${esc(held)}</button>` : ''}</div>`;
@@ -1268,36 +1420,96 @@ function drawRecvMw(el, w) {
   el.innerHTML = `<p class="muted">Your ${esc(w?.name || curChain)} address (MWEB).</p>
     <div class="qrbox" id="qr"></div><p class="addr" id="myaddr">${esc(addr)}</p>
     <div class="row"><button type="button" class="alt" id="copy">Copy address</button></div>
-    <p class="muted small">Only wallets with MWEB can pay to it. It is made here from your 12 words and never sent to the box; a name.tld points to your normal addresses.</p>`;
+    <p class="muted small">Only wallets with MWEB can pay to it. It is made here from your 12 words and never sent to the box${pot.n ? '' : '; a name.tld points to your normal addresses'}.</p>`;
   try { $('#qr').innerHTML = qrSvg(addr, `QR code of your address ${addr}`); } catch { $('#qr').remove(); }
   $('#copy').onclick = (e) => copy(addr, e.target);
 }
 
-// "Erste Schritte" als Checkliste, solange nicht alles erledigt ist (je mit Knopf dorthin)
+// "Erste Schritte" (Paket 4): ganz oben, bis alles erledigt ist oder jemand die Liste mit x wegklickt. Jeder Schritt bringt mit, was
+// er braucht: den Knopf fuer die ersten Coins, das Feld fuer den Namen. Solange er hier offen ist, steht er weiter unten nicht noch
+// einmal (Faucet, Name). Geschenkte Coins und Name gehoeren Account 1
+/** Was noch offen ist: {coins, name, app}; null, wenn die Liste nicht zu sehen ist (auch ohne Antwort: "0" waere dann geraten) */
+function stepsOpen() {
+  if (!me || !acct || isArc() || pot.n || !accOpen() || silent(me) || K.marks.get('steps', 'hide')) return null;
+  const s = { coins: !(me.confirmed + me.unconfirmed > 0), name: !me.held, app: !store.get('arcade-recent-apps', []).length };
+  if (s.coins || s.name) { if (!K.marks.get('steps', 'new')) K.marks.set('steps', 'new', 1); return s; }
+  return s.app && K.marks.get('steps', 'new') ? s : null;   // wer schon beides hat und die Liste nie brauchte, ist nicht neu hier
+}
+/** Wie es um das Faucet steht: {free} oder {why: ein Satz} */
+function faucetNow() {
+  const f = faucetSeen;
+  if (!f) return { why: 'Asking the faucet …' };
+  if (f.off || f.balance == null) return { why: 'The faucet cannot be reached right now.' };
+  if (f.wait_until > f.now) return { why: `This account or your internet connection already got coins today. Next in ${inTime(f.wait_until - f.now)}.` };
+  if (f.balance < f.claim + 1e4) return { why: `The faucet is empty. Next refill in ${inTime(f.next_fill - f.now)}.` };
+  return { free: true };
+}
 function firstSteps() {
   const el = $('#steps');
-  if (!el) return;
-  if (isArc()) return A.firstSteps();
-  if (!accOpen() || silent(me)) { el.innerHTML = ''; return; }   // ohne Unlock oder ohne Antwort kein Guthaben, also auch keine Schritte dazu
-  const bal = me.confirmed + me.unconfirmed;
-  const opened = store.get('arcade-recent-apps', []).length > 0;
-  const steps = [
-    { done: bal > 0, t: 'Get coins', how: 'copy' },
-    { done: !!me.held, t: 'Claim an IP (your name)', how: 'claim', need: me.confirmed > 0 },
-    { done: opened, t: 'Open your first app', how: 'apps' },
+  if (!el || el.querySelector('.ask')) return;
+  if (isArc()) { if (pot?.n) putHtml(el, ''); else A.firstSteps(); return; }
+  const s = stepsOpen();
+  if (!s) return putHtml(el, '');
+  const fc = faucetNow(), gift = `${faucetSeen?.claim ? pep(faucetSeen.claim) : '0.1'} ${HU}`, coming = MT.claiming(ACC);
+  // den Namen gibt es, sobald eine Gebuehr bezahlt werden kann: mit Coins im Block, mit denen vom Faucet auch schon davor
+  const can = me.confirmed > 0 || !!faucetTx || (s.coins && fc.free);
+  const items = [
+    [!s.coins, 'Get your first coins', `<div class="row tight">${fc.free ? `<button type="button" class="sm" id="fsget">Get ${esc(gift)}</button>` : ''}<button type="button" class="alt sm" id="fsaddr">Copy address</button></div>
+      <p class="muted small">${esc(fc.free ? `Free ${HU} from this arcade, once every 24 hours.` : `${fc.why} Someone who has ${HU} can also send some to your address.`)}</p>`],
+    [!s.name, 'Choose your name', coming ? `<p class="msg wait small">${esc(MT.claimText(coming))}</p>`
+      : `<div class="inrow"><input id="fsname" aria-label="Your name" autocapitalize="none" spellcheck="false" maxlength="32" placeholder="your name"><span class="muted">.${MT.PUBLIC_TLD}</span><button type="button" class="${s.coins ? 'alt ' : ''}sm" id="fsgo" ${can ? '' : 'disabled'}>${s.coins && fc.free ? 'Get it free' : 'Get it'}</button></div>
+        <p class="msg muted small" id="fsm"></p><p class="muted small">${can ? s.coins ? `The faucet pays: coins and name in one step.` : 'Others pay and write to it.' : s.coins ? `It needs a little ${HU} for the network fee.` : 'Your coins arrive with the next block, then you can get your name here.'}</p>`],
+    [!s.app, 'Open your first app', '<div class="row tight"><button type="button" class="alt sm" id="fsapps">Go to apps</button></div>'],
   ];
-  if (steps.every((s) => s.done)) { el.innerHTML = ''; return; }
-  const n = steps.filter((s) => s.done).length;
-  el.innerHTML = `<div class="box"><h2>First steps <span class="muted small">${n} of ${steps.length}</span></h2><ol class="steps">${steps.map((s, i) => `<li class="${s.done ? 'done' : s.wait ? 'wait' : ''}">
-      <span class="ck" aria-hidden="true">${s.done ? '✓' : i + 1}</span><span class="st">${esc(s.t)}${s.wait ? ' <span class="tag wait">in progress</span>' : ''}</span>
-      ${s.done || s.wait ? '' : `<button type="button" class="alt sm" data-how="${s.how}" ${s.how === 'claim' && !s.need ? `disabled title="Names live on the Kotia chain: get some KOT first (they must be in a block)"` : ''}>${{ copy: 'Copy address', claim: 'Claim', msgs: 'Go to messages', apps: 'Go to apps' }[s.how]}</button>`}</li>`).join('')}</ol></div>`;
-  el.querySelectorAll('button[data-how]').forEach((b) => {
-    b.onclick = () => {
-      if (b.dataset.how === 'copy') copy(me.address, b);
-      else if (b.dataset.how === 'claim') { showPanel('L'); $('#ipc')?.focus(); }
-      else location.hash = b.dataset.how;
-    };
-  });
+  const html = `<div class="box firststeps"><h2>First steps <span class="hx">${items.filter((x) => x[0]).length} of ${items.length}</span><button type="button" class="x" id="fsx" aria-label="Hide this list" title="Hide this list">×</button></h2>
+    <ol class="steps">${items.map(([done, t, more], i) => `<li class="${done ? 'done' : ''}"><span class="ck" aria-hidden="true">${done ? '✓' : i + 1}</span><div class="st"><span>${esc(t)}</span>${done ? '' : more}</div></li>`).join('')}</ol></div>`;
+  if (el._html === html) return;
+  const back = holdField('#fsname');
+  putHtml(el, html);
+  const box = el.querySelector('.box'), on = (sel, h) => { const b = $(sel); if (b) b.onclick = h; };
+  on('#fsx', () => { K.marks.set('steps', 'hide', 1); firstSteps(); faucetBox(); namesBox(); });
+  on('#fsaddr', (e) => copy(me.address, e.target, null));
+  on('#fsget', (e) => coinsFree(box, e.target));
+  on('#fsapps', () => { location.hash = 'apps'; });
+  if ($('#fsname')) {
+    nameField($('#fsname'), $('#fsm'));
+    $('#fsname').onkeydown = (e) => { if (e.key === 'Enter' && !$('#fsgo').disabled) $('#fsgo').click(); };
+    on('#fsgo', () => getName(box, $('#fsname').value, s.coins && fc.free));
+  }
+  back();
+}
+/** Was in einem Feld steht, uebersteht das Neuzeichnen: vorher merken, die zurueckgegebene Funktion setzt es danach ein */
+function holdField(sel) {
+  const i = $(sel), k = i && { v: i.value, on: document.activeElement === i, at: i.selectionStart };
+  return () => {
+    const n = $(sel);
+    if (!n || !k) return;
+    if (k.v) { n.value = k.v; n.oninput?.(); }
+    if (k.on) { n.focus({ preventScroll: true }); n.setSelectionRange(k.at, k.at); }
+  };
+}
+/** Ein Feld fuer einen Namen auf .lwq: beim Tippen steht in `out`, ob er noch frei ist */
+function nameField(inp, out) {
+  let t = null;
+  const say = (text, cls) => { out.className = `msg ${cls} small`; out.textContent = text; };
+  inp.oninput = () => {
+    clearTimeout(t);
+    const v = inp.value.trim().toLowerCase();
+    if (!v) return say('', 'muted');
+    if (!/^[a-z0-9_-]{1,32}$/.test(v)) return say('1–32 of a–z, 0–9, - and _', 'err');
+    t = setTimeout(async () => {
+      try {
+        const [tl, ip] = await Promise.all([tldThere || mb('mb_tld', [MT.PUBLIC_TLD]).then((x) => (tldThere = !!x)), mb('mb_ip', [MT.PUBLIC_TLD, v])]);
+        if (inp.isConnected && inp.value.trim().toLowerCase() === v) say(!tl ? `.${MT.PUBLIC_TLD} does not exist yet – claim it first (MoonBrix tab → TLDs)` : ip ? `${v}.${MT.PUBLIC_TLD} is taken` : `${v}.${MT.PUBLIC_TLD} is free ✓`, !tl || ip ? 'err' : 'ok');
+      } catch (e) { say(e.message, 'err'); }
+    }, 350);
+  };
+}
+/** Den Namen holen. Wer noch keine Coins hat (`free`), bekommt sie im selben Zug aus dem Faucet: eine Karte fuer alles */
+async function getName(box, raw, free = false) {
+  mtSetup();
+  try { await MT.claimName(box, raw, ACC, { coins: free ? { amount: faucetSeen.claim, get: claimCoins } : null, parent: me.confirmed > 0 ? '' : faucetTx }); } catch (e) { msg(box, e.message); }
+  firstSteps(); faucetBox();
 }
 
 async function copy(text, btn, sel = $('#myaddr')) {
@@ -1315,7 +1527,7 @@ async function copy(text, btn, sel = $('#myaddr')) {
 // liegen nur im Speicher dieses Tabs, nach dem Neuladen ist das Wallet wieder gesperrt. Frueher im Browser gemerkte
 // Adressen (arcade-addrs:*) werden geloescht.
 try { Object.keys(localStorage).filter((k) => k.startsWith('arcade-addrs:')).forEach((k) => localStorage.removeItem(k)); } catch { /* egal */ }
-const memAddrs = new Map();
+const memAddrs = new Map();   // Kotia-Adresse eines Accounts -> seine Adressen auf allen Ketten
 let paramsRun = null;
 async function loadParams(again = false) {
   if (chainParams && !again) return chainParams;
@@ -1324,15 +1536,16 @@ async function loadParams(again = false) {
   return chainParams;
 }
 /** Die gewaehlte Adresse, hier aus den 12 Woertern abgeleitet: sie steht fest, bevor die Box zum ersten Mal antwortet */
-const ownAddr = () => (me && memAddrs.get(me.address)?.[curChain]?.[curType()]) || null;
+const ownAddr = () => (me && pot && memAddrs.get(pot.address)?.[curChain]?.[curType()]) || null;
 let addrsRun = null;
-async function myAddrs() {
-  if (!me) return {};
+async function myAddrs(who = pot) {
+  if (!me || !who) return {};
   await loadParams();
-  const mine = () => memAddrs.get(me?.address) || {}, missing = () => !!(me && acct) && (chainParams.chains || []).some((c) => !mine()[c.chain]);
+  const mine = () => memAddrs.get(who.address) || {}, missing = () => (chainParams.chains || []).some((c) => !mine()[c.chain]);
   if (missing()) {
     // erst den Browser zeichnen lassen, dann rechnen; wer gleichzeitig wartet, bekommt dasselbe Ergebnis
-    await (addrsRun ??= new Promise((ok) => setTimeout(ok, 0)).then(() => { if (missing()) memAddrs.set(me.address, W.allAddresses(acct.words, chainParams.chains || [])); }).finally(() => { addrsRun = null; }));
+    if (addrsRun?.who !== who) addrsRun = { who, run: new Promise((ok) => setTimeout(ok, 0)).then(() => { if (missing()) memAddrs.set(who.address, W.allAddresses(who, chainParams.chains || [])); }).finally(() => { if (addrsRun?.who === who) addrsRun = null; }) };
+    await addrsRun.run;
   }
   const have = mine();
   // nur die waehlbaren Typen gehen an die Box (Taproot bleibt im Browser, fuer spaeter)
@@ -1365,14 +1578,16 @@ function keepLast(got) {
   return got;
 }
 async function loadWallets() {
-  const turn = ++walletsTurn, who = acct, asked = Date.now();
+  const turn = ++walletsTurn, who = pot, asked = Date.now();
   let got;
   walletsRun++;
-  try { got = await api('/api/wallets', { addrs: await myAddrs() }); } catch { stale(true); return; } finally { walletsRun--; }
-  if (turn < walletsDone || !me || acct !== who) return;
+  try { got = await api('/api/wallets', { addrs: await myAddrs(who) }); } catch { if (pot === who) stale(true); return; } finally { walletsRun--; }
+  if (!me || !acct || pot !== who) { if (acct && got && who?.words === acct.words) walletsOf.set(who.address, got); return; }   // inzwischen ist ein anderer Account offen
+  if (turn < walletsDone) return;
   walletsDone = turn; walletsAt = Date.now(); stale(false);
   const open = accOpen();
   wallets = keepLast(got);
+  walletsOf.set(who.address, wallets);
   // eine Kette, die es beim Entsperren noch nicht gab: ihre Parameter holen, der naechste Takt leitet dann die Adressen ab
   if (acct && got.wallets?.some((w) => w.needs_unlock)) loadParams(true).catch(() => {});
   head();
@@ -1381,9 +1596,10 @@ async function loadWallets() {
   if (curChain !== ACC && wallets.wallets?.length && !cw()) return walletArea();
   drawChainSelect();
   drawTypes();
-  if (acct) OA.look();
+  if (!pot.n) OA.look();
+  AC.look();
   // erst jetzt ist das Konto offen (direkt nach der Anmeldung): Names-Box und erste Schritte standen noch auf "unlock"
-  if (accOpen() !== open) { namesBox(); firstSteps(); }
+  if (accOpen() !== open) { namesBox(); firstSteps(); faucetBox(); }
   const before = $('#kbody')?.dataset.sig, w = cw(), a = curAddr();
   const sig = JSON.stringify([w?.total, w?.total_unconfirmed, w?.note, w?.as_of, w?.needs_unlock, a?.ready, a?.confirmed, a?.unconfirmed, a?.immature, a?.maturing, a?.maturing_confirmations, a?.held, a?.held_unchecked, a?.status, a?.address, a?.error, !a?.tip ? 0 : a.ready ? newestLeft(a) : Math.floor((100 * (a.height || 0)) / a.tip)]);
   if (before !== sig) {
@@ -1400,7 +1616,7 @@ async function loadWallets() {
 // Index zurueck oder antwortet eine Kette gerade nicht, bleibt die letzte Liste stehen und der Grund darueber (Nutzer 2026-12-26)
 let coinsRun = 0, coinsTurn = 0, coinsAsked = 0;
 const coinsSeen = new Map();   // "Kette Adresse" -> letzte Antwort, nur in diesem Tab
-const forgetWallet = () => { wallets = null; walletsAt = 0; coinsSeen.clear(); spots.clear(); };
+const forgetWallet = () => { wallets = null; walletsAt = 0; walletsOf.clear(); coinsSeen.clear(); spots.clear(); };
 const LAG = 6;                 // so weit darf der Index zurueckliegen, ohne dass etwas anders ist (Box: SEND_LAG)
 /** Die Liste nur neu zeichnen, wenn sie sich geaendert hat */
 /** Nur zeichnen, was sich geaendert hat: sonst springt die Liste und Markiertes geht verloren */
@@ -1483,7 +1699,7 @@ function txLink(chain, txid) {
 /** Betrag, "All" und Gebuehr der beiden Sende-Formulare (`k`: 'c' normal, 'm' MWEB). Was getippt ist, steht im Entwurf der Kette
  *  und uebersteht jeden Wechsel; die Gebuehr ist mit dem Vorschlag fuer den naechsten Block belegt (kit.js) */
 function moneyFields(k, chain, unit) {
-  const d = draft4(chain), at = curType(), am = $(`#${k}am`), allB = $(`#${k}all`), feeI = $(`#${k}fee`);
+  const d = draft4(chain), at = `${pot?.n || 0} ${curType()}`, am = $(`#${k}am`), allB = $(`#${k}all`), feeI = $(`#${k}fee`);
   if (d.all && d.allAt !== at) d.all = false;   // "All" meint die Coins dieser Adresse, nicht die der naechsten
   const show = () => {
     allB.classList.toggle('on', d.all); allB.setAttribute('aria-pressed', String(d.all));
@@ -1512,7 +1728,7 @@ function sendState() {
   return { can, why: can ? '' : !a ? 'Loading your balance …' : a.error || (!a.ready && a.confirmed ? 'Sending works again once the index is at most 6 blocks behind.' : !a.ready && a.status) || 'Sending works once this address has a balance.' };
 }
 /** Wovon die Texte im Formular abhaengen */
-const sendAt = () => JSON.stringify([curChain, curType(), curUnit(), cw()?.name || cp()?.name, cw()?.testnet ?? cp()?.testnet]);
+const sendAt = () => JSON.stringify([pot?.n || 0, curChain, curType(), curUnit(), cw()?.name || cp()?.name, cw()?.testnet ?? cp()?.testnet]);
 /** Neue Guthaben: Knoepfe und Hinweis nachziehen, was schon getippt ist, bleibt stehen (frueher blieb "Next" gesperrt, wenn
  *  jemand vor den Guthaben tippte) */
 function sendFormFresh() {
@@ -1537,7 +1753,7 @@ function sendFormChain() {
   const tagsHere = isArc() && A.paysTags(curChain);   // Arcade-Ebene: tARC und tPEP gehen an @namen
   el.innerHTML = `<p class="muted">${esc(unit)} from your ${esc(typeName(curType()))} address to a ${esc(name)} address.${mainnet ? ' <span class="tag warnt">real money</span>' : ''}</p>
     <label for="cto">To (${tagsHere ? '@name' : 'name.tld'} or ${esc(name)} address${MW.CHAINS.includes(curChain) ? ', or an MWEB address: peg-in' : ''})</label><input id="cto" autocapitalize="none" spellcheck="false" placeholder="${tagsHere ? '@name' : 'name.tld'} or address">
-    <p class="msg muted small" id="ctom"></p>
+    <p class="msg muted small" id="ctom"></p><div class="chips own" id="cown"></div>
     <label for="cam">Amount (${esc(unit)})</label><div class="inrow"><input id="cam" inputmode="decimal" placeholder="e.g. 0.5"><button type="button" class="alt sm" id="call" ${can ? '' : 'disabled'}>All</button></div>
     ${feeHtml('c')}
     <div class="row"><button type="button" id="csend" ${can ? '' : 'disabled'}>Next</button></div>
@@ -1563,9 +1779,11 @@ function sendFormChain() {
   };
   $('#cto').oninput = () => { setDraftTo(chainNow, $('#cto').value); checkCto(); };
   if ($('#cto').value) checkCto();
+  AC.own($('#cown'), $('#cto'), chainNow);
   $('#csend').onclick = async () => {
     const box = $('#sendbox'), typed = $('#cto').value.trim(), { all } = m.d;
     let to = typed, want, rate;
+    const who = pot;   // von diesem Account geht es ab, auch wenn waehrenddessen ein anderer geoeffnet wird
     if (!to) return msg(box, `Please enter ${tagsHere ? 'an @name' : 'a name.tld'} or an address.`);
     try { want = all ? 0n : m.sats(); rate = m.fee.rate(); } catch (e) { return msg(box, e.message); }
     busyNow = true; busy($('#csend'), true);
@@ -1575,7 +1793,7 @@ function sendFormChain() {
       const tag = tagsHere && A.isTag(typed) ? await A.payTo(chainNow, typed) : null;
       if (tag) to = tag.address;
       const from = curAddr().address, type = curType(), c = cp();
-      const key = W.keyFor(acct.words, c, type);
+      const key = W.keyFor(who, c, type);
       if (W.addressOf(c, type, key) !== from) throw new Error('This address does not match your words – nothing sent.');
       // Gebuehr ohne Schaetzung (User 2026-12-01): 1. Durchlauf ohne Gebuehr bauen und signieren, die echte Groesse in vByte
       // ablesen; Gebuehr = vByte x Satz + 1 sat; 2. Durchlauf mit dieser Gebuehr neu bauen und signieren. Aendert sich die
@@ -1608,9 +1826,9 @@ function sendFormChain() {
       const shown = part ? Number(part.arrives) : paid;
       if (!all && !part && BigInt(paid) !== want) throw new Error('The box offered a different amount – nothing sent.');
       if (tag && offer.to !== to) throw new Error('The box offered a different recipient – nothing sent.');
-      const whom = tag ? `@${tag.tag} (${offer.to})` : offer.to_tag ? `${offer.to_tag} (${offer.to})` : offer.to;
+      const whom = tag ? `@${tag.tag} (${offer.to})` : offer.to_tag ? `${offer.to_tag} (${offer.to})` : AC.nameOf(offer.to) ? `${AC.nameOf(offer.to)} (${offer.to})` : offer.to;
       const ok = await confirmCard(box, `${offer.all ? 'All: ' : ''}${part ? 'Peg-in: ' : ''}Send ${pep(shown)} ${offer.unit} to ${whom}?`,
-        [['Chain', name], ['From', `${from} (${W.TYPE_NAMES[type]})`], ['Amount', `${pep(shown)} ${offer.unit}`],
+        [['Chain', name], ['From', `${AC.top() ? `Account ${who.n + 1}: ` : ''}${from} (${W.TYPE_NAMES[type]})`], ['Amount', `${pep(shown)} ${offer.unit}`],
           ...(part ? [['Kind', 'Peg-in (into MWEB)'], ['Arrives on MWEB', `${MW.amount(part.arrives)} ${offer.unit}`], ['MWEB fee', `${MW.amount(part.fee)} ${offer.unit} on top`]] : []),
           ['Fee', `${pep(offer.tx.fee)} ${offer.unit} for ${signed.vsize} vByte`],
           ['Total', `${pep(total)} ${offer.unit}`], ...(offer.all ? [['After', offer.left || curAddr()?.immature ? `coins that are not mature stay${offer.left ? `, and ${offer.left} small ones (too many for one transaction)` : ''}` : offer.held_coins || offer.held_unchecked ? 'only the coins held back stay' : 'the address is empty']] : []),
@@ -1643,7 +1861,7 @@ function sendFormMw(el) {
   el.dataset.mwcan = String(can);
   el.innerHTML = `<p class="muted">${esc(unit)} from your MWEB coins: to an MWEB address (stays private), or to a normal ${esc(name)} address or name.tld (peg-out: arrives in the next block, spendable there after 6 blocks).${mainnet ? ' <span class="tag warnt">real money</span>' : ''}</p>
     <label for="mto">To (MWEB address, name.tld or ${esc(name)} address)</label><input id="mto" autocapitalize="none" spellcheck="false" placeholder="${esc(MW.HRP[curChain] || 'tmweb')}1… / name.tld / address">
-    <p class="msg muted small" id="mtom"></p>
+    <p class="msg muted small" id="mtom"></p><div class="chips own" id="mown"></div>
     <label for="mam">Amount (${esc(unit)})</label><div class="inrow"><input id="mam" inputmode="decimal" placeholder="e.g. 0.5"><button type="button" class="alt sm" id="mall" ${can ? '' : 'disabled'}>All</button></div>
     ${feeHtml('m')}
     <p class="muted small">The MWEB fee is counted as Litecoin does: 100 vByte per MWEB weight (a payment with change weighs 39, at 1 sat/vByte 3,900 sat); a peg-out also pays the bytes of its output.</p>
@@ -1669,9 +1887,11 @@ function sendFormMw(el) {
   let toTimer = null;
   $('#mto').oninput = () => { setDraftTo(chainNow, $('#mto').value); clearTimeout(toTimer); toTimer = setTimeout(checkTo, 350); };
   if ($('#mto').value) checkTo();
+  AC.own($('#mown'), $('#mto'), chainNow, 'mweb');
   $('#msend').onclick = async () => {
     const box = $('#sendbox'), to = $('#mto').value.trim(), { all } = m.d;
     let want, rate;
+    const who = pot;
     if (!to) return msg(box, 'Please enter an MWEB address, a name.tld or an address.');
     try { want = all ? 0n : m.sats(); rate = m.fee.rate(); } catch (e) { return msg(box, e.message); }
     busyNow = true; busy($('#msend'), true);
@@ -1691,10 +1911,10 @@ function sendFormMw(el) {
         if (!all && want < dust) throw new Error(`Too little: at least ${MW.amount(dust)} ${unit} (dust limit for this address).`);
       }
       for (;;) {
-      const p = MW.plan(chainNow, { pegout, amount: want, all, rate });
+      const p = MW.plan(chainNow, { n: who.n, pegout, amount: want, all, rate });
       if (pegout && p.amount < dust) throw new Error(`Too little after the fee: at least ${MW.amount(dust)} ${unit} (dust limit for this address).`);
-      const ok = await confirmCard(box, `${all ? 'All: ' : ''}Send ${MW.amount(p.amount)} ${unit} to ${whom}?`,
-        [['Chain', name], ['From', 'your MWEB coins'], ['Kind', pegout ? 'Peg-out (MWEB → normal address)' : 'MWEB → MWEB'], ['Amount', `${MW.amount(p.amount)} ${unit}`],
+      const ok = await confirmCard(box, `${all ? 'All: ' : ''}Send ${MW.amount(p.amount)} ${unit} to ${AC.nameOf(to) ? `${AC.nameOf(to)} (${whom})` : whom}?`,
+        [['Chain', name], ['From', AC.top() ? `your MWEB coins of Account ${who.n + 1}` : 'your MWEB coins'], ['Kind', pegout ? 'Peg-out (MWEB → normal address)' : 'MWEB → MWEB'], ['Amount', `${MW.amount(p.amount)} ${unit}`],
           ['Fee', `${MW.amount(p.fee)} ${unit}`],
           ['Total', `${MW.amount(p.amount + p.fee)} ${unit}`], ['Change', p.change > 0n ? `${MW.amount(p.change)} ${unit} back to your MWEB` : 'none'],
           ['Arrives', pegout ? 'in the next block, spendable there after 6 blocks' : 'with the next block']],
@@ -1740,7 +1960,7 @@ async function appsArea() {
   // wie Monitor (2026-12-15): Suche + Filter im Kopf der Mitte, Apps als Leisten (Bild links, Text rechts);
   // rechts oben Details, darunter Zuletzt + Hinweis
   // 2026-12-16: unter den Details Zuletzt, Messringe und die Macher (klick = Suche), die Macher wachsen bis unten
-  P.L.innerHTML = `${me ? '<div class="box"><h2>Your apps</h2><p class="muted small">Put a game or app on Kotia, Litecoin, Bitcoin, Litecoin Testnet or Bitcoin Testnet – on one of your IPs.</p><div class="row"><button type="button" class="alt" id="uppub">Publish an app</button></div></div>' : ''}
+  P.L.innerHTML = `${me ? '<div class="box"><h2>Your apps</h2><p class="muted small">Put a game or app on Kotia, Litecoin, Bitcoin, Litecoin Testnet or Bitcoin Testnet – under one of your names.</p><div class="row"><button type="button" class="alt" id="uppub">Publish an app</button></div></div>' : ''}
     <div class="box"><h2>Recently opened</h2><div id="recent"><p class="muted small">Loading …</p></div></div>
     <div class="box"><h2>This arcade <span class="hx">wallet only with consent</span></h2><div class="gauges" id="gg"></div></div>
     <div class="box fill"><h2>Makers <span class="hx">click = search</span></h2><div class="mbars" id="mk"></div></div>`;
@@ -1842,72 +2062,111 @@ async function appsArea() {
   if (had) loadApps(true).then((l) => { if (at.isConnected && JSON.stringify(l) !== JSON.stringify(apps)) { apps = l; all(); } }).catch(() => {});
 }
 
-// ------------------------------------------------------------------ E: Arcade – Konto · Freigaben + Diese Arcade · Sicherheit
-async function arcadeArea() {
-  layout('arcade', ['Account', 'Access', 'Security'], 'M');
-  const held = isArc() ? me.arc?.tag && `@${me.arc.tag}` : me.held;
+// ------------------------------------------------------------------ E: Account (Paket 4): Konto · Wallets, Mitteilungen, Freigaben · dieses Geraet
+async function accountArea() {
+  layout('arcade', ['Account', 'Wallets', 'This device'], 'M');
+  const held = isArc() ? me.arc?.tag && `@${me.arc.tag}` : me.held, first = AC.top() ? ' <span class="muted small">of Account 1</span>' : '';
   P.L.innerHTML = `<div class="box"><h2>Account</h2>
-      <div class="kv"><b>Layer</b><span>${isArc() ? 'Arcade' : 'Kotia'} <span class="muted small">– to change it, reload the page and pick the other one when you unlock</span></span>
-      <b>Name</b><span>${isArc() ? (held ? `${esc(held)} <span class="tag ok">your @name</span>` : `${esc(myName())} <span class="tag">no @name yet</span>`) : held ? `${esc(held)} <span class="tag ok">your IP</span>` : `${esc(me.guest)} <span class="tag">no IP yet</span>`}</span>
-      <b>Address</b><span class="mono small brk">${esc(isArc() ? me.arc?.address || '…' : me.address)}</span>
+      <div class="tabs layer" role="group" aria-label="Layer">${[['kotia', 'Kotia'], ['arcade', 'Arcade']].map(([k, t]) => `<button type="button" data-l="${k}" aria-pressed="${layer === k}" class="${layer === k ? 'on' : ''}">${t}</button>`).join('')}</div>
+      <p class="muted small">Two layers, the same 12 words and coins. Kotia has your name.tld and its messenger, Arcade your @name and its messenger.</p>
+      <div class="kv"><b>Name</b><span>${held ? `${esc(held)} <span class="tag ok">yours</span>` : `${esc(myName())} <span class="tag">${isArc() ? 'no @name yet' : 'no name yet'}</span>`}</span>
+      <b>Address</b><span><span class="mono small brk">${esc(isArc() ? me.arc?.address || '…' : me.address)}</span>${first}</span>
+      <b>Messages</b><span>${held ? `to ${esc(held)}` : isArc() ? 'to your address, or get an @name' : 'only with a name'}</span>
       <b>Sign-in</b><span>your 12 words</span>
-      <b>Sign-in key</b><span class="mono small brk">${esc(me.pubkey.slice(0, 16))}…</span>
-      <b>Messages</b><span>${held ? `to ${esc(held)}` : isArc() ? 'to your address, or claim an @name' : 'only with an IP'}</span></div>
-      <p class="muted small">Your account is your 12 words. They stay in this browser, locked with the password of this tab; the box keeps nothing about you. At other arcades and on other devices you sign in with the same 12 words.</p></div>`;
-  P.M.innerHTML = `<div class="box" id="accbox"><h2>Wallet access</h2><p class="muted">Apps you show your wallet to (address, balance, inscriptions). Sending still asks every time.</p><div id="acc"><p class="muted">Loading …</p></div></div>
+      <b>Sign-in key</b><span class="mono small brk">${esc(me.pubkey.slice(0, 16))}…</span></div>
+      <p class="muted small">Your 12 words stay in this browser, locked with your password; the box keeps nothing about you. At other arcades and on other devices you sign in with the same 12 words.</p></div>
     <div class="box"><h2>This arcade</h2>
       <div class="kv"><b>Address</b><span class="mono">${esc(location.host)}</span>
       <b>System</b><span>monOS</span>
       <b>Network</b><span>${layerName()} · runs on this arcade, every block checked here</span>
       <b>Apps</b><span id="arcapps">…</span></div></div>`;
+  P.M.innerHTML = `<div id="walmask"></div><div class="box" id="walbox"><h2>Your wallets</h2>
+      <p class="muted small">12 words are one wallet with one name. Accounts are separate pots of coins in it. One password opens everything here.</p>
+      <div id="wallist"></div><div class="row"><button type="button" class="alt" id="waladd">+ Add wallet</button></div></div>
+    <div class="box" id="notebox"><h2>Notifications</h2><div id="notes"><p class="muted">Loading …</p></div></div>
+    <div class="box" id="accbox"><h2>Wallet access</h2><p class="muted">Apps you show your wallet to (address, balance, inscriptions). Sending still asks every time.</p><div id="acc"><p class="muted">Loading …</p></div></div>`;
   P.R.innerHTML = `<div class="box" id="keepbox"><h2>This device</h2><p class="muted" id="keeptxt">…</p>
-      <div class="row"><button type="button" class="alt" id="keepgo">…</button></div></div>
-    <div class="box" id="wordsbox"><h2>Your 12 words</h2><p class="muted">Only after the password of this tab, and only here in the browser. Make sure nobody is watching.</p>
-      <div class="row"><button type="button" class="alt" id="showw">Show your 12 words</button></div></div>
-    <div class="box"><h2>Sign out</h2><p class="muted">Ends the session on the box and deletes your locked words from this browser (also “remembered” ones).</p><div class="row"><button type="button" class="alt" id="out">Sign out</button></div></div>`;
-  stats([['Sign-in', '12 words', ''], ['Name', held ? (isArc() ? 'your @name' : 'your IP') : 'open', ''], ['Access', '…', '']]);
-  $('#out').onclick = () => askOut($('#out').closest('.box'));
+      <div class="row"><button type="button" class="alt" id="keepgo">…</button><button type="button" class="alt" id="pwgo">Change password</button></div></div>
+    <div class="box"><h2>On another device</h2>
+      <p class="muted small"><b>Your 12 words bring back</b> what is on the chains: coins, names, tokens and the messages others sent you. MWEB coins show up after a new scan, saved games at this arcade.</p>
+      <p class="muted small"><b>Only in this browser</b> are: notifications, the second step of a rune that sends itself, the text of messages you sent on ${HN}, which apps may see your wallet, and accounts that are still empty (bring them back with “+ Add account”).</p></div>
+    <div class="box" id="outbox"><h2>Sign out</h2><p class="muted">Ends the session on the box and deletes your locked words from this browser, also “remembered” ones.</p><div class="row"><button type="button" class="alt" id="out">Sign out</button></div></div>`;
+  stats([['Wallets', String(V.wallets().length), ''], ['Name', held || 'none yet', ''], ['Access', '…', '']]);
+  P.L.querySelectorAll('.layer button').forEach((b) => { b.onclick = () => openLayer(b.dataset.l); });
+  AC.drawList();
+  $('#waladd').onclick = () => AC.addWallet();
+  $('#out').onclick = () => askOut($('#outbox'));
+  $('#pwgo').onclick = newPassword;
   keepBox();
-  $('#showw').onclick = showWords;
+  noteBox();
   loadApps().then((a) => { if ($('#arcapps')) $('#arcapps').textContent = `${a.length} enabled`; ticker(); }).catch(() => {});
   access();
 }
 
-// "12 Woerter anzeigen" nur nach dem Passwort (auch wenn das Konto schon entsperrt ist)
-async function showWords() {
-  const box = $('#wordsbox');
-  const pw = await askPassword(box, 'Password to show your 12 words:');
-  if (!pw) return;
-  try {
-    msg(box, 'Opening …', 'wait');
-    let words;
-    try { words = await C.arcadeOpen(sealed.tab(), pw); } catch { throw new Error('The password is wrong.'); }
-    msg(box, '', 'muted');
-    box.querySelector('.shown')?.remove();
-    const d = document.createElement('div');
-    d.className = 'shown warnbox';
-    d.innerHTML = `<div class="words">${words.split(' ').map((x) => `<span>${esc(x)}</span>`).join('')}</div><div class="row"><button type="button" class="alt" id="hidew">Hide again</button></div>`;
-    box.appendChild(d);
-    const hide = () => d.remove();
-    $('#hidew').onclick = hide;
-    setTimeout(hide, 120000);   // spaetestens nach 2 Minuten wieder weg
-  } catch (e) { msg(box, e.message); }
+/** Das Passwort fuer alles, was in diesem Browser liegt, aendern (A26) */
+function newPassword() {
+  const box = $('#keepbox');
+  box.querySelector('.ask')?.remove();
+  const d = document.createElement('div');
+  d.className = 'ask pwask';
+  d.innerHTML = `<label for="pwold">Old password</label><input id="pwold" type="password" autocomplete="current-password">
+    <label for="pwnew">New password (at least ${C.MIN_PASSWORD} characters)</label><div class="inrow"><input id="pwnew" type="password" autocomplete="new-password"><button type="button" class="alt sm" id="pwsee" aria-pressed="false">Show</button></div>
+    <div class="row"><button type="button" id="pwok">Change</button><button type="button" class="alt" id="pwno">Cancel</button></div>`;
+  box.querySelector('h2').after(d);
+  SI.showable($('#pwnew'), $('#pwsee'));
+  $('#pwno').onclick = () => { d.remove(); msg(box, '', 'muted'); };
+  $('#pwok').onclick = async () => {
+    const old = $('#pwold').value, fresh = $('#pwnew').value, short = SI.tooShort(fresh);
+    if (!old || short) { msg(d, old ? short : 'Please enter the old password.'); $(old ? '#pwnew' : '#pwold').focus(); return; }
+    busy($('#pwok'), true);
+    msg(d, 'Locking your words again …', 'wait');
+    try { others.vault(await V.newPassword(old, fresh)); } catch (e) { msg(d, e.message); busy($('#pwok'), false); return; }
+    d.remove();
+    toast('Password changed. Other open tabs ask for the new one now.');
+  };
+  $('#pwnew').onkeydown = (e) => { if (e.key === 'Enter') $('#pwok').click(); };
+  $('#pwold').focus();
 }
 
 // "Auf diesem Geraet merken": der versiegelte Block dieses Tabs zusaetzlich in IndexedDB, oder wieder weg
 async function keepBox() {
-  const kept = !!(await sealed.kept());
+  const kept = !!(await V.kept());
   if (!$('#keepbox')) return;
   $('#keeptxt').textContent = kept
     ? 'Your words are remembered here, locked with your password: after closing the tab, the password opens them again.'
-    : 'Your words are only in this tab. Remembering keeps them here locked with your password after the tab is closed – anyone at this device can then try passwords against them.';
+    : 'Your words are only in this tab. Remembering keeps them here, locked with your password, after the tab is closed. Anyone at this device can then try passwords against them.';
   $('#keepgo').textContent = kept ? 'Forget on this device' : 'Remember on this device';
   $('#keepgo').onclick = async () => {
-    const b = sealed.tab();
-    if (kept) await idb('readwrite', (st) => st.delete(SEAL)); else if (b) await sealed.keep(b);
-    toast(kept ? 'Forgotten on this device.' : 'Remembered on this device (locked with your password).');
+    if (kept) await V.unkeep(); else await V.keep();
+    toast(kept ? 'Forgotten on this device. This tab stays open.' : 'Remembered on this device (locked with your password).');
     keepBox();
   };
+}
+
+/** Alles, was sich von selbst melden darf, an einer Stelle (A16): laufende Swaps und, in der Arcade-Ebene, das Klingeln der Apps */
+async function noteBox() {
+  if (!$('#notes')) return;
+  swapSetup();
+  const who = acct, [sw, apps] = await Promise.all([S.pushState().catch((e) => ({ why: e.message })), isArc() ? loadApps().catch(() => []) : []]);
+  const el = $('#notes');
+  if (!el || acct !== who) return;
+  const rings = apps.filter((a) => canRing(a) && ringing.get()[a.card]);
+  const row = (t, text, btn) => `<div class="li"><div><b>${esc(t)}</b><div class="muted small">${esc(text)}</div></div>${btn}</div>`;
+  const html = `<div class="list">${sw.off ? '' : row('Swaps', sw.on ? 'On in this browser. It tells you when it is your turn, also when the page is closed.' : sw.why || 'Tells you when it is your turn in a swap, also when the page is closed.', sw.on ? '<button type="button" class="alt sm" data-push="0">Turn off</button>' : sw.can ? '<button type="button" class="sm" data-push="1">Turn on</button>' : '')}
+    ${rings.map((a, i) => row(`Ringing: ${a.name}`, 'People in your address book can ring you from this app while this tab is open and unlocked.', `<button type="button" class="alt sm" data-ring="${i}">Turn off</button>`)).join('')}</div>
+    ${isArc() ? `<p class="muted small">${rings.length ? 'More apps can ring you' : 'Apps can ring you'}: pick one under <button type="button" class="link" id="toring">Apps</button> and switch it on there.</p>` : sw.off ? '<p class="muted">Nothing here sends notifications right now.</p>' : ''}`;
+  putHtml(el, html);
+  el.querySelectorAll('[data-push]').forEach((b) => {
+    b.onclick = async () => {
+      busy(b, true);
+      const on = b.dataset.push === '1';
+      try { const more = await S.setPush(on); toast(`Notifications for swaps are ${on ? 'on' : 'off'}.${more ? ` ${more}` : ''}`); msg($('#notebox'), '', 'muted'); } catch (e) { msg($('#notebox'), e.message); }
+      busy(b, false);
+      noteBox();
+    };
+  });
+  el.querySelectorAll('[data-ring]').forEach((b) => { b.onclick = () => { const g = { ...ringing.get() }, a = rings[Number(b.dataset.ring)]; delete g[a.card]; ringing.set(g); ringSync(); toast(`${a.name} no longer rings.`); noteBox(); }; });
+  if ($('#toring')) $('#toring').onclick = () => { location.hash = 'apps'; };
 }
 
 async function access() {
@@ -1933,32 +2192,43 @@ async function access() {
 
 /** `f`, sobald es dieses Element gibt (hoechstens 6 s lang) */
 function soon(sel, f, tries = 60) { if ($(sel)) f(); else if (tries) setTimeout(() => soon(sel, f, tries - 1), 100); }
-/** "Sign out" fragt vorher: die Woerter verschwinden aus diesem Browser, in allen Tabs (A1, PAE1) */
+/** "Sign out" fragt vorher: die Woerter aller Wallets verschwinden aus diesem Browser, in allen Tabs (A1, PAE1) */
 async function askOut(box) {
-  const yes = confirmCard(box, 'Sign out?', [], 'Sign out', { warn: 'Your 12 words are deleted from this browser, in every open tab. Do you have them on paper? Without them the account is gone.' });
+  const n = V.wallets().length;
+  const yes = confirmCard(box, 'Sign out?', [], 'Sign out', { warn: n > 1
+    ? `The 12 words of all ${n} wallets are deleted from this browser, in every open tab. Do you have them on paper? Without them these wallets are gone. To take out only one, use “Remove” under “Your wallets”.`
+    : 'Your 12 words are deleted from this browser, in every open tab. Do you have them on paper? Without them the account is gone.' });
   const t = box.querySelector('.ask .askt');
   if (t) {
     t.insertAdjacentHTML('afterend', '<p class="small"><button type="button" class="link" id="outwords">Show my 12 words first</button></p>');
-    $('#outwords').onclick = () => { box.querySelector('.ask .no').click(); location.hash = 'arcade'; soon('#wordsbox', () => { showPanel('R'); showWords(); }); };
+    $('#outwords').onclick = () => { box.querySelector('.ask .no').click(); AC.showWords(localId()); };
     box.querySelector('.ask .no').focus();
   }
   if (await yes) logout();
 }
-/** Alles, was dieser Tab von dem Konto weiss, ist weg; auch der Name, Entwuerfe und alte Meldungen (B22, PB3) */
-async function wipe(id = localId(), ct = sealed.tab()?.sealed) {
-  await sealed.forget(id, ct);
-  acct = null; me = null; mine = null; hasSeal = false; forgetWallet(); ringSync(); N.close(); K.marks.close(); forgetKeys(); inbox = emptyInbox();
+/** Dieses Wallet ist zu: alles, was der Tab von ihm weiss, ist weg, auch der Name, Entwuerfe und alte Meldungen (B22, PB3) */
+function closeWallet() {
+  K.dropCards();
+  acct = pot = null; me = null; mine = null; wantN = null; pots.clear(); memAddrs.clear(); forgetWallet(); ringSync(); N.close(); K.marks.close(); forgetKeys(); inbox = emptyInbox();
   sentMem.length = 0; unread = 0; conv = null; composeNew = false; convQuery = ''; unseen.clear(); Object.keys(names).forEach((k) => { delete names[k]; }); A?.reset();
   Object.keys(drafts).forEach((c) => { delete drafts[c]; });
-  sendName = ''; talks.clear(); draft.to = ''; events.length = 0; appSel = null;
-  MT.forget(); O.forget(); D.forget(); S.forget();
+  sendName = ''; talks.clear(); draft.to = ''; events.length = 0; appSel = null; faucetSeen = null; faucetTx = '';
+  MT.forget(); O.forget(); D.forget(); S.forget(); MW.forget(); AC.forget();
+  ['L', 'M', 'R'].forEach((k) => { P[k].innerHTML = ''; });   // nichts davon bleibt anklickbar
+}
+/** Alle Wallets dieses Browsers sind abgemeldet */
+async function wipe(ids = V.wallets().map((w) => w.id), ct = V.tab()?.sealed) {
+  await V.forget(ids, ct);
+  lastOpen.forget(ids);
+  closeWallet();
+  hasSeal = false;
   try { window.history.replaceState(null, '', location.pathname); } catch { /* egal */ }
 }
 async function logout() {
-  const b = sealed.tab(), id = localId();
+  const ids = V.wallets().map((w) => w.id), ct = V.tab()?.sealed || '';
   await api('/api/logout', {}).catch(() => {});
-  others.out(id, b?.sealed || '');
-  await wipe();
+  others.out(ids, ct);
+  await wipe(ids, ct);
   toast('Signed out.');
   start();
 }
@@ -2006,7 +2276,7 @@ function p2pkhScript(addr) {
   if (sum.subarray(0, 4).some((x, i) => x !== b[21 + i])) throw new Error(`${addr}: wrong checksum`);
   return `76a914${C.bytesToHex(b.subarray(1, 21))}88ac`;
 }
-const ownScript = () => `76a914${C.bytesToHex(C.hash160(C.hexToBytes(acct.pub)))}88ac`;
+const ownScript = (by = acct) => `76a914${C.bytesToHex(C.hash160(C.hexToBytes(by.pub)))}88ac`;
 /** name.tld oder Adresse -> Kotia-Adresse (IP-Besitzer, /api/payto) */
 async function kotAddress(to) {
   const t = String(to || '').trim();
@@ -2017,8 +2287,8 @@ async function kotAddress(to) {
   return r.address;
 }
 
-function mbCheck(offer, payload, pay) {
-  const tx = offer.tx, own = ownScript();
+function mbCheck(offer, payload, pay, own) {
+  const tx = offer.tx;
   if (tx.chain !== ACC) throw new Error('The offer is not on Kotia – nothing signed.');
   if (tx.inputs.some((i) => i.script !== own)) throw new Error('An input is not from your account – nothing signed.');
   const ret = tx.outputs.filter((o) => o.script.startsWith('6a'));
@@ -2038,28 +2308,31 @@ function mbCheck(offer, payload, pay) {
 // parent: eigene unbestaetigte Transaktion, deren Wechselgeld diese ausgibt (steht im Block danach); ask false: der
 // Nutzer hat diesen Schritt schon mit dem vorigen bestaetigt (Name-Claim, Nutzer 2026-12-19)
 // fee: {rate, own} gilt fuer alle Schritte eines Vorgangs (kit.js feeFor); ohne Angabe der Vorschlag fuer den naechsten Block
+// by: der Account, der bezahlt und unterschreibt (ohne Angabe Account 1); er gilt bis zum Ende, auch wenn inzwischen ein anderer offen ist
 // dry: nur bauen und die Gebuehr nennen -> {fee}; so weiss der Tausch vor dem Sperren, ob das KOT fuer die Annahme reicht (E13)
-async function mbSend(box, c, { pay = [], what = 'Send?', lines = [], parent = '', ask = true, fee = {}, warn = '', dry = false } = {}) {
+/** Mit mehreren Accounts steht in jeder Karte, wer zahlt */
+const accountRow = (by) => (AC.top() ? [['From', `Account ${by.n + 1}`]] : []);
+async function mbSend(box, c, { pay = [], what = 'Send?', lines = [], parent = '', ask = true, fee = {}, warn = '', dry = false, by = acct } = {}) {
   if (!await unlock(box)) return null;
-  if (c.to && c.to === ownScript()) throw new Error('This is your own address.');
+  const own = ownScript(by);
+  if (c.to && c.to === own) throw new Error('This is your own address.');
   const payload = MB.encode(c), ph = MB.hex(payload);
   await K.feeFor(ACC, fee);
   for (;;) {   // aendert der Nutzer in der Karte die Gebuehr, wird mit ihr neu gebaut
     msg(box, 'Building the transaction …', 'wait');
     let sum = 0, offer, hex;
     for (let n = 0; n < 5; n++) {
-      offer = await api('/api/mbtx', { payload: ph, pay, fee: sum, ...(parent ? { parent } : {}) });
-      mbCheck(offer, payload, pay);
-      hex = C.signTx(offer.tx, acct);
+      offer = await api('/api/mbtx', { payload: ph, pay, fee: sum, ...(parent ? { parent } : {}), ...(by.n ? { from: by.address } : {}) });
+      mbCheck(offer, payload, pay, own);
+      hex = C.signTx(offer.tx, by);
       const want = Math.ceil((hex.length / 2) * fee.rate) + 1;
       if (sum >= want) break;
       sum = want;
     }
     msg(box, '', 'muted');
     if (dry) return { fee: offer.tx.fee };
-    const own = ownScript();
     const spent = offer.tx.inputs.reduce((a, i) => a + i.amount, 0) - offer.tx.outputs.filter((o) => o.script === own).reduce((a, o) => a + o.value, 0);
-    const rows = [...lines, ['Fee', `${pep(offer.tx.fee)} ${HU} for ${hex.length / 2} bytes`], ['Total', `${pep(spent)} ${HU}`]];
+    const rows = [...lines, ...accountRow(by), ['Fee', `${pep(offer.tx.fee)} ${HU} for ${hex.length / 2} bytes`], ['Total', `${pep(spent)} ${HU}`]];
     const ok = !ask || await K.askFee(fee, (f) => confirmCard(box, what, rows, 'Send', { chain: ACC, warn, fee: f }));
     if (!ok) { msg(box, 'Cancelled.', 'muted'); return null; }
     if (ok === 'again') continue;
@@ -2075,45 +2348,62 @@ async function mbSend(box, c, { pay = [], what = 'Send?', lines = [], parent = '
 // Nachrichten gehen nur an IPs: ohne IP bekommt ein Konto keine (F1).
 // Kotia-Faucet (Nutzer 2026-12-22): 0,1 KOT je Claim, Konto und Netz (IP) warten danach 24 h; Betrag, Sperre und
 // Auffuellen entscheidet das Faucet-Programm der Box, die Seite zeigt nur seinen Stand
-let faucetTimer = 0, faucetBusy = false, faucetSeen = null;
+// faucetTx: die Zahlung des Faucets, solange sie auf ihren Block wartet. Damit bezahlt schon der Name (im selben Block)
+let faucetTimer = 0, faucetBusy = false, faucetSeen = null, faucetTx = '';
 const inTime = (s) => { const m = Math.max(1, Math.ceil(s / 60)); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
 async function faucetBox() {
-  const el = $('#faucet');
+  const el = $('#faucet'), who = acct, need = () => !!me && !pot.n && (curChain === ACC || !!stepsOpen()?.coins);
   clearTimeout(faucetTimer);
   if (!el) return;
-  if (!me || curChain !== ACC) { el.innerHTML = ''; return; }
+  if (!need()) return putHtml(el, '');
   if (faucetBusy) return;
-  if (faucetSeen && !el.firstElementChild) faucetDraw(el, faucetSeen);
+  if (faucetSeen) faucetDraw(el);
   let f;
   try { f = await api('/api/faucet'); if (f.error) throw new Error(f.error); } catch (e) { f = { off: e.message }; }
-  if (!el.isConnected || curChain !== ACC || faucetBusy) return;
-  faucetDraw(el, faucetSeen = f);
+  if (!el.isConnected || acct !== who || !need() || faucetBusy) return;
+  faucetSeen = f;
+  faucetDraw(el); firstSteps();
   faucetTimer = setTimeout(faucetBox, 60000);
 }
-function faucetDraw(el, f) {
-  if (f.off) { el.innerHTML = `<div class="box"><h2>Faucet <span class="hx">${esc(HN)}</span></h2><p class="msg err">${esc(f.off)}</p></div>`; return; }
+function faucetDraw(el) {
+  const f = faucetSeen;
+  if (curChain !== ACC || stepsOpen()?.coins) return putHtml(el, '');
+  if (f.off) return putHtml(el, `<div class="box"><h2>Faucet <span class="hx">${esc(HN)}</span></h2><p class="msg err">${esc(f.off)}</p></div>`);
   const known = f.balance != null, wait = f.wait_until ? f.wait_until - f.now : 0;
+  if (wait > 0) return putHtml(el, `<div class="box slim"><p class="muted small"><b>Faucet</b> · again in ${esc(inTime(wait))}</p></div>`);
   const empty = known && f.balance < f.claim + 1e4;
   const next = `${inTime(f.next_fill - f.now)} (0:00 UTC)`;
-  const note = wait > 0 ? `Next claim in ${inTime(wait)}. One claim every 24 hours per account and per internet connection.`
-    : empty ? `The faucet is empty. Next refill in ${next}.`
-      : `Free ${HU} for your ${HN} address, once every 24 hours per account and per internet connection.`;
-  el.innerHTML = `<div class="box" id="faucetbox"><h2>Faucet <span class="hx">${esc(HN)}</span></h2>
+  const note = empty ? `The faucet is empty. Next refill in ${next}.` : `Free ${HU} for your ${HN} address, once every 24 hours per account and per internet connection.`;
+  const html = `<div class="box" id="faucetbox"><h2>Faucet <span class="hx">${esc(HN)}</span></h2>
     <p class="big">${known ? pep(f.balance) : '–'} <span class="unit">${esc(HU)}</span></p>
     <p class="muted">in the faucet${known && f.balance < f.low ? ` · +${pep(f.fill)} ${esc(HU)} in ${next}` : ''}</p>
     ${known ? `<progress max="${f.low}" value="${Math.min(f.balance, f.low)}" aria-label="Fill level"></progress>` : `<p class="msg wait">The ${esc(HN)} node does not answer right now.</p>`}
     <p class="muted small">${esc(note)}</p>
-    <div class="row"><button type="button" id="fclaim" ${wait > 0 || empty || !known ? 'disabled' : ''}>Claim ${pep(f.claim)} ${esc(HU)}</button></div></div>`;
-  $('#fclaim').onclick = async (e) => {
-    const box = $('#faucetbox');
-    faucetBusy = true; e.target.disabled = true;
-    let r;
-    try { r = await api('/api/faucet', {}); } catch (x) { r = { error: x.message }; }
-    faucetBusy = false;
-    if (r.txid) { toast(`${pep(r.amount)} ${HU} are on their way to you.`); loadWallets(); if ($('#coins')) loadCoins(); return faucetBox(); }
-    if (r.code === 'cooldown') { toast('No coins this time: this account or your internet connection has already claimed in the last 24 hours.', 'err'); return faucetBox(); }
-    if (box.isConnected) { msg(box, r.code === 'empty' ? 'The faucet is empty right now.' : r.error || 'That did not work.'); e.target.disabled = false; }
-  };
+    <div class="row"><button type="button" id="fclaim" ${empty || !known ? 'disabled' : ''}>Claim ${pep(f.claim)} ${esc(HU)}</button></div></div>`;
+  if (el._html === html) return;
+  putHtml(el, html);
+  $('#fclaim').onclick = (e) => coinsFree($('#faucetbox'), e.target);
+}
+/** Das Faucet um Coins bitten -> {txid, amount}; sonst ein Fehler mit Satz */
+async function claimCoins() {
+  const who = acct;
+  faucetBusy = true;
+  try {
+    const r = await api('/api/faucet', {});
+    if (!r.txid) throw new Error(r.code === 'cooldown' ? 'No coins this time: this account or your internet connection has already got some in the last 24 hours.' : r.code === 'empty' ? 'The faucet is empty right now.' : r.error || 'That did not work.');
+    if (acct === who) faucetTx = r.txid;
+    return r;
+  } finally { faucetBusy = false; }
+}
+async function coinsFree(box, btn) {
+  btn.disabled = true;
+  try {
+    const r = await claimCoins();
+    toast(`${pep(r.amount)} ${HU} are on their way to you. They arrive with the next block.`);
+    loadWallets(); if ($('#coins')) loadCoins();
+    pulse?.();
+  } catch (e) { if (box.isConnected) msg(box, e.message); else toast(e.message, 'err'); btn.disabled = false; }
+  faucetBox();
 }
 /** Ein Name-Claim ist gesendet oder steht im Block (mbtools.js): Kopf, Names-Box und Reiter neu */
 async function namedNow() {
@@ -2127,64 +2417,57 @@ async function namedNow() {
 let namesTurn = 0, tldThere = false;   // tldThere: .lwq gibt es, einmal gefragt genuegt
 async function namesBox() {
   const el = $('#names'), turn = ++namesTurn;
-  if (!el) return;
-  if (me && isArc()) return A.nameBox();
-  if (!me) { el.innerHTML = ''; return; }
-  // gesperrt oder andere Kette: sichtbar sagen, wo es weitergeht (Nutzer 2026-12-19 sah die Aktivierung nicht)
-  if (curChain !== ACC) { el.innerHTML = `<div class="box"><h2>Names · MoonBrix</h2><p class="muted">The name others pay and write to lives on ${esc(HN)}. For names and tokens on this chain see its MoonBrix tab.</p><div class="row"><button type="button" class="alt sm" id="tohome">Show my name on ${esc(HN)}</button></div></div>`; $('#tohome').onclick = () => pickChain(ACC); return; }
-  if (!accOpen() || !mine && !el.querySelector('#namebox')) el.innerHTML = '<div class="box"><h2>Names · MoonBrix</h2><p class="muted">Loading …</p></div>';
+  if (!el || el.querySelector('.ask')) return;   // eine offene Karte bleibt stehen
+  if (!me) return putHtml(el, '');
+  if (pot.n) {   // der Name gehoert dem ganzen Wallet und zeigt auf Account 1
+    const nm = isArc() ? me.arc?.tag && `@${me.arc.tag}` : me.held;
+    putHtml(el, `<div class="box"><h2>Your name</h2>${nm ? `<p class="name">${esc(nm)}</p><p class="muted small">One name for all accounts of this wallet. Payments to it arrive on Account 1.</p>` : '<p class="muted small">A name belongs to the whole wallet. You get one with Account 1.</p>'}
+      <div class="row"><button type="button" class="alt sm" id="toone">Open Account 1</button></div></div>`);
+    $('#toone').onclick = () => openAccount(0);
+    return;
+  }
+  if (isArc()) return A.nameBox();
+  if (stepsOpen()?.name && !mine?.ips?.length) return putHtml(el, '');   // das Feld steht oben in den ersten Schritten
+  // andere Kette: sichtbar sagen, wo es weitergeht (Nutzer 2026-12-19 sah die Aktivierung nicht)
+  if (curChain !== ACC) {
+    putHtml(el, `<div class="box"><h2>Your name</h2>${me.held ? `<p class="name">${esc(me.held)}</p>` : ''}<p class="muted small">The name others pay and write to lives on ${esc(HN)}. For names and tokens on this chain see its MoonBrix tab.</p><div class="row"><button type="button" class="alt sm" id="tohome">Show my name on ${esc(HN)}</button></div></div>`);
+    $('#tohome').onclick = () => pickChain(ACC);
+    return;
+  }
+  if (!accOpen() || !mine && !el.querySelector('#namebox')) putHtml(el, '<div class="box"><h2>Your name</h2><p class="muted">Loading …</p></div>');
   if (!accOpen()) return;   // die Guthaben kommen gleich (loadWallets)
   const m = await loadMine();
-  if (turn !== namesTurn || !$('#names')) return;
-  if (!m) { el.innerHTML = `<div class="box"><h2>Names</h2><p class="msg wait">The ${esc(HN)} node is not answering right now. Your names are safe.</p></div>`; return; }
-  const ips = m.ips || [], tlds = m.tlds || [], coming = MT.claiming(ACC);
-  const named = ips.some((x) => x.tld === MT.PUBLIC_TLD && x.name);   // auf .lwq gibt es einen Namen je Adresse: das Feld benennt ihn dann um
-  // Auffrischen im Hintergrund: eine offene Karte bleibt stehen, ein halb eingetippter Name auch (Nutzer 2026-12-24)
-  if (el.querySelector('.ask')) return;
-  const typed = coming ? null : $('#ipc');
-  const keep = typed && { v: typed.value, on: document.activeElement === typed, at: typed.selectionStart };
-  el.innerHTML = `<div class="box" id="namebox"><h2>Names <span class="hx">MoonBrix · ${esc(HN)}</span></h2>
-    ${m.shown ? `<p class="name">${esc(m.shown)}</p><p class="muted small">Your shown name: the IP you have held the longest. Others pay and write to it.</p>`
-      : '<p class="muted">No IP yet. With an IP you get a name others can pay and write to – messages go only to IPs.</p>'}
-    ${ips.length ? `<div class="list">${ips.map((x, i) => `<div class="li"><span><b>${esc(nameOf(x))}</b>${x.name ? ` <span class="muted small">${esc(x.ip)}.${esc(x.tld)}</span>` : ''}</span>
-      <span class="row tight"><button type="button" class="link" data-n="${i}">Name</button><button type="button" class="link" data-g="${i}">Give</button></span></div>`).join('')}</div>` : ''}
+  if (turn !== namesTurn || !$('#names') || !me || pot.n || el.querySelector('.ask')) return;
+  if (!m) return putHtml(el, `<div class="box"><h2>Your name</h2><p class="msg wait">The ${esc(HN)} node is not answering right now. Your names are safe.</p></div>`);
+  if (stepsOpen()?.name && !m.ips?.length) return putHtml(el, '');
+  const ips = m.ips || [], tlds = m.tlds || [], coming = MT.claiming(ACC), one = ips.length === 1;
+  const has = ips.some((x) => x.tld === MT.PUBLIC_TLD && x.name);   // auf .lwq gibt es einen Namen je Adresse
+  const acts = (x, i, cls) => `<button type="button" class="${cls}" data-n="${i}">${x.name ? 'Rename' : 'Name it'}</button><button type="button" class="${cls}" data-g="${i}">Give</button>`;
+  const html = `<div class="box" id="namebox"><h2>Your name <span class="hx">${esc(HN)}</span></h2>
+    ${m.shown ? `<p class="name">${esc(m.shown)}</p><p class="muted small">Others pay and write to it${ips.length > 1 ? '. It is the one you have held the longest' : ''}.</p>
+      <div class="row tight"><button type="button" class="alt sm" id="ncopy">Copy</button>${one ? acts(ips[0], 0, 'alt sm') : ''}</div>`
+      : '<p class="muted">You have none yet. With a name others can pay you and write to you.</p>'}
+    ${ips.length > 1 ? `<div class="list">${ips.map((x, i) => `<div class="li"><b>${esc(nameOf(x))}</b><span class="row tight">${acts(x, i, 'link')}</span></div>`).join('')}</div>` : ''}
     ${tlds.length ? `<p class="muted small">Your TLDs: ${tlds.map((t) => `<b>.${esc(t)}</b>`).join(' ')}</p>` : ''}
-    <label for="ipc">${named ? 'Change your name' : 'Get a name'}</label><div class="inrow"><input id="ipc" autocapitalize="none" spellcheck="false" placeholder="your name"><span class="muted">.${MT.PUBLIC_TLD}</span><button type="button" class="alt sm" id="ipgo">${named ? 'Rename' : 'Get'}</button></div>
+    ${has || coming ? '' : `<label for="ipc">Get a name</label><div class="inrow"><input id="ipc" autocapitalize="none" spellcheck="false" maxlength="32" placeholder="your name"><span class="muted">.${MT.PUBLIC_TLD}</span><button type="button" class="alt sm" id="ipgo">Get</button></div>`}
     <p class="msg ${coming ? 'wait' : 'muted'} small" id="ipm">${coming ? esc(MT.claimText(coming)) : ''}</p>
     <p class="small"><button type="button" class="link" id="mbopen">More: TLDs, tokens, files, apps → MoonBrix tab</button></p>
     <div id="proofs"></div></div>`;
-  const box = $('#namebox');
-  $('#mbopen').onclick = openMbTab;
-  let t = null;
-  $('#ipc').oninput = () => {
-    clearTimeout(t);
-    const v = $('#ipc').value.trim().toLowerCase(), out = $('#ipm');
-    if (!v) { out.textContent = ''; return; }
-    if (!/^[a-z0-9_-]{1,32}$/.test(v)) { out.className = 'msg err small'; out.textContent = '1–32 of a–z, 0–9, - and _'; return; }
-    t = setTimeout(async () => {
-      try {
-        const [tl, ip] = await Promise.all([tldThere || mb('mb_tld', [MT.PUBLIC_TLD]).then((x) => (tldThere = !!x)), mb('mb_ip', [MT.PUBLIC_TLD, v])]);
-        if ($('#ipc')?.value.trim().toLowerCase() !== v) return;
-        out.className = `msg ${!tl || ip ? 'err' : 'ok'} small`;
-        out.textContent = !tl ? `.${MT.PUBLIC_TLD} does not exist yet – claim it first (MoonBrix tab → TLDs)` : ip ? `${v}.${MT.PUBLIC_TLD} is taken` : `${v}.${MT.PUBLIC_TLD} is free ✓`;
-      } catch (e) { out.className = 'msg err small'; out.textContent = e.message; }
-    }, 350);
-  };
-  if (keep?.v) { $('#ipc').value = keep.v; $('#ipc').oninput(); }
-  if (keep?.on) { $('#ipc').focus({ preventScroll: true }); $('#ipc').setSelectionRange(keep.at, keep.at); }
-  $('#ipgo').onclick = () => MT.claimName(box, $('#ipc').value, ACC).catch((e) => msg(box, e.message));
-  el.querySelectorAll('[data-n]').forEach((b) => { b.onclick = () => ipNameAsk(box, ips[Number(b.dataset.n)]); });
-  el.querySelectorAll('[data-g]').forEach((b) => { b.onclick = () => ipGiveAsk(box, ips[Number(b.dataset.g)]); });
+  if (el._html !== html) {   // Auffrischen im Hintergrund: ein halb eingetippter Name bleibt (Nutzer 2026-12-24)
+    const back = holdField('#ipc');
+    putHtml(el, html);
+    const box = $('#namebox');
+    $('#mbopen').onclick = openMbTab;
+    if ($('#ncopy')) $('#ncopy').onclick = (e) => copy(m.shown, e.target, el.querySelector('.name'));
+    if ($('#ipc')) { nameField($('#ipc'), $('#ipm')); $('#ipgo').onclick = () => getName(box, $('#ipc').value); }
+    el.querySelectorAll('[data-n]').forEach((b) => { b.onclick = () => ipNameAsk(box, ips[Number(b.dataset.n)]); });
+    el.querySelectorAll('[data-g]').forEach((b) => { b.onclick = () => ipGiveAsk(box, ips[Number(b.dataset.g)]); });
+    back();
+  }
   proofsBox();
 }
 
-// ------------------------------------------------------------------ MoonBrix aktivieren (Befehl 0) / Gebuehren (1)
-// Nutzer 2026-12-19: Werkzeug auf der Website, nur fuer Kotia. Gesendet wird nur auf Klick (der Nutzer schickt jede
-// Aktivierung selbst). Text, Genesis-Blockhash und der Verweis auf "Mono was here" sind fest (Spec 4); wer zuerst
-// aktiviert, ist Protokoll-Besitzer. Preise in KOT (Spec: 1-3 Zeichen 10.000, 4: 1.000, 5-6: 100, ab 7: 10).
-const KOT_GENESIS = '000008e4586479cd9dc5832b262414a60f152381e371cf7940ffe9f5aa4b80a0';
-const MONO_TXID = '21a47040f5b7410a93d76c6c877da8725678c50c434344d22b5d1357ec88fd2f';
-const KOT_PRICES = [[1, 10000e8], [4, 1000e8], [5, 100e8], [7, 10e8]];
+// ------------------------------------------------------------------ MoonBrix: Preise und Gebuehren-Adresse (Befehl 1), auch fuer mbtools.js
 const priceLines = (p, u = HU) => p.map(([l, v], i) => [i + 1 < p.length ? `${l}–${p[i + 1][0] - 1} characters` : `from ${l} characters`, `${pep(v)} ${u}`]);
 function feeFields(fee, prices, u = HU) {
   return `<label for="mbfee">Fee address (TLD prices are paid here)</label><input id="mbfee" spellcheck="false" value="${esc(fee)}">
@@ -2216,7 +2499,6 @@ function readFees(box = document) {
   if (!prices.length || prices.some(([l], i) => i && l <= prices[i - 1][0])) throw new Error('Prices: at least one line, lengths rising.');
   return { fee, prices };
 }
-/** Oben im Wallet, unabhaengig von Kette und Entsperren (Nutzer 2026-12-19): solange Kotia nicht aktiviert ist */
 /** MoonBrix aktivieren: nur fuer tbuuol.lwq sichtbar (Nutzer 2026-12-20, mbltc.js), seit 2026-12-21 nur solange die
  *  gewaehlte Kette noch nicht aktiviert ist */
 let mblReady = false;
@@ -2224,7 +2506,7 @@ function ltcActCard() {
   if (isArc()) return;   // MoonBrix gehoert zur Kotia-Ebene
   if (!me) { const el = $('#mbltc'); if (el) el.innerHTML = ''; return; }
   if (!mblReady) {
-    MBL.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, mb, loadMine, loadParams, dustFor, checkDust, chain: () => curChain, acct: () => acct, chainParams: () => chainParams });
+    MBL.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, mb, loadMine, loadParams, dustFor, checkDust, chain: () => curChain, acct: () => acct, accountRow, chainParams: () => chainParams });
     mblReady = true;
   }
   MBL.draw($('#mbltc')).catch(() => {});
@@ -2238,39 +2520,6 @@ function renewCard() {
   // ausser auf Kotia ist die eigene Adresse erst entsperrt bekannt: bis dahin zaehlt der gezeigte Name, wie bei der Aktivierungskarte
   MT.renewCard(el, async () => (await loadMine())?.shown === MBL.OWNER_NAME).catch(() => {});
 }
-let kotOn = false;   // Kotia ist aktiviert: danach fragt dieser Tab nicht mehr
-async function actCard() {
-  const el = $('#mbact');
-  if (!el || isArc()) return;
-  if (!me) { el.innerHTML = ''; return; }
-  if (kotOn) { el.innerHTML = ''; return; }
-  let st;
-  try { st = await mb('mb_status'); } catch { return; }   // antwortet der Knoten nicht, bleibt alles, wie es ist
-  if (!$('#mbact')) return;
-  if (st && st.activation) { kotOn = true; el.innerHTML = ''; return; }
-  if ($('#actbox')) return;   // steht schon (Eingaben bleiben)
-  activateBox(el);
-}
-function activateBox(el) {
-  el.innerHTML = `<div class="box" id="actbox"><h2>Activate MoonBrix <span class="hx">${esc(HN)}</span></h2>
-    <p class="muted">MoonBrix is not active on ${esc(HN)} yet. Until it is, no TLD, IP, message or app counts. There is exactly one activation per chain: the first valid one wins, its sender becomes the protocol owner (may change the fees later).</p>
-    <div class="kv"><span>Text</span><b>MoonBrix on ${esc(HN)} activated</b><span>Genesis block</span><span class="mono brk">${KOT_GENESIS}</span><span>Points at</span><span class="mono brk">“Mono was here” ${MONO_TXID}</span><span>Sender</span><span class="mono brk">${esc(me.address)}</span></div>
-    ${feeFields(me.address, KOT_PRICES)}
-    <label for="mbmsg">Message (optional, stays forever)</label><input id="mbmsg" maxlength="200">
-    <div class="row"><button type="button" id="actgo">Activate MoonBrix on ${esc(HN)}</button></div></div>`;
-  const box = $('#actbox');
-  $('#actgo').onclick = async () => {
-    try {
-      const { fee, prices } = readFees();
-      await checkDust(ACC, fee, prices, HU);
-      const message = $('#mbmsg').value;
-      const c = { cmd: 'activate', text: `MoonBrix on ${HN} activated`, genesis: KOT_GENESIS, fee, prices, mono: MONO_TXID, message };
-      const r = await mbSend(box, c, { what: `Activate MoonBrix on ${HN}?`, lines: [['Protocol owner', me.address], ['Fee address', fee], ...priceLines(prices), ...(message ? [['Message', message]] : [])] });
-      if (r) toast('Activation sent – MoonBrix is active from the next block.');
-    } catch (e) { msg(box, e.message); }
-  };
-}
-
 function askLine(box, label, ph, ok, run) {
   box.querySelector('.ask')?.remove();
   const d = document.createElement('div');
@@ -2284,7 +2533,7 @@ function askLine(box, label, ph, ok, run) {
   i.focus();
 }
 function ipNameAsk(box, x) {
-  askLine(box, `Name for ${x.ip}.${x.tld} (empty removes it)`, 'e.g. home', 'Set name', async (v) => {
+  askLine(box, x.name ? `New name for ${nameOf(x)} (empty removes it)` : `Name for ${nameOf(x)}`, 'e.g. home', 'Set name', async (v) => {
     const r = await mbSend(box, { cmd: 'ipName', tld: x.tld, ip: x.ip, name: v.toLowerCase() }, { what: v ? `Name ${x.ip}.${x.tld} “${v}.${x.tld}”?` : `Remove the name of ${x.ip}.${x.tld}?` });
     if (r) toast('Done with the next block.');
   });
@@ -2293,7 +2542,7 @@ function ipGiveAsk(box, x) {
   askLine(box, `Give ${nameOf(x)} to (name.tld or Kotia address)`, 'name.tld or address', 'Next', async (v) => {
     const to = await kotAddress(v);
     const r = await mbSend(box, { cmd: 'ipGive', tld: x.tld, ip: x.ip, to: p2pkhScript(to) }, { what: `Give ${nameOf(x)} away?`,
-      lines: [['To', v === to ? to : `${v} (${to})`], ['Goes along', 'its name, folders, files, apps and properties']] });
+      lines: [['To', v === to ? to : `${v} (${to})`], ['Goes along', 'its folders, files, apps and properties']] });
     if (r) toast(`${nameOf(x)} goes to ${v} with the next block.`);
   });
 }
@@ -2307,7 +2556,7 @@ function proofWanted() {
   const list = (chainParams?.chains || []).filter((c) => c.chain !== ACC && c.chain !== 'arctest').sort((a, b) => rank(a) - rank(b));   // ARCADE geht raus (S5)
   return list.slice(0, 7).map((c) => {
     const type = W.typesOf(c).includes('native') ? 'native' : 'legacy';
-    const k = W.keyFor(acct.words, c, type);
+    const k = W.keyFor(acct, c, type);
     return { coin: c.chain, name: c.name, address: W.addressOf(c, type, k), priv: k.priv };
   });
 }
@@ -2371,7 +2620,7 @@ async function msgsArea() {
       <div id="convs"><p class="muted">Searching …</p></div></div>`;
   P.M.innerHTML = `<div class="box chatbox"><h2 id="chath">Inbox</h2><div id="list" class="chat"><p class="muted">Looking for your messages …</p></div></div>
     <div class="box composer" id="msgbox">
-      <div id="towrap"><label for="to">To</label><input id="to" autocapitalize="none" spellcheck="false" placeholder="name.tld or 10.0.0.1.tld"><p class="msg muted small" id="tom"></p></div>
+      <div id="towrap"><label for="to">To</label><input id="to" autocapitalize="none" spellcheck="false" placeholder="name.tld"><p class="msg muted small" id="tom"></p></div>
       <label for="tx" class="sr">Message</label><textarea id="tx" rows="3" maxlength="7000" placeholder="Write a message …"></textarea>
       <div class="row"><button type="button" id="snd">Send</button><span class="muted small grow">Encrypted on the Kotia chain; only the owner of the name can read it. Small fee in ${HU}.</span></div></div>`;
   P.R.innerHTML = `<div id="peer"></div>
@@ -2399,9 +2648,9 @@ function msgMe() {
   const el = $('#mbme'), ips = mine?.ips || [];
   if (!el) return;
   el.innerHTML = !mine ? `<p class="msg wait">The ${esc(HN)} node is not answering right now. Your messages are safe.</p>`
-    : ips.length ? `<p class="msg ok">People write to ${esc(mine.shown)}${ips.length > 1 ? ` and your other ${ips.length - 1} IP${ips.length > 2 ? 's' : ''}` : ''}.</p>`
+    : ips.length ? `<p class="msg ok">People write to ${esc(mine.shown)}${ips.length > 1 ? ` and your other ${ips.length - 1} name${ips.length > 2 ? 's' : ''}` : ''}.</p>`
       : '<p class="muted">Without a name nobody can write to you yet.</p><div class="row"><button type="button" class="alt" id="getname">Get a name</button></div>';
-  if ($('#getname')) $('#getname').onclick = () => { if (curChain !== ACC) { curChain = ACC; store.set(chainKey(), ACC); } location.hash = 'wallet'; soon('#ipc', () => { showPanel('L'); $('#ipc').focus(); }); };
+  if ($('#getname')) $('#getname').onclick = () => { if (curChain !== ACC) { curChain = ACC; store.set(chainKey(), ACC); } location.hash = 'wallet'; soon('#fsname, #ipc', () => { showPanel('L'); $('#fsname, #ipc').focus(); }); };
   $('#mbkeys').innerHTML = '';
   msgKeys(ips);
 }
@@ -2416,7 +2665,7 @@ async function msgKeys(ips) {
       const x = off[Number(b.dataset.k)];
       try {
         if (!await unlock(el)) return;
-        const r = await mbSend(el, { cmd: 'msgKey', tld: x.tld, ip: x.ip, key: C.hexToBytes(acct.pub) }, { what: `Turn on messages for ${nameOf(x)}?`, lines: [['What happens', 'your public key is written to the IP, so people can encrypt messages for you']] });
+        const r = await mbSend(el, { cmd: 'msgKey', tld: x.tld, ip: x.ip, key: C.hexToBytes(acct.pub) }, { what: `Turn on messages for ${nameOf(x)}?`, lines: [['What happens', 'your public key is written to the name, so people can encrypt messages for you']] });
         if (r) { b.disabled = true; toast(`Messages for ${nameOf(x)} – on with the next block.`); }
       } catch (e) { msg(el, e.message); }
     };
@@ -2426,9 +2675,9 @@ async function msgKeys(ips) {
 /** Empfaenger: name.tld -> {tld, ip, key, label} */
 async function msgTarget(to) {
   const n = splitName(to);
-  if (!n) throw new Error('Messages go to IPs: write name.tld or 10.0.0.1.tld');
+  if (!n) throw new Error('Messages go to names: write name.tld.');
   const ip = await mb('mb_ip', [n.tld, n.who]);
-  if (!ip) throw new Error(`${to} is not claimed`);
+  if (!ip) throw new Error(`Nobody has the name ${to} yet.`);
   const k = await mb('mb_msgkey', [n.tld, n.who]);
   if (!k || !k.key) throw new Error(`${to} has no key yet (its owner has not sent anything on Kotia so far)`);
   return { tld: n.tld, ip: ip.ip, key: k.key, label: `${n.who}.${n.tld}` };
@@ -2593,7 +2842,7 @@ function showList() {
   el.querySelectorAll('.op').forEach((b) => { b.onclick = () => { conv = b.dataset.w; showList(); $('#tx')?.focus(); }; });
   if (chat && down) requestAnimationFrame(() => { P.M.scrollTop = P.M.scrollHeight; });
   peerInfo();
-  stats([['Conversations', String(byWho.size), ''], ['Unread', String([...byWho.values()].reduce((a, c) => a + c.unseen, 0)), ''], ['IPs', String(((mine && mine.ips) || []).length), '']]);
+  stats([['Conversations', String(byWho.size), ''], ['Unread', String([...byWho.values()].reduce((a, c) => a + c.unseen, 0)), ''], ['Names', String(((mine && mine.ips) || []).length), '']]);
 }
 
 function peerInfo() {
@@ -2608,6 +2857,10 @@ function peerInfo() {
 }
 
 // Beim Laden: angemeldet (Sitzung) -> Konto; sonst Anmelden, oder die Apps, wenn #apps in der Adresse steht
+AC.setup({ api, esc, pep, msg, toast, putHtml, confirmCard, askPassword, mb, P, showPanel, soon, stepIn, stepOut, stepsDone, newWords, haveWords, others, lastOpen, localId, loadParams, wallets: () => walletsOf,
+  acct: () => acct, pot: () => pot, me: () => me, isArc, openAccount, openWallet, askWallet, openLayer, askOut, changed: walletsChanged,
+  myName: () => (isArc() ? me?.arc?.tag && `@${me.arc.tag}` : me?.held) || '', home: () => HOME, homeChain: () => (isArc() ? ARC : ACC), unit: () => (isArc() ? 'tARC' : HU),
+  potOf, curType, mwebAddress: (words, chain, n) => MW.addressIn(words, chain, n), area });
 subline();
 lamp('wait', 'checking …');
 boot();

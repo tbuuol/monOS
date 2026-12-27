@@ -8,13 +8,13 @@
 // Seit 2026-12-26 (Website-Plan, Paket 2): beide Seiten zeigen dieselben Daten; der letzte Stand bleibt stehen, bis der neue da
 // ist, und jedes Formular bleibt, wie es verlassen wurde. Die Gebuehr ist mit dem Vorschlag fuer den naechsten Block belegt.
 
-import * as W from './wallet.js?v=15';
+import * as W from './wallet.js?v=16';
 import * as T from './ordtx.js?v=3';
 import * as C from './crypto.js?v=17';
 import * as M from './blockmap.js?v=1';
-import * as KIT from './kit.js?v=1';
+import * as KIT from './kit.js?v=2';
 
-let X = null;   // Helfer aus app.js (api, esc, msg, toast, note, confirmCard, unlock, txLink, cw, cp, curType, setType, panel, acct, chain, chainParams, setBusy)
+let X = null;   // Helfer aus app.js (api, esc, msg, toast, note, confirmCard, unlock, txLink, cw, cp, curType, setType, panel, acct, pot, all, own, openAccount, chain, chainParams, setBusy)
 export function setup(helpers) {
   X = helpers;
   if (X.note && !revealTimer) {
@@ -28,6 +28,7 @@ const views = new Map();   // "Kette Adresse" -> Ansicht
 const forms = new Map();   // Ansicht + Aktion -> der Kasten rechts, so wie er verlassen wurde
 const newView = (key = '', addr = '') => ({
   key, addr, chain: key.split(' ')[0],
+  who: X?.pot() || null,   // der Account, dem die Adresse gehoert: er signiert, auch wenn inzwischen ein anderer gezeigt wird
   sub: 'insc',        // insc | tok | runes | names
   detail: null,       // gewaehlte Inschrift (id)
   data: null,         // /api/ord/view: der letzte Stand
@@ -67,16 +68,27 @@ function noAddr(el) {
   el.querySelector('.dnative')?.addEventListener('click', () => X.setType('native'));
 }
 
-/** Schluessel dieses Kontos nur hier im Browser: SegWit (zahlt, empfaengt) und Taproot BIP86 (nur im Hintergrund) */
+/** Schluessel dieses Accounts nur hier im Browser: SegWit (zahlt, empfaengt) und Taproot BIP86 (nur im Hintergrund) */
 function keys(v) {
-  const c = paramsOf(v.chain), words = X.acct().words;
-  const seg = W.keyFor(words, c, 'native'), tap = W.keyFor(words, c, 'taproot');
+  const c = paramsOf(v.chain);
+  if (!v.who || X.acct()?.words !== v.who.words) throw new Error('Another wallet is open in this tab now – nothing sent.');
+  const seg = W.keyFor(v.who, c, 'native'), tap = W.keyFor(v.who, c, 'taproot');
   const k = { c, seg, segAddr: W.addressOf(c, 'native', seg), segScript: `0014${T.hex(seg.h160)}`, tap };
   if (k.segAddr !== v.addr) throw new Error('This address does not match your words – nothing sent.');
   return k;
 }
 /** The background Taproot address (BIP86): computed here from the words, kept nowhere */
 function tapAddr(v) { try { const k = keys(v); return W.addressOf(k.c, 'taproot', k.tap); } catch { return ''; } }
+
+/** Die Box merkt sich angefangene Commits je Anmeldung, also fuer alle Accounts zusammen. Jeder liegt auf dem Taproot-Schluessel dessen,
+ *  der ihn begann, und nur der kann ihn fertigstellen oder zurueckholen -> dessen Nummer (0 = Account 1), null = keiner von den bekannten */
+function ownerOf(v, c) {
+  const p = paramsOf(v.chain), a = X.all().find((x) => `5120${T.hex(T.tweak(T.xonly(W.keyFor(x, p, 'taproot').priv).x, T.unhex(c.leaf)).x)}` === c.script);
+  return a ? a.n : null;
+}
+const elsewhere = (n) => (n == null ? 'It belongs to another account of yours. Open it in the menu at the top first (“+ Add account”).' : `It belongs to Account ${n + 1}.`);
+const openIt = (n) => (n == null ? '' : `<button type="button" class="alt" data-open="${n}">Open Account ${n + 1}</button>`);
+const wireOpen = (el) => el.querySelectorAll('[data-open]').forEach((b) => { b.onclick = () => X.openAccount(Number(b.dataset.open)); });
 
 // ------------------------------------------------------------------ Mitte
 /** Der Reiter (Mitte): erst der letzte Stand, dann still der neue */
@@ -523,7 +535,8 @@ function drawPending(f, err = null) {
 function drawSend(box, v) {
   const f = form(box, v, `Sends one inscription to another address. Only the coin that carries it moves (with its ${e(unitOf(v))} value); the fee comes from your free coins.`,
     `<p class="muted" id="dsnone">Loading …</p><div id="dsform"><label for="dsid">Inscription</label><select id="dsid"></select><p class="small muted" id="dswhat"></p>
-    <label for="dsto">To (Native SegWit address)</label><input id="dsto" autocapitalize="none" spellcheck="false"></div>`, 'Send …', { go: sendInscription, data: list });
+    <label for="dsto">To (Native SegWit address)</label><input id="dsto" autocapitalize="none" spellcheck="false"><div class="chips own" id="dsown"></div></div>`, 'Send …',
+    { go: sendInscription, data: list, show: () => X.own(box.querySelector('#dsown'), box.querySelector('#dsto'), v.chain, 'native') });
   /** Die Auswahl aus denselben Daten wie die Mitte (C13); was gerade hinausgeht, fehlt */
   function list() {
     const d = v.data, l = d ? ordered(d).filter(({ i }) => !v.going.has(i.id)) : [], sel = box.querySelector('#dsid');
@@ -817,7 +830,7 @@ function drawRuneAct(box, v) {
     <label class="ocheck"><input type="radio" name="drop" value="send"> Send</label>
     <label class="ocheck"><input type="radio" name="drop" value="etch"> Etch (create a rune)</label>
     <label for="drname">Rune (name or id)</label><input id="drname" autocapitalize="characters" spellcheck="false" list="drlist"><datalist id="drlist"></datalist>
-    <div id="drsend"><label for="dramt">Amount</label><input id="dramt" inputmode="decimal"><label for="drto">To (Native SegWit address)</label><input id="drto" autocapitalize="none" spellcheck="false"></div>
+    <div id="drsend"><label for="dramt">Amount</label><input id="dramt" inputmode="decimal"><label for="drto">To (Native SegWit address)</label><input id="drto" autocapitalize="none" spellcheck="false"><div class="chips own" id="drown"></div></div>
     <div id="dretch"><div id="dretchopen" class="etchopen"></div><p class="muted small">Name: letters A–Z, • or . between words. Etching takes two steps: a commit now, the reveal after 6 blocks (this form finds the commit again by the name – nothing is stored).</p>
     <label for="drdiv">Decimals (0–38)</label><input id="drdiv" inputmode="numeric" value="0"><label for="drsym">Symbol (one character, optional)</label><input id="drsym" maxlength="2">
     <label for="drpre">Premine (to you)</label><input id="drpre" inputmode="decimal"><label for="drper">Open minting: amount per mint</label><input id="drper" inputmode="decimal"><label for="drcap">Open minting: number of mints (cap)</label><input id="drcap" inputmode="numeric">${v.chain === 'ltctest' ? `
@@ -826,7 +839,7 @@ function drawRuneAct(box, v) {
     <div id="drpicprev" class="drpic hidden"></div>` : ''}</div>`, 'Check …', {
       go: () => (op() === 'etch' ? etchGo(f) : runeGo(f, op())),
       data: () => { const html = (v.data?.runes || []).map((r) => `<option value="${e(r[0])}">`).join(''), l = box.querySelector('#drlist'); if (l._html !== html) { l._html = html; l.innerHTML = html; } },
-      show: () => { if (op() === 'etch') loadEtchings(f); },
+      show: () => { X.own(f.q('#drown'), f.q('#drto'), v.chain, 'native'); if (op() === 'etch') loadEtchings(f); },
     });
   for (const id of ['#dramt', '#drpre', '#drper', '#drcap']) KIT.numLine(f.q(id));
   const sync = () => {
@@ -1066,7 +1079,7 @@ async function revealOne(i) {
 }
 
 /**
- * Unfinished etchings of this account (from the commit notes the box keeps anyway): state, blocks left, and once the
+ * Unfinished etchings of this wallet (from the commit notes the box keeps anyway): state, blocks left, and once the
  * commit is 6 blocks old a "Finish etching" button that takes the noted form - nothing to type again. Refreshes once a
  * minute while the Etch tab is open; signing still needs the password.
  */
@@ -1077,19 +1090,21 @@ function loadEtchings(f) {
     if (!el.isConnected) return;
     const list = o.etchings || [];
     const html = !list.length ? '' : `<p class="muted small">Your unfinished etchings:</p>` + list.map((c, i) => {
-      const x = c.form || {}, left = Number(c.blocks_left ?? o.needed), ready = c.state === 'ready' && left === 0 && !c.name_taken;
-      const stt = c.name_taken ? 'the name was etched by someone else – only bringing back is left (Recover)'
+      const x = c.form || {}, left = Number(c.blocks_left ?? o.needed), who = ownerOf(v, c), mine = who === v.who.n, ready = mine && c.state === 'ready' && left === 0 && !c.name_taken;
+      const stt = !mine ? elsewhere(who)
+        : c.name_taken ? 'the name was etched by someone else – only bringing back is left (Recover)'
         : c.state === 'unseen' ? 'this arcade does not see the commit right now – it can still arrive'
         : c.state !== 'ready' ? 'commit waits for its block'
         : left > 0 ? `commit ${Number(c.confirmations || 0)} of ${o.needed} blocks – about ${left} more` : 'ready for step 2';
       const pre = X.note?.get(revealId(v.chain, String(c.id).split(':')[0]))?.data?.state === 'pending';
       return `<div class="etchrow">${x.picture ? `<div class="drpic sm" data-pic="${e(x.picture)}"></div>` : ''}<div class="etchtxt"><b>${e(x.rune || '?')}</b>${x.symbol ? ` ${e(x.symbol)}` : ''}<br><span class="${ready ? 'msg ok' : 'muted'} small">${e(stt)}${pre ? ' · reveal signed, sends itself' : ''}</span></div>
-        <button type="button" data-fin="${i}"${ready ? '' : ' disabled'}>Finish etching …</button></div>`;
+        ${mine ? `<button type="button" data-fin="${i}"${ready ? '' : ' disabled'}>Finish etching …</button>` : openIt(who)}</div>`;
     }).join('');
     if (el._html === html) return;
     el._html = html; el.innerHTML = html;
     el.querySelectorAll('[data-pic]').forEach((p) => preview(p, v.chain, p.dataset.pic, false));
     el.querySelectorAll('[data-fin]').forEach((b) => { b.onclick = () => etchRun(f, list[Number(b.dataset.fin)].form).then(() => loadEtchings(f)); });
+    wireOpen(el);
   }).catch(() => { /* der letzte Stand bleibt stehen */ }).finally(() => {
     if (el.isConnected && f.box.querySelector('input[name="drop"]:checked').value === 'etch') el._t = setTimeout(() => loadEtchings(f), 60_000);
   });
@@ -1192,7 +1207,11 @@ function drawRecover(box, v) {
     }
     for (const c of o.commits) {
       const name = c.kind === 'etch' ? `Unfinished etching <b>${e(c.form?.rune || '?')}</b>` : `Unfinished inscription: ${e(c.content_type || '?')}, ${Number(c.size || 0).toLocaleString('en-GB')} bytes`;
-      const short = e(String(c.id).slice(0, 12));
+      const short = e(String(c.id).slice(0, 12)), who = ownerOf(v, c);
+      if (who !== v.who.n) {
+        rows.push(`<div class="dfound"><p>${name} – commit <span class="mono">${short}…</span>. ${elsewhere(who)}</p><div class="row">${openIt(who)}</div></div>`);
+        continue;
+      }
       if (c.state !== 'ready') {
         rows.push(`<div class="dfound"><p>${name} – commit <span class="mono">${short}…</span> ${c.state === 'unseen' ? 'is not seen by this arcade right now. It can still arrive; check again later.' : 'waits for its block. Check again after the next block.'}</p></div>`);
         continue;
@@ -1214,6 +1233,7 @@ function drawRecover(box, v) {
     res.innerHTML = rows.join('') + '<input type="file" id="dinsfile" class="hidden">';
     res.querySelectorAll('[data-back]').forEach((b) => { b.onclick = () => bringBack([b.dataset.back]); });
     res.querySelector('[data-all]')?.addEventListener('click', () => bringBack(ready));
+    wireOpen(res);
     res.querySelectorAll('[data-etch]').forEach((b) => { b.onclick = () => { const c = o.commits.find((x) => x.id === b.dataset.etch); etchRun(f, c.form); }; });
     res.querySelectorAll('[data-ins]').forEach((b) => {
       b.onclick = () => {

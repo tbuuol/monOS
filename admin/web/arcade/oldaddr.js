@@ -5,10 +5,10 @@
 // Klick, Schritt fuer Schritt: die Box baut, die Seite prueft und signiert. Gespeichert wird nichts, Schluessel bleiben hier.
 //   Reihenfolge (LTC): Omni-NFTs, Omni-Guthaben (brauchen einen Coin der alten Adresse), freie LTC-20 (als Transfer
 //   eingeschrieben), dann die Coins: mit Runen einzeln, mit Inschrift 1:1, das Geld zuletzt.
-import * as W from './wallet.js?v=15';
+import * as W from './wallet.js?v=16';
 import * as T from './ordtx.js?v=3';
-import * as D from './ord.js?v=19';
-import * as K from './kit.js?v=1';
+import * as D from './ord.js?v=20';
+import * as K from './kit.js?v=2';
 
 /** Dogecoins Coin-Type, mit dem frueher alles abgeleitet wurde, und die Plaetze /0/i, die v1 benutzte */
 export const OLD = 3;
@@ -32,9 +32,9 @@ function fresh() {
 }
 
 /** Die alten Schluessel einer Kette: {Adresse: {key, type, path, script}} */
-export function oldKeys(words, c) {
+export function oldKeys(a, c) {
   const out = {};
-  for (const k of W.keysAt(words, c, OLD, SLOTS, typesOf(c))) out[k.address] = { key: k.key, type: k.type, path: k.path, script: T.scriptOf(c, k.address) };
+  for (const k of W.keysAt(a, c, OLD, SLOTS, typesOf(c))) out[k.address] = { key: k.key, type: k.type, path: k.path, script: T.scriptOf(c, k.address) };
   return out;
 }
 
@@ -49,7 +49,7 @@ export async function look(chains = null) {
     if (!S.keys[c.chain]) {
       await new Promise((r) => setTimeout(r, 0));   // das Ableiten blockiert die Seite nur in kleinen Stuecken
       if (mine !== S || X.acct() !== mine.acct) return;
-      S.keys[c.chain] = oldKeys(S.acct.words, c);
+      S.keys[c.chain] = oldKeys(S.acct, c);
     }
     ask[c.chain] = Object.keys(S.keys[c.chain]);
   }
@@ -105,6 +105,7 @@ export function anything(d) {
 export function draw() {
   const el = document.querySelector('#oldbox');
   if (!el || S.busy) return;
+  if (X.off()) { el._html = ''; el.innerHTML = ''; return; }   // die alten Coins ziehen zu Account 1 um: nur dort zeigen
   const chain = X.chain(), c = cpOf(chain), d = fresh() ? S.data[chain] : null;
   if (!c || !anything(d)) { el._html = ''; el.innerHTML = ''; return; }
   const u = d.unit, row = (k, v) => `<b>${e(k)}</b><span>${v}</span>`;
@@ -194,10 +195,10 @@ export function checkOmni(o, from, to, keys) {
 }
 
 /** Die heutigen Adressen des Kontos auf der Kette */
-function ownKeys(words, c) {
+function ownKeys(a, c) {
   const out = {}, by = {};
   for (const type of W.typesOf(c)) {
-    const key = W.keyFor(words, c, type), address = W.addressOf(c, type, key);
+    const key = W.keyFor(a, c, type), address = W.addressOf(c, type, key);
     out[address] = { key, type, script: T.scriptOf(c, address) };
     by[type] = address;
   }
@@ -222,7 +223,7 @@ async function go(box, chain, c, d, s, field) {
     const now = steps(d).out.find((x) => x.kind !== 'nocoin');
     if (mine !== S || !now || label(now) !== label(s)) { again(chain, 1500); throw new Error('Something changed on the old addresses – please look again.'); }
     s = now;
-    const ctx = { box, chain, c, d, s, fee, old: S.keys[chain], own: ownKeys(S.acct.words, c), words: S.acct.words, fmt: (v) => `${X.pep(v)} ${d.unit}` };
+    const ctx = { box, chain, c, d, s, fee, old: S.keys[chain], own: ownKeys(S.acct, c), acct: S.acct, fmt: (v) => `${X.pep(v)} ${d.unit}` };
     for (sent = 'again'; sent === 'again';) {   // aendert der Nutzer in der Karte die Gebuehr, wird mit ihr neu gebaut
       sent = await ({ coins: moveCoins, omni: moveOmni, nft: moveOmni, tick: moveTick }[s.kind])(ctx);
       if (sent === 'again') K.put(field.input, String(fee.rate));
@@ -307,8 +308,8 @@ async function moveOmni({ box, chain, c, s, fee: chosen, old, own, fmt }) {
 
 /** Freies LTC-20-Guthaben: eine Transfer-Inschrift auf die alte Adresse (bezahlt von der neuen); danach zieht sie mit den
  *  Coins um und bringt den Betrag mit */
-async function moveTick({ box, chain, c, d, s, fee: chosen, old, own, words, fmt }) {
-  const t = s.t, seg = W.keyFor(words, c, 'native'), tap = W.keyFor(words, c, 'taproot');
+async function moveTick({ box, chain, c, d, s, fee: chosen, old, own, acct, fmt }) {
+  const t = s.t, seg = W.keyFor(acct, c, 'native'), tap = W.keyFor(acct, c, 'taproot');
   const k = { seg, segScript: `0014${T.hex(seg.h160)}`, tap }, amount = dec18(t.available);
   const text = D.tokenText(chain, 'transfer', { tick: t.tick, amt: amount }), body = new TextEncoder().encode(text), type = 'text/plain;charset=utf-8';
   const o = await X.api('/api/ord/inscribe', { chain, address: own.by.native, x: T.hex(T.xonly(tap.priv).x), content_type: type, body: btoa(String.fromCharCode(...body)), rate: chosen.rate, dest: t.address });

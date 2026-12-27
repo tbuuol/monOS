@@ -6,10 +6,10 @@
 // sind und an wen wir schreiben, weiss nur dieser Tab. Gesendetes steht als eigene Kopie auf der Chain, an den eigenen
 // Schluessel (wie arcade-v1). Gespeichert wird nichts, weder hier noch auf der Box.
 import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=15';
+import * as W from './wallet.js?v=16';
 import * as M from './arcmsg.js?v=3';
 import * as G from './arcgroups.js?v=3';
-import * as K from './kit.js?v=1';
+import * as K from './kit.js?v=2';
 
 export const NET = 'arctest';
 export const NAME = 'ARCADE';
@@ -40,11 +40,12 @@ const why = (need = `You need some ${UNIT} first.`) => (rich() ? '' : rich() ===
 export const load = () => get('me');
 
 // ------------------------------------------------------------------ Unterschreiben
-/** Der Schluessel der ARCADE-Adresse (m/44'/1'/0'/0/0), geprueft gegen die Adresse, die die Box nennt */
+/** Der Schluessel der ARCADE-Adresse von Account 1 (m/44'/1'/0'/0/0), geprueft gegen die Adresse, die die Box nennt. Name, Nachrichten und
+ *  der Ledger gehoeren dem ganzen Wallet: alles hier bezahlt Account 1 */
 async function key() {
   const c = ((await X.loadParams()).chains || []).find((x) => x.chain === NET);
   if (!c) throw new Error('The ARCADE chain is not running on this arcade right now.');
-  const k = W.keyFor(X.acct().words, c, 'legacy');
+  const k = W.keyFor(X.acct(), c, 'legacy');
   if (W.addressOf(c, 'legacy', k) !== arc().address) throw new Error('This address does not match your words – nothing sent.');
   return k;
 }
@@ -97,8 +98,8 @@ const hexOf = (t) => C.bytesToHex(new TextEncoder().encode(t));
 // ------------------------------------------------------------------ Der @name
 let nameTimer = null;
 export function nameBox() {
-  const el = $('#names'), a = arc();
-  if (!el || el.contains(document.activeElement)) return;
+  const el = $('#names'), a = arc(), on = document.activeElement;
+  if (!el || el.querySelector('.ask') || (on?.id === 'atn' && el.contains(on))) return;
   const head = `<h2>Your @name <span class="hx">${NAME}</span></h2>`;
   if (!a.address) { put(el, `<div class="box">${head}<p class="msg wait">${esc(a.error || 'Loading …')}</p></div>`); return; }
   if (a.tag) {
@@ -151,21 +152,23 @@ async function run(box, f) {
 export function firstSteps() {
   const el = $('#steps'), a = arc();
   if (!el) return;
-  if (!a.address || rich() === null) { put(el, ''); return; }   // weiss gerade niemand, ob schon etwas da ist (K2)
+  if (!X.account1() || !a.address || rich() === null) { put(el, ''); return; }   // weiss gerade niemand, ob schon etwas da ist (K2)
   const has = rich();
   const steps = [
-    { done: has, t: `Get ${UNIT}`, how: 'copy', btn: 'Copy address', note: `Testnet coins without value. There is no ${UNIT} faucet here yet: ask someone in the Arcade network to send some to your address.` },
+    { done: has, t: `Get ${UNIT}`, how: 'ask', btn: 'Copy message', and: '<button type="button" class="link" data-how="copy">Copy only my address</button>',
+      note: `Testnet coins without value. There is no ${UNIT} faucet yet, so new people get their first ones from someone who already has some. “Copy message” gives you a ready sentence with your address to pass on.` },
     { done: !!a.tag, wait: !!a.claiming, t: 'Claim your @name', how: 'claim', btn: 'Claim', need: has },
     { done: keyOn(), wait: announced && !keyOn(), t: 'Turn on the messenger', how: 'msgs', btn: 'Go to messages', need: has },
     { done: X.opened(), t: 'Open your first app', how: 'apps', btn: 'Go to apps', need: true },
   ];
   if (steps.every((s) => s.done)) { put(el, ''); return; }
-  if (!put(el, `<div class="box"><h2>First steps <span class="muted small">${steps.filter((s) => s.done).length} of ${steps.length}</span></h2><ol class="steps arcsteps">${steps.map((s, i) => `<li class="${s.done ? 'done' : s.wait ? 'wait' : ''}">
-      <span class="ck" aria-hidden="true">${s.done ? '✓' : i + 1}</span><span class="st">${esc(s.t)}${s.wait ? ' <span class="tag wait">in progress</span>' : ''}${s.note && !s.done ? `<span class="muted small"><br>${esc(s.note)}</span>` : ''}</span>
+  if (!put(el, `<div class="box firststeps"><h2>First steps <span class="hx">${steps.filter((s) => s.done).length} of ${steps.length}</span></h2><ol class="steps">${steps.map((s, i) => `<li class="${s.done ? 'done' : s.wait ? 'wait' : ''}">
+      <span class="ck" aria-hidden="true">${s.done ? '✓' : i + 1}</span><span class="st">${esc(s.t)}${s.wait ? ' <span class="tag wait">in progress</span>' : ''}${s.note && !s.done ? `<span class="muted small"><br>${esc(s.note)}${s.and ? ` ${s.and}` : ''}</span>` : ''}</span>
       ${s.done || s.wait ? '' : `<button type="button" class="alt sm" data-how="${s.how}" ${s.need === false ? `disabled title="You need some ${UNIT} first"` : ''}>${s.btn}</button>`}</li>`).join('')}</ol></div>`)) return;
   el.querySelectorAll('button[data-how]').forEach((b) => {
     b.onclick = () => {
       if (b.dataset.how === 'copy') X.copy(a.address, b);
+      else if (b.dataset.how === 'ask') X.copy(`Hi! I am new in the Arcade network. Could you send a little ${UNIT} (testnet coins without value) to my address ${a.address}? Thank you!`, b);
       else if (b.dataset.how === 'claim') { X.showPanel('L'); $('#atn')?.focus(); }
       else { if (b.dataset.how === 'msgs') panel = 'R'; location.hash = b.dataset.how; }   // der Knopf dazu steht im Feld "Contact" (E20)
     };
@@ -452,7 +455,7 @@ async function push(box, task, ids) {
       const next = task.payloads.slice(ids.length, ids.length + BATCH);
       for (const until = Date.now() + HOLD; ;) {
         try { await post('quote', { payloads: next, rate: task.rate }); break; } catch (e) {
-          if (e.status !== 409 || !ids.length || Date.now() > until) throw e;
+          if (e.moved || e.status !== 409 || !ids.length || Date.now() > until) throw e;
           X.msg(box, `${ids.length} of ${n} sent – the rest follows with the next block. Please keep this tab open …`, 'wait');
           end.say(`${ids.length} of ${n} messages sent, the rest follows with the next block`);
           await new Promise((ok) => setTimeout(ok, 10000));

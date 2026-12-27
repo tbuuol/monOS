@@ -177,6 +177,8 @@ struct Req<'a> {
     body: &'a Value,
     ip: String,
     cookie: String,
+    /// Kopf X-Wallet: der Anfang des Anmelde-Schluessels, fuer den die Seite fragt; leer bei allem, was ihn nicht nennt
+    wallet: String,
 }
 
 type Out = (u16, Value, Option<String>); // Status, Antwort, Set-Cookie
@@ -370,6 +372,12 @@ fn coinpub_of(p: &Pub, pk: &str, b: &Value, addr: &str) -> Option<Vec<u8>> {
 
 
 
+/// Alle Tabs eines Browsers teilen sich eine Sitzung. Oeffnet einer davon ein anderes Wallet, gilt das sofort auch fuer die anderen;
+/// damit dort nichts im falschen landet, nennt die Seite bei jeder Anfrage ihr Wallet (Website-Plan Paket 4)
+fn other_wallet(named: &str, pk: &str) -> bool {
+    !named.is_empty() && !pk.starts_with(named)
+}
+
 fn route(app: &App, p: &Pub, r: &Req) -> Out {
     // kein Wallet mehr unter dem @name (Plan 2026-12-16): anmelden nur mit den 12 Woertern
     if r.path.starts_with("/signin/") {
@@ -447,6 +455,9 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
         }
         (_, path) if path.starts_with("/api/") => {
             let Some(pk) = me_pk else { return bad(401, "please sign in") };
+            if other_wallet(&r.wallet, &pk) {
+                return (409, json!({"error": "another wallet is signed in", "wallet": pk}), None);
+            }
             // Lebenszeichen fuer die Erreichbarkeit im Swap-Markt (swaps.rs, 3 h); die Konten bleiben dabei nicht gesperrt
             let from = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().map(String::from);
             if let Some(a) = from {
@@ -930,7 +941,7 @@ fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http:
         let cookie = hdr("Cookie");
         let url = req.url().to_string();
         let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
-        let r = Req { method: req.method().as_str(), path, query, body: &body, ip: if ip.is_empty() { "lokal".into() } else { ip }, cookie };
+        let r = Req { method: req.method().as_str(), path, query, body: &body, ip: if ip.is_empty() { "lokal".into() } else { ip }, cookie, wallet: hdr("X-Wallet") };
         let (code, v, set) = {
             let _one_at_a_time = (!only_reads(r.method, r.path) && !waits_for_others(app, &r)).then(|| route_lock.lock().unwrap_or_else(|e| e.into_inner()));
             route(app, p, &r)
@@ -992,6 +1003,14 @@ mod login_tests {
         assert_eq!(address_on(&old, "test"), None);
         assert_eq!(address_on(&old, "kot"), Some(crate::home::address(&[1; 20])));
         assert_eq!(test_key_of(&"02".repeat(33), "AAAA", "m"), None);
+    }
+
+    /// Wer sein Wallet nennt, bekommt nur Antworten dafuer; wer keines nennt (LWQ, aeltere offene Seiten), wie bisher
+    #[test]
+    fn a_page_only_acts_for_its_own_wallet() {
+        let pk = "02a1b2c3d4e5f60718293a4b5c6d7e8f";
+        assert!(!other_wallet("", pk) && !other_wallet(&pk[..16], pk) && !other_wallet(pk, pk));
+        assert!(other_wallet("02a1b2c3d4e5f606", pk) && other_wallet("03a1b2c3d4e5f607", pk) && other_wallet(&format!("{pk}00"), pk));
     }
 
     #[test]

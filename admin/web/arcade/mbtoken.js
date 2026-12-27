@@ -3,9 +3,11 @@
 // gerechnet, angezeigt mit Kommastellen.
 // DEX wie OmniLite, ohne gesperrte Coins und ohne Exodus: anbieten (31), annehmen (33), bezahlen (34). Drei Bestaende:
 // frei, angeboten, reserviert. Bezahlt wird immer genau der volle Preis der Annahme, ganz oder gar nicht.
-import * as MB from './moonbrix.js?v=5';
+//
+// Halten, senden, handeln: der offene Account (H.myAddr, H.send). Eine IP hat nur Account 1 (H.mainAddr): dort entstehen neue Token und NFTs.
+import * as MB from './moonbrix.js?v=6';
 import * as TD from './tokdata.js?v=2';
-import * as KIT from './kit.js?v=1';
+import * as KIT from './kit.js?v=2';
 
 let X = null, H = null;
 /** `h`: die Helfer aus mbtools.js (Kette, Lesen, Senden, Felder) */
@@ -32,6 +34,8 @@ const what = (o) => (o.from != null ? `${o.ticker} ${ids(o.from, o.to)}` : `${MB
 const guard = (box, f) => async () => { try { await H.busy(f); } catch (err) { X.msg(box, err.message); } };
 /** Unter Mengenfeldern steht, was die Seite liest (B10) */
 const reads = (box, id, unit) => KIT.numLine(at(box, `#${id}`), unit);
+/** Die eigenen anderen Accounts als Empfaenger anbieten: ein Klick setzt die Adresse ein */
+const ownTo = (box, chips, input) => X.own(at(box, chips), at(box, input), H.net(), H.kot() ? 'legacy' : 'native');
 
 /** Preis je ganzem Token als Text ("≈" wenn gerundet) */
 function each(o) {
@@ -44,6 +48,9 @@ function sats(v) {
   return n;
 }
 
+/** Was nur der Besitzer der IP darf (anlegen, minten, issuer): immer Account 1, auch wenn ein anderer offen ist */
+const byOne = () => ({ by: X.acct() });
+const goesToOne = () => (X.pot().n ? '<p class="muted small">New ones arrive on Account 1: it holds the IP. From there you can send them to any account.</p>' : '');
 /** Die Properties auf den eigenen IPs: nur ihr Besitzer mintet und setzt issuer */
 async function myProps(mine) {
   const l = await Promise.all((mine?.ips || []).map((x) => H.mb('mb_ip', [x.tld, x.ip]).catch(() => null)));
@@ -53,10 +60,10 @@ async function myProps(mine) {
 // ------------------------------------------------------------------ Token
 export async function tokens(v, act, quiet) {
   const me = H.myAddr();
-  const [bal, mine] = await Promise.all([H.mb('mb_balances', [me]), H.mb('mb_owner', [me])]);
+  const [bal, mine] = await Promise.all([H.mb('mb_balances', [me]), H.mb('mb_owner', [H.mainAddr()])]);
   const own = (bal || []).filter((b) => b.kind !== NFT), props = await myProps(mine);
   v.innerHTML = `<h2>Your tokens</h2>${own.length ? table(['Ticker', 'Name', 'Free', 'On the DEX', 'Reserved'], own.map((b) => `<tr><td><b>${xt(b.ticker, e(b.ticker))}</b></td><td>${e(b.name)}</td>
-      ${['free', 'offered', 'reserved'].map((k) => `<td>${e(MB.amount(b[k], b.decimals))}</td>`).join('')}</tr>`)) : '<p class="muted">No tokens on this address.</p>'}
+      ${['free', 'offered', 'reserved'].map((k) => `<td>${e(MB.amount(b[k], b.decimals))}</td>`).join('')}</tr>`)) : '<p class="muted">No tokens on this account.</p>'}
     <p class="muted small">Free: yours to use. On the DEX: offered for sale. Reserved: a buyer took them and has yet to pay. Only free tokens can be sent.</p>
     <h2>All tokens <span class="hx">${e(H.name())}</span></h2><div id="mball"></div><div id="mbprop"></div>`;
   const list = allTokens(at(v, '#mball'), at(v, '#mbprop'), quiet);
@@ -66,13 +73,13 @@ export async function tokens(v, act, quiet) {
   const free = own.filter((b) => b.free !== '0'), mints = props.filter((p) => p.kind === 1 || p.kind === 3);
   const opt = (l, f) => l.map((x) => `<option value="${e(x.ticker)}">${e(f(x))}</option>`).join('');
   act.innerHTML = `<div class="box" id="mbk1"><h2>Send tokens</h2>${free.length ? `<label for="kt">Token</label><select id="kt">${opt(free, (b) => `${b.ticker} – ${MB.amount(b.free, b.decimals)} free`)}</select>
-      ${H.field('ka', 'Amount', 'inputmode="decimal"')}${H.field('kto', 'To (name.tld or address)')}${H.btn('kgo', 'Send')}` : '<p class="muted">Nothing free to send.</p>'}</div>
+      ${H.field('ka', 'Amount', 'inputmode="decimal"')}${H.field('kto', 'To (name.tld or address)')}<div class="chips own" id="kown"></div>${H.btn('kgo', 'Send')}` : '<p class="muted">Nothing free to send.</p>'}</div>
     <div class="box" id="mbk2"><h2>Create a property</h2>${ips ? `<label for="ci">On your IP</label><select id="ci">${ips}</select>
       <label for="ck">Kind</label><select id="ck">${KINDS.map(([k, t]) => `<option value="${k}">${e(t)}</option>`).join('')}</select>
       ${H.field('cn', 'Name')}${H.field('ct', 'Ticker (3–5 capitals or digits)', 'maxlength="5"')}<div id="csw">${H.field('cs', 'Amount', 'inputmode="decimal"')}</div>${H.btn('cgo', 'Create', 'alt')}
-      <p class="muted small">Divisible tokens have 8 places after the point. Name and ticker exist only once on this chain.</p>` : '<p class="muted">You need an IP first (tab Names).</p>'}</div>
+      <p class="muted small">Divisible tokens have 8 places after the point. Name and ticker exist only once on this chain.</p>${goesToOne()}` : '<p class="muted">You need an IP first (tab Names).</p>'}</div>
     ${mints.length ? `<div class="box" id="mbk3"><h2>Mint</h2><label for="mt">Your managed token</label><select id="mt">${opt(mints, (p) => `${p.ticker} – ${p.name}`)}</select>
-      ${H.field('ma', 'Amount', 'inputmode="decimal"')}${H.btn('mgo', 'Mint', 'alt')}</div>` : ''}`;
+      ${H.field('ma', 'Amount', 'inputmode="decimal"')}${H.btn('mgo', 'Mint', 'alt')}${goesToOne()}</div>` : ''}`;
   if (free.length) {
     const box = at(act, '#mbk1');
     at(act, '#kgo').onclick = guard(box, async () => {
@@ -82,6 +89,7 @@ export async function tokens(v, act, quiet) {
       await H.send(box, { cmd: 'tokenSend', ticker: b.ticker, amount: n, to: await H.toScript(to) }, `Send ${MB.amount(n, b.decimals)} ${b.ticker}?`, [['To', to]]);
     });
     reads(box, 'ka', () => H.val(box, 'kt'));
+    ownTo(box, '#kown', '#kto');
   }
   if (ips) {
     const box = at(act, '#mbk2'), kind = () => Number(H.val(box, 'ck')), fixed = () => kind() === 0 || kind() === 2;
@@ -93,7 +101,7 @@ export async function tokens(v, act, quiet) {
       if (await H.mb('mb_property', [ticker])) throw new Error(`The ticker ${ticker} is taken.`);
       const supply = fixed() ? MB.units(H.val(box, 'cs'), dec) : undefined;
       await H.send(box, { cmd: 'propCreate', tld, ip, kind: kind(), name, ticker, supply }, `Create ${ticker}?`,
-        [['On', `${ip}.${tld}`], ['Kind', kindName(kind())], ['Name', name], ...(supply ? [['Amount', MB.amount(supply, dec)]] : [])]);
+        [['On', `${ip}.${tld}`], ['Kind', kindName(kind())], ['Name', name], ...(supply ? [['Amount', MB.amount(supply, dec)]] : [])], byOne());
     });
     reads(box, 'cs', () => H.val(box, 'ct').toUpperCase());
   }
@@ -101,7 +109,7 @@ export async function tokens(v, act, quiet) {
     const box = at(act, '#mbk3');
     at(act, '#mgo').onclick = guard(box, async () => {
       const p = mints.find((x) => x.ticker === H.val(box, 'mt')), n = MB.units(H.val(box, 'ma'), p.decimals);
-      await H.send(box, { cmd: 'mint', ticker: p.ticker, amount: n }, `Mint ${MB.amount(n, p.decimals)} ${p.ticker}?`, [['Token', p.name]]);
+      await H.send(box, { cmd: 'mint', ticker: p.ticker, amount: n }, `Mint ${MB.amount(n, p.decimals)} ${p.ticker}?`, [['Token', p.name]], byOne());
     });
     reads(box, 'ma', () => H.val(box, 'mt'));
   }
@@ -199,10 +207,10 @@ async function nftCard(el, ticker, id, quiet) {
 export async function nfts(v, act, quiet) {
   const me = H.myAddr();
   if (!H.kot() && H.net() !== 'btc') TD.setup({ api: X.api, esc: X.esc }, () => X.chain());
-  const [ranges, mine] = await Promise.all([myRanges(me), H.mb('mb_owner', [me])]);
+  const [ranges, mine] = await Promise.all([myRanges(me), H.mb('mb_owner', [H.mainAddr()])]);
   const props = (await myProps(mine)).filter((p) => p.kind === NFT), tics = [...new Set(ranges.map((r) => r.ticker))];
   v.innerHTML = `<h2>Your NFTs</h2>${tics.length ? tics.map((t) => `<p class="mbt"><b>${e(t)}</b></p><div class="chips">${ranges.filter((r) => r.ticker === t).map((r) => `<button type="button" data-n="${e(t)} ${e(r.from)}">${ids(r.from, r.to)}${r.state === 'free' ? '' : r.state === 'offered' ? ' · on the DEX' : ' · reserved'}</button>`).join('')}</div>`).join('')
-    : '<p class="muted">No NFTs on this address.</p>'}
+    : '<p class="muted">No NFTs on this account.</p>'}
     <div class="inrow"><input id="nq" autocomplete="off" spellcheck="false" placeholder="look at one, e.g. ART 3"><button type="button" class="alt" id="nqgo">Show</button></div><div id="nftone"></div>`;
   const one = at(v, '#nftone'), nq = at(v, '#nq');
   const show = (t, i) => { nq.value = `${t} ${i}`; nftCard(one, t, i).catch((err) => X.msg(one, err.message)); };
@@ -217,23 +225,23 @@ export async function nfts(v, act, quiet) {
   const rows = free.map((r) => `<option value="${e(r.ticker)} ${e(r.from)}">${e(r.ticker)} ${ids(r.from, r.to)}</option>`).join('');
   const range = (box, id) => free.find((r) => `${r.ticker} ${r.from}` === H.val(box, id));
   act.innerHTML = `${props.length ? `<div class="box" id="mbm1"><h2>Mint an NFT</h2><label for="nm">Your NFT property</label><select id="nm">${props.map((p) => `<option value="${e(p.ticker)}">${e(p.ticker)} – ${e(p.name)} (next: #${e(Number(p.total) + 1)})</option>`).join('')}</select>
-      ${H.field('ng', 'Grant data (optional, stays for ever)')}${hint}${H.btn('nmgo', 'Mint')}</div>
+      ${H.field('ng', 'Grant data (optional, stays for ever)')}${hint}${H.btn('nmgo', 'Mint')}${goesToOne()}</div>
       <div class="box" id="mbm2"><h2>Issuer data</h2><label for="nis">Your NFT property</label><select id="nis">${props.map((p) => `<option value="${e(p.ticker)}">${e(p.ticker)}</option>`).join('')}</select>
       ${H.field('nii', 'NFT number', 'inputmode="numeric"')}${H.field('nit', 'Inscription id (empty = clear the field)')}${H.btn('nigo', 'Set', 'alt')}</div>`
     : '<div class="box"><h2>Mint an NFT</h2><p class="muted">Create a property of the kind NFT first (tab Tokens).</p></div>'}
     ${free.length ? `<div class="box" id="mbm3"><h2>Send NFTs</h2><label for="ns">From</label><select id="ns">${rows}</select>
-      <div class="row2">${H.field('nsa', 'First number', 'inputmode="numeric"')}${H.field('nsb', 'Last number', 'inputmode="numeric"')}</div>${H.field('nst', 'To (name.tld or address)')}${H.btn('nsgo', 'Send')}</div>
+      <div class="row2">${H.field('nsa', 'First number', 'inputmode="numeric"')}${H.field('nsb', 'Last number', 'inputmode="numeric"')}</div>${H.field('nst', 'To (name.tld or address)')}<div class="chips own" id="nown"></div>${H.btn('nsgo', 'Send')}</div>
       <div class="box" id="mbm4"><h2>Holder data</h2><label for="nh">From</label><select id="nh">${rows}</select>${H.field('nhi', 'NFT number', 'inputmode="numeric"')}${H.field('nht', 'Inscription id (empty = clear the field)')}${H.btn('nhgo', 'Set', 'alt')}</div>` : ''}`;
   const whole = (s, name) => { if (!/^\d{1,15}$/.test(s) || Number(s) < 1) throw new Error(`${name}: a whole number from 1.`); return Number(s); };
   const data = async (box, ticker, id, field, raw) => {
     const text = await fieldText(raw), name = field === 1 ? 'Issuer' : 'Holder';
-    await H.send(box, { cmd: 'nftData', ticker, id, field, text }, `${text ? 'Set' : 'Clear'} the ${name.toLowerCase()} data of ${ticker} #${id}?`, [[name, text || '(empty)']]);
+    await H.send(box, { cmd: 'nftData', ticker, id, field, text }, `${text ? 'Set' : 'Clear'} the ${name.toLowerCase()} data of ${ticker} #${id}?`, [[name, text || '(empty)']], field === 1 ? byOne() : {});
   };
   if (props.length) {
     const b1 = at(act, '#mbm1'), b2 = at(act, '#mbm2');
     at(act, '#nmgo').onclick = guard(b1, async () => {
       const ticker = H.val(b1, 'nm'), grant = await fieldText(H.val(b1, 'ng'));
-      await H.send(b1, { cmd: 'nftMint', ticker, grant }, `Mint one ${ticker}?`, [['Grant data', grant || '(empty)'], ['Goes to', 'you']]);
+      await H.send(b1, { cmd: 'nftMint', ticker, grant }, `Mint one ${ticker}?`, [['Grant data', grant || '(empty)'], ['Goes to', X.pot().n ? 'your Account 1' : 'you']], byOne());
     });
     at(act, '#nigo').onclick = guard(b2, () => data(b2, H.val(b2, 'nis'), whole(H.val(b2, 'nii'), 'NFT number'), 1, H.val(b2, 'nit')));
   }
@@ -243,6 +251,7 @@ export async function nfts(v, act, quiet) {
       at(b3, '#nsa').value = r.from; at(b3, '#nsb').value = r.to;
     }, pickH = () => { at(b4, '#nhi').value = range(b4, 'nh').from; };
     at(b3, '#ns').onchange = pick; pick();
+    ownTo(b3, '#nown', '#nst');
     at(b4, '#nh').onchange = pickH; pickH();
     at(act, '#nsgo').onclick = guard(b3, async () => {
       const [from, last, r] = rangeIn(b3, 'nsa', 'nsb', range(b3, 'ns')), to = await H.target(H.val(b3, 'nst'));
@@ -305,27 +314,28 @@ async function owed(net, me, id) {
   return a ? { a, left: a.until - Math.max(t.height, st?.tip ?? 0) } : null;
 }
 
-/** Es ist noch das Konto, das reserviert hat (D25): die Kette nimmt nur die Zahlung des Kaeufers, jede andere waere verloren */
-function sameBuyer(net, me) {
-  if (H.addrOn(net) !== me) throw new Error('Another account is open in this tab now – nothing paid. Sign in with the account that reserved and press “Pay” in the tab DEX.');
+/** Es ist noch das Wallet offen, das reserviert hat (D25). Bezahlt wird immer mit dem Account `by`, der reserviert hat, auch wenn gerade
+ *  ein anderer gezeigt wird: die Kette nimmt nur die Zahlung des Kaeufers, jede andere waere verloren */
+function sameBuyer(by) {
+  if (X.acct()?.words !== by.words) throw new Error('Another wallet is open in this tab now – nothing paid. Open the wallet that reserved and press “Pay” in the tab DEX.');
 }
 /** Bezahlen: genau der volle Preis an den Verkaeufer, in einer Transaktion mit Befehl 34. `most`: hoechstens so viel (die
  *  automatische Zahlung zahlt nie mehr als bestaetigt); ohne `most` wird gefragt */
-async function pay(box, net, me, id, most, fee = {}) {
-  sameBuyer(net, me);
-  const auto = most != null, o = await owed(net, me, id);
+async function pay(box, net, by, id, most, fee = {}) {
+  sameBuyer(by);
+  const me = H.addrOn(net, by), auto = most != null, o = await owed(net, me, id);
   if (!o) throw new Error('This reservation is no longer open (paid, or its time is over) – nothing paid.');
   if (o.left < (auto ? 2 : 1)) throw new Error('Too few blocks are left: the payment could come too late and the coins would be lost – nothing paid.');
   if (await waitsPaid(net, me, o.a)) throw new Error('This reservation is already paid. The payment waits for its block.');
   const due = BigInt(o.a.price), dust = BigInt(await X.dustFor(net, o.a.seller)), value = due < dust ? dust : due;
   if (auto && value > most) throw new Error('The price is higher than the one you confirmed – nothing paid.');
-  sameBuyer(net, me);
+  sameBuyer(by);
   paid.put(id, { txid: '', sure: false });   // vor dem Senden: lieber einmal zu wenig als zweimal
   let r = null;
   try {
     r = await H.sendOn(net, box, { cmd: 'pay', accept: id }, `Pay for ${what(o.a)}?`,
       [['To the seller', o.a.seller], ['Price', price(value)], ['Blocks left', String(o.left)]],
-      { pay: [{ to: o.a.seller, value: sats(value) }], ask: !auto, fee, warn: o.left < 4 ? 'Few blocks are left. If the payment comes after the last one, the coins are gone and you get nothing.' : '' });
+      { by, pay: [{ to: o.a.seller, value: sats(value) }], ask: !auto, fee, warn: o.left < 4 ? 'Few blocks are left. If the payment comes after the last one, the coins are gone and you get nothing.' : '' });
   } catch (err) {
     // keine klare Antwort: die Zahlung kann draussen sein, also kein zweiter Versuch, bis der Knoten sie sicher nicht kennt
     if (!err.unsure) { paid.put(id, null); throw err; }
@@ -338,8 +348,8 @@ async function pay(box, net, me, id, most, fee = {}) {
 }
 
 /** Nach dem Annehmen: auf den Block warten, dann von selbst bezahlen (wie Omni seit 2026-12-17) */
-async function autoPay(net, me, id, most, fee) {
-  const w = { net, me, text: 'waiting for its block, then this page pays by itself' };
+async function autoPay(net, by, id, most, fee) {
+  const me = H.addrOn(net, by), w = { net, me, text: 'waiting for its block, then this page pays by itself' };
   watching.set(id, w);
   const run = KIT.begin('Your purchase waits for its block, then this page pays by itself');
   const say = (text, kind) => { X.toast(text, kind); watching.delete(id); run(); redraw(); };
@@ -348,13 +358,13 @@ async function autoPay(net, me, id, most, fee) {
   let errors = 0;
   for (let n = 0; n < 960; n++) {
     await new Promise((r) => setTimeout(r, 15000));
-    if (!X.me()) { watching.delete(id); return run(); }
+    if (!X.acct()) { watching.delete(id); return run(); }
     try {
-      sameBuyer(net, me);
+      sameBuyer(by);
       const why = await refused();
       if (why) return say(`The reservation was not taken: ${why}. Nothing paid.`, 'err');
       if (!await owed(net, me, id)) continue;
-      const r = await pay(document.createElement('div'), net, me, id, most, fee);
+      const r = await pay(document.createElement('div'), net, by, id, most, fee);
       return say(r ? `Paid ${MB.amount(r.value, 8)} ${H.unitOn(net)} for your reservation. ${KIT.arrival(fee.rate, fee.level, 'It is yours')}` : 'Nothing paid. Press “Pay” in the tab DEX.', r ? 'ok' : 'err');
     } catch (err) {
       if (err.lost || err.status >= 500) continue;   // die Box oder der Knoten antwortet gerade nicht: weiter warten, die Frist steht oben
@@ -366,7 +376,7 @@ async function autoPay(net, me, id, most, fee) {
 }
 
 export async function dex(v, act, quiet) {
-  const me = H.myAddr(), net = H.net(), s = here();
+  const me = H.myAddr(), by = X.pot(), net = H.net(), s = here();
   const [t, st, bal, ranges] = await Promise.all([H.mb('mb_trades', [me]), H.mb('mb_status'), H.mb('mb_balances', [me]), myRanges(me)]);
   const h = Math.max(t.height, st?.tip ?? 0), left = (a) => a.until - h;
   const leftText = (a) => (left(a) > 0 ? `${left(a)} blocks` : 'time is over');
@@ -394,7 +404,7 @@ export async function dex(v, act, quiet) {
       b.disabled = true;
       const fee = H.feeHere();
       try {
-        const r = await H.busy(() => pay(v, net, me, b.dataset.pay, null, fee));
+        const r = await H.busy(() => pay(v, net, by, b.dataset.pay, null, fee));
         if (r) { X.toast(`Paid ${price(r.value)}. ${KIT.arrival(fee.rate, fee.level, 'It is yours')}`); redraw(); return; }
       } catch (err) { X.msg(v, err.message); }
       b.disabled = false;
@@ -453,7 +463,7 @@ export async function dex(v, act, quiet) {
 function buyBox(act, o, quiet = false) {
   const s = here();
   s.buy = o;
-  const el = at(act, '#dexbuy'), nft = o.from != null, net = H.net(), me = H.myAddr();
+  const el = at(act, '#dexbuy'), nft = o.from != null, net = H.net(), by = X.pot();
   el.innerHTML = `<div class="box" id="mbd2" data-for="${e(o.id)}"><h2>Buy <span class="hx">${e(o.ticker)}</span></h2><div class="kv"><b>For sale</b><span>${e(nft ? what(o) : `${MB.amount(o.left, o.decimals)} ${o.ticker}`)}</span><b>${nft ? 'Price' : 'Each'}</b><span>${e(nft ? price(o.price) : each(o))}</span><b>Seller</b><span class="mono brk">${xw(o.seller, e(o.seller))}</span></div>
     ${nft ? '' : H.field('ba', 'Amount', `inputmode="decimal" value="${e(MB.amount(o.left, o.decimals))}"`)}<p class="muted" id="bp"></p><div class="row"><button type="button" id="bgo">Buy</button><button type="button" class="alt" id="bno">Close</button></div>
     <p class="muted small">Two steps, one confirmation: first a reservation, then the payment. This page pays by itself as soon as the reservation is in a block, so keep it open and unlocked. You have ${e(o.window)} blocks to pay.</p></div>`;
@@ -473,10 +483,10 @@ function buyBox(act, o, quiet = false) {
     if (!now || BigInt(now.left) < n) throw new Error('Someone else was faster: this much is no longer for sale.');
     const fee = H.feeHere();
     const r = await H.send(box, { cmd: 'accept', offer: o.id, amount: n }, `Buy ${nft ? what(o) : `${MB.amount(n, o.decimals)} ${o.ticker}`}?`,
-      [['Price', price(p)], ['Seller', o.seller], ['Then', `this page pays ${price(p)} by itself once the reservation is in a block`]], { fee });
+      [['Price', price(p)], ['Seller', o.seller], ['Then', `this page pays ${price(p)} by itself once the reservation is in a block`]], { fee, by });
     if (!r?.txid) return;
     // eine selbst gewaehlte Gebuehr gilt auch fuer die Zahlung, sonst der Vorschlag von dann
-    autoPay(net, me, r.txid, p, fee.own ? { rate: fee.rate, own: true } : {}).catch((err) => X.toast(err.message, 'err'));
+    autoPay(net, by, r.txid, p, fee.own ? { rate: fee.rate, own: true } : {}).catch((err) => X.toast(err.message, 'err'));
     close();
     setTimeout(redraw);
     X.panel?.('M');
