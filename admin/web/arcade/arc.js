@@ -9,6 +9,7 @@ import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=15';
 import * as M from './arcmsg.js?v=3';
 import * as G from './arcgroups.js?v=3';
+import * as K from './kit.js?v=1';
 
 export const NET = 'arctest';
 export const NAME = 'ARCADE';
@@ -23,6 +24,17 @@ const arc = () => X.me()?.arc || {};
 export const mine = arc;
 const get = (op, q) => X.api(`/api/arc/${op}${q ? `?${new URLSearchParams(q)}` : ''}`);
 const post = (op, b) => X.api(`/api/arc/${op}`, b);
+/** Senden; reisst dabei die Verbindung ab, sieht die Seite nach, statt es noch einmal zu senden (PB2) */
+const sendTx = (box, body, op = 'send') => K.sendTx(`/api/arc/${op}`, body, { chain: NET, note: (t) => X.msg(box, t, 'wait') });
+/** Nur zeichnen, wenn sich etwas geaendert hat -> true, wenn gezeichnet wurde: was offen, getippt oder markiert ist, bleibt (LW3) */
+function put(el, html) { if (el._html === html) return false; el._html = html; el.innerHTML = html; return true; }
+/** Hier tippt gerade jemand, oder eine Rueckfrage steht offen */
+const inUse = (el) => el.contains(document.activeElement) || !!el.querySelector('.ask');
+const dot = (t) => (/[.!?]$/.test(t) ? t : `${t}.`);
+/** Reicht es fuer eine Gebuehr? true, false, oder null: die Coins sind gerade nicht zu lesen (K2: ein stiller Knoten heisst nie "0") */
+const rich = () => { const m = arc(); return m.confirmed + m.unconfirmed > 0 || (m.error ? null : false); };
+/** Warum ein Knopf gesperrt ist: '' (ist er nicht), der Knoten schweigt, oder `need` */
+const why = (need = `You need some ${UNIT} first.`) => (rich() ? '' : rich() === null ? `The ${NAME} node is not answering right now. Your coins are safe.` : need);
 
 /** Der Stand auf der ARCADE-Chain: {address, tag, claiming, confirmed, unconfirmed, msgkey, height} */
 export const load = () => get('me');
@@ -43,29 +55,42 @@ function record(payload) {
   return `6a${len}${payload}`;
 }
 const DATA = '61726364000000c8';   // "arcd", Version 0, Art 200 (AnyData)
-const MOST_FEE = 10000000;         // 0.1 tARC je Eintrag: mehr ist nie noetig
-/** Ein Angebot der Box unterschreiben: es darf nur genau diesen Eintrag tragen, der Rest geht an uns zurueck */
-function sign(offer, k, isRecord, most = MOST_FEE) {
+const MOST_FEE = 10000000;         // 0.1 tARC je Eintrag: mehr ist nur noetig, wer selbst einen hoeheren Satz waehlt
+/** Groesse, wie die Box sie rechnet (arcpay.rs fee_for) */
+const sizeOf = (tx) => 10 + 148 * tx.inputs.length + tx.outputs.reduce((n, o) => n + 9 + o.script.length / 2, 0);
+/** Ein Angebot der Box unterschreiben: es darf nur genau diesen Eintrag tragen, der Rest geht an uns zurueck. `rate`: der
+ *  gewaehlte Satz, `extra`: was der Eintrag selbst kostet (Bilder) */
+function sign(offer, k, isRecord, rate, extra = 0) {
   const mine = W.scriptOf('legacy', k), { inputs, outputs, chain } = offer.tx;
   const others = outputs.filter((o) => o.script !== mine);
-  const fee = inputs.reduce((a, i) => a + i.amount, 0) - outputs.reduce((a, o) => a + o.value, 0);
+  const fee = inputs.reduce((n, i) => n + i.amount, 0) - outputs.reduce((n, o) => n + o.value, 0), most = Math.max(MOST_FEE, Math.ceil(sizeOf(offer.tx) * rate)) + extra;
   if (chain !== NET || others.length !== 1 || others[0].value !== 0 || !isRecord(others[0].script) || !(fee >= 0 && fee <= most)) {
     throw new Error('The box offered a different transaction – nothing signed.');
   }
   return { fee, hex: C.signTx(offer.tx, { priv: k.priv, pub: k.pub }) };
 }
-/** Bauen lassen, pruefen, in der Karte zeigen, senden. -> txid oder null (abgebrochen) */
+/** Bauen lassen, pruefen, in der Karte zeigen, senden. -> txid (Bilder: die Antwort samt `blob`) oder null (abgebrochen) */
 async function write(box, op, body, isRecord, what, lines, yes, more = {}) {
-  X.msg(box, 'Building the transaction …', 'wait');
-  const k = await key(), offer = await post(op, body);
-  if (offer.there) { X.msg(box, '', 'muted'); return offer; }   // dieses Bild steht schon auf der Chain
-  const s = sign(offer, k, isRecord, more.fee);
-  X.msg(box, '', 'muted');
-  if (!await X.confirmCard(box, what, [['Chain', `${NAME} (testnet)`], ...lines, ['Fee', `${pep(s.fee)} ${UNIT}`]], yes)) { X.msg(box, 'Cancelled.', 'muted'); return null; }
+  const k = await key(), fee = await K.feeFor(NET, {});
+  let offer, s;
+  for (let ok = 'again'; ok === 'again';) {   // aendert der Nutzer in der Karte die Gebuehr, wird mit ihr neu gebaut
+    X.msg(box, 'Building the transaction …', 'wait');
+    offer = await post(op, { ...body, rate: fee.rate });
+    X.msg(box, '', 'muted');
+    if (offer.there) return offer;   // dieses Bild steht schon auf der Chain
+    s = sign(offer, k, isRecord, fee.rate, more.extra);
+    ok = await K.askFee(fee, (f) => X.confirmCard(box, what, [['Chain', `${NAME} (testnet)`], ...lines, ['Fee', `${pep(s.fee)} ${UNIT}`]], yes, { chain: NET, fee: f }));
+    if (!ok) { X.msg(box, 'Cancelled. Nothing was sent.', 'muted'); return null; }
+  }
   X.msg(box, 'Sending …', 'wait');
-  const sent = await post(more.send || 'send', { ...(more.send ? body : {}), offer: offer.offer, hex: s.hex });
+  const sent = await sendTx(box, { ...(more.send ? body : {}), offer: offer.offer, hex: s.hex }, more.send);
   X.msg(box, '', 'muted');
-  return more.send ? sent : sent.txid;
+  return more.send ? { ...sent, blob: offer.blob } : sent.txid;
+}
+/** Ein Stueck einer Nachricht bauen lassen, pruefen und senden -> txid */
+async function piece(box, payload, k, rate) {
+  const offer = await post('message', { payload, rate }), want = record(DATA + payload);
+  return (await sendTx(box, { offer: offer.offer, hex: sign(offer, k, (s) => s === want, rate).hex })).txid;
 }
 const hexOf = (t) => C.bytesToHex(new TextEncoder().encode(t));
 
@@ -75,20 +100,20 @@ export function nameBox() {
   const el = $('#names'), a = arc();
   if (!el || el.contains(document.activeElement)) return;
   const head = `<h2>Your @name <span class="hx">${NAME}</span></h2>`;
-  if (!a.address) { el.innerHTML = `<div class="box">${head}<p class="msg wait">${esc(a.error || 'Loading …')}</p></div>`; return; }
+  if (!a.address) { put(el, `<div class="box">${head}<p class="msg wait">${esc(a.error || 'Loading …')}</p></div>`); return; }
   if (a.tag) {
-    el.innerHTML = `<div class="box">${head}<p class="name">@${esc(a.tag)}</p><p class="muted small">Others in the Arcade network write to it and pay to it. It stays yours as long as you use it.</p></div>`;
+    put(el, `<div class="box">${head}<p class="name">@${esc(a.tag)}</p><p class="muted small">Others in the Arcade network write to it and pay to it. It stays yours as long as you use it.</p></div>`);
     return;
   }
   if (a.claiming) {
-    el.innerHTML = `<div class="box">${head}<p class="name">@${esc(a.claiming)}</p><p class="msg wait">Being claimed – yours with the next block.</p></div>`;
+    put(el, `<div class="box">${head}<p class="name">@${esc(a.claiming)}</p><p class="msg wait">Being claimed – yours with the next block.</p></div>`);
     return;
   }
-  const has = a.confirmed + a.unconfirmed > 0;
-  el.innerHTML = `<div class="box" id="atbox">${head}<p class="muted">You have none yet. With an @name people in the Arcade network can find you, write to you and pay you.</p>
+  const has = rich();
+  if (!put(el, `<div class="box" id="atbox">${head}<p class="muted">You have none yet. With an @name people in the Arcade network can find you, write to you and pay you.</p>
     <label for="atn">Choose a name</label><div class="inrow"><span class="muted">@</span><input id="atn" autocapitalize="none" spellcheck="false" maxlength="24" placeholder="your name"><button type="button" class="alt sm" id="atgo" disabled>Claim</button></div>
     <p class="msg muted small" id="atm">2–24 of a–z, 0–9 and _</p>
-    ${has ? '' : `<p class="msg wait small">You need some ${UNIT} for the fee first (see First steps).</p>`}</div>`;
+    ${has ? '' : `<p class="msg wait small">${esc(why(`You need some ${UNIT} for the fee first (see First steps).`))}</p>`}</div>`)) return;
   let good = '';
   $('#atn').oninput = () => {
     clearTimeout(nameTimer);
@@ -126,22 +151,23 @@ async function run(box, f) {
 export function firstSteps() {
   const el = $('#steps'), a = arc();
   if (!el) return;
-  if (!a.address) { el.innerHTML = ''; return; }
-  const has = a.confirmed + a.unconfirmed > 0;
+  if (!a.address || rich() === null) { put(el, ''); return; }   // weiss gerade niemand, ob schon etwas da ist (K2)
+  const has = rich();
   const steps = [
     { done: has, t: `Get ${UNIT}`, how: 'copy', btn: 'Copy address', note: `Testnet coins without value. There is no ${UNIT} faucet here yet: ask someone in the Arcade network to send some to your address.` },
     { done: !!a.tag, wait: !!a.claiming, t: 'Claim your @name', how: 'claim', btn: 'Claim', need: has },
     { done: keyOn(), wait: announced && !keyOn(), t: 'Turn on the messenger', how: 'msgs', btn: 'Go to messages', need: has },
     { done: X.opened(), t: 'Open your first app', how: 'apps', btn: 'Go to apps', need: true },
   ];
-  if (steps.every((s) => s.done)) { el.innerHTML = ''; return; }
-  el.innerHTML = `<div class="box"><h2>First steps <span class="muted small">${steps.filter((s) => s.done).length} of ${steps.length}</span></h2><ol class="steps arcsteps">${steps.map((s, i) => `<li class="${s.done ? 'done' : s.wait ? 'wait' : ''}">
+  if (steps.every((s) => s.done)) { put(el, ''); return; }
+  if (!put(el, `<div class="box"><h2>First steps <span class="muted small">${steps.filter((s) => s.done).length} of ${steps.length}</span></h2><ol class="steps arcsteps">${steps.map((s, i) => `<li class="${s.done ? 'done' : s.wait ? 'wait' : ''}">
       <span class="ck" aria-hidden="true">${s.done ? '✓' : i + 1}</span><span class="st">${esc(s.t)}${s.wait ? ' <span class="tag wait">in progress</span>' : ''}${s.note && !s.done ? `<span class="muted small"><br>${esc(s.note)}</span>` : ''}</span>
-      ${s.done || s.wait ? '' : `<button type="button" class="alt sm" data-how="${s.how}" ${s.need === false ? `disabled title="You need some ${UNIT} first"` : ''}>${s.btn}</button>`}</li>`).join('')}</ol></div>`;
+      ${s.done || s.wait ? '' : `<button type="button" class="alt sm" data-how="${s.how}" ${s.need === false ? `disabled title="You need some ${UNIT} first"` : ''}>${s.btn}</button>`}</li>`).join('')}</ol></div>`)) return;
   el.querySelectorAll('button[data-how]').forEach((b) => {
     b.onclick = () => {
       if (b.dataset.how === 'copy') X.copy(a.address, b);
-      else if (b.dataset.how === 'claim') { X.showPanel('L'); $('#atn')?.focus(); } else location.hash = b.dataset.how;
+      else if (b.dataset.how === 'claim') { X.showPanel('L'); $('#atn')?.focus(); }
+      else { if (b.dataset.how === 'msgs') panel = 'R'; location.hash = b.dataset.how; }   // der Knopf dazu steht im Feld "Contact" (E20)
     };
   });
 }
@@ -151,9 +177,11 @@ const fresh = () => ({ next: '', rev: '', keys: [], book: null, sent: [], unseen
 let S = fresh();           // alles nur in diesem Tab
 let conv = null;           // Schluessel (hex) des Gegenuebers, "g:" + Gruppe, oder null = Inbox
 let makeGroup = false;     // die Mitte zeigt das Formular fuer eine neue Gruppe
-let composeNew = false, query = '', announced = false, polling = null;
-const draft = { to: '', tx: '' };
-export function reset() { S = fresh(); conv = null; composeNew = makeGroup = false; query = ''; announced = false; draft.to = ''; draft.tx = ''; F = null; form = null; seen = ''; pending.follow.clear(); pending.profile = null; known.clear(); found = []; }
+let composeNew = false, query = '', announced = false, polling = null, sending = false;
+let panel = '';            // welches Feld ein Sprung aus einem anderen Bereich zeigen soll
+const draft = { to: '' }, talks = new Map();   // Gespraech ('' = Posteingang, '+' = neues) -> halb geschriebene Nachricht (E10)
+const talk = () => (composeNew ? '+' : conv || '');   // zu welchem Gespraech das Schreibfeld gerade gehoert
+export function reset() { S = fresh(); conv = null; composeNew = makeGroup = false; query = ''; announced = false; panel = ''; draft.to = ''; talks.clear(); F = null; form = null; seen = ''; pending.follow.clear(); pending.profile = null; known.clear(); found = []; }
 
 const mk = () => X.acct().msg;   // {secret, pubkey}: aus den 12 Woertern, wie arcade-v1
 const keyOn = () => !!arc().msgkey && arc().msgkey.pubkey === mk().pubkey;
@@ -227,57 +255,70 @@ export async function quick() {
   const w = await waits(S);
   const n = w.n + (w.gone ? await poll().catch(() => 0) : 0);
   if (n) X.arrived(n);
-  if ($('#arclist') && (n || w.changed || w.gone)) showList();
+  if (n || w.changed || w.gone) showList();
 }
 /** Vom Takt der Seite: neue melden, Liste nachziehen */
 export async function tick() {
   let n;
+  canWrite(); ownKey();
   try { n = await poll(); } catch { return; }
   if (n) X.arrived(n);
-  if ($('#arclist')) { if (n) showList(); ownKey(); }
+  showList();
   // Leute: nachziehen, was ein neuer Block bringt; nie, waehrend jemand tippt
-  if ($('#pform') && (pending.profile != null || pending.follow.size || S.cwait.size) && !X.P.L.contains(document.activeElement) && !X.P.R.contains(document.activeElement)) loadPeople();
+  if ($('#pform') && (!F || pending.profile != null || pending.follow.size || S.cwait.size) && !X.P.L.contains(document.activeElement) && !X.P.R.contains(document.activeElement)) loadPeople();
 }
 
 export async function area() {
-  X.layout('msgs', ['Conversations', 'Chat', 'Contact'], conv ? 'M' : 'L');
-  const a = arc(), can = a.confirmed + a.unconfirmed > 0, { P } = X;
+  X.layout('msgs', ['Conversations', 'Chat', 'Contact'], panel || (talk() || makeGroup ? 'M' : 'L'));
+  const { P } = X;
+  let jump = panel === 'M';
+  panel = '';
   P.L.innerHTML = `<div class="box"><h2>Conversations</h2>
       <input id="cq" type="search" placeholder="Search" value="${esc(query)}" aria-label="Search conversations">
-      <div class="row tight"><button type="button" class="alt wide" id="newc">+ New conversation</button><button type="button" class="alt wide" id="newg" ${can ? '' : 'disabled'}>+ New group</button></div>
+      <div class="row tight"><button type="button" class="alt wide" id="newc">+ New conversation</button><button type="button" class="alt wide" id="newg" disabled>+ New group</button></div>
       <div id="rest"></div>
       <div id="convs"><p class="muted">Searching …</p></div></div>`;
   P.M.innerHTML = `<div class="box chatbox"><h2 id="chath">Inbox</h2><div id="arclist" class="chat"><p class="muted">Looking for your messages …</p></div></div>
     <div class="box composer" id="msgbox">
       <div id="towrap"><label for="to">To</label><input id="to" autocapitalize="none" spellcheck="false" placeholder="@name or ${NAME} address"><p class="msg muted small" id="tom"></p></div>
       <label for="tx" class="sr">Message</label><textarea id="tx" rows="3" maxlength="7000" placeholder="Write a message …"></textarea>
-      <div class="row"><button type="button" id="snd" ${can ? '' : 'disabled'}>Send</button><span class="muted small grow">Encrypted on the ${NAME} chain; only the recipient can read it. Small fee in ${UNIT}.</span></div>
-      ${can ? '' : `<p class="msg wait small">To write you need some ${UNIT} (Wallet → First steps).</p>`}</div>`;
+      <div class="row"><button type="button" id="snd" disabled>Send</button><span class="muted small grow">Encrypted on the ${NAME} chain; only the recipient can read it. Small fee in ${UNIT}.</span></div>
+      <p class="wait small note hidden" id="needs"></p></div>`;
   P.R.innerHTML = '<div id="peer"></div><div class="box" id="annbox"></div>';
-  $('#to').value = draft.to; $('#tx').value = draft.tx;
+  $('#to').value = draft.to;
   $('#to').oninput = () => { draft.to = $('#to').value; checkTo(); };
-  $('#tx').oninput = () => { draft.tx = $('#tx').value; };
+  // je Gespraech ein eigener Entwurf: was fuer A geschrieben ist, geht nie an B (E10)
+  $('#tx').oninput = () => { const t = $('#tx'); if (t.value) talks.set(t.dataset.at || '', t.value); else talks.delete(t.dataset.at || ''); };
   $('#tx').onkeydown = (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('#snd').click(); } };
   $('#cq').oninput = () => { query = $('#cq').value; showList(); };
   $('#newg').onclick = () => { conv = null; composeNew = false; makeGroup = true; showList(); X.showPanel('M'); $('#gn')?.focus(); };
   $('#newc').onclick = () => { conv = null; makeGroup = false; composeNew = true; showList(); X.showPanel('M'); $('#to').value = draft.to = ''; $('#to').focus(); };
-  $('#snd').onclick = async () => { $('#snd').disabled = true; await run($('#msgbox'), send); if ($('#snd')) $('#snd').disabled = !can; };
+  $('#snd').onclick = async () => { sending = true; $('#snd').disabled = true; try { await run($('#msgbox'), send); } finally { sending = false; canWrite(); } };
   ownKey();
-  try { await poll(); } catch (e) { if ($('#arclist')) $('#arclist').innerHTML = `<p class="msg err">${esc(e.message)}</p>`; return; }
-  if ($('#arclist')) { showList(); checkTo(); }
+  canWrite();
+  const list = $('#arclist'), draw = () => { showList(); checkTo(); if (jump) $('#tx').focus(); jump = false; };
+  if (!S.first) draw();   // sofort, was der Tab schon weiss; das Neue kommt still dazu (E19)
+  try { await poll(); } catch (e) { if (S.first && list.isConnected) put(list, `<p class="msg wait">${esc(e.message)}</p>`); return; }
+  if (list.isConnected) draw();
+}
+/** Schreiben kostet eine kleine Gebuehr: Knoepfe und Satz nach dem, was gerade da ist */
+function canWrite() {
+  const p = $('#needs'), t = why(`To write you need some ${UNIT} (Wallet → First steps).`);
+  if (!p || sending) return;
+  $('#snd').disabled = $('#newg').disabled = !!t;
+  p.textContent = t;
+  p.classList.toggle('hidden', !t);
 }
 
 // Rechts unten: der eigene Schluessel, einmal veroeffentlicht
 function ownKey() {
   const el = $('#annbox'), a = arc();
   if (!el || el.querySelector('.ask')) return;
-  const can = a.confirmed + a.unconfirmed > 0, state = keyOn() ? 'on' : announced ? 'wait' : 'off';
-  if (el.dataset.s === `${state}${can}${a.tag}`) return;
-  el.dataset.s = `${state}${can}${a.tag}`;
-  el.innerHTML = `<h2>Messenger</h2>${state === 'on' ? `<p class="msg ok">On – people write to ${a.tag ? `@${esc(a.tag)}` : 'your ARCADE address (claim an @name to be found by name)'}.</p>`
+  const need = why(`You need some ${UNIT} for the fee first (Wallet → First steps).`), state = keyOn() ? 'on' : announced ? 'wait' : 'off';
+  if (!put(el, `<h2>Messenger</h2>${state === 'on' ? `<p class="msg ok">On – people write to ${a.tag ? `@${esc(a.tag)}` : 'your ARCADE address (claim an @name to be found by name)'}.</p>`
     : state === 'wait' ? '<p class="msg wait">Your key is on its way – with the next block people can write to you.</p>'
       : `${a.msgkey ? '<p class="msg wait">Another messenger key is published for your address. This page cannot read messages sealed to that one.</p>' : '<p class="muted">So that people can write to you, publish your messenger key on the chain once.</p>'}
-        <div class="row"><button type="button" id="ann" ${can ? '' : 'disabled'}>${a.msgkey ? 'Publish my key' : 'Turn on messenger'}</button></div>`}`;
+        <div class="row"><button type="button" id="ann" ${need ? 'disabled' : ''}>${a.msgkey ? 'Publish my key' : 'Turn on messenger'}</button></div>${need ? `<p class="wait small note">${esc(need)}</p>` : ''}`}`)) return;
   if ($('#ann')) $('#ann').onclick = () => run(el, async (box) => {
     // "arcm" 01 03 Schluessel 01 eigene Adresse: damit faengt der Eintrag an, dahinter steht das Profil
     const start = `${DATA}${hexOf('arcm')}0103${mk().pubkey}01${C.bytesToHex((await key()).h160)}`;
@@ -300,12 +341,14 @@ function checkTo() {
 
 const PARTS = 10;   // mehr Eintraege je Fassung sendet auch arcade-v1 nicht
 async function send(box) {
-  const body = $('#tx').value.trim(), to = $('#to').value.trim(), toKey = conv && !composeNew ? conv : null;
+  const body = $('#tx').value.trim(), to = $('#to').value.trim(), toKey = conv && !composeNew ? conv : null, at = talk();
+  // gesendet: dieser Entwurf ist fertig; wer inzwischen woanders schreibt, behaelt dort seinen Text
+  const done = () => { talks.delete(at); if ($('#tx')?.dataset.at === at) $('#tx').value = ''; };
   if (!toKey && !to) return X.msg(box, 'To whom? Please enter an @name.');
   if (!body) return X.msg(box, 'Please write a message.');
   if (isGroup(toKey)) {
     const ids = await groupSay(box, group(toKey.slice(2)), body);
-    if (ids) { $('#tx').value = draft.tx = ''; X.toast(ids.length > 1 ? 'Sent – arrives with the next block.' : 'Sent.'); }
+    if (ids) { done(); X.toast(ids.length > 1 ? 'Sent – arrives with the next block.' : 'Sent.'); }
     return showList();
   }
   X.msg(box, 'Encrypting …', 'wait');
@@ -315,27 +358,31 @@ async function send(box) {
   const me = mk(), self = p.pubkey === me.pubkey, who = self ? 'yourself' : p.tag ? `@${p.tag}` : p.address;
   const theirs = M.sealTo(me, p.pubkey, M.plain(body)), copy = self ? [] : M.sealTo(me, me.pubkey, M.copyBody(body, p.pubkey, p.address));
   if (theirs.length > PARTS || copy.length > PARTS) return X.msg(box, 'The message is too long – please split it.');
-  const list = [...theirs, ...copy], k = await key(), q = await post('quote', { payloads: list });
-  X.msg(box, '', 'muted');
-  if (!await X.confirmCard(box, `Send message to ${who}?`, [['Chain', `${NAME} (testnet)`], ['Length', `${[...body].length} characters`],
-    ['Transactions', self ? String(list.length) : `${list.length} (${theirs.length} for ${who}, ${copy.length} as your own copy)`], ['Fee', `about ${pep(q.fee)} ${UNIT}`]])) return X.msg(box, 'Cancelled.', 'muted');
-  const ids = [];
+  const list = [...theirs, ...copy], k = await key(), fee = await K.feeFor(NET, {});
+  for (let ok = 'again'; ok === 'again';) {
+    const q = await post('quote', { payloads: list, rate: fee.rate });
+    X.msg(box, '', 'muted');
+    ok = await K.askFee(fee, (f) => X.confirmCard(box, `Send message to ${who}?`, [['Chain', `${NAME} (testnet)`], ['Length', `${[...body].length} characters`],
+      ['Transactions', self ? String(list.length) : `${list.length} (${theirs.length} for ${who}, ${copy.length} as your own copy)`], ['Fee', `about ${pep(q.fee)} ${UNIT}`]], 'Send', { chain: NET, fee: f }));
+    if (!ok) return X.msg(box, 'Cancelled. Nothing was sent.', 'muted');
+  }
+  const ids = [], end = K.begin('Sending a message …');
   try {
     for (const payload of list) {
       X.msg(box, `Sending ${ids.length + 1} of ${list.length} …`, 'wait');
-      const offer = await post('message', { payload }), want = record(DATA + payload);
-      ids.push((await post('send', { offer: offer.offer, hex: sign(offer, k, (s) => s === want).hex })).txid);
+      ids.push(await piece(box, payload, k, fee.rate));
     }
   } catch (e) {
-    if (ids.length < theirs.length) throw new Error(ids.length ? `Only ${ids.length} of ${list.length} transactions went out, ${who} cannot read the message: ${e.message}` : e.message);
+    if (ids.length < theirs.length) throw new Error(ids.length ? `Only ${ids.length} of ${list.length} transactions went out, so ${who} cannot read the message. ${e.message}` : e.message);
     X.toast(`Sent to ${who}, but your own copy did not go out completely (${e.message}): only this tab shows the message.`, 'err');
-  }
+  } finally { end(); }
   // v1 fuehrt Gesendetes unter der ersten Transaktion der eigenen Kopie
   S.sent.push({ id: (self ? ids[0] : ids[theirs.length]) || ids[0], peer: p.pubkey, text: body });
-  $('#tx').value = draft.tx = '';
+  done();
   X.msg(box, '', 'muted');
   X.toast(`Sent to ${who}${theirs.length > 1 ? ' – arrives with the next block' : ''}.`);   // eine lange liest der andere erst aus den Bloecken
-  composeNew = false; conv = p.pubkey; $('#to').value = draft.to = '';
+  draft.to = '';
+  if (at === '+' && talk() === '+') { composeNew = false; conv = p.pubkey; if ($('#to')) $('#to').value = ''; }
   showList();
 }
 
@@ -347,30 +394,32 @@ function showList() {
   for (const g of gs) by.set(`g:${g.root}`, { n: 0, last: null, unseen: S.unseen.has(`g:${g.root}`) ? 1 : 0 });
   for (const r of rows) { const c = by.get(r.peer) || { n: 0, last: r, unseen: 0, from: r.from }; c.last ||= r; c.n++; if (S.unseen.has(r.id)) c.unseen++; by.set(r.peer, c); }
   if (conv && !composeNew) { for (const r of rows) if (r.peer === conv) S.unseen.delete(r.id); S.unseen.delete(conv); }   // angesehen
-  const q = query.trim().toLowerCase(), names = new Map([...by].map(([p, c]) => [p, label(p, c.from)]));
+  const q = query.trim().toLowerCase(), names = new Map([...by].map(([p, c]) => [p, label(p, c.from)])), cv = $('#convs');
   const list = [...by].filter(([p, c]) => !q || names.get(p).toLowerCase().includes(q) || (c.last?.text || '').toLowerCase().includes(q));
-  $('#convs').innerHTML = by.size
+  if (put(cv, by.size
     ? `<div class="list convs" data-keys><button type="button" class="li conv ${conv || composeNew ? '' : 'on'}" data-k="" data-w=""><span><b>Inbox</b><span class="muted small">all messages</span></span><span class="tag">${rows.length}</span></button>${list.map(([p, c]) => `<button type="button" class="li conv ${conv === p && !composeNew ? 'on' : ''} ${c.unseen && conv !== p ? 'new' : ''}" data-k="${esc(p)}" data-w="${esc(p)}"><span><b>${esc(names.get(p))}</b><span class="muted small">${esc(c.last ? c.last.text.slice(0, 40) : 'group, nothing written yet')}</span></span><span class="tag">${c.unseen && conv !== p ? `${c.unseen} new` : c.n}</span></button>`).join('')}</div>
       ${list.length ? '' : '<p class="muted small">No conversation matches the search.</p>'}`
-    : '<div class="empty"><p class="muted">No conversations yet.</p><p class="muted small">Write to someone – with “+ New conversation”.</p></div>';
-  $('#convs').querySelectorAll('.conv').forEach((b) => { b.onclick = () => { conv = b.dataset.w || null; composeNew = makeGroup = false; showList(); X.showPanel('M'); if (conv) $('#tx')?.focus(); }; });
+    : '<div class="empty"><p class="muted">No conversations yet.</p><p class="muted small">Write to someone – with “+ New conversation”.</p></div>')) cv.querySelectorAll('.conv').forEach((b) => { b.onclick = () => { conv = b.dataset.w || null; composeNew = makeGroup = false; showList(); X.showPanel('M'); if (conv) $('#tx')?.focus(); }; });
   const chat = !!conv && !composeNew;
   $('#chath').textContent = makeGroup ? 'New group' : composeNew ? 'New conversation' : chat ? names.get(conv) || label(conv) : 'Inbox';
   $('#towrap').classList.toggle('hidden', chat);
   $('#msgbox').classList.toggle('hidden', makeGroup);
   restBox();
+  const tx = $('#tx'), at = talk(), other = tx.dataset.at !== at;
+  if (other) { tx.dataset.at = at; tx.value = talks.get(at) || ''; }
   if (makeGroup) { el.classList.remove('thread'); if (!$('#gform')) groupForm(el); peer(false); return; }
+  // ein neues Gespraech beginnt unten; wer weiter oben liest, bleibt dort (LW3)
+  const { M: pane } = X.P, down = other || pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
   const show = chat ? rows.filter((r) => r.peer === conv).reverse() : composeNew ? [] : rows;
   el.classList.toggle('thread', chat);
-  if (composeNew) el.innerHTML = '<p class="muted">To whom? Enter an @name below and start writing.</p>';
-  else if (!show.length) el.innerHTML = '<div class="empty"><p>No messages yet.</p><p class="muted">Write to someone – with “+ New conversation” on the left. When someone writes to you, it shows up here.</p></div>';
-  else {
-    el.innerHTML = show.map((r) => `<div class="m ${r.in ? 'in' : 'out'}">${chat ? (isGroup(conv) && r.in ? `<div class="mh"><b>${esc(label(r.who, r.from))}</b></div>` : '') : `<div class="mh"><b>${isGroup(r.peer) ? `${r.in ? `${esc(label(r.who, r.from))} in` : 'to the group'} ` : r.in ? 'from ' : 'to '}${esc(names.get(r.peer))}</b></div>`}
+  if (composeNew) put(el, '<p class="muted">To whom? Enter an @name below and start writing.</p>');
+  else if (!show.length) put(el, '<div class="empty"><p>No messages yet.</p><p class="muted">Write to someone – with “+ New conversation”. When someone writes to you, it shows up here.</p></div>');
+  else if (put(el, show.map((r) => `<div class="m ${r.in ? 'in' : 'out'}">${chat ? (isGroup(conv) && r.in ? `<div class="mh"><b>${esc(label(r.who, r.from))}</b></div>` : '') : `<div class="mh"><b>${isGroup(r.peer) ? `${r.in ? `${esc(label(r.who, r.from))} in` : 'to the group'} ` : r.in ? 'from ' : 'to '}${esc(names.get(r.peer))}</b></div>`}
       <div class="mt">${r.kind && r.kind !== 'line' ? `<i>${esc(r.text)}</i>` : esc(r.text)}${r.file ? `<p class="muted">[Attachment: ${esc(r.file.name)} – cannot be opened here yet]</p>` : ''}</div>
-      <div class="mw">${esc(r.when)}${chat ? '' : ` · <button type="button" class="link op" data-w="${esc(r.peer)}">${r.in && !isGroup(r.peer) ? 'Reply' : 'Open'}</button>`}</div></div>`).join('');
+      <div class="mw">${esc(r.when)}${chat ? '' : ` · <button type="button" class="link op" data-w="${esc(r.peer)}">${r.in && !isGroup(r.peer) ? 'Reply' : 'Open'}</button>`}</div></div>`).join(''))) {
     el.querySelectorAll('.op').forEach((b) => { b.onclick = () => { conv = b.dataset.w; showList(); $('#tx')?.focus(); }; });
   }
-  if (chat) requestAnimationFrame(() => { X.P.M.scrollTop = X.P.M.scrollHeight; });
+  if (chat && down) requestAnimationFrame(() => { pane.scrollTop = pane.scrollHeight; });
   peer(chat);
   X.stats([['Conversations', String(by.size), ''], ['Unread', String([...by.values()].reduce((n, c) => n + c.unseen, 0)), ''], ['Messenger', keyOn() ? 'on' : announced ? 'soon' : 'off', '']]);
 }
@@ -380,13 +429,12 @@ function peer(chat) {
   const el = $('#peer');
   if (chat && isGroup(conv)) return groupPanel(el, S.book.find(conv.slice(2)));
   el.dataset.g = '';
-  if (!chat) { el.innerHTML = '<div class="box"><h2>Contact</h2><p class="muted">Pick a conversation on the left – this shows who you are writing with.</p></div>'; return; }
+  if (!chat) { put(el, '<div class="box"><h2>Contact</h2><p class="muted">Pick a conversation – this shows who you are writing with.</p></div>'); return; }
   const last = all().find((r) => r.peer === conv), p = person(conv, last?.from), self = conv === mk().pubkey;
-  el.innerHTML = `<div class="box"><h2>Contact</h2><p class="name small-name">${esc(label(conv, last?.from))}</p>
+  if (put(el, `<div class="box"><h2>Contact</h2><p class="name small-name">${esc(label(conv, last?.from))}</p>
     <div class="kv">${p ? `<b>Address</b><span class="mono small brk">${esc(p.address)}</span>` : ''}<b>Key</b><span class="mono small brk">${esc(conv.slice(0, 16))}…</span>
     <b>Messenger</b><span>${p ? '<span class="tag ok">on</span>' : '<span class="muted small">no key published – you cannot answer</span>'}</span></div>
-    ${p && !self ? `<div class="row"><button type="button" class="alt" id="paypeer">Send ${UNIT} to ${esc(label(conv, last?.from))}</button></div>` : ''}</div>`;
-  if ($('#paypeer')) $('#paypeer').onclick = () => X.pay(p.tag ? `@${p.tag}` : p.address);
+    ${p && !self ? `<div class="row"><button type="button" class="alt" id="paypeer">Send ${UNIT} to ${esc(label(conv, last?.from))}</button></div>` : ''}</div>`) && $('#paypeer')) $('#paypeer').onclick = () => X.pay(p.tag ? `@${p.tag}` : p.address);
 }
 
 // ------------------------------------------------------------------ Viele Eintraege hintereinander
@@ -395,30 +443,35 @@ function peer(chat) {
 const BATCH = 20, HOLD = 40 * 60 * 1000;
 const batches = (l) => Array.from({ length: Math.ceil(l.length / BATCH) }, (_, i) => l.slice(i * BATCH, (i + 1) * BATCH));
 async function push(box, task, ids) {
-  const n = task.payloads.length, k = await key();
+  const n = task.payloads.length, k = await key(), end = K.begin('Sending messages …');
   try {
+    // riss beim letzten Mal die Verbindung ab: erst nachsehen, ob dieses Stueck doch hinausging
+    if (task.maybe && await K.wentOut(NET, task.maybe)) ids.push(task.maybe);
+    task.maybe = '';
     while (ids.length < n) {
       const next = task.payloads.slice(ids.length, ids.length + BATCH);
       for (const until = Date.now() + HOLD; ;) {
-        try { await post('quote', { payloads: next }); break; } catch (e) {
+        try { await post('quote', { payloads: next, rate: task.rate }); break; } catch (e) {
           if (e.status !== 409 || !ids.length || Date.now() > until) throw e;
           X.msg(box, `${ids.length} of ${n} sent – the rest follows with the next block. Please keep this tab open …`, 'wait');
+          end.say(`${ids.length} of ${n} messages sent, the rest follows with the next block`);
           await new Promise((ok) => setTimeout(ok, 10000));
         }
       }
       for (const payload of next) {
         X.msg(box, `Sending ${ids.length + 1} of ${n} …`, 'wait');
-        const offer = await post('message', { payload }), want = record(DATA + payload);
-        ids.push((await post('send', { offer: offer.offer, hex: sign(offer, k, (s) => s === want).hex })).txid);
+        end.say(`Sending message ${ids.length + 1} of ${n} …`);
+        ids.push(await piece(box, payload, k, task.rate));
       }
     }
   } catch (e) {
+    if (e.unsure) task.maybe = e.txid || '';
     if (ids.length >= task.need) task.note(ids);
-    if (!ids.length) throw e;
+    if (!ids.length && !e.unsure) throw e;
     S.rest = { task, ids };
     restBox();
-    throw new Error(`Only ${ids.length} of ${n} transactions went out: ${e.message}. The rest can be sent from the Messages area.`);
-  }
+    throw new Error(`Only ${ids.length} of ${n} transactions went out for sure. ${dot(e.message)} The rest can be sent from the Messages area.`);
+  } finally { end(); }
   task.note(ids);
   S.rest = null;
   X.msg(box, '', 'muted');
@@ -429,22 +482,27 @@ async function transmit(box, task, title, lines, yes) {
   if (S.rest) throw new Error('Something from before has not gone out completely yet – please send the rest first (Messages).');
   X.msg(box, 'Encrypting …', 'wait');
   await key();
-  let fee = 0, have = 0;
-  for (const b of batches(task.payloads)) { const q = await post('quote', { payloads: b }); fee += q.fee; have = q.have; }
-  if (have < fee) throw new Error(`Not enough ${UNIT}: about ${pep(fee)} needed, ${pep(have)} there. Nothing was sent.`);
-  X.msg(box, '', 'muted');
-  const n = task.payloads.length, blocks = batches(task.payloads).length;
-  if (!await X.confirmCard(box, title, [['Chain', `${NAME} (testnet)`], ...lines, ['Transactions', blocks > 1 ? `${n}, over about ${blocks} blocks` : String(n)], ['Fee', `about ${pep(fee)} ${UNIT}`]], yes)) { X.msg(box, 'Cancelled.', 'muted'); return null; }
+  const n = task.payloads.length, parts = batches(task.payloads), blocks = parts.length, fee = await K.feeFor(NET, {});
+  let cost;
+  for (let ok = 'again'; ok === 'again';) {
+    let have = 0;
+    cost = 0;
+    for (const b of parts) { const q = await post('quote', { payloads: b, rate: fee.rate }); cost += q.fee; have = q.have; }
+    if (have < cost) throw new Error(`Not enough ${UNIT}: about ${pep(cost)} needed, ${pep(have)} there. Nothing was sent.`);
+    X.msg(box, '', 'muted');
+    ok = await K.askFee(fee, (f) => X.confirmCard(box, title, [['Chain', `${NAME} (testnet)`], ...lines, ['Transactions', blocks > 1 ? `${n}, over about ${blocks} blocks` : String(n)], ['Fee', `about ${pep(cost)} ${UNIT}`]], yes, { chain: NET, fee: f }));
+    if (!ok) { X.msg(box, 'Cancelled. Nothing was sent.', 'muted'); return null; }
+  }
+  task.rate = fee.rate;
   const ids = await push(box, task, []);
-  return Object.assign(ids, { fee });
+  return Object.assign(ids, { fee: cost });
 }
 function restBox() {
   const el = $('#rest'), r = S.rest;
   if (!el || el.querySelector('.msg.wait')) return;
-  if (!r) { el.innerHTML = ''; return; }
-  const left = r.task.payloads.length - r.ids.length;
-  el.innerHTML = `<p class="note wait small">${left} transaction${left === 1 ? '' : 's'} for “${esc(r.task.g.name)}” did not go out.</p><div class="row tight"><button type="button" class="sm" id="restgo">Send the rest</button><button type="button" class="link" id="restno">Forget it</button></div>`;
-  $('#restgo').onclick = () => run(el, async (box) => { await push(box, r.task, r.ids); el.innerHTML = ''; X.toast('Everything is out now.'); showList(); });
+  const left = r ? r.task.payloads.length - r.ids.length : 0;
+  if (!put(el, r ? `<p class="note wait small">${left} transaction${left === 1 ? '' : 's'} for “${esc(r.task.g.name)}” did not go out.</p><div class="row tight"><button type="button" class="sm" id="restgo">Send the rest</button><button type="button" class="link" id="restno">Forget it</button></div>` : '') || !r) return;
+  $('#restgo').onclick = () => run(el, async (box) => { await push(box, r.task, r.ids); el._html = null; restBox(); X.toast('Everything is out now.'); showList(); });
   $('#restno').onclick = () => { S.rest = null; restBox(); };
 }
 
@@ -469,7 +527,6 @@ export const isAdmin = (g) => G.isAdmin(g, mk().pubkey);
 export const roomOf = (g) => M.liveRoom(g.key);
 export const sealLive = (g, t) => M.sealLive(g.key, t);
 export const openLive = (g, t) => M.openLive(g.key, t);
-const named = (m) => (m.key === mk().pubkey ? 'you' : label(m.key, m.address));
 /** @namen oder Adressen -> Mitglieder; jeder braucht einen veroeffentlichten Messenger-Schluessel */
 function members(list) {
   const out = [];
@@ -508,6 +565,7 @@ export const groupSay = (box, g, t) => {
 };
 
 function groupForm(el) {
+  el._html = null;
   el.innerHTML = `<div id="gform"><p class="muted">A group has its own key: only its members can read what is written in it. They all need an @name and the messenger turned on.</p>
     <label for="gn">Name of the group</label><input id="gn" maxlength="60">
     <label for="gw">Members</label><input id="gw" autocapitalize="none" spellcheck="false" placeholder="@name, @name …"><p class="msg muted small" id="gwm"></p>
@@ -535,13 +593,15 @@ function groupForm(el) {
 function groupPanel(el, g) {
   const boss = isAdmin(g), list = g.members.filter((m) => !g.left.has(m.address)), can = rich();
   const sum = JSON.stringify([g.id, list, g.v1, boss, can, S.keys.length, S.contacts.length]);
-  if (el.dataset.g === sum || el.querySelector('.ask')) return;   // nichts Neues: Eingaben stehen lassen
-  el.dataset.g = sum;
+  // nichts Neues, oder hier hat jemand etwas angefangen: stehen lassen
+  if (el.dataset.g === sum || el.querySelector('.ask') || (el.dataset.g && el.dataset.root === g.root && K.typedIn(el))) return;
+  el.dataset.g = sum; el.dataset.root = g.root; el._html = null;
   el.innerHTML = `<div class="box" id="gbox"><h2>Group <span class="hx">${list.length}</span></h2><p class="name small-name">${esc(g.name)}</p>${g.v1.description ? `<p class="pbio">${esc(g.v1.description)}</p>` : ''}
     <div class="list">${list.map((m) => `<div class="li"><span>${esc(m.key === mk().pubkey ? `${arc().tag ? `@${arc().tag}` : 'You'}` : label(m.key, m.address))}${m.key === mk().pubkey ? ' <span class="tag">you</span>' : ''}${G.isAdmin(g, m.key) ? ' <span class="tag ok">admin</span>' : ''}</span>${boss && m.key !== mk().pubkey ? `<button type="button" class="link grm" data-k="${m.key}" ${can ? '' : 'disabled'}>Remove</button>` : ''}</div>`).join('')}</div>
     <label for="gadd">Add people</label><div class="inrow"><input id="gadd" autocapitalize="none" spellcheck="false" placeholder="@name"><button type="button" class="alt sm" id="gago" ${can ? '' : 'disabled'}>Add</button></div>
     ${boss ? `<details><summary>Description</summary><textarea id="gdesc" rows="3" maxlength="500" aria-label="Description">${esc(g.v1.description)}</textarea><div class="row"><button type="button" class="alt sm" id="gds" ${can ? '' : 'disabled'}>Save description</button></div></details>` : ''}
     <div class="row"><button type="button" class="alt" id="gout" ${can ? '' : 'disabled'}>Leave group</button></div></div>`;
+  K.remember(el);
   const box = $('#gbox'), redo = () => { el.dataset.g = ''; showList(); };
   el.querySelectorAll('.grm').forEach((b) => { b.onclick = () => run(box, async () => { if (await groupRemove(box, g, [b.dataset.k])) { X.toast('Removed – everyone left gets the new key with the next block.'); redo(); } }); });
   $('#gago').onclick = () => run(box, async () => { await poll(); if (await groupAdd(box, S.book.find(g.root), split($('#gadd').value))) { X.toast('Invited – they see the group with the next block.'); redo(); } });
@@ -648,7 +708,6 @@ function faces(root) {
 }
 const nameOf = (p) => p?.profile?.n || (p?.tag ? `@${p.tag}` : `${String(p?.address || '').slice(0, 12)}…`);
 const link = (u) => (/^https:\/\/[^\s"'<>]+$/.test(u || '') ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer nofollow">${esc(u)}</a>` : esc(u || ''));
-const rich = () => arc().confirmed + arc().unconfirmed > 0;
 const fresh2 = (v) => ({ name: v?.n || '', bio: v?.b || '', url: v?.u || '', picture: v?.p || '' });
 
 export async function people() {
@@ -660,12 +719,13 @@ export async function people() {
   P.R.innerHTML = '<div class="box" id="pcard"><h2>Card</h2><p class="muted">Loading …</p></div><div class="box hidden" id="cbook"></div>';
   let t = null;
   $('#pq').oninput = () => { clearTimeout(t); t = setTimeout(hits, 350); };
+  if (F) drawPeople();   // sofort der letzte Stand, das Neue kommt still dazu (E19)
   await loadPeople();
 }
 async function loadPeople() {
   let f;
   try { const [mine, follows] = await Promise.all([get('profile'), get('follows'), poll()]); f = { me: mine, follows }; } catch (e) {
-    if ($('#pform')) $('#pform').innerHTML = `<h2>My profile</h2><p class="msg err">${esc(e.message)}</p>`;
+    if (!F && $('#pform')) put($('#pform'), `<h2>My profile</h2><p class="msg wait">${esc(e.message)}</p>`);
     return;
   }
   // ein @name, den heute niemand haelt, hat keine Adresse: dann steht er selbst fuer den Eintrag
@@ -674,16 +734,21 @@ async function loadPeople() {
   // was der Block inzwischen zeigt, ist nicht mehr unterwegs
   for (const [k, on] of pending.follow) if (F.follows.following.some((p) => p.address === k) === on) pending.follow.delete(k);
   if (pending.profile != null && F.me.versions > pending.profile) pending.profile = null;
+  drawPeople();
+}
+function drawPeople() {
   if (!$('#pform')) return;
-  drawForm(); drawBook(); drawLists(); showCard(seen);
+  if (!inUse($('#pform'))) drawForm();
+  drawBook(); drawLists(); showCard(seen);
   X.stats([['Following', String(F.follows.following.length), ''], ['Followers', String(F.follows.followers.length), ''], ['Profile', F.me.height != null ? 'published' : 'none', '']]);
 }
 
 function drawForm() {
   const el = $('#pform'), can = rich();
+  if (!el) return;
   form ??= fresh2(F.me.profile);
   const head = F.me.height != null ? `<span class="hx">version ${F.me.versions}</span>` : '';
-  el.innerHTML = `<h2>My profile ${head}</h2>
+  if (!put(el, `<h2>My profile ${head}</h2>
     <div class="facerow">${face({ profile: { n: form.name, p: form.picture }, tag: arc().tag }, true)}<span><button type="button" class="alt sm" id="ppic" ${can ? '' : 'disabled'}>Choose picture</button>${form.picture ? ' <button type="button" class="link" id="pnop">Remove</button>' : ''}
       <input type="file" id="pfile" accept="image/png,image/jpeg,image/webp" class="hidden"><span class="muted small"><br>Cut to a square and made small; kept on the chain for good.</span></span></div>
     <label for="pn">Display name</label><input id="pn" maxlength="64" value="${esc(form.name)}" placeholder="How people see you">
@@ -691,7 +756,7 @@ function drawForm() {
     <label for="pu">Link</label><input id="pu" maxlength="200" inputmode="url" autocapitalize="none" spellcheck="false" value="${esc(form.url)}" placeholder="https://…">
     <div class="row"><button type="button" id="ppub" ${can ? '' : 'disabled'}>${F.me.height != null ? 'Publish changes' : 'Publish profile'}</button></div>
     ${pending.profile != null ? '<p class="wait small note">Your profile is on its way – it shows with the next block.</p>' : ''}
-    <p class="muted small">Public on the ${NAME} chain: everyone in the Arcade network can read it, and older versions stay readable.${can ? '' : ` Publishing needs some ${UNIT} for the fee (Wallet → First steps).`}</p>`;
+    <p class="muted small">Public on the ${NAME} chain: everyone in the Arcade network can read it, and older versions stay readable.${can ? '' : ` ${esc(why(`Publishing needs some ${UNIT} for the fee (Wallet → First steps).`))}`}</p>`)) return;
   for (const [i, k] of [['pn', 'name'], ['pb', 'bio'], ['pu', 'url']]) $(`#${i}`).oninput = () => { form[k] = $(`#${i}`).value; };
   $('#ppic').onclick = () => $('#pfile').click();
   if ($('#pnop')) $('#pnop').onclick = () => { form.picture = ''; drawForm(); };
@@ -713,9 +778,9 @@ async function newPicture(box, file) {
   }
   if (bytes.length > 60000) throw new Error('This picture stays too large even when made small. Please take another.');
   const want = pictureRecord(bytes, typeOf(bytes)), b64 = btoa(Array.from(bytes, (x) => String.fromCharCode(x)).join(''));
-  // 0.01 tARC je angefangenem kB kostet das Bild selbst, dazu die Gebuehr des Eintrags
+  // 0.01 tARC je angefangenem kB kostet das Bild selbst, dazu die Netzgebuehr des Eintrags
   const got = await write(box, 'picture', { b64 }, (s) => s === want, 'Put this picture on the chain?', [['Size', `${(bytes.length / 1000).toFixed(1)} kB`], ['Kept', 'for good, public']], 'Publish picture',
-    { send: 'picture', fee: MOST_FEE + Math.ceil(bytes.length / 1000) * 1000000 });
+    { send: 'picture', extra: Math.ceil(bytes.length / 1000) * 1000000 });
   if (!got) return;
   pics.set(got.blob, Promise.resolve(`data:${typeOf(bytes)};base64,${b64}`));
   form.picture = got.blob;
@@ -742,21 +807,20 @@ const following = (a) => (pending.follow.has(a) ? pending.follow.get(a) : F.foll
 function row(p) {
   const on = following(p.address), self = p.address === arc().address;
   return `<div class="li prow">${face(p)}<button type="button" class="link pwho" data-a="${esc(p.address)}"><b>${esc(nameOf(p))}</b><span class="muted small">${p.tag ? `@${esc(p.tag)}` : esc(p.address)}</span></button>
-    ${self ? '<span class="tag">you</span>' : pending.follow.has(p.address) ? '<span class="tag wait">next block</span>' : `<button type="button" class="alt sm pfb" data-a="${esc(p.address)}" ${rich() && (on || p.tag) ? '' : `disabled title="${p.tag || on ? `You need some ${UNIT} first` : 'Only people with an @name can be followed'}"`}>${on ? 'Unfollow' : 'Follow'}</button>`}</div>`;
+    ${self ? '<span class="tag">you</span>' : pending.follow.has(p.address) ? '<span class="tag wait">next block</span>' : `<button type="button" class="alt sm pfb" data-a="${esc(p.address)}" ${rich() && (on || p.tag) ? '' : `disabled title="${esc(p.tag || on ? why() : 'Only people with an @name can be followed')}"`}>${on ? 'Unfollow' : 'Follow'}</button>`}</div>`;
 }
 const known = new Map();   // zuletzt gezeigte Leute, Adresse -> Eintrag
 function fill(el, title, list, none) {
   list.forEach((p) => known.set(p.address, { ...known.get(p.address), ...p }));
-  el.innerHTML = `${title}${list.length ? `<div class="list">${list.map(row).join('')}</div>` : `<p class="muted">${none}</p>`}`;
+  if (!el || el.querySelector('.ask') || !put(el, `${title}${list.length ? `<div class="list">${list.map(row).join('')}</div>` : `<p class="muted">${none}</p>`}`)) return;
   el.querySelectorAll('.pwho').forEach((b) => { b.onclick = () => { showCard(b.dataset.a); X.showPanel('R'); }; });
   el.querySelectorAll('.pfb').forEach((b) => { b.onclick = () => run(el.closest('.box'), (box) => follow(box, known.get(b.dataset.a))); });
   faces(el);
 }
 function drawBook() {
   const el = $('#pbook'), l = contactRows();
-  if (!el) return;
-  el.innerHTML = `<h2>Address book <span class="hx">${l.length}</span></h2>${l.length ? `<div class="list">${l.map((c) => `<div class="li prow">${face({ profile: { n: c.name } })}<button type="button" class="link pwho" data-a="${esc(c.address || `@${c.tag}`)}"><b>${esc(c.name)}</b><span class="muted small">${[c.tag && `@${esc(c.tag)}`, c.note && esc(c.note.length > 60 ? `${c.note.slice(0, 60)}…` : c.note)].filter(Boolean).join(' · ') || esc(c.address)}</span></button>${c.wait ? '<span class="tag wait">next block</span>' : ''}</div>`).join('')}</div>`
-    : '<p class="muted">Empty. Open someone’s card and add them. Your address book is encrypted on the chain – only you can read it.</p>'}`;
+  if (!el || !put(el, `<h2>Address book <span class="hx">${l.length}</span></h2>${l.length ? `<div class="list">${l.map((c) => `<div class="li prow">${face({ profile: { n: c.name } })}<button type="button" class="link pwho" data-a="${esc(c.address || `@${c.tag}`)}"><b>${esc(c.name)}</b><span class="muted small">${[c.tag && `@${esc(c.tag)}`, c.note && esc(c.note.length > 60 ? `${c.note.slice(0, 60)}…` : c.note)].filter(Boolean).join(' · ') || esc(c.address)}</span></button>${c.wait ? '<span class="tag wait">next block</span>' : ''}</div>`).join('')}</div>`
+    : '<p class="muted">Empty. Open someone’s card and add them. Your address book is encrypted on the chain – only you can read it.</p>'}`)) return;
   el.querySelectorAll('.pwho').forEach((b) => { b.onclick = () => { showCard(b.dataset.a); X.showPanel('R'); }; });
 }
 /** Auf der Karte: im Adressbuch oder nicht, aendern, entfernen */
@@ -790,9 +854,9 @@ const drawHits = (q) => fill($('#phits'), '', found, `Nobody found for “${esc(
 async function hits() {
   const q = $('#pq')?.value.trim(), el = $('#phits');
   if (!el) return;
-  if (!q) { found = []; el.innerHTML = ''; return; }
+  if (!q) { found = []; put(el, ''); return; }
   let r;
-  try { r = (await get('search', { q })).results || []; } catch (e) { if ($('#pq')?.value.trim() === q) el.innerHTML = `<p class="msg err small">${esc(e.message)}</p>`; return; }
+  try { r = (await get('search', { q })).results || []; } catch (e) { if ($('#pq')?.value.trim() === q) put(el, `<p class="msg wait small">${esc(e.message)}</p>`); return; }
   if ($('#pq')?.value.trim() === q) { found = r; drawHits(q); }
 }
 async function follow(box, p) {
@@ -811,24 +875,39 @@ async function follow(box, p) {
 async function showCard(a) {
   const el = $('#pcard');
   if (!el) return;
-  if (seen !== (a || '')) $('#cbook')?.replaceChildren();
+  const other = seen !== (a || '');
+  if (other) $('#cbook')?.replaceChildren();
   seen = a || '';
   let p = F.me;
   if (seen && seen !== arc().address) {
-    try { p = await get('profile', { who: seen }); } catch (e) { el.innerHTML = `<h2>Card</h2><p class="msg err">${esc(e.message)}</p>`; return; }
-    if (seen !== a || !$('#pcard')) return;
+    // wer angetippt wurde, steht sofort da; Zahlen und Text folgen
+    const k = known.get(seen), blank = other || !el._html;
+    if (blank) put(el, `<h2>Card</h2>${k ? `<div class="facerow">${face(k, true)}<span><b class="name small-name">${esc(nameOf(k))}</b><br><span class="muted">${k.tag ? `@${esc(k.tag)}` : 'no @name'}</span></span></div>` : ''}<p class="muted">Loading …</p>`);
+    try { p = await get('profile', { who: seen }); } catch (e) { if (seen === a && el.isConnected && blank) put(el, `<h2>Card</h2><p class="msg wait">${esc(e.message)}</p>`); return; }
+    if (seen !== a || !el.isConnected) return;
     known.set(p.address, { ...known.get(p.address), ...p });
   }
   const v = p.profile || {}, self = p.address === arc().address;
-  el.innerHTML = `<h2>${self ? 'How others see you' : 'Card'}</h2><div class="facerow">${face(p, true)}<span><b class="name small-name">${esc(nameOf(p))}</b><br><span class="muted">${p.tag ? `@${esc(p.tag)}` : 'no @name'}</span></span></div>
+  $('#cbook').classList.toggle('hidden', self);
+  // wer hier gerade etwas eintraegt oder gefragt wird, behaelt es
+  if (!self && !$('#cbn') && !inUse($('#cbook'))) bookPart(p);
+  if (el.querySelector('.ask') || !put(el, `<h2>${self ? 'How others see you' : 'Card'}</h2><div class="facerow">${face(p, true)}<span><b class="name small-name">${esc(nameOf(p))}</b><br><span class="muted">${p.tag ? `@${esc(p.tag)}` : 'no @name'}</span></span></div>
     ${v.b ? `<p class="pbio">${esc(v.b)}</p>` : p.height == null ? '<p class="muted">No profile published yet.</p>' : ''}${v.u ? `<p class="brk">${link(v.u)}</p>` : ''}
     <div class="kv"><b>Followers</b><span>${p.followers ?? 0}</span><b>Following</b><span>${p.following ?? 0}</span><b>Address</b><span class="mono small brk">${esc(p.address)}</span>${p.height != null ? `<b>Published</b><span>block ${p.height.toLocaleString('en-US')}</span>` : ''}</div>
-    ${self ? '' : `<div class="row">${row(p).includes('pfb') ? `<button type="button" id="cfol" ${rich() && (following(p.address) || p.tag) ? '' : 'disabled'}>${following(p.address) ? 'Unfollow' : 'Follow'}</button>` : ''}<button type="button" class="alt" id="cmsg">Message</button><button type="button" class="alt" id="cpay">Send ${UNIT}</button></div>`}`;
+    ${self ? '' : `<div class="row">${row(p).includes('pfb') ? `<button type="button" id="cfol" ${rich() && (following(p.address) || p.tag) ? '' : 'disabled'}>${following(p.address) ? 'Unfollow' : 'Follow'}</button>` : ''}<button type="button" class="alt" id="cmsg">Message</button><button type="button" class="alt" id="cpay">Send ${UNIT}</button></div>`}`)) return;
   faces(el);
-  $('#cbook').classList.toggle('hidden', self);
-  if (!self && !$('#cbook').contains(document.activeElement)) bookPart(p);
   if ($('#cfol')) $('#cfol').onclick = () => run(el, (box) => follow(box, p));
   const to = p.tag ? `@${p.tag}` : p.address;
-  if ($('#cmsg')) $('#cmsg').onclick = () => { conv = null; composeNew = true; draft.to = to; location.hash = 'msgs'; };
+  if ($('#cmsg')) $('#cmsg').onclick = () => writeTo(p, to);
   if ($('#cpay')) $('#cpay').onclick = () => X.pay(to);
+}
+/** Dieser Person schreiben: das Gespraech mit ihr, wenn es schon eines gibt, sonst ein neues; auch am Handy gleich im Chat (E20) */
+function writeTo(p, to) {
+  const k = S.keys.find((x) => x.address === p.address) || (p.tag && S.keys.find((x) => x.tag === p.tag));
+  makeGroup = false;
+  composeNew = !(k && all().some((r) => r.peer === k.pubkey));
+  conv = composeNew ? null : k.pubkey;
+  if (composeNew) draft.to = to;
+  panel = 'M';
+  location.hash = 'msgs';
 }

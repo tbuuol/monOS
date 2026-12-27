@@ -49,6 +49,7 @@ mod omni;
 mod ord;
 mod oldaddr;
 mod ordguard;
+mod waiting;
 mod arc;
 mod appnets;
 mod arcpay;

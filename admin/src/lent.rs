@@ -33,6 +33,41 @@ fn one(net: &str, method: &str, params: Value) -> Option<Value> {
     many(net, &[(method, params)])?.pop()?.ok()
 }
 
+/// Was lentd ueber diese Kette sagt (GET /status: height, top, state, why, pct, sharers, need); 2 s gemerkt
+#[cfg(not(test))]
+fn told(net: &str) -> Result<Value, String> {
+    static T: Mutex<Option<(std::time::Instant, Value)>> = Mutex::new(None);
+    let mut g = T.lock().unwrap();
+    if g.as_ref().is_none_or(|(at, _)| at.elapsed().as_secs() >= 2) {
+        *g = Some((std::time::Instant::now(), crate::wallets::fetch(&port().ok_or("no lentd")?, "/status")?));
+    }
+    Ok(g.as_ref().unwrap().1[net].clone())
+}
+#[cfg(test)]
+fn told(_net: &str) -> Result<Value, String> {
+    tests::TOLD.with(|t| t.borrow().clone()).ok_or_else(|| "no lentd".into())
+}
+
+/// Warum unser Index dieser Kette gerade nicht weiterliest oder noch nicht fertig ist, als Satz fuer den Nutzer, und bis zu
+/// welchem Block er reicht; None: alles in Ordnung (Website-Plan 2026-12-26, K4: ein alter Stand sieht nicht frisch aus)
+pub fn why(net: &str) -> Option<(String, u64)> {
+    let name = crate::wallets::params(net).map_or("This chain", |p| p.name);
+    let Ok(s) = told(net) else {
+        return Some((format!("{name} is not answering on this arcade right now. Your coins are safe, please try again in a minute."), 0));
+    };
+    let n = |k: &str| s[k].as_u64().unwrap_or(0);
+    let (h, top, sharers, need) = (n("height"), n("top"), n("sharers"), n("need"));
+    let one = sharers == 1;
+    Some((match s["state"].as_str()? {
+        "off" => format!("Borrowing {name} is switched off on this arcade."),
+        _ if sharers < need => format!("Only {sharers} arcade{} {name} right now, {need} are needed. New blocks come as soon as there are enough again.", if one { " shares" } else { "s share" }),
+        // lentd antwortet bis zu 6 Bloecke hinter der Spitze (MAX_LAG)
+        _ if h == 0 || h + 6 < top => format!("This arcade is still reading {name}: block {h} of {top}. The balance shows up as soon as it is complete."),
+        "waiting" => format!("The arcades that share {name} do not agree on the newest block yet. It goes on by itself."),
+        _ => return None,
+    }, h))
+}
+
 /// Ein bestaetigter, nicht ausgegebener Coin
 #[derive(Clone, Debug, PartialEq)]
 pub struct Coin {
@@ -104,26 +139,81 @@ pub fn confirmations(net: &str, txid: &str) -> Option<u64> {
 
 // ------------------------------------------------------------------ was noch in keinem Block steht
 
-type Spent = HashMap<(String, String, u32), u64>;
-fn sent_list() -> &'static Mutex<Spent> {
-    static S: OnceLock<Mutex<Spent>> = OnceLock::new();
+/// Eine Transaktion von hier, die ueber die Teiler hinausging
+struct Gone {
+    net: String,
+    txid: String,
+    at: u64,
+    /// was sie ausgibt: (txid, Nummer)
+    spends: Vec<(String, u32)>,
+    /// was sie zahlt: (Skript, sat), in der Reihenfolge ihrer Ausgaenge
+    pays: Vec<(Vec<u8>, u64)>,
+}
+impl Gone {
+    fn fresh(&self) -> bool {
+        self.at + SENT_KEEP > crate::now()
+    }
+}
+fn sent_list() -> &'static Mutex<Vec<Gone>> {
+    static S: OnceLock<Mutex<Vec<Gone>>> = OnceLock::new();
     S.get_or_init(Default::default)
 }
 
-/// Eine Transaktion ging gerade ueber die Teiler hinaus: ihre Eingaenge sind weg, bevor sie in einem Block steht
+/// Eine Transaktion ging gerade ueber die Teiler hinaus: ihre Eingaenge sind weg, und ihr Wechselgeld ist unterwegs, bevor
+/// sie in einem Block steht
 pub fn sent(net: &str, t: &Tx) {
+    let txid = t.txid.to_hex();
     let mut g = sent_list().lock().unwrap();
-    let now = crate::now();
-    g.retain(|_, at| *at + SENT_KEEP > now);
-    for i in &t.inputs {
-        g.insert((net.into(), i.prevout.txid.to_hex(), i.prevout.vout), now);
+    g.retain(|x| x.fresh() && !(x.net == net && x.txid == txid));
+    g.push(Gone {
+        net: net.into(),
+        txid,
+        at: crate::now(),
+        spends: t.inputs.iter().map(|i| (i.prevout.txid.to_hex(), i.prevout.vout)).collect(),
+        pays: t.outputs.iter().map(|o| (o.script_pubkey.clone(), o.value)).collect(),
+    });
+}
+
+/// Was unsere noch wartenden Transaktionen an diese Skripte zurueckzahlen, je Skript: (txid, Nummer, sat). Ob eine noch
+/// wartet, sagt unser eigener Index: ihr erster Eingang ist dort noch nicht ausgegeben. Danach stehen ihre Ausgaenge dort.
+pub fn coming(net: &str, scripts: &[&[u8]]) -> Vec<Vec<(String, u32, u64)>> {
+    let mut out = vec![Vec::new(); scripts.len()];
+    let list: Vec<(String, (String, u32), Vec<(Vec<u8>, u64)>)> = sent_list().lock().unwrap().iter()
+        .filter(|x| x.net == net && x.fresh() && x.pays.iter().any(|p| scripts.contains(&p.0.as_slice())))
+        .filter_map(|x| Some((x.txid.clone(), x.spends.first()?.clone(), x.pays.clone()))).collect();
+    if list.is_empty() {
+        return out;
     }
+    let calls: Vec<(&str, Value)> = list.iter().map(|x| ("gettxout", json!([x.1 .0, x.1 .1]))).collect();
+    let Some(there) = many(net, &calls) else { return out };
+    for ((txid, first, pays), a) in list.into_iter().zip(there) {
+        // ihr Eingang ist noch da - oder selbst Wechselgeld einer wartenden Transaktion von hier
+        let waits = a.is_ok_and(|v| !v.is_null()) || ours_waits(net, &first.0);
+        for (n, (s, sats)) in pays.into_iter().enumerate().filter(|_| waits) {
+            if let Some(k) = scripts.iter().position(|x| *x == s.as_slice()) {
+                if !leaving(net, &txid, n as u32) {
+                    out[k].push((txid.clone(), n as u32, sats));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Ging diese Transaktion von hier ueber die Teiler hinaus (die letzte Stunde)?
+pub fn from_here(net: &str, txid: &str) -> bool {
+    sent_list().lock().unwrap().iter().any(|x| x.net == net && x.txid == txid && x.fresh())
+}
+
+/// Ist `txid` selbst eine Transaktion von hier, die noch in keinem Block steht?
+fn ours_waits(net: &str, txid: &str) -> bool {
+    sent_list().lock().unwrap().iter().any(|x| x.net == net && x.fresh() && x.txid == txid) && spent(net, txid, 1).is_none_or(|s| s == [true]) && tx_height(net, txid).is_none()
 }
 
 /// Ist dieser Coin schon in einer wartenden Transaktion ausgegeben: einer von hier, oder einer, die mindestens zwei Teiler
 /// melden (einer allein kann keinen Coin verstecken)
 pub fn leaving(net: &str, txid: &str, vout: u32) -> bool {
-    if sent_list().lock().unwrap().get(&(net.to_string(), txid.to_string(), vout)).is_some_and(|at| *at + SENT_KEEP > crate::now()) {
+    if sent_list().lock().unwrap().iter().any(|x| x.net == net && x.fresh() && x.spends.iter().any(|s| s.0 == txid && s.1 == vout)) {
         return true;
     }
     Hash256::from_hex(txid).is_ok_and(|t| crate::borrow::pool_spends(net, &t, vout) >= 2)
@@ -136,6 +226,47 @@ pub(crate) mod tests {
 
     thread_local! {
         pub static PORT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        /// was lentd ueber seine Kette sagt (`told`)
+        pub static TOLD: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn a_borrowed_chain_that_rests_says_why() {
+        let say = |v: Value| { TOLD.with(|t| *t.borrow_mut() = Some(v)); why("doge") };
+        let s = |state: &str, h: u64, sharers: u64| json!({"height": h, "top": 100, "state": state, "why": "x", "sharers": sharers, "need": 3});
+        assert!(why("doge").unwrap().0.contains("is not answering"), "no lentd at all");
+        assert_eq!(say(s("done", 100, 4)), None);
+        assert_eq!(say(s("fetching", 97, 3)), None, "on its way to the newest block");
+        assert_eq!(say(s("waiting", 100, 2)), Some(("Only 2 arcades share Dogecoin right now, 3 are needed. New blocks come as soon as there are enough again.".into(), 100)));
+        assert_eq!(say(s("fetching", 40, 3)), Some(("This arcade is still reading Dogecoin: block 40 of 100. The balance shows up as soon as it is complete.".into(), 40)));
+        assert_eq!(say(s("waiting", 99, 3)).unwrap().0, "The arcades that share Dogecoin do not agree on the newest block yet. It goes on by itself.");
+        assert_eq!(say(s("off", 99, 0)).unwrap().0, "Borrowing Dogecoin is switched off on this arcade.");
+    }
+
+    /// Eigenes Wechselgeld auf einer geliehenen Kette bleibt sichtbar, bis es im Block und damit im Index steht
+    #[test]
+    fn own_change_stays_visible_until_its_block() {
+        let first = "a7".repeat(32);
+        let (mine, theirs) = (vec![0x51u8, 1], vec![0x51u8, 2]);
+        let (id, raw) = crate::waiting::tests::tx("dgb", &[(&first, 0)], &[(100, theirs.clone()), (700, mine.clone())]);
+        let p = crate::wallets::params("dgb").unwrap();
+        sent("dgb", &Tx::parse_with(&hex::decode(raw).unwrap(), &p.format).unwrap());
+        let (id2, raw2) = crate::waiting::tests::tx("dgb", &[(&id, 1)], &[(650, mine.clone())]);
+        // der erste Eingang ist noch da: sie wartet; ihre Ausgaenge kennt der Index noch nicht
+        let f1 = first.clone();
+        fake(move |_, m, p| match m {
+            "gettxout" => Ok(if p[0] == f1.as_str() { json!({"sats": 800, "confirmations": 9}) } else { Value::Null }),
+            _ => Err((-5, "no")),
+        });
+        assert_eq!(coming("dgb", &[&mine]), [vec![(id.clone(), 1, 700)]]);
+        assert_eq!(coming("dgb", &[&theirs, &[9]]), [vec![(id.clone(), 0, 100)], vec![]]);
+        // das Wechselgeld gleich weiter ausgegeben: nur das neue zaehlt
+        sent("dgb", &Tx::parse_with(&hex::decode(raw2).unwrap(), &p.format).unwrap());
+        assert_eq!(coming("dgb", &[&mine]), [vec![(id2, 0, 650)]]);
+        // im Block: der Eingang ist weg, die Ausgaenge stehen im Index
+        fake(|_, m, _| if m == "gettxout" { Ok(Value::Null) } else { Ok(json!({"height": 7, "hex": ""})) });
+        assert_eq!(coming("dgb", &[&mine]), [vec![]]);
+        sent_list().lock().unwrap().retain(|x| x.net != "dgb");
     }
 
     /// Ein lentd fuer diesen Test: antwortet auf jeden Aufruf mit `f(Pfad, Methode, Parameter)`

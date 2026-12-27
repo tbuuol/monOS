@@ -13,13 +13,13 @@ const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const Pt = C.secp256k1.Point;
 const G = Pt.BASE;
 
-// ---------------------------------------------------------------- BLAKE3 (nur ein Chunk: Eingaben unter 1024 Byte)
+// ---------------------------------------------------------------- BLAKE3 (die Hashes hier bleiben unter 1024 Byte = ein Chunk; laenger nur die Nummer einer Transaktion)
 const IV = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
 const PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 const rotr = (x, n) => (x >>> n) | (x << (32 - n));
-function compress(cv, m, len, flags) {
+function compress(cv, m, len, flags, counter = 0) {
   const v = new Uint32Array(16);
-  v.set(cv, 0); v.set(IV.subarray(0, 4), 8); v[12] = 0; v[13] = 0; v[14] = len; v[15] = flags;
+  v.set(cv, 0); v.set(IV.subarray(0, 4), 8); v[12] = counter; v[13] = 0; v[14] = len; v[15] = flags;
   let s = m.slice();
   const g = (a, b, c, d, x, y) => {
     v[a] = v[a] + v[b] + x; v[d] = rotr(v[d] ^ v[a], 16); v[c] = v[c] + v[d]; v[b] = rotr(v[b] ^ v[c], 12);
@@ -34,8 +34,8 @@ function compress(cv, m, len, flags) {
   for (let i = 0; i < 8; i++) out[i] = v[i] ^ v[i + 8];
   return out;
 }
-export function blake3(data) {
-  if (data.length > 1024) throw new Error('blake3: only one chunk');
+/** Ein Chunk (bis 1024 Byte), der `counter`-te seines Baums; `root`: er ist der ganze Baum */
+function chunk1(data, counter, root) {
   let cv = IV.slice();
   const blocks = Math.max(1, Math.ceil(data.length / 64));
   for (let b = 0; b < blocks; b++) {
@@ -46,10 +46,23 @@ export function blake3(data) {
     for (let i = 0; i < 16; i++) m[i] = chunk[4 * i] | (chunk[4 * i + 1] << 8) | (chunk[4 * i + 2] << 16) | (chunk[4 * i + 3] << 24);
     let flags = 0;
     if (b === 0) flags |= 1;                       // CHUNK_START
-    if (b === blocks - 1) flags |= 2 | 8;          // CHUNK_END | ROOT
-    cv = compress(cv, m, part.length, flags);
+    if (b === blocks - 1) flags |= root ? 2 | 8 : 2;   // CHUNK_END | ROOT
+    cv = compress(cv, m, part.length, flags, counter);
   }
-  const o = new Uint8Array(32);
+  return cv;
+}
+/** Laengere Eingaben: ein Baum aus Chunks, links immer die groesste Zweierpotenz */
+function tree(data, counter, root) {
+  if (data.length <= 1024) return chunk1(data, counter, root);
+  let left = 1024;
+  while (left * 2 < data.length) left *= 2;
+  const m = new Uint32Array(16);
+  m.set(tree(data.subarray(0, left), counter, false), 0);
+  m.set(tree(data.subarray(left), counter + left / 1024, false), 8);
+  return compress(IV, m, 64, root ? 4 | 8 : 4);   // PARENT | ROOT
+}
+export function blake3(data) {
+  const cv = tree(data, 0, true), o = new Uint8Array(32);
   for (let i = 0; i < 8; i++) { o[4 * i] = cv[i]; o[4 * i + 1] = cv[i] >>> 8; o[4 * i + 2] = cv[i] >>> 16; o[4 * i + 3] = cv[i] >>> 24; }
   return o;
 }

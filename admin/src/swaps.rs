@@ -21,16 +21,18 @@
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::App;
 
 // ------------------------------------------------------------------ Ketten, Fristen
 
+#[derive(Clone, Copy)]
 pub struct Ch {
     pub id: u8,
     pub net: &'static str,
-    /// Sekunden je Block (Ziel)
+    /// Sekunden je Block (Ziel); auf Kotia misst `ch` sie nach (KOT_PACE)
     pub spacing: u64,
     /// Bestaetigungen, bevor die Gegenseite handeln darf
     pub confs: u64,
@@ -41,22 +43,46 @@ pub const CHAINS: [Ch; 4] = [
     Ch { id: 3, net: "btctest", spacing: 600, confs: 2 },
     // echte Coins: mehr Bestaetigungen. Kotia: 140 s gemessen (letzte 5000 Bloecke, 2026-12-09)
     Ch { id: 4, net: "main", spacing: 60, confs: 10 },
-    Ch { id: 5, net: "kot", spacing: 140, confs: 10 },
+    Ch { id: 5, net: "kot", spacing: KOT_SPACING, confs: 10 },
 ];
 
-pub fn ch(net: &str) -> Option<&'static Ch> {
-    CHAINS.iter().find(|c| c.net == net)
+/// Die Kette mit den Sekunden je Block, mit denen ihre Fristen gerade rechnen
+fn paced(c: &Ch) -> Ch {
+    Ch { spacing: if c.net == "kot" { KOT_PACE.load(Ordering::Relaxed) } else { c.spacing }, ..*c }
 }
 
-pub fn ch_id(id: u8) -> Option<&'static Ch> {
-    CHAINS.iter().find(|c| c.id == id)
+pub fn ch(net: &str) -> Option<Ch> {
+    CHAINS.iter().find(|c| c.net == net).map(paced)
+}
+
+pub fn ch_id(id: u8) -> Option<Ch> {
+    CHAINS.iter().find(|c| c.id == id).map(paced)
 }
 
 /// Mindestfrist d_min des Makers und Frist d des Takers (Stunden)
 pub const D_MIN: u16 = 2;
 pub const D_MAX: u16 = 48;
-/// Sekunden je Kotia-Block, wie MoonBrix (chaind-moonbrix KOTIA.spacing) die Fristen rechnet
+/// Sekunden je Kotia-Block, solange nur gestaket wird; mit dieser Zahl rechnet auch MoonBrix (chaind-moonbrix
+/// KOTIA.spacing), wie lange ein Angebot hoechstens gilt
 pub const KOT_SPACING: u64 = 140;
+/// Sekunden je Kotia-Block fuer die Fristen: der Abstand der letzten PACE_BLOCKS Bloecke (Nutzer 2026-12-26). Ab 1.1.2027
+/// kommen geschuerfte Bloecke zu den gestakten, dann ist eine Frist aus gleich vielen Bloecken womoeglich doppelt so
+/// schnell um.
+static KOT_PACE: AtomicU64 = AtomicU64::new(KOT_SPACING);
+const PACE_BLOCKS: u64 = 100;
+
+/// Der Abstand aus den Zeiten des ersten und des letzten Blocks, hoechstens KOT_SPACING: nach einem Stillstand (28. bis
+/// 30.11.2026: zweimal ein Tag) waere eine Frist sonst nach wenigen Bloecken um. So hat sie nie weniger als bisher.
+fn pace(first: u64, last: u64) -> u64 {
+    (last.saturating_sub(first) / PACE_BLOCKS).clamp(1, KOT_SPACING)
+}
+
+/// `pace` auf der Hoehe h
+fn kot_pace(h: u64) -> Option<u64> {
+    let time = |h: u64| rpc("kot", "getblockheader", json!([rpc("kot", "getblockhash", json!([h])).ok()?])).ok()?["time"].as_u64();
+    Some(pace(time(h.checked_sub(PACE_BLOCKS)?)?, time(h)?))
+}
+
 /// ein Angebot gilt hoechstens 7 Tage (in Kotia-Bloecken mit Aufschlag, wie die MoonBrix-Regel)
 pub const VALID_MAX_BLOCKS: u32 = (7 * 86_400 / KOT_SPACING as u32) + 100;
 /// A muss so bald nach der Annahme sperren
@@ -69,7 +95,7 @@ pub const ONLINE: u64 = 90;
 pub const REDEEM_MARGIN: u64 = 3600;
 
 /// Bloecke fuer `secs` Sekunden, mit 25 % Aufschlag
-pub fn blocks_for(c: &Ch, secs: u64) -> u64 {
+pub fn blocks_for(c: Ch, secs: u64) -> u64 {
     (secs * 5 / 4).div_ceil(c.spacing)
 }
 pub fn t_b_secs(d: u16) -> u64 {
@@ -83,7 +109,7 @@ pub fn margin(d: u16) -> u64 {
     (4 * 3600).max(d as u64 * 1800)
 }
 /// Darf A sperren? Bis T_B muss mindestens die Dauer von T_A plus Abstand bleiben.
-pub fn a_may_lock(cy: &Ch, cx: &Ch, t_b: u64, height_y: u64, d: u16) -> bool {
+pub fn a_may_lock(cy: Ch, cx: Ch, t_b: u64, height_y: u64, d: u16) -> bool {
     let rem = t_b.saturating_sub(height_y) * cy.spacing;
     rem >= blocks_for(cx, t_a_secs(d)) * cx.spacing + margin(d)
 }
@@ -156,9 +182,14 @@ fn timed(net: &str) -> bool {
 
 // ------------------------------------------------------------------ MoonBrix auf Kotia (chaind kotia)
 
-/// Alle Swap-Angebote (mb_swaps: Zeilen mit id, maker, x, n, y, m, dmin, pub, exp, state, take ...); ohne Knoten leer
-pub fn swap_rows() -> Vec<Value> {
-    crate::mbx::call("mb_swaps", json!([])).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
+/// Alle Swap-Angebote (mb_swaps: Zeilen mit id, maker, x, n, y, m, dmin, pub, exp, state, take ...)
+fn rows() -> Result<Vec<Value>, String> {
+    let v = crate::mbx::call("mb_swaps", json!([])).map_err(|e| crate::wallets::plain(crate::mbx::NET, &e))?;
+    Ok(v.as_array().cloned().unwrap_or_default())
+}
+/// Dasselbe fuer den Waechter: ohne Knoten leer
+fn swap_rows() -> Vec<Value> {
+    rows().unwrap_or_default()
 }
 
 /// Bis wohin MoonBrix auf Kotia gelesen hat (die Hoehe, an der Fristen gemessen werden)
@@ -488,10 +519,16 @@ fn rawtx(net: &str, txid: &str, h: Option<u64>) -> Result<Vec<u8>, String> {
 }
 
 fn broadcast(net: &str, hexs: &str) -> Result<String, String> {
-    if crate::wallets::own_port(net).is_none() {
-        return crate::borrow::send_all(net, hexs);
-    }
-    Ok(rpc(net, "sendrawtransaction", json!([hexs]))?.as_str().unwrap_or("").to_string())
+    let Some(port) = crate::wallets::own_port(net) else { return crate::borrow::send_all(net, hexs) };
+    crate::wallets::send_own(port, hexs)?;
+    txid_of(net, hexs)
+}
+
+/// Die Nummer einer signierten Transaktion, aus ihren eigenen Bytes
+pub(crate) fn txid_of(net: &str, hexs: &str) -> Result<String, String> {
+    let p = crate::wallets::params(net).ok_or("unknown chain")?;
+    let raw = hex::decode(hexs).map_err(|_| "not a transaction")?;
+    Ok(arcade_chain::Tx::parse_with(&raw, &p.format).map_err(|_| "transaction unreadable")?.txid.to_hex())
 }
 
 fn watch(net: &str, addr: &str) {
@@ -779,7 +816,7 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
         json!({"chain": net, "name": chain_name(net), "unit": unit(net), "address": l["address"], "value": l["value"], "amount": fmt(l["value"].as_u64().unwrap_or(0)),
                "txid": l["txid"], "vout": l["vout"], "t": t, "height": h, "blocks_left": t.saturating_sub(h),
                "secs_left": c.map_or(0, |c| t.saturating_sub(h) * c.spacing), "confs": o["confs"], "state": o["state"].as_str().unwrap_or("pending"),
-               "spent_by": o["spent_by"], "need_confs": c.map_or(0, |c| c.confs)})
+               "spent_by": o["spent_by"], "need_confs": c.map_or(0, |c| c.confs), "unsure": l["unsure"] == true})
     };
     let (a, b) = (side("a"), side("b"));
     let state = row["state"].as_str().unwrap_or("open");
@@ -824,6 +861,10 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
     if role == "taker" && !b.is_null() && pre["refund_b"].is_null() {
         next = json!("presign");
     }
+    // beim Senden schwieg der Knoten: ob die eigene Sperre hinausging, stellt der Waechter fest (`settled`)
+    if (role == "maker" && a["unsure"] == true) || (role == "taker" && b["unsure"] == true) {
+        next = json!("unsure");
+    }
     let done = refunded(&a) || refunded(&b) || (secret && !locked(&b) && !locked(&a));
     let other = if role == "maker" { taker } else { maker };
     let (give, get) = if role == "taker" { ((y, m), (x, n)) } else { ((x, n), (y, m)) };
@@ -833,16 +874,17 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
         "with": the_name(other).unwrap_or_else(|| other.to_string()),
         "maker_tag": the_name(maker), "give": leg(give), "get": leg(get), "x": x, "y": y, "n": n, "m": m,
         "pub_maker": row["pub"], "pub_taker": take["pub"].as_str().or(loc["b"]["pub"].as_str()), "H": take["H"].as_str().or(loc["b"]["h"].as_str()),
-        "dmin": row["dmin"], "d": take["d"], "exp": exp, "exp_secs": exp.saturating_sub(arc_h) * KOT_SPACING,
+        "dmin": row["dmin"], "d": take["d"], "exp": exp, "exp_secs": exp.saturating_sub(arc_h) * KOT_PACE.load(Ordering::Relaxed),
         "locks": {"a": a, "b": b}, "secret_known": secret, "sent": loc["sent"], "presigned": {"refund_a": !pre["refund_a"].is_null(), "refund_b": !pre["refund_b"].is_null(), "redeem_a": !pre["redeem_a"].is_null()},
         "active": locked(&a) || locked(&b),
     })
 }
 
-pub fn overview(_app: &App, account: &str) -> Value {
+/// Schweigt der Knoten, ist das ein Fehler und keine leere Liste: sonst verschwaende ein laufender Swap von der Seite
+fn overview(account: &str) -> Result<Value, (u16, String)> {
     let me = crate::home::home_address(account).unwrap_or_default();
+    let rows = if enabled() { rows().map_err(|e| (503, e))? } else { swap_rows() };
     let arc_h = kot_height() as u64;
-    let rows = swap_rows();
     let g = st();
     let t = now();
     let mut offers = Vec::new();
@@ -870,18 +912,18 @@ pub fn overview(_app: &App, account: &str) -> Value {
             offers.push(json!({"id": id, "maker": the_name(maker).unwrap_or_default(), "mine": maker == me, "pub": row["pub"],
                 "give": {"chain": x, "name": chain_name(x), "unit": unit(x), "value": n, "amount": fmt(n)},
                 "get": {"chain": y, "name": chain_name(y), "unit": unit(y), "value": m, "amount": fmt(m)},
-                "dmin": row["dmin"], "exp_secs": row["exp"].as_u64().unwrap_or(0).saturating_sub(arc_h) * KOT_SPACING,
+                "dmin": row["dmin"], "exp_secs": row["exp"].as_u64().unwrap_or(0).saturating_sub(arc_h) * KOT_PACE.load(Ordering::Relaxed),
                 "online": t.saturating_sub(seen) <= ONLINE, "reachable": reachable, "seen_secs": t.saturating_sub(seen)}));
         }
     }
     mine.sort_by_key(|s| std::cmp::Reverse((s["active"] == true, s["done"] == false)));
-    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(|c| json!({"chain": c.net, "real": real(c.net), "borrowed": crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": rate(c.net) as f64 / 1000.0, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
+    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(paced).map(|c| json!({"chain": c.net, "real": real(c.net), "borrowed": crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": rate(c.net) as f64 / 1000.0, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
         "height": g.obs.get("_h").and_then(|h| h[c.net].as_u64()), "fee": spend_fee(c.net), "dust": dust(c.net)})).collect();
-    json!({
+    Ok(json!({
         "enabled": enabled(), "chains": chains, "vapid": drop_then(g, vapid_public), "kot_height": arc_h,
         "offers": offers, "mine": mine, "open_offer": open_mine,
-        "push": has_push(&st(), &me), "limits": {"dmin": D_MIN, "dmax": D_MAX, "valid_hours_max": 7 * 24, "reach_secs": REACH},
-    })
+        "push": has_push(&st(), &me), "limits": {"dmin": D_MIN, "dmax": D_MAX, "valid_hours_max": 7 * 24, "valid_blocks_max": VALID_MAX_BLOCKS, "reach_secs": REACH},
+    }))
 }
 
 fn drop_then<T>(g: std::sync::MutexGuard<'_, St>, f: impl FnOnce() -> T) -> T {
@@ -945,7 +987,7 @@ fn maker_funds(app: &App, maker: &str, net: &str) -> Result<u64, String> {
 }
 
 fn row_of(id: &str) -> Result<Value, (u16, String)> {
-    swap_rows().into_iter().find(|r| r["id"] == id).ok_or((404, "this swap offer is not on Kotia (yet)".to_string()))
+    rows().map_err(|e| (503, e))?.into_iter().find(|r| r["id"] == id).ok_or((404, "this swap offer is not on Kotia (yet)".to_string()))
 }
 
 /// Das Zahlungs-Angebot fuer eine Sperre: von `from` (wallets::pay_offer; auf Kotia das Konto selbst)
@@ -956,7 +998,7 @@ fn lock_offer(app: &App, account: &str, net: &str, from: &str, address: &str, _s
 pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Value) -> Result<Value, (u16, String)> {
     let me = crate::home::home_address(account).ok_or((400, "no Kotia address".to_string()))?;
     if method == "GET" && op.is_empty() {
-        return Ok(overview(app, account));
+        return overview(account);
     }
     if method == "GET" && op == "probe" {
         let id = query.split('&').find_map(|x| x.strip_prefix("id=")).unwrap_or("");
@@ -984,7 +1026,7 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
                 return bad(409, "turn on notifications first: a swap needs you to be reachable");
             }
             let arc_h = kot_height();
-            if swap_rows().iter().any(|r| r["maker"] == me.as_str() && r["state"] == "open" && r["exp"].as_u64().unwrap_or(0) > arc_h as u64) {
+            if rows().map_err(|e| (503, e))?.iter().any(|r| r["maker"] == me.as_str() && r["state"] == "open" && r["exp"].as_u64().unwrap_or(0) > arc_h as u64) {
                 return bad(409, "you already have an open swap offer (one at a time for now): withdraw it first");
             }
             let (x, y) = (ch(b["give"]["chain"].as_str().unwrap_or("")).ok_or((400, "the chain you give is not open for swaps".to_string()))?, ch(b["get"]["chain"].as_str().unwrap_or("")).ok_or((400, "the chain you get is not open for swaps".to_string()))?);
@@ -1000,7 +1042,7 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
             let hours = b["valid_hours"].as_u64().unwrap_or(24).clamp(1, 7 * 24);
             let pubk = hex33(b, "pub")?;
             // der Browser nennt exp (sein Swap-Schluessel haengt daran: aus den Woertern wiederherstellbar), sonst aus der Dauer
-            let exp = b["exp"].as_u64().map_or(arc_h + (hours * 3600 / KOT_SPACING) as u32, |e| e as u32);
+            let exp = b["exp"].as_u64().map_or(arc_h + ((hours * 3600 / KOT_PACE.load(Ordering::Relaxed)) as u32).min(VALID_MAX_BLOCKS), |e| e as u32);
             if !offer_ok(x.id, n, y.id, m, dmin, &pubk, exp, arc_h) {
                 return bad(400, format!("the offer breaks a rule (two different chains, minimum time {D_MIN}-{D_MAX} h)"));
             }
@@ -1048,6 +1090,9 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
             if row["state"] != "open" {
                 return bad(409, "the offer is no longer open - your lock is refunded after its time");
             }
+            if l["unsure"] == true {
+                return bad(409, NOT_SURE);
+            }
             hex32(&json!({"o": id}), "o")?;
             Ok(json!({"cmd": {"op": 25, "offer": id, "h": hex::encode(hex32(&loc["b"], "h")?), "d": loc["b"]["d"].as_u64().unwrap_or(0),
                 "key": hex::encode(hex33(&loc["b"], "pub")?), "lock": hex::encode(hex32(l, "txid")?), "vout": l["vout"].as_u64().unwrap_or(0),
@@ -1059,11 +1104,17 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
     }
 }
 
+const NOT_SURE: &str = "it is not sure yet whether your lock went out - please wait a moment";
+
 /// Eine Sperre bauen (side "b": Taker beim Annehmen; side "a": Maker nach der Annahme)
 fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Result<Value, (u16, String)> {
     let id = b["offer"].as_str().unwrap_or("").to_ascii_lowercase();
     let row = row_of(&id)?;
     let side = b["side"].as_str().unwrap_or("");
+    // je Seite eine Sperre: eine zweite wuerde die erste aus dem Gedaechtnis der Box draengen, und mit ihr den Weg zurueck
+    if let Some(l) = st().local.get(&id).filter(|l| side != "b" || l["b"]["taker"].as_str() == Some(me)).map(|l| &l["locks"][side]).filter(|l| !l.is_null()) {
+        return bad(409, if l["unsure"] == true { NOT_SURE } else { "your side is already locked" });
+    }
     let (x, y) = (ch(row_net(&row, "x")).ok_or((400, "chain".to_string()))?, ch(row_net(&row, "y")).ok_or((400, "chain".to_string()))?);
     let maker = row["maker"].as_str().unwrap_or("").to_string();
     let maker_pub = hex::decode(row["pub"].as_str().unwrap_or("")).unwrap_or_default();
@@ -1128,9 +1179,6 @@ fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Res
             if !a_may_lock(y, x, take["T"].as_u64().unwrap_or(0), hy, d) {
                 return bad(409, "too late: the taker's lock would end too soon after yours - the swap lapses");
             }
-            if st().local.get(&id).is_some_and(|l| !l["locks"]["a"].is_null()) {
-                return bad(409, "your side is already locked");
-            }
             let h: [u8; 32] = hex::decode(take["H"].as_str().unwrap_or("")).ok().and_then(|v| v.try_into().ok()).ok_or((500, "H".to_string()))?;
             let taker_pub = hex::decode(take["pub"].as_str().unwrap_or("")).unwrap_or_default();
             let hx = height(x.net).map_err(|e| (503, e))?;
@@ -1150,6 +1198,17 @@ fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Res
     Ok(v)
 }
 
+/// Sendet diese Anfrage auf eine geliehene Kette? (public.rs waits_for_others)
+pub fn sends_lent(app: &App, path: &str, b: &Value) -> bool {
+    let id = b["offer"].as_str().unwrap_or("");
+    if path.ends_with("/locksend") {
+        return crate::wallets::offer_is_lent(app, id);
+    }
+    let kind = b["kind"].as_str().unwrap_or("");
+    kind == "redeem_b" && st().pend_spend.get(&(id.to_ascii_lowercase(), kind.to_string())).and_then(|p| p["net"].as_str().map(String::from))
+        .is_some_and(|n| crate::wallets::own_port(&n).is_none())
+}
+
 /// Die signierte Sperre senden und merken
 fn locksend(app: &App, account: &str, me: &str, b: &Value) -> Result<Value, (u16, String)> {
     let pid = b["offer"].as_str().unwrap_or("").to_string();
@@ -1157,13 +1216,21 @@ fn locksend(app: &App, account: &str, me: &str, b: &Value) -> Result<Value, (u16
     let net = p["net"].as_str().unwrap_or("").to_string();
     let tx = app.offers.lock().unwrap().get(&pid).map(|o| o.1.clone()).ok_or((404, "lock offer unknown (build it again)".to_string()))?;
     let vout = tx["outputs"].as_array().and_then(|a| a.iter().position(|o| o["script"] == p["out"])).ok_or((500, "the lock output is missing".to_string()))? as u32;
+    let txid = txid_of(&net, b["hex"].as_str().unwrap_or("")).map_err(|e| (400, e))?;
     if crate::chainwatch::follows(&net) {
         crate::chainwatch::watch(&net, p["out"].as_str().unwrap_or("")).map_err(|e| (503, format!("nothing sent: {e}")))?;
     }
-    let txid = crate::wallets::pay_send(app, account, &json!({"offer": pid, "hex": b["hex"]})).map_err(|e| (400, e))?["txid"].as_str().unwrap_or("").to_string();
+    // schweigt der Knoten dabei, weiss niemand, ob die Sperre hinausging. Gemerkt wird sie trotzdem: ohne diesen Eintrag koennte die
+    // Seite die Rueckzahlung nie unterschreiben (Website-Plan 2026-12-26, PB2)
+    let sent = crate::wallets::pay_send(app, account, &json!({"offer": pid, "hex": b["hex"]}));
+    if let Err(e) = sent.as_ref().map_err(Clone::clone) {
+        if !crate::wallets::unsure(&e) {
+            return bad(400, e);
+        }
+    }
     let id = p["offer"].as_str().unwrap_or("").to_string();
     let side = p["side"].as_str().unwrap_or("").to_string();
-    let lockv = json!({"net": net, "txid": txid, "vout": vout, "value": p["value"], "script": p["script"], "t": p["t"], "address": p["address"], "at": now(), "by": me});
+    let lockv = json!({"net": net, "txid": txid, "vout": vout, "value": p["value"], "script": p["script"], "t": p["t"], "address": p["address"], "at": now(), "by": me, "unsure": sent.is_err()});
     {
         let mut g = st();
         g.pend_lock.remove(&pid);
@@ -1175,11 +1242,9 @@ fn locksend(app: &App, account: &str, me: &str, b: &Value) -> Result<Value, (u16
         save_local(&g);
     }
     watch(&net, p["address"].as_str().unwrap_or(""));
-    if net != crate::arc::NET && crate::wallets::own_port(&net).is_none() {
-        // geliehen: pay_send gab sie EINEM Teiler, jetzt bekommen sie alle
-        if let Err(e) = crate::borrow::send_all(&net, b["hex"].as_str().unwrap_or("")) {
-            crate::log(&format!("Swap: Sperre an alle Teiler von {net}: {e}"));
-        }
+    if let Err(e) = sent {
+        crate::log(&format!("Swap {}: Sperre {side} auf {net} ungewiss ({e}): {txid}", &id[..12.min(id.len())]));
+        return bad(400, e);
     }
     crate::log(&format!("Swap {}: Sperre {side} auf {net} gesendet: {txid}", &id[..12.min(id.len())]));
     Ok(json!({"txid": txid, "vout": vout, "lock": lockv}))
@@ -1265,7 +1330,7 @@ fn sign(me: &str, b: &Value) -> Result<Value, (u16, String)> {
         return bad(400, "that secret does not match this swap");
     }
     let raw = assemble(&p["tx"], &script, &sig, Some(&s), segwit(&net)).map_err(|e| (400, e))?;
-    let txid = broadcast(&net, &raw).map_err(|e| (502, format!("the node refused it: {e}")))?;
+    let txid = broadcast(&net, &raw).map_err(|e| (502, crate::wallets::refused("the node", e)))?;
     {
         let mut g = st();
         let rec = g.local.entry(id.clone()).or_insert_with(|| json!({"locks": {}, "pre": {}, "sent": {}, "pushed": {}}));
@@ -1403,6 +1468,16 @@ fn is_final(ob: &Value, height: Option<u64>) -> bool {
         && ob["spent_height"].as_u64().zip(height).is_some_and(|(s, h)| h >= s + FINAL)
 }
 
+/// Eine Sperre, bei deren Senden der Knoten schwieg. Some(true): sie ist zu sehen. Some(false): sie ging nie hinaus (der eigene
+/// Knoten antwortet wieder und kennt sie auch nach zehn Minuten nicht, oder ihre Frist ist um und niemand sah sie). `known`: die
+/// Antwort von waiting::state, None ohne Antwort
+fn settled(seen: bool, known: Option<&Value>, age: u64, height: Option<u64>, t: u64) -> Option<bool> {
+    if seen || known.is_some_and(|k| k["known"] == true) {
+        return Some(true);
+    }
+    (known?["sure"] == true && age > 600 || height.is_some_and(|h| h >= t)).then_some(false)
+}
+
 fn tick() {
     let rows = swap_rows();
     let (local, prev_obs) = {
@@ -1413,6 +1488,11 @@ fn tick() {
     for c in &CHAINS {
         if let Ok(h) = height(c.net) {
             heights[c.net] = json!(h);
+        }
+    }
+    if prev_obs.get("_h").is_none_or(|h| h["kot"] != heights["kot"]) {
+        if let Some(p) = heights["kot"].as_u64().and_then(kot_pace) {
+            KOT_PACE.store(p, Ordering::Relaxed);
         }
     }
     let mut new_obs: HashMap<String, Value> = HashMap::new();
@@ -1431,6 +1511,30 @@ fn tick() {
                 }
                 let net = l["net"].as_str().unwrap_or("");
                 let mut ob = observe(l, &prev[side]);
+                if l["unsure"] == true {
+                    let seen = matches!(ob["state"].as_str(), Some("locked") | Some("spent"));
+                    let known = if seen { None } else { crate::waiting::state(net, l["txid"].as_str().unwrap_or("")).ok() };
+                    let age = now().saturating_sub(l["at"].as_u64().unwrap_or(0));
+                    if let Some(out) = settled(seen, known.as_ref(), age, heights[net].as_u64(), l["t"].as_u64().unwrap_or(u64::MAX)) {
+                        let mut g = st();
+                        if let Some(r) = g.local.get_mut(id) {
+                            if out {
+                                r["locks"][side]["unsure"] = json!(false);
+                            } else {
+                                r["locks"][side] = Value::Null;
+                                if side == "b" {
+                                    r["b"] = Value::Null;
+                                }
+                            }
+                        }
+                        save_local(&g);
+                        drop(g);
+                        crate::log(&format!("Swap {}: Sperre {side} ({net}) {}", &id[..12], if out { "ist draussen" } else { "ging nie hinaus, vergessen" }));
+                        if !out {
+                            continue;
+                        }
+                    }
+                }
                 name_spend(rec, &mut ob);
                 let mut end = is_final(&ob, heights[net].as_u64()) && secret_safe(rec, side, &ob);
                 if ob["state"] == "pending" && crate::chainwatch::follows(net) {
@@ -1618,6 +1722,19 @@ mod tests {
         assert!(old["end"]["a"].is_null());
     }
 
+    /// Der Knoten schwieg beim Senden der Sperre: gemerkt bleibt sie, bis feststeht, was daraus wurde
+    #[test]
+    fn a_lock_nobody_answered_for_is_kept_until_it_is_clear() {
+        let (yes, no, lent) = (json!({"known": true, "sure": true}), json!({"known": false, "sure": true}), json!({"known": false, "sure": false}));
+        assert_eq!(settled(true, None, 0, None, 100), Some(true), "in a block or waiting on its address");
+        assert_eq!(settled(false, Some(&yes), 0, Some(50), 100), Some(true));
+        assert_eq!(settled(false, Some(&no), 600, Some(50), 100), None, "the node may still have it in its queue");
+        assert_eq!(settled(false, Some(&no), 601, Some(50), 100), Some(false));
+        assert_eq!(settled(false, Some(&lent), 9999, Some(99), 100), None, "a borrowed chain cannot say no");
+        assert_eq!(settled(false, Some(&lent), 9999, Some(100), 100), Some(false));
+        assert_eq!(settled(false, None, 9999, Some(100), 100), None, "no answer is never a no");
+    }
+
     #[test]
     fn a_lock_is_held_until_the_secret_is_stored() {
         let spent = json!({"state": "spent", "spent_by": "bb", "spent_height": 1});
@@ -1647,6 +1764,24 @@ mod tests {
         // 7 Stunden spaeter nicht mehr (17.5 h - 7 h < 7.5 h + 4 h)
         assert!(!a_may_lock(l, a, t_b, 1000 + 7 * 24, 6));
         assert!(a_may_lock(l, b, 1000 + blocks_for(l, t_b_secs(2)), 1000, 2));
+    }
+
+    #[test]
+    fn deadlines_on_kotia_follow_its_last_blocks() {
+        let t = 1_800_000_000;
+        assert_eq!(pace(t, t + 100 * 70), 70);
+        assert_eq!(pace(t, t + 100 * 139 + 99), 139); // lieber ein Block mehr
+        // langsamer als bisher (ein Stillstand von zwei Tagen): wie bisher
+        assert_eq!(pace(t, t + 2 * 86_400), KOT_SPACING);
+        assert_eq!(pace(t, t - 5), 1);
+        // doppelt so schnell: doppelt so viele Bloecke fuer dieselbe Zeit
+        let (k, l) = (ch("kot").unwrap(), ch("ltctest").unwrap());
+        let fast = Ch { spacing: 70, ..k };
+        assert_eq!((blocks_for(k, t_a_secs(6)), blocks_for(fast, t_a_secs(6))), (193, 386));
+        // eine KOT-Sperre aus der Zeit davor endet jetzt zu frueh: A sperrt nicht mehr dagegen, gegen eine neue schon
+        assert!(a_may_lock(k, l, 1000 + blocks_for(k, t_b_secs(6)), 1000, 6));
+        assert!(!a_may_lock(fast, l, 1000 + blocks_for(k, t_b_secs(6)), 1000, 6));
+        assert!(a_may_lock(fast, l, 1000 + blocks_for(fast, t_b_secs(6)), 1000, 6));
     }
 
     #[test]

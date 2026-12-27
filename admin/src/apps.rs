@@ -93,9 +93,26 @@ fn inscribed() -> Vec<(&'static str, crate::insc::Card, String)> {
     other.retain(|(net, _)| SOURCES.contains(net));
     other.sort_by_key(|(net, _)| SOURCES.iter().position(|n| n == net));
     other.into_iter().map(|(net, c)| {
-        let id = crate::insc::app_key(&c.creator, c.game["name"].as_str().unwrap_or("")).replacen("app:", &format!("app:{net}:"), 1);
+        let id = id_on(net, &c.creator, c.game["name"].as_str().unwrap_or(""));
         (net, c, id)
     }).collect()
+}
+
+/// Die feste Kennung einer INSC-App: Chain, Ersteller und Name, ueber alle Versionen gleich
+fn id_on(net: &str, creator: &str, name: &str) -> String {
+    crate::insc::app_key(creator, name).replacen("app:", &format!("app:{net}:"), 1)
+}
+
+/// Eine eingeschaltete App zu ihrer Kennung, zur Karte oder zur Spielseite, auch zu denen einer aelteren Version (Website-
+/// Plan 2026-12-26, D10): ihr Eintrag, wie ihn `public_list` nennt
+pub fn find(app: &App, which: &str) -> Option<Value> {
+    let list = public_list(app)["apps"].as_array().cloned().unwrap_or_default();
+    pick(&list, which, &|t| crate::appnets::app_of(t).map(|(net, creator, name)| id_on(net, &creator, &name)))
+}
+
+fn pick(list: &[Value], which: &str, older: &dyn Fn(&str) -> Option<String>) -> Option<Value> {
+    let by = |k: &str, v: &str| list.iter().find(|a| a[k] == v && a["card"].is_string()).cloned();
+    by("id", which).or_else(|| by("card", which)).or_else(|| by("page", which)).or_else(|| by("id", &older(which)?))
 }
 
 /// Eine Inschrift auf irgendeiner Chain: (Inhaltstyp, Ersteller)
@@ -108,6 +125,8 @@ fn chain_name_mb(net: &str) -> &'static str {
         "kot" => "Kotia",
         "ltctest" => "Litecoin Testnet",
         "btctest" => "Bitcoin Testnet",
+        "ltc" => "Litecoin",
+        "btc" => "Bitcoin",
         _ => "?",
     }
 }
@@ -185,8 +204,8 @@ pub fn public_list(app: &App) -> Value {
         }
         let (Some(card), Some(page)) = (a["txid"].as_str(), a["play"].as_str()) else { continue };
         let owner = a["owner"].as_str().unwrap_or("");
-        list.push(json!({"id": id, "name": a["name"], "about": a["about"], "card": card, "page": page, "url": format!("/app/?id={card}"),
-            "by": names.get(owner), "chain": net, "wallet": has(&a, "wallet"), "media": has(&a, "media"), "multiplayer": has(&a, "multiplayer"),
+        list.push(json!({"id": id, "name": a["name"], "about": a["about"], "card": card, "page": page, "url": format!("/app/?app={id}"),
+            "by": names.get(owner), "creator": owner, "chain": net, "chain_name": chain_name_mb(net), "wallet": has(&a, "wallet"), "media": has(&a, "media"), "multiplayer": has(&a, "multiplayer"),
             "rights": a["rights"], "version": a["version"], "cover": mb_image(&a, "cover"), "icon": mb_image(&a, "icon")}));
     }
     for (net, c, id) in inscribed() {
@@ -196,11 +215,39 @@ pub fn public_list(app: &App) -> Value {
         }
         let page = g["play"].as_str().filter(|p| insc_any(p).is_some_and(|i| i.1 == c.creator)).unwrap_or(&c.txid).to_string();
         let (cover, icon) = card_images(&c.txid);
-        let by = names.get(&c.creator);
-        list.push(json!({"id": id, "name": g["name"], "about": g["description"], "card": c.txid, "page": page, "url": format!("/app/?id={}", c.txid),
-            "by": by, "chain": net, "wallet": g["wallet"], "media": g["media"], "version": g["version"], "cover": cover, "icon": icon}));
+        list.push(json!({"id": id, "name": g["name"], "about": g["description"], "card": c.txid, "page": page, "url": format!("/app/?app={id}"),
+            "creator": c.creator, "chain": net, "chain_name": chain_name(net), "wallet": g["wallet"], "media": g["media"], "version": g["version"], "cover": cover, "icon": icon}));
     }
     json!({"apps": list})
+}
+
+/// GET /api/apps: dieselbe Liste, dazu wer die Apps gemacht hat (E1): bei tARC und tPEP der @name aus dem ARCADE-Ledger,
+/// bei MoonBrix der Name des IP-Besitzers. Nur hier, denn `public_list` baut auch jede Anfrage einer App.
+pub fn listed(app: &App) -> Value {
+    let mut v = public_list(app);
+    for a in v["apps"].as_array_mut().into_iter().flatten() {
+        let (Some(net), Some(who)) = (a["chain"].as_str(), a["creator"].as_str()) else { continue };
+        if SOURCES.contains(&net) {
+            a["by"] = maker(net, who, crate::now(), &|| crate::appchain::tag(app, net, who)).map_or(Value::Null, |t| json!(format!("@{t}")));
+        }
+    }
+    v
+}
+
+/// Der Name eines Erstellers, 60 s gemerkt (auch "keiner")
+fn maker(net: &str, who: &str, now: u64, ask: &dyn Fn() -> Option<String>) -> Option<String> {
+    static M: std::sync::Mutex<std::collections::BTreeMap<String, (u64, Option<String>)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let k = format!("{net} {who}");
+    if let Some((_, n)) = M.lock().unwrap().get(&k).filter(|(at, _)| now < at + 60) {
+        return n.clone();
+    }
+    let n = ask();
+    let mut m = M.lock().unwrap();
+    if m.len() > 2000 {
+        m.clear();
+    }
+    m.insert(k, (now, n.clone()));
+    n
 }
 
 /// GET /r/apps?q=&offset=&limit=: die eingeschriebenen Apps, die der Betreiber eingeschaltet hat, nach Namen, in der Form
@@ -265,4 +312,33 @@ pub fn save(app: &App, apps: &Map<String, Value>) -> Result<(), String> {
     let tmp = p.with_extension("new");
     std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D10: ein Link auf eine aeltere Version oeffnet dieselbe App; ein Dienst (ohne Karte) ist keine
+    #[test]
+    fn an_app_is_found_by_its_id_its_card_its_page_and_by_older_ones() {
+        let a = json!({"id": "app:arctest:ME:chess", "card": "c2", "page": "p2"});
+        let list = [json!({"id": "chat", "name": "Chat"}), a.clone()];
+        let older = |t: &str| (t == "c1" || t == "p1").then(|| "app:arctest:ME:chess".to_string());
+        for t in ["app:arctest:ME:chess", "c2", "p2", "c1", "p1"] {
+            assert_eq!(pick(&list, t, &older), Some(a.clone()), "{t}");
+        }
+        for t in ["chat", "", "x"] {
+            assert_eq!(pick(&list, t, &older), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_makers_name_is_asked_for_once_a_minute() {
+        let n = std::cell::Cell::new(0);
+        let ask = || { n.set(n.get() + 1); Some(format!("name{}", n.get())) };
+        assert_eq!(maker("arctest", "M", 100, &ask).as_deref(), Some("name1"));
+        assert_eq!(maker("arctest", "M", 159, &ask).as_deref(), Some("name1"));
+        assert_eq!(maker("test", "M", 159, &ask).as_deref(), Some("name2"), "another chain");
+        assert_eq!(maker("arctest", "M", 160, &ask).as_deref(), Some("name3"));
+    }
 }

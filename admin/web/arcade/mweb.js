@@ -11,10 +11,11 @@
 // also aus den 12 Woertern; ohne Entsperren unlesbar), die Box speichert nichts. Beim naechsten Mal nur die neuen
 // Bloecke; stimmt der Block-Hash des gespeicherten Stands nicht mehr (Reorg), alles weg und der ganze Index neu. Der
 // erste Scan nimmt immer den ganzen Index ab Block 0, die Box gibt jedem dasselbe.
-import * as M from './mwebcore.js?v=3';
+import * as M from './mwebcore.js?v=4';
 import * as C from './crypto.js?v=17';
-import * as T from './mwebtx.js?v=2';
+import * as T from './mwebtx.js?v=3';
 import * as Z from './mwebzkp.js?v=1';
+import * as K from './kit.js?v=1';
 
 let X = null;
 /** helpers: {api, esc, acct, changed} – changed(): Konto und Coins neu zeichnen, wenn MWEB gerade gewaehlt ist */
@@ -114,7 +115,7 @@ function pool(a, subs) {
   let job = 0;
   const wait = new Map();
   for (let i = 0; i < n; i++) {
-    const w = new Worker(new URL('./mwebscan.js?v=3', import.meta.url), { type: 'module' });
+    const w = new Worker(new URL('./mwebscan.js?v=4', import.meta.url), { type: 'module' });
     w.onmessage = (ev) => { const m = ev.data; if (m.job !== undefined) { wait.get(m.job)?.(m); wait.delete(m.job); } };
     w.postMessage({ init: true, a: a.toString(16).padStart(64, '0'), subs });
     ws.push(w);
@@ -365,7 +366,7 @@ function keysNow() {
 }
 
 /** MWEB -> MWEB (to = MWEB-Adresse) oder Peg-out (pegout = Skript Uint8Array): bauen, pruefen, senden, ausstehend merken */
-export async function send(chain, { to, pegout, p }) {
+export async function send(chain, { to, pegout, p, note = null }) {
   await ready();
   const s = state(chain);
   const keys = keysNow();
@@ -375,12 +376,19 @@ export async function send(chain, { to, pegout, p }) {
   if (p.change > 0n) outs.push({ to: M.subaddress(own, 0), value: p.change });
   const tx = T.build({ keys, coins: p.coins, outs, fee: p.fee, pegouts: pegout ? [{ value: p.amount, script: pegout }] : [] });
   T.verify(tx.mweb);
-  const hex = C.bytesToHex(T.mwebOnlyTx(tx.wrapped));
-  const r = await X.api('/api/mwebsend', { chain, hex });
-  s.pending.push({ txid: r.txid, kind: pegout ? 'pegout' : 'mweb', to, amount: p.amount.toString(), fee: p.fee.toString(), time: Date.now(),
-    ins: p.coins.map((c) => c.id), outs: tx.outputs.map((o) => C.bytesToHex(o.id)) });
-  await save(s);
-  tick(true);
+  const hex = C.bytesToHex(T.mwebOnlyTx(tx.wrapped)), txid = T.mwebTxid(tx.mweb);
+  // ihre Coins gelten als unterwegs, auch wenn nicht sicher ist, ob sie hinausging: sonst naehme die naechste sie noch einmal.
+  // Findet der Scan sie im Block, ist der Eintrag weg; "Resync" raeumt ihn sonst auch weg
+  const waits = async () => {
+    s.pending.push({ txid, kind: pegout ? 'pegout' : 'mweb', to, amount: p.amount.toString(), fee: p.fee.toString(), time: Date.now(),
+      ins: p.coins.map((c) => c.id), outs: tx.outputs.map((o) => C.bytesToHex(o.id)) });
+    await save(s);
+    tick(true);
+  };
+  let r;
+  // `sure` false: nach ihrem Block kennt der Knoten eine reine MWEB-Transaktion nicht mehr mit Nummer
+  try { r = await K.sendTx('/api/mwebsend', { chain, hex }, { chain, txid, sure: false, note }); } catch (err) { if (err.unsure) await waits(); throw err; }
+  await waits();
   return r;
 }
 

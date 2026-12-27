@@ -8,15 +8,17 @@
 // Einfacher Name (Nutzer 2026-12-19): Name eingeben -> auf der oeffentlichen TLD "lwq" die naechste freie IP
 // ab 1.0.0.1 claimen (9), nach dem Block der IP den Namen geben (11). Grenze 1 IP je Adresse (MoonBrix-Vorgabe).
 
-import * as U from './upload.js?v=18';
+import * as U from './upload.js?v=19';
 import * as T from './ordtx.js?v=3';
-import * as K from './mbtoken.js?v=2';
+import * as K from './mbtoken.js?v=3';
+import * as KIT from './kit.js?v=1';
 
 let X = null;
 export function setup(ctx) {
   X = ctx;
   // Token, NFTs und DEX (mbtoken.js) mit den Helfern von hier
-  K.setup(ctx, { net, kot, unit, name: () => NETS[net()], mb, on, myAddr, target, toScript, send, sendOn, field, btn, val, showInscription, xa });
+  K.setup(ctx, { net, kot, unit, unitOn, name: () => NETS[net()], mb, on, myAddr, addrOn, target, toScript, send, sendOn, field, btn, val, showInscription, xa, feeHere, refusal: U.refusal,
+    redraw: (s) => { panes.forEach((p, k) => { if (p.h && k.endsWith(` ${s}`)) p.h = -1; }); if (sub === s) tick(true); }, busy: working });
 }
 
 /** Die MoonBrix-Kette der Werkzeuge: die Wallet-Kette, wenn MoonBrix dort laeuft, sonst Kotia */
@@ -25,45 +27,34 @@ export const NETS = { kot: 'Kotia', ltctest: 'Litecoin Testnet4', ltc: 'Litecoin
 const net = () => (NETS[X.chain()] ? X.chain() : 'kot');
 const kot = () => net() === 'kot';
 const cpOf = (n) => (X.chainParams()?.chains || []).find((c) => c.chain === n) || null;
-const unit = () => (kot() ? X.HU : cpOf(net())?.unit || net());
+const unitOn = (n) => (n === 'kot' ? X.HU : cpOf(n)?.unit || n), unit = () => unitOn(net());
 const coin = (v) => (kot() ? X.pep(v) : `${(v / 1e8).toFixed(8).replace(/\.?0+$/, '')}`);
 function ready() {
-  U.setup({ api: X.api, esc: X.esc, msg: X.msg, toast: X.toast, confirmCard: X.confirmCard, unlock: X.unlock, mbSend: X.mbSend, acct: X.acct, chainParams: X.chainParams, rate: rateOf });
+  U.setup({ api: X.api, esc: X.esc, msg: X.msg, toast: X.toast, confirmCard: X.confirmCard, unlock: X.unlock, mbSend: X.mbSend, acct: X.acct, chainParams: X.chainParams });
 }
 
-// Der Gebuehrensatz fuer alle MoonBrix-Befehle einer Kette (Nutzer 2026-12-25): vorausgefuellt mit dem Vorschlag fuer den
-// naechsten Block, frei aenderbar; ein eigener Wert bleibt bis zum Neuladen. Kotia hat einen festen Satz
-const rates = new Map();   // Kette -> {text, own}
-function rateOf(n) {
-  const r = rates.get(n);
-  if (!r) return undefined;
-  const t = r.text.trim().replace(',', '.');
-  if (!/^\d+(\.\d{1,3})?$/.test(t) || Number(t) <= 0) throw new Error('Fee rate: a number above 0, e.g. 0.5');
-  return Number(t);
-}
+// Der Gebuehrensatz fuer alle MoonBrix-Befehle einer Kette (Nutzer 2026-12-25 und 26, seitdem auch auf Kotia): vorausgefuellt mit
+// dem Vorschlag fuer den naechsten Block, frei aenderbar; ein eigener Wert bleibt bis zum Neuladen
+const rates = new Map();   // Kette -> was der Nutzer selbst eingetragen hat
+/** Der selbst gewaehlte Satz auf `n`, sonst undefined (dann gilt der Vorschlag) */
+export function rateOf(n) { return rates.has(n) ? KIT.rateIn(rates.get(n), KIT.lastLevel(n)) : undefined; }
+/** Die Gebuehr fuer den naechsten Vorgang hier (kit.js feeFor) */
+function feeHere() { const r = rateOf(net()); return r ? { rate: r, own: true } : {}; }
 function rateBox() {
   const n = net(), el = document.createElement('div');
   el.className = 'box';
   el.id = 'mbrate';
-  el.innerHTML = `<label for="mbr">Fee rate for every action here (sat/vByte)</label><div class="inrow"><input id="mbr" inputmode="decimal" autocomplete="off" spellcheck="false" value="${e(rates.get(n)?.text || '')}"><button type="button" class="link hidden" id="mbruse">Use suggestion</button></div><p class="muted small" id="mbrh">Loading fee level …</p>`;
-  const i = el.querySelector('#mbr'), hint = el.querySelector('#mbrh'), use = el.querySelector('#mbruse');
-  i.oninput = () => { rates.set(n, { text: i.value, own: true }); };
-  X.api(`/api/feehint?chain=${n}`).then((h) => {
-    const sug = String(Math.max(h.suggest || 0, h.min));
-    const take = () => { i.value = sug; rates.set(n, { text: sug, own: false }); };
-    if (!rates.get(n)?.own) take();
-    hint.textContent = `At least ${h.min} sat/vByte, suggested ${sug}.${h.note ? ` ${h.note}` : ''}`;
-    use.classList.remove('hidden');
-    use.onclick = take;
-  }).catch(() => { hint.textContent = 'No fee level – enter a rate, else the minimum of the chain applies.'; });
+  el.innerHTML = `<label for="mbr">Network fee for every action here (sat/vByte)</label><div class="inrow"><input id="mbr" inputmode="decimal" autocomplete="off" spellcheck="false" value="${e(rates.get(n) || '')}"><button type="button" class="link hidden" id="mbruse">Use suggestion</button></div><p class="muted small" id="mbrh">Loading the fee level …</p>`;
+  KIT.feeField({ input: el.querySelector('#mbr'), hint: el.querySelector('#mbrh'), use: el.querySelector('#mbruse'), chain: n, changed: (v) => { if (v) rates.set(n, v); else rates.delete(n); } });
   return el;
 }
 /** Die eigene Adresse auf der Kette: Kotia = das Konto; sonst die SegWit-Adresse (nur entsperrt bekannt) oder null */
-function myAddr() {
-  if (kot()) return X.me().address;
-  if (!X.acct() || !cpOf(net())) return null;
+const myAddr = () => addrOn(net());
+function addrOn(n) {
+  if (n === 'kot') return X.me()?.address || null;
+  if (!X.acct() || !cpOf(n)) return null;
   ready();
-  return U.senderOn(net());
+  return U.senderOn(n);
 }
 
 export const PUBLIC_TLD = 'lwq';   // Nutzer 2026-12-19: die oeffentliche TLD von LiteWorlds ist .lwq
@@ -110,8 +101,13 @@ async function toScript(addr) {
   return T.scriptOf(cpOf(net()), addr);
 }
 
-/** tLTC/LTC: einen Befehl ohne Toast senden (zweiter Schritt des Name-Claims) -> {txid} oder null */
+// Vorgaenge, die gerade in einem Kasten dieses Reiters laufen (Rueckfrage, Senden, Meldungen): solange zeichnet ihn niemand neu
+let flows = 0;
+async function working(f) { flows += 1; try { return await f(); } finally { flows -= 1; } }
+
+/** Einen Befehl ohne eigene Meldung senden (zweiter Schritt des Name-Claims) -> {txid} oder null */
 async function sendRaw(box, c, opts) {
+  if (kot()) return X.mbSend(box, c, opts);
   await X.loadParams();
   ready();
   const txid = await U.sendCmd(net(), box, c, '', [], opts);
@@ -126,21 +122,28 @@ async function sendOn(n, box, c, what, lines, opts) {
   return await U.sendCmd(n, box, c, what, lines, opts) || null;
 }
 
-/** Einen Befehl senden; ok -> Toast + neu zeichnen */
+/** Einen Befehl senden; ok -> Meldung, und der Kasten faengt wieder leer an. `opts`: pay, parent, warn, fee */
 async function send(box, c, what, lines, opts = {}) {
-  try {
-    let r;
-    if (kot()) r = await X.mbSend(box, c, { what, lines, ...opts });
-    else {
-      if (!await X.unlock(box)) return null;
-      await X.loadParams();
+  return working(async () => {
+    try {
+      const fee = opts.fee || feeHere();
+      let r;
       ready();
-      const txid = await U.sendCmd(net(), box, c, what, lines, { pay: opts.pay });
-      r = txid ? { txid } : null;
-    }
-    if (r) { X.toast(`${what.replace(/\?$/, '')} – sent, counts with the next block.`); }
-    return r;
-  } catch (err) { X.msg(box, err.message); return null; }
+      if (kot()) r = await X.mbSend(box, c, { what, lines, ...opts, fee });
+      else {
+        if (!await X.unlock(box)) return null;
+        await X.loadParams();
+        const txid = await U.sendCmd(net(), box, c, what, lines, { ...opts, fee });
+        r = txid ? { txid } : null;
+      }
+      if (r) {
+        X.toast(`${what.replace(/\?$/, '')} – sent. ${KIT.arrival(fee.rate, fee.level, 'It counts')}`);
+        X.msg(box, '', 'muted');
+        if (box.classList.contains('box')) KIT.clear(box);
+      }
+      return r;
+    } catch (err) { X.msg(box, err.message); return null; }
+  });
 }
 
 
@@ -184,8 +187,11 @@ async function claimTick(w) {
 export async function claimName(box, raw, onNet) {
   const was = X.chain;
   if (onNet !== undefined) X.chain = () => onNet;   // die Namen-Box links meint immer Kotia
-  try { return await claimOn(box, raw); } finally { X.chain = was; }
+  let going = false;
+  try { going = await working(() => claimOn(box, raw)); } finally { X.chain = was; }
+  if (going) X.named();
 }
+/** -> true, wenn ein Claim jetzt auf seinen Block wartet */
 async function claimOn(box, raw) {
   const name = String(raw || '').trim().toLowerCase();
   if (!okName(name)) return X.msg(box, 'A name has 1–32 of a–z, 0–9, - and _.');
@@ -207,17 +213,16 @@ async function claimOn(box, raw) {
     // beide Befehle sofort: das Benennen gibt das Wechselgeld des Claims aus und steht im Block direkt dahinter
     // (Spec: Befehle gelten in der Reihenfolge der Transaktionen) -> Neuladen verliert nichts (Nutzer 2026-12-19)
     ip = await nextFreeIp(PUBLIC_TLD);
+    const fee = feeHere();   // gilt fuer beide
     const r = await send(box, { cmd: 'ipClaim', tld: PUBLIC_TLD, ip }, `Get ${name}.${PUBLIC_TLD}?`,
-      [['Transaction 1', `claim the free IP ${ip}.${PUBLIC_TLD}`], ['Transaction 2', `name it “${name}” – sent right after this one without asking again (about the same fee), both in the same block`]]);
+      [['Transaction 1', `claim the free IP ${ip}.${PUBLIC_TLD}`], ['Transaction 2', `name it “${name}” – sent right after this one without asking again (about the same fee), both in the same block`]], { fee });
     if (!r || !r.txid) return;
     const w = { net: net(), addr: me, name, ip, at: Date.now() };
     watchClaim(w);
     try {
       // auf tLTC/LTC genauso (Nutzer 2026-12-20): das Benennen gibt das Wechselgeld des Claims aus
-      const r2 = kot() ? await X.mbSend(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, { parent: r.txid, ask: false })
-        : await sendRaw(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, { parent: r.txid, ask: false });
-      if (!r2) throw new Error('not sent');
-      X.named();
+      if (!await sendRaw(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, { parent: r.txid, ask: false, fee })) throw new Error('not sent');
+      return true;
     } catch (err) {
       clearTimeout(waitTimer); wait = null;
       X.msg(box, `${ip}.${PUBLIC_TLD} is being claimed, but naming it failed (${err.message}). After the next block enter the name again: only the name is sent then.`);
@@ -231,31 +236,80 @@ async function claimOn(box, raw) {
 }
 
 // ------------------------------------------------------------------ Reiter
-let shownIn = null;
-/** Den offenen Reiter "Names" neu zeichnen (ein Claim ist unterwegs oder fertig) */
-export function namesRefresh() { if (sub === 'names' && shownIn && shownIn[0].isConnected && !shownIn[0].classList.contains('hidden')) draw(...shownIn); }
+// Jeder Unterreiter hat zwei Kaesten: `v` (Mitte) und `a` (rechts). Sie bleiben je Kette, Adresse und Unterreiter stehen, samt
+// Getipptem: wer zurueckkommt, sieht sofort den letzten Stand (LW3). `h`: der Block, aus dem er stammt.
+const panes = new Map();
+let cur = null;                     // was gerade offen ist: {view, act, p, fn}
+let asking = false, queued = false;
+/** Beim Abmelden: nichts von diesem Konto bleibt */
+export function forget() { panes.clear(); rates.clear(); renewed.clear(); cur = null; clearTimeout(waitTimer); wait = null; selTld = PUBLIC_TLD; selIp = ''; fileAt = ''; K.forget(); }
+/** Den offenen Reiter "Names" auffrischen (ein Claim ist unterwegs oder fertig) */
+export function namesRefresh() { if (sub === 'names') tick(true); }
+
+const onTouch = matchMedia('(pointer: coarse)');
+/** Darf der offene Unterreiter gerade neu gezeichnet werden? Nicht, solange dort etwas laeuft oder gefragt wird, und am Handy
+ *  nicht, solange die Tastatur offen ist */
+function free(c) {
+  if (flows || U.working() || [c.view, c.act].some((x) => x.querySelector('.ask'))) return false;
+  const on = document.activeElement;
+  return !(onTouch.matches && /^(INPUT|TEXTAREA)$/.test(on?.tagName || '') && (c.view.contains(on) || c.act.contains(on)));
+}
+/** Der Takt der Seite (alle 15 s, D1): steht ein neuer Block da, holt der offene Unterreiter seine Daten und tauscht nur, was
+ *  anders ist. `now`: gleich, ohne nach dem Block zu fragen */
+export async function tick(now = false) {
+  const c = cur;
+  if (!c || !c.view.isConnected || c.view.classList.contains('hidden')) return;
+  if (asking) { queued ||= now; return; }
+  if (!c.p.h || !free(c)) { if (now && c.p.h) c.p.h = -1; return; }   // spaeter: der naechste Takt holt es nach
+  asking = true;
+  try {
+    const h = (await mb('mb_status'))?.height;
+    if (cur !== c || (!now && (h == null || h === c.p.h))) return;
+    const got = await KIT.renew([c.p.v, c.p.a], (v, a) => c.fn(v, a, true), () => cur === c && free(c));
+    if (got) { [c.p.v, c.p.a] = got; c.p.h = h || -1; } else c.p.h = -1;
+  } catch { /* der Knoten antwortet gerade nicht: beim naechsten Mal */ } finally {
+    asking = false;
+    if (queued) { queued = false; tick(true); }
+  }
+}
+/** In diesem Unterreiter etwas anderes ansehen; eine offene Rueckfrage ist damit abgebrochen */
+function look(b) {
+  b?.parentNode.querySelectorAll('.on').forEach((x) => x.classList.remove('on'));
+  b?.classList.add('on');
+  if (!cur) return;
+  [cur.view, cur.act].forEach((x) => x.querySelectorAll('.ask').forEach((d) => d.remove()));
+  setTimeout(() => tick(true));
+}
+
 export function draw(view, act) {
-  shownIn = [view, act];
   if (!kot() && !myAddr()) {
+    cur = null;
     // entsperrt, nur die Kettenparameter fehlen noch: laden und dann zeichnen (Ladezeiten, Nutzer 2026-12-26)
     if (X.acct() && !cpOf(net())) {
+      const n = net();
       view.innerHTML = '<p class="muted">Loading …</p>'; act.innerHTML = '';
-      X.loadParams().then(() => { if (view.isConnected && shownIn[0] === view && cpOf(net())) draw(view, act); }, () => {});
+      X.loadParams().then(() => { if (view.isConnected && !cur && net() === n && cpOf(n)) draw(view, act); }, () => {});
       return;
     }
     view.innerHTML = `<h2>MoonBrix on ${e(NETS[net()])}</h2><p class="muted">Unlock the page: your ${e(NETS[net()])} address comes from your keys.</p>`;
     act.innerHTML = '';
     return;
   }
-  view.innerHTML = `<div class="chips" id="mbsub">${SUBS.map(([k, t]) => `<button type="button" data-s="${k}" class="${k === sub ? 'on' : ''}">${t}</button>`).join('')}</div><div id="mbview"><p class="muted">Loading …</p></div>`;
+  view.innerHTML = `<div class="chips" id="mbsub">${SUBS.map(([k, t]) => `<button type="button" data-s="${k}" class="${k === sub ? 'on' : ''}">${t}</button>`).join('')}</div>`;
   view.querySelectorAll('[data-s]').forEach((b) => { b.onclick = () => { sub = b.dataset.s; draw(view, act); }; });
-  const v = view.querySelector('#mbview');
-  const fn = { names: names, tlds: tlds, tok: K.tokens, nft: K.nfts, dex: K.dex, files: files, apps: apps, proto: proto }[sub];
+  const fn = { names, tlds, tok: K.tokens, nft: K.nfts, dex: K.dex, files, apps, proto }[sub], key = `${net()} ${myAddr()} ${sub}`;
   if (!kot()) X.loadParams().catch(() => {});
-  // jeder Reiter bekommt rechts seinen eigenen Kasten: ein langsamer, schon verlassener schreibt dann nirgends mehr hin
-  const a = document.createElement('div');
-  act.replaceChildren(...(kot() ? [] : [rateBox()]), a);
-  fn(v, a).catch((err) => { v.innerHTML = `<p class="msg err">${e(err.message)}</p>`; });
+  const old = panes.get(key)?.h ? panes.get(key) : null, p = old || { v: document.createElement('div'), a: document.createElement('div'), h: 0 };
+  panes.set(key, p);
+  cur = { view, act, p, fn };
+  view.append(p.v);
+  act.replaceChildren(...(sub === 'proto' ? [] : [rateBox()]), p.a);
+  if (old) return tick();
+  p.v.innerHTML = '<p class="muted">Loading …</p>';
+  const h = mb('mb_status').then((s) => s?.height || -1, () => -1);
+  // antwortet der Knoten nicht, steht das da, und der Takt versucht es wieder
+  fn(p.v, p.a, false).then(() => h, (err) => { p.v.innerHTML = `<p class="msg err">${e(err.message)}</p>`; p.a.innerHTML = ''; return -1; })
+    .then((x) => { KIT.remember(p.v); KIT.remember(p.a); p.h = x; });
 }
 
 // ---- Names
@@ -288,7 +342,7 @@ async function names(v, act) {
       } catch (err) { nnm.className = 'msg err small'; nnm.textContent = err.message; }
     }, 350);
   };
-  act.querySelector('#nngo').onclick = () => claimOn(act.querySelector('#mbn1'), nn.value).catch((err) => X.msg(act.querySelector('#mbn1'), err.message));
+  act.querySelector('#nngo').onclick = () => working(() => claimOn(act.querySelector('#mbn1'), nn.value)).then((going) => { if (going) X.named(); }, (err) => X.msg(act.querySelector('#mbn1'), err.message));
   act.querySelector('#ipxgo').onclick = async () => {
     const box = act.querySelector('#mbn2'), s = val(box, 'ipx').toLowerCase();
     const m2 = /^(\d{1,3}(?:\.\d{1,3}){3})\.([a-z0-9-]+)$/.exec(s);
@@ -328,7 +382,7 @@ async function tlds(v, act) {
       <span>List</span><span class="mono brk">${(t.list || []).map(e).join('<br>') || '(empty)'}</span>
       <span>IPs</span><span>${(t.ips || []).length}</span>${t.message ? `<span>Message</span><span>${e(t.message)}</span>` : ''}</div>
       ${(t.ips || []).length ? `<table class="tbl"><tr><th>IP</th><th>Name</th><th>Owner</th></tr>${t.ips.slice(0, 200).map((x) => `<tr><td class="mono">${xip({ ip: x.ip, tld: t.tld }, e(x.ip))}</td><td>${e(x.name || '')}</td><td class="mono small">${xa(`address/${x.owner}`, e(x.owner))}</td></tr>`).join('')}</table>` : ''}` : ''}`;
-  v.querySelectorAll('[data-t]').forEach((b) => { b.onclick = () => { selTld = b.dataset.t; tlds(v, act); }; });
+  v.querySelectorAll('[data-t]').forEach((b) => { b.onclick = () => { selTld = b.dataset.t; look(b); }; });
   const prices = st?.activation?.prices || [], over = term(st)?.over;
   const priceOf = (s) => { if (over) return 0; const p = prices.filter((x) => x[0] <= s.length).sort((a, b) => b[0] - a[0])[0]; return p ? p[1] : null; };
   const mine = t && t.owner === me;
@@ -336,7 +390,7 @@ async function tlds(v, act) {
       <label for="tm">Who may claim IPs in it</label><select id="tm"><option value="1">everyone not on the list (black list)</option><option value="0">only who is on the list (white list)</option></select>
       ${field('tmsg', 'Message (optional, stays forever)')}<p class="msg muted small" id="tnm"></p>${btn('tngo', 'Claim the TLD')}
       <p class="muted small">After the claim: 1 IP per address (change below). You yourself may claim any number of IPs in your TLD.</p></div>
-    ${mine ? `<div class="box" id="mbt2"><h2>Manage .${e(selTld)}</h2>
+    ${mine ? `<div class="box" id="mbt2" data-for="${e(selTld)}"><h2>Manage .${e(selTld)}</h2>
       <label for="tmm">Who may claim</label><select id="tmm"><option value="1" ${t.mode === 1 ? 'selected' : ''}>black list</option><option value="0" ${t.mode === 0 ? 'selected' : ''}>white list</option></select>${btn('tmmgo', 'Set', 'alt')}
       ${field('tl', 'IPs per address (0 = nobody else)', `type="number" min="0" value="${e(t.limit)}"`)}${btn('tlgo', 'Set the limit', 'alt')}
       ${field('tla', 'Address (or name.tld) for the list')}<div class="row"><button type="button" class="alt" id="tlaadd">Add to list</button><button type="button" class="alt" id="tladel">Remove from list</button><button type="button" class="alt" id="tlaclr">Clear list</button></div>
@@ -344,15 +398,20 @@ async function tlds(v, act) {
   const b1 = act.querySelector('#mbt1'), tn = act.querySelector('#tn'), tnm = act.querySelector('#tnm');
   tn.oninput = async () => {
     const s = tn.value.trim().toLowerCase();
+    act.querySelector('#tngo').disabled = false;
     if (!s) { tnm.textContent = ''; return; }
     if (!okTld(s)) { tnm.className = 'msg err small'; tnm.textContent = '1–32 of a–z, 0–9, - (not at the start or end)'; return; }
     const p = priceOf(s), taken = all.some((x) => x.tld === s);
+    act.querySelector('#tngo').disabled = taken;
     tnm.className = `msg ${taken || p == null ? 'err' : 'ok'} small`;
     tnm.textContent = taken ? `.${s} is taken` : p == null ? 'no price for this length' : (p > 0 ? `.${s} is free ✓ – ${coin(p)} ${unit()} to the MoonBrix fee address` : `.${s} is free ✓ – ${over ? 'the prices have ended, you pay only the network fee' : 'no price'}`);
   };
   act.querySelector('#tngo').onclick = async () => {
-    const s = val(b1, 'tn').toLowerCase(), p = priceOf(s);
+    const s = val(b1, 'tn').toLowerCase(), p = priceOf(s), over1000 = new TextEncoder().encode(val(b1, 'tmsg')).length - 1000;
     if (!okTld(s)) return X.msg(b1, 'Not a TLD name.');
+    if (over1000 > 0) return X.msg(b1, `The message is too long by ${over1000} (letters like ä count twice).`);
+    // Frisch fragen, bevor Geld fliesst: der Preis ist auch weg, wenn die Kette den Claim ablehnt (D2)
+    try { if (await mb('mb_tld', [s])) { X.msg(b1, `.${s} is taken. Nothing was paid.`); return tick(true); } } catch (err) { return X.msg(b1, err.message); }
     if (!st?.activation || p == null) return X.msg(b1, 'MoonBrix is not active, or there is no price for this length.');
     // Preis 0: keine Zahlung (ein Ausgang mit 0 Coins waere Dust); Preis zwischen 0 und der Staubgrenze der
     // Gebuehren-Adresse: auf die Grenze anheben, die Regel verlangt nur "mindestens der Preis" (Nutzer 2026-12-20)
@@ -363,7 +422,7 @@ async function tlds(v, act) {
     }
     send(b1, { cmd: 'tldClaim', tld: s, mode: Number(val(b1, 'tm')), message: val(b1, 'tmsg') }, `Claim .${s}?`,
       [['TLD', `.${s}`], ['Price', p > 0 ? `${coin(p)} ${unit()} → ${fa}` : over ? 'free (the prices have ended)' : 'free'], ...(pay > p ? [['Paid', `${coin(pay)} ${unit()} (dust limit of the fee address)`]] : [])],
-      { pay: p > 0 ? [{ to: fa, value: pay }] : [] });
+      { pay: p > 0 ? [{ to: fa, value: pay }] : [], warn: p > 0 ? `If someone else claims .${s} in the same block before you, the price is lost.` : '' });
   };
   if (mine) {
     const b2 = act.querySelector('#mbt2'), tld = selTld;
@@ -386,8 +445,8 @@ async function tlds(v, act) {
 }
 
 // ---- Files
-/** Den Inhalt einer MoonBrix-Inscription in `el` zeigen: Bild, Ton, Film, Text, eine Seite im Sandkasten, sonst zum
- *  Herunterladen. false = es gibt keine mit dieser id auf dieser Kette */
+/** Den Inhalt einer MoonBrix-Inscription in `el` zeigen: Bild, Ton, Film, Text, sonst zum Herunterladen. Eine Seite laeuft im
+ *  Sandkasten und erst auf "Show": jeder kann einem ein NFT schicken, das auf eine zeigt (D25). false = es gibt keine mit dieser id auf dieser Kette */
 async function showInscription(el, id) {
   const d = await mb('mb_inscription', [id, false]);
   if (!d) return false;
@@ -400,9 +459,12 @@ async function showInscription(el, id) {
     box.append(x);
   } else if (mime === 'text/html') {
     // eigener leerer Ursprung: die Seite sieht weder diese hier noch ihre Schluessel
-    const f = document.createElement('iframe');
-    f.className = 'mbframe'; f.setAttribute('sandbox', 'allow-scripts'); f.referrerPolicy = 'no-referrer'; f.src = url; f.title = d.name || 'HTML';
-    box.append(f);
+    box.innerHTML = '<p class="muted">This is a web page with its own program.</p><button type="button" class="alt">Show</button>';
+    box.querySelector('button').onclick = () => {
+      const f = document.createElement('iframe');
+      f.className = 'mbframe'; f.setAttribute('sandbox', 'allow-scripts'); f.referrerPolicy = 'no-referrer'; f.src = url; f.title = d.name || 'HTML';
+      box.replaceChildren(f);
+    };
   } else if (/^text\/|json$|javascript$|xml$/.test(mime) && d.size <= 300000) {
     const p = document.createElement('pre');
     p.className = 'dtext'; p.textContent = await (await fetch(url)).text();
@@ -414,7 +476,8 @@ async function showInscription(el, id) {
   return true;
 }
 
-async function files(v, act) {
+let fileAt = '';   // die gezeigte Datei: "kette tld ip pfad id"
+async function files(v, act, quiet) {
   const mine = await mb('mb_owner', [myAddr()]);
   const ips = mine?.ips || [];
   if (ips.length && !ips.some((x) => `${x.tld} ${x.ip}` === selIp)) selIp = `${ips[0].tld} ${ips[0].ip}`;
@@ -424,19 +487,22 @@ async function files(v, act) {
     ${list.length ? `<table class="tbl"><tr><th>Path</th><th></th></tr>${list.map((f, i) => `<tr class="${f.file ? 'olink' : ''}" data-i="${i}"><td class="mono">${e(f.path)}${f.file ? '' : '/'}</td><td class="muted small">${f.file ? 'show' : 'folder'}</td></tr>`).join('')}</table>` : '<p class="muted">No folders or files on this IP.</p>'}`
     : '<p class="muted">Folders live on an IP: get one first (tab Names). You can inscribe files without one.</p>'}<div id="fview"></div>`;
   const b2 = () => act.querySelector('#mbf2'), view = v.querySelector('#fview');
-  if (ips.length) v.querySelector('#fip').onchange = (ev) => { selIp = ev.target.value; files(v, act).catch((err) => X.msg(v, err.message)); };
+  if (ips.length) v.querySelector('#fip').onchange = (ev) => { if (selIp !== ev.target.value) { selIp = ev.target.value; look(); } };
+  const nameOfFile = (x) => `${net()} ${selIp} ${x.path} ${x.file}`;
+  if (quiet && list.some((x) => x.file && nameOfFile(x) === fileAt)) view.dataset.keep = fileAt;   // steht schon da und zieht mit um
   v.querySelectorAll('[data-i]').forEach((r) => {
     r.onclick = async () => {
       const f = list[Number(r.dataset.i)];
       b2().querySelector('#fp').value = f.path;
-      if (!f.file) return;
+      if (!f.file) return X.panel?.('R');   // am Handy sah man vom Pfad rechts nichts (D12)
+      view.dataset.keep = fileAt = nameOfFile(f);
       view.innerHTML = '<p class="muted">Loading …</p>';
       try { if (!await showInscription(view, f.file)) view.innerHTML = '<p class="msg err">This file points at an inscription that does not exist.</p>'; } catch (err) { view.innerHTML = `<p class="msg err">${e(err.message)}</p>`; }
     };
   });
   act.innerHTML = `<div class="box" id="mbf1"><h2>Inscribe a file</h2><p class="muted small">Up to ${(U.fileMax(net()) / 1e6).toFixed(1)} MB. Big files are split into parts; you see the whole cost first.</p>
       <input id="ff" type="file">${btn('ffgo', 'Inscribe')}<p class="msg muted small mono brk" id="ffid"></p></div>
-    ${ips.length ? `<div class="box" id="mbf2"><h2>On ${e(`${ip}.${tld}`)}</h2>${field('fp', 'Path, e.g. games/run')}
+    ${ips.length ? `<div class="box" id="mbf2" data-for="${e(`${ip}.${tld}`)}"><h2>On ${e(`${ip}.${tld}`)}</h2>${field('fp', 'Path, e.g. games/run')}
       <div class="row"><button type="button" class="alt" id="fdir">New folder</button><button type="button" class="alt" id="fdel">Delete</button></div>
       ${field('fid', 'Inscription id (for a file)')}${btn('ffile', 'New file at the path', 'alt')}
       ${field('fnew', 'New path (move or rename)')}${btn('fmove', 'Move', 'alt')}</div>` : ''}`;
@@ -444,16 +510,17 @@ async function files(v, act) {
     const box = act.querySelector('#mbf1'), f = box.querySelector('#ff').files[0], go = box.querySelector('#ffgo');
     if (!f) return X.msg(box, 'Pick a file.');
     go.disabled = true;
-    try {
+    await working(async () => { try {
       if (!await X.unlock(box)) return;
       await X.loadParams();
       ready();
-      const id = await U.putFile(net(), box, { name: f.name, mime: f.type || 'application/octet-stream', data: new Uint8Array(await f.arrayBuffer()) }, `Inscribe ${f.name}?`);
+      const fee = feeHere();
+      const id = await U.putFile(net(), box, { name: f.name, mime: f.type || 'application/octet-stream', data: new Uint8Array(await f.arrayBuffer()) }, `Inscribe ${f.name}?`, fee);
       if (!id) return;
-      X.toast(`${f.name} – sent, counts with the next block.`);
+      X.toast(`${f.name} – sent. ${KIT.arrival(fee.rate, fee.level, 'It counts')}`);
       box.querySelector('#ffid').textContent = `id: ${id}`;
       if (act.querySelector('#fid')) act.querySelector('#fid').value = id;
-    } catch (err) { X.msg(box, err.message); } finally { go.disabled = false; }
+    } catch (err) { X.msg(box, err.message); } finally { go.disabled = false; } });
   };
   if (!ips.length) return;
   const box = b2(), on = [['On', `${ip}.${tld}`]];
@@ -482,14 +549,14 @@ async function files(v, act) {
 }
 
 // ---- Apps
-async function apps(v, act) {
+async function apps(v, act, quiet) {
   const mine = await mb('mb_owner', [myAddr()]);
   const lists = await Promise.all((mine?.ips || []).map((x) => mb('mb_apps', [x.tld, x.ip]).catch(() => [])));
   const all = lists.flat();
   v.innerHTML = `<h2>Your apps on ${e(NETS[net()])}</h2>${all.length ? `<table class="tbl"><tr><th>Name</th><th>On</th><th>Version</th></tr>${all.map((a) => `<tr><td><b>${e(a.name)}</b></td><td class="mono">${xip(a, `${e(a.ip)}.${e(a.tld)}`)}</td><td>${e(a.version || '')}</td></tr>`).join('')}</table>` : '<p class="muted">No app yet.</p>'}
 `;
-  act.innerHTML = '<div class="box" id="mba1"></div>';
-  X.uploadDraw(act.querySelector('#mba1'), net());
+  act.innerHTML = '<div class="box" id="mba1" data-keep="publish"></div>';
+  if (!quiet) await X.uploadDraw(act.querySelector('#mba1'), net(), rateOf);   // beim Auffrischen zieht das Formular mit um
 }
 
 // ---- Protokoll
@@ -543,7 +610,7 @@ async function proto(v, act) {
   const b = act.querySelector('#mbp1');
   if (b) b.querySelector('#feego').onclick = async () => {
     try {
-      const { fee, prices } = X.readFees();
+      const { fee, prices } = X.readFees(b);
       await X.checkDust(net(), fee, prices, unit());
       send(b, { cmd: 'setFees', fee, prices }, `Set the MoonBrix fees on ${NETS[net()]}?`, [['Fee address', fee], ...X.priceLines(prices, unit())]);
     } catch (err) { X.msg(b, err.message); }

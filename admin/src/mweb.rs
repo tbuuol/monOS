@@ -124,7 +124,7 @@ pub fn send(chain: &str, hexs: &str) -> Result<Value, String> {
     let port = crate::wallets::own_port(chain).ok_or("this chain is not an own node here")?;
     let raw = hex::decode(hexs.trim()).map_err(|_| "not a transaction")?;
     let Some((_, mweb, true)) = split(&raw)? else { return Err("not a pure MWEB transaction".into()) };
-    crate::wallets::share_rpc(port, "sendrawtransaction", json!([hexs.trim()]))?;
+    crate::wallets::send_own(port, hexs.trim())?;
     let mut id = *blake3::hash(&mweb).as_bytes();
     id.reverse();
     let txid = hex::encode(id);

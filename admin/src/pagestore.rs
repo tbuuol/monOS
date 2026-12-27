@@ -1,6 +1,9 @@
-//! Was die Arcade fuer eine eingeschriebene Seite (App) aufbewahrt: arcade.storage (Stufe C der App-Laufzeit).
+//! Was die Arcade fuer eine App aufbewahrt: arcade.storage (Stufe C der App-Laufzeit).
 //! Eine Seite in der Sandbox hat keinen eigenen Browser-Speicher; das App-Fenster fragt hier fuer sie, je
-//! angemeldetem Konto und Inschrift getrennt (<state>/pagestore/<sha256(Konto)[..16]>/<txid>.json). Die Seite selbst
+//! angemeldetem Konto und App getrennt (<state>/pagestore/<sha256(Konto)[..16]>/app-<sha256(App)[..16]>.json).
+//! Die App ist ihre feste Kennung (apps.rs: Chain, IP oder Ersteller, Name), nicht die Inschrift: eine neue Version findet den
+//! Stand der alten (Website-Plan 2026-12-26, D10; in arcade-v1 beginnt man dann bei null), und MoonBrix-Apps koennen auch
+//! speichern (D5). Bis dahin hing er an der Spielseite: eine solche Datei wird beim ersten Zugriff umbenannt. Die Seite selbst
 //! erreicht das nie: nur das App-Fenster mit der Anmeldung des Nutzers (Cookie, SameSite=Strict; aus der Sandbox
 //! geht kein Cookie mit).
 //!
@@ -9,6 +12,7 @@
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
 use crate::App;
 
@@ -22,40 +26,50 @@ const HISTORY: usize = 10;
 /// fallen die aeltesten frueheren Werte weg, ueber alle Schluessel.
 const MAX_HISTORY_TOTAL: usize = 1024 * 1024;
 
-fn path(app: &App, account: &str, txid: &str) -> std::path::PathBuf {
+/// Die Datei eines Kontos fuer eine App. `which`: ihre Seite, Karte (auch die einer aelteren Version) oder Kennung
+fn path(app: &App, account: &str, which: &str) -> Result<PathBuf, String> {
+    let id = |t: &str| crate::apps::find(app, t).and_then(|a| a["id"].as_str().map(String::from));
+    let key = id(which).ok_or("this app is not enabled on this arcade")?;
     let who = hex::encode(&Sha256::digest(account.as_bytes())[..16]);
-    app.cfg.state.join("pagestore").join(who).join(format!("{txid}.json"))
+    Ok(place(&app.cfg.state.join("pagestore").join(who), &key, &|t| id(t).as_deref() == Some(key.as_str())))
 }
 
-fn load(app: &App, account: &str, txid: &str) -> Value {
-    std::fs::read_to_string(path(app, account, txid)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({"items": {}, "history": {}}))
+/// Die Datei der App `key` in `dir`; gibt es noch keine, wird die einer ihrer Seiten von frueher (`same`) dazu, die juengste
+fn place(dir: &Path, key: &str, same: &dyn Fn(&str) -> bool) -> PathBuf {
+    let p = dir.join(format!("app-{}.json", hex::encode(&Sha256::digest(key.as_bytes())[..16])));
+    if !p.exists() {
+        let old = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| {
+            e.path().file_stem().and_then(|s| s.to_str()).is_some_and(|t| t.len() == 64 && e.path().extension().is_some_and(|x| x == "json") && same(t))
+        }).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+        if let Some(e) = old {
+            if let Err(why) = std::fs::rename(e.path(), &p) {
+                crate::log(&format!("Speicher einer App: {why}"));
+            }
+        }
+    }
+    p
 }
 
-fn save(app: &App, account: &str, txid: &str, v: &Value) -> Result<(), String> {
-    let p = path(app, account, txid);
+fn load(p: &Path) -> Value {
+    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({"items": {}, "history": {}}))
+}
+
+fn save(p: &Path, v: &Value) -> Result<(), String> {
     std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
     let tmp = p.with_extension("new");
     std::fs::write(&tmp, v.to_string()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    std::fs::rename(&tmp, p).map_err(|e| e.to_string())
 }
 
-fn valid_page(txid: &str) -> Result<(), String> {
-    if crate::appnets::inscription(txid).is_none() {
-        return Err("no such inscription".into());
-    }
-    Ok(())
-}
-
-/// Alles fuer eine Seite
-pub fn items(app: &App, account: &str, txid: &str) -> Result<Value, String> {
-    valid_page(txid)?;
-    Ok(load(app, account, txid)["items"].clone())
+/// Alles fuer eine App
+pub fn items(app: &App, account: &str, which: &str) -> Result<Value, String> {
+    Ok(load(&path(app, account, which)?)["items"].clone())
 }
 
 /// Eine Aenderung: set, remove, clear; oder history (fruehere Werte)
-pub fn op(app: &App, account: &str, txid: &str, b: &Value) -> Result<Value, String> {
-    valid_page(txid)?;
-    let mut v = load(app, account, txid);
+pub fn op(app: &App, account: &str, which: &str, b: &Value) -> Result<Value, String> {
+    let file = path(app, account, which)?;
+    let mut v = load(&file);
     let key = b["key"].as_str().unwrap_or("").to_string();
     let push_old = |v: &mut Value, k: &str| {
         if let Some(old) = v["items"].get(k).cloned() {
@@ -106,7 +120,7 @@ pub fn op(app: &App, account: &str, txid: &str, b: &Value) -> Result<Value, Stri
         _ => return Err("op must be set, remove, clear or history".into()),
     }
     trim_history(&mut v);
-    save(app, account, txid, &v)?;
+    save(&file, &v)?;
     Ok(json!({}))
 }
 
@@ -165,5 +179,34 @@ mod secfix_tests {
         let before = v.clone();
         trim_history(&mut v);
         assert_eq!(v, before);
+    }
+
+    /// D10: der Stand einer App ueberlebt eine neue Version; eine Datei von frueher (je Spielseite) wird beim ersten Zugriff
+    /// ihre, eine fremde bleibt liegen
+    #[test]
+    fn a_save_from_before_becomes_the_apps() {
+        let d = std::env::temp_dir().join(format!("pagestore-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (old, newer, other) = ("a1".repeat(32), "a2".repeat(32), "a3".repeat(32));
+        // noch gar nichts da: ein neuer Pfad, nichts wird angelegt
+        let same = |t: &str| t == old || t == newer;
+        let p = place(&d, "app:arctest:ME:chess", &same);
+        assert!(!p.exists() && !d.exists());
+        std::fs::create_dir_all(&d).unwrap();
+        let put = |t: &str, v: &str, at: u64| {
+            let f = d.join(format!("{t}.json"));
+            std::fs::write(&f, json!({"items": {"k": v}, "history": {}}).to_string()).unwrap();
+            std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at)).unwrap();
+        };
+        put(&old, "first", 1_000);
+        put(&newer, "second", 2_000);
+        put(&other, "not mine", 3_000);
+        assert_eq!(load(&place(&d, "app:arctest:ME:chess", &same))["items"], json!({"k": "second"}), "the newest of its own");
+        assert!(d.join(format!("{old}.json")).exists() && d.join(format!("{other}.json")).exists() && !d.join(format!("{newer}.json")).exists());
+        // ab jetzt zaehlt nur noch ihre eigene Datei
+        save(&p, &json!({"items": {"k": "third"}, "history": {}})).unwrap();
+        assert_eq!(load(&place(&d, "app:arctest:ME:chess", &same))["items"], json!({"k": "third"}));
+        assert_ne!(place(&d, "app:kot:7:chess", &|_| false), p);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
