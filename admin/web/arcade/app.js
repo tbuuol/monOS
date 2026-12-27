@@ -9,7 +9,7 @@
 import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=15';
 import * as O from './omni.js?v=21';
-import * as S from './swap.js?v=6';
+import * as S from './swap.js?v=7';
 import * as D from './ord.js?v=18';
 import * as U from './upload.js?v=18';
 import * as MT from './mbtools.js?v=23';

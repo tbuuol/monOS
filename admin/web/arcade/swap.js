@@ -136,6 +136,9 @@ const blocksFor = (net, secs) => Math.ceil((secs * 5) / 4 / chainOf(net).spacing
 const tB = (d) => (2 * d + 2) * 3600;
 const tA = (d) => d * 3600;
 const margin = (d) => Math.max(4 * 3600, d * 1800);
+// Ist t nicht die vereinbarte Sperrhoehe? Die Box rechnet mit Hoehe und Takt von jetzt, diese Seite mit denen von eben: 3 Bloecke
+// Spielraum, auf Kotia (der Takt aendert sich mit jedem Block um ein, zwei Sekunden) 5 % dazu, weit unter den 25 % Aufschlag
+const notAgreed = (net, t, h, secs) => Math.abs(t - h - blocksFor(net, secs)) > 3 + (net === ACC ? blocksFor(net, secs) / 20 : 0);
 function heightOf(net) {
   const h = chainOf(net).height;
   if (h == null) throw new Error(`The box does not know the height of ${chainOf(net).name} yet – try again in a minute.`);
@@ -384,7 +387,7 @@ async function lockA(box, s) {
   X.msg(box, 'Building your lock …', 'wait');
   const H = unhex(s.H), pt = unhex(s.pub_taker);
   const scriptFor = (t) => {
-    if (Math.abs(t - (hx + blocksFor(net, tA(d)))) > 3) throw new Error('The time lock the box proposes is not the agreed one – nothing signed.');
+    if (notAgreed(net, t, hx, tA(d))) throw new Error('The time lock the box proposes is not the agreed one – nothing signed.');
     return htlcScript(H, pt, k.pub, t);   // B holt mit S ab, A bekommt nach T_A zurueck
   };
   const built = await buildLock({ offer: s.id, side: 'a' }, net, scriptFor, s.n);
@@ -577,7 +580,7 @@ async function take(el, o, d) {
   await load();   // frische Hoehen: Pepecoin hat jede Minute einen Block
   const hy = heightOf(net);
   const scriptFor = (t) => {
-    if (Math.abs(t - (hy + blocksFor(net, tB(d)))) > 3) throw new Error('The time lock the box proposes is not the agreed one – nothing signed.');
+    if (notAgreed(net, t, hy, tB(d))) throw new Error('The time lock the box proposes is not the agreed one – nothing signed.');
     return htlcScript(H, unhex(o.pub), k.pub, t);   // A holt mit S ab, B bekommt nach T_B zurueck
   };
   const built = await buildLock({ offer: o.id, side: 'b', d, pub: k.pubHex, h: hex(H) }, net, scriptFor, value);
@@ -643,14 +646,17 @@ async function postOffer(body) {
   if (!(hours >= 1 && hours <= 168 && Number.isInteger(hours))) throw new Error('Validity: 1 to 168 whole hours.');
   if (!ov.push) throw new Error('Turn on notifications first: a swap needs you to be reachable.');
   if (!await X.unlock(body, 'To post the offer I need your password (it signs):')) return;
-  const exp = Number(ov.kot_height) + Math.ceil((hours * 3600) / 140);   // Kotia: 140 s je Block
+  // so viele Kotia-Bloecke, wie es im Takt der letzten 100 sind; laenger als valid_blocks_max gilt kein Angebot (MoonBrix)
+  const pace = chainOf(ACC).spacing;
+  const valid = Math.min(Math.ceil((hours * 3600) / pace), ov.limits.valid_blocks_max || Infinity);
+  const exp = Number(ov.kot_height) + valid;
   const k = swapKey(makerLabel(x, n, y, m, dmin, exp));
   X.msg(body, 'Building the offer …', 'wait');
   const r = await X.api('/api/swaps/offer', { give: { chain: x, amount: na.replace(',', '.') }, get: { chain: y, amount: ma.replace(',', '.') }, dmin, valid_hours: hours, exp, pub: k.pubHex });
   X.msg(body, '', 'muted');
   const okc = await sendMb(body, r, 'Post this swap offer on Kotia?', [
     ['You give', `${coins(n)} ${chainOf(x).unit} (${chainOf(x).name})`], ['You get', `${coins(m)} ${chainOf(y).unit} (${chainOf(y).name})`],
-    ['Minimum time', `${dmin} h`], ['Valid', `${hours} h (until Kotia block ${exp})`], ...realRow(x, y)]);
+    ['Minimum time', `${dmin} h`], ['Valid', `about ${dur(valid * pace)} (until Kotia block ${exp})`], ...realRow(x, y)]);
   if (!okc) return;
   X.toast('Offer posted – it shows up with the next Kotia block. Keep notifications on.');
   maskTab = 'offers';

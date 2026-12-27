@@ -21,16 +21,18 @@
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::App;
 
 // ------------------------------------------------------------------ Ketten, Fristen
 
+#[derive(Clone, Copy)]
 pub struct Ch {
     pub id: u8,
     pub net: &'static str,
-    /// Sekunden je Block (Ziel)
+    /// Sekunden je Block (Ziel); auf Kotia misst `ch` sie nach (KOT_PACE)
     pub spacing: u64,
     /// Bestaetigungen, bevor die Gegenseite handeln darf
     pub confs: u64,
@@ -41,22 +43,46 @@ pub const CHAINS: [Ch; 4] = [
     Ch { id: 3, net: "btctest", spacing: 600, confs: 2 },
     // echte Coins: mehr Bestaetigungen. Kotia: 140 s gemessen (letzte 5000 Bloecke, 2026-12-09)
     Ch { id: 4, net: "main", spacing: 60, confs: 10 },
-    Ch { id: 5, net: "kot", spacing: 140, confs: 10 },
+    Ch { id: 5, net: "kot", spacing: KOT_SPACING, confs: 10 },
 ];
 
-pub fn ch(net: &str) -> Option<&'static Ch> {
-    CHAINS.iter().find(|c| c.net == net)
+/// Die Kette mit den Sekunden je Block, mit denen ihre Fristen gerade rechnen
+fn paced(c: &Ch) -> Ch {
+    Ch { spacing: if c.net == "kot" { KOT_PACE.load(Ordering::Relaxed) } else { c.spacing }, ..*c }
 }
 
-pub fn ch_id(id: u8) -> Option<&'static Ch> {
-    CHAINS.iter().find(|c| c.id == id)
+pub fn ch(net: &str) -> Option<Ch> {
+    CHAINS.iter().find(|c| c.net == net).map(paced)
+}
+
+pub fn ch_id(id: u8) -> Option<Ch> {
+    CHAINS.iter().find(|c| c.id == id).map(paced)
 }
 
 /// Mindestfrist d_min des Makers und Frist d des Takers (Stunden)
 pub const D_MIN: u16 = 2;
 pub const D_MAX: u16 = 48;
-/// Sekunden je Kotia-Block, wie MoonBrix (chaind-moonbrix KOTIA.spacing) die Fristen rechnet
+/// Sekunden je Kotia-Block, solange nur gestaket wird; mit dieser Zahl rechnet auch MoonBrix (chaind-moonbrix
+/// KOTIA.spacing), wie lange ein Angebot hoechstens gilt
 pub const KOT_SPACING: u64 = 140;
+/// Sekunden je Kotia-Block fuer die Fristen: der Abstand der letzten PACE_BLOCKS Bloecke (Nutzer 2026-12-26). Ab 1.1.2027
+/// kommen geschuerfte Bloecke zu den gestakten, dann ist eine Frist aus gleich vielen Bloecken womoeglich doppelt so
+/// schnell um.
+static KOT_PACE: AtomicU64 = AtomicU64::new(KOT_SPACING);
+const PACE_BLOCKS: u64 = 100;
+
+/// Der Abstand aus den Zeiten des ersten und des letzten Blocks, hoechstens KOT_SPACING: nach einem Stillstand (28. bis
+/// 30.11.2026: zweimal ein Tag) waere eine Frist sonst nach wenigen Bloecken um. So hat sie nie weniger als bisher.
+fn pace(first: u64, last: u64) -> u64 {
+    (last.saturating_sub(first) / PACE_BLOCKS).clamp(1, KOT_SPACING)
+}
+
+/// `pace` auf der Hoehe h
+fn kot_pace(h: u64) -> Option<u64> {
+    let time = |h: u64| rpc("kot", "getblockheader", json!([rpc("kot", "getblockhash", json!([h])).ok()?])).ok()?["time"].as_u64();
+    Some(pace(time(h.checked_sub(PACE_BLOCKS)?)?, time(h)?))
+}
+
 /// ein Angebot gilt hoechstens 7 Tage (in Kotia-Bloecken mit Aufschlag, wie die MoonBrix-Regel)
 pub const VALID_MAX_BLOCKS: u32 = (7 * 86_400 / KOT_SPACING as u32) + 100;
 /// A muss so bald nach der Annahme sperren
@@ -69,7 +95,7 @@ pub const ONLINE: u64 = 90;
 pub const REDEEM_MARGIN: u64 = 3600;
 
 /// Bloecke fuer `secs` Sekunden, mit 25 % Aufschlag
-pub fn blocks_for(c: &Ch, secs: u64) -> u64 {
+pub fn blocks_for(c: Ch, secs: u64) -> u64 {
     (secs * 5 / 4).div_ceil(c.spacing)
 }
 pub fn t_b_secs(d: u16) -> u64 {
@@ -83,7 +109,7 @@ pub fn margin(d: u16) -> u64 {
     (4 * 3600).max(d as u64 * 1800)
 }
 /// Darf A sperren? Bis T_B muss mindestens die Dauer von T_A plus Abstand bleiben.
-pub fn a_may_lock(cy: &Ch, cx: &Ch, t_b: u64, height_y: u64, d: u16) -> bool {
+pub fn a_may_lock(cy: Ch, cx: Ch, t_b: u64, height_y: u64, d: u16) -> bool {
     let rem = t_b.saturating_sub(height_y) * cy.spacing;
     rem >= blocks_for(cx, t_a_secs(d)) * cx.spacing + margin(d)
 }
@@ -833,7 +859,7 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
         "with": the_name(other).unwrap_or_else(|| other.to_string()),
         "maker_tag": the_name(maker), "give": leg(give), "get": leg(get), "x": x, "y": y, "n": n, "m": m,
         "pub_maker": row["pub"], "pub_taker": take["pub"].as_str().or(loc["b"]["pub"].as_str()), "H": take["H"].as_str().or(loc["b"]["h"].as_str()),
-        "dmin": row["dmin"], "d": take["d"], "exp": exp, "exp_secs": exp.saturating_sub(arc_h) * KOT_SPACING,
+        "dmin": row["dmin"], "d": take["d"], "exp": exp, "exp_secs": exp.saturating_sub(arc_h) * KOT_PACE.load(Ordering::Relaxed),
         "locks": {"a": a, "b": b}, "secret_known": secret, "sent": loc["sent"], "presigned": {"refund_a": !pre["refund_a"].is_null(), "refund_b": !pre["refund_b"].is_null(), "redeem_a": !pre["redeem_a"].is_null()},
         "active": locked(&a) || locked(&b),
     })
@@ -870,17 +896,17 @@ pub fn overview(_app: &App, account: &str) -> Value {
             offers.push(json!({"id": id, "maker": the_name(maker).unwrap_or_default(), "mine": maker == me, "pub": row["pub"],
                 "give": {"chain": x, "name": chain_name(x), "unit": unit(x), "value": n, "amount": fmt(n)},
                 "get": {"chain": y, "name": chain_name(y), "unit": unit(y), "value": m, "amount": fmt(m)},
-                "dmin": row["dmin"], "exp_secs": row["exp"].as_u64().unwrap_or(0).saturating_sub(arc_h) * KOT_SPACING,
+                "dmin": row["dmin"], "exp_secs": row["exp"].as_u64().unwrap_or(0).saturating_sub(arc_h) * KOT_PACE.load(Ordering::Relaxed),
                 "online": t.saturating_sub(seen) <= ONLINE, "reachable": reachable, "seen_secs": t.saturating_sub(seen)}));
         }
     }
     mine.sort_by_key(|s| std::cmp::Reverse((s["active"] == true, s["done"] == false)));
-    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(|c| json!({"chain": c.net, "real": real(c.net), "borrowed": crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": rate(c.net) as f64 / 1000.0, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
+    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(paced).map(|c| json!({"chain": c.net, "real": real(c.net), "borrowed": crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": rate(c.net) as f64 / 1000.0, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
         "height": g.obs.get("_h").and_then(|h| h[c.net].as_u64()), "fee": spend_fee(c.net), "dust": dust(c.net)})).collect();
     json!({
         "enabled": enabled(), "chains": chains, "vapid": drop_then(g, vapid_public), "kot_height": arc_h,
         "offers": offers, "mine": mine, "open_offer": open_mine,
-        "push": has_push(&st(), &me), "limits": {"dmin": D_MIN, "dmax": D_MAX, "valid_hours_max": 7 * 24, "reach_secs": REACH},
+        "push": has_push(&st(), &me), "limits": {"dmin": D_MIN, "dmax": D_MAX, "valid_hours_max": 7 * 24, "valid_blocks_max": VALID_MAX_BLOCKS, "reach_secs": REACH},
     })
 }
 
@@ -1000,7 +1026,7 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
             let hours = b["valid_hours"].as_u64().unwrap_or(24).clamp(1, 7 * 24);
             let pubk = hex33(b, "pub")?;
             // der Browser nennt exp (sein Swap-Schluessel haengt daran: aus den Woertern wiederherstellbar), sonst aus der Dauer
-            let exp = b["exp"].as_u64().map_or(arc_h + (hours * 3600 / KOT_SPACING) as u32, |e| e as u32);
+            let exp = b["exp"].as_u64().map_or(arc_h + ((hours * 3600 / KOT_PACE.load(Ordering::Relaxed)) as u32).min(VALID_MAX_BLOCKS), |e| e as u32);
             if !offer_ok(x.id, n, y.id, m, dmin, &pubk, exp, arc_h) {
                 return bad(400, format!("the offer breaks a rule (two different chains, minimum time {D_MIN}-{D_MAX} h)"));
             }
@@ -1415,6 +1441,11 @@ fn tick() {
             heights[c.net] = json!(h);
         }
     }
+    if prev_obs.get("_h").is_none_or(|h| h["kot"] != heights["kot"]) {
+        if let Some(p) = heights["kot"].as_u64().and_then(kot_pace) {
+            KOT_PACE.store(p, Ordering::Relaxed);
+        }
+    }
     let mut new_obs: HashMap<String, Value> = HashMap::new();
     new_obs.insert("_h".into(), heights.clone());
     for (id, rec) in &local {
@@ -1647,6 +1678,24 @@ mod tests {
         // 7 Stunden spaeter nicht mehr (17.5 h - 7 h < 7.5 h + 4 h)
         assert!(!a_may_lock(l, a, t_b, 1000 + 7 * 24, 6));
         assert!(a_may_lock(l, b, 1000 + blocks_for(l, t_b_secs(2)), 1000, 2));
+    }
+
+    #[test]
+    fn deadlines_on_kotia_follow_its_last_blocks() {
+        let t = 1_800_000_000;
+        assert_eq!(pace(t, t + 100 * 70), 70);
+        assert_eq!(pace(t, t + 100 * 139 + 99), 139); // lieber ein Block mehr
+        // langsamer als bisher (ein Stillstand von zwei Tagen): wie bisher
+        assert_eq!(pace(t, t + 2 * 86_400), KOT_SPACING);
+        assert_eq!(pace(t, t - 5), 1);
+        // doppelt so schnell: doppelt so viele Bloecke fuer dieselbe Zeit
+        let (k, l) = (ch("kot").unwrap(), ch("ltctest").unwrap());
+        let fast = Ch { spacing: 70, ..k };
+        assert_eq!((blocks_for(k, t_a_secs(6)), blocks_for(fast, t_a_secs(6))), (193, 386));
+        // eine KOT-Sperre aus der Zeit davor endet jetzt zu frueh: A sperrt nicht mehr dagegen, gegen eine neue schon
+        assert!(a_may_lock(k, l, 1000 + blocks_for(k, t_b_secs(6)), 1000, 6));
+        assert!(!a_may_lock(fast, l, 1000 + blocks_for(k, t_b_secs(6)), 1000, 6));
+        assert!(a_may_lock(fast, l, 1000 + blocks_for(fast, t_b_secs(6)), 1000, 6));
     }
 
     #[test]
