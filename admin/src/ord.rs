@@ -1636,12 +1636,13 @@ fn open_commits(node: &dyn Node, n: &Net, account: &str) -> Result<Vec<Value>, S
 }
 
 /// The Etch tab: the account's unfinished etchings, from the notes the box keeps anyway (no key needed: only state,
-/// confirmations, blocks left, name taken and the form; finishing still signs in the page)
+/// confirmations, blocks left, name taken and the form; finishing still signs in the page). A sign-in has several accounts with
+/// their own keys (website plan, package 4): script and leaf let the page tell which of them a commit belongs to
 pub fn open_etchings(node: &dyn Node, n: &Net, account: &str) -> Result<Value, String> {
     let list: Vec<Value> = open_commits(node, n, account)?
         .into_iter()
         .filter(|c| c["kind"] == "etch")
-        .map(|c| json!({"id": c["id"], "state": c["state"], "confirmations": c["confirmations"], "blocks_left": c["blocks_left"], "name_taken": c["name_taken"], "form": c["form"]}))
+        .map(|c| json!({"id": c["id"], "script": c["script"], "leaf": c["leaf"], "state": c["state"], "confirmations": c["confirmations"], "blocks_left": c["blocks_left"], "name_taken": c["name_taken"], "form": c["form"]}))
         .collect();
     Ok(json!({"etchings": list, "needed": RUNE_COMMIT_CONFIRMATIONS}))
 }

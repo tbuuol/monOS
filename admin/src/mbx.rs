@@ -97,11 +97,22 @@ fn payload_of(hex_s: &str) -> Result<Vec<u8>, String> {
     Ok(p)
 }
 
-/// Das Angebot fuer einen MoonBrix-Befehl: `b` = {"payload": hex, "pay": [{"to", "value"}], "fee": sat}. Wen ein Befehl
-/// meint, steht in ihm selbst (Nutzer 2026-12-25): eine Transaktion an sich selbst, ausser den Zahlungen. Absender
-/// ist immer die Kotia-Adresse des Kontos (P2PKH; P2PK zaehlt in MoonBrix nicht, Spec 2.3).
+/// Wer zahlt und unterschreibt: die Kotia-Adresse der Anmeldung (Account 1), oder ein anderer Account desselben Wallets, wenn der
+/// Browser ihn nennt (`from`, Website-Plan Paket 4). Gebaut wird hier nur eine unsignierte Transaktion: ausgeben kann die Coins
+/// allein, wem die Adresse gehoert. Immer P2PKH (P2PK zaehlt in MoonBrix nicht, Spec 2.3)
+fn payer(account: &str, b: &Value) -> Result<String, String> {
+    match b["from"].as_str() {
+        None => crate::home::home_address(account).ok_or_else(|| "this account has no Kotia address".into()),
+        Some(a) if crate::home::script_of(a).is_some_and(|s| s.starts_with("76a914")) => Ok(a.into()),
+        Some(_) => Err("from: not a Kotia address of an account".into()),
+    }
+}
+
+/// Das Angebot fuer einen MoonBrix-Befehl: `b` = {"payload": hex, "pay": [{"to", "value"}], "fee": sat, "from": Adresse}. Wen ein
+/// Befehl meint, steht in ihm selbst (Nutzer 2026-12-25): eine Transaktion an sich selbst, ausser den Zahlungen
 pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     let payload = payload_of(b["payload"].as_str().unwrap_or(""))?;
+    let from = payer(account, b)?;
     let fee = b["fee"].as_u64().unwrap_or(0);
     // wohin die Nutzlast gehoert, nach den Bau-Werten von chaind kotia (chain.conf moonbrix_*)
     let placed = call("mb_outputs", json!([hex::encode(&payload)]))?;
@@ -111,7 +122,7 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     let mut outputs: Vec<Value> = placed["scripts"].as_array().cloned().unwrap_or_default().into_iter().map(|s| json!({"value": 0, "script": s})).collect();
     let pays = b["pay"].as_array().cloned().unwrap_or_default();
     // dieselbe Zahlung ist schon unterwegs (anderes Geraet, neu geladene Seite): nicht noch einmal (LW1)
-    if let (Some(to), Some(from)) = (pays.first().and_then(|p| p["to"].as_str()), crate::home::home_address(account)) {
+    if let Some(to) = pays.first().and_then(|p| p["to"].as_str()) {
         let p = crate::wallets::params(NET).ok_or("unknown chain")?;
         if let Some(t) = crate::waiting::same_command(&|m, q| call(m, q), p, &from, to, &payload)? {
             return Err(crate::waiting::already(&t.txid.to_hex()));
@@ -130,7 +141,7 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     // `parent`: eine eigene, noch unbestaetigte MoonBrix-Transaktion, deren Wechselgeld diese ausgibt -> sie steht im
     // Block zwingend danach (Name-Claim: IP claimen + benennen im selben Block, Nutzer 2026-12-19)
     let parent = b["parent"].as_str().filter(|p| p.len() == 64 && p.bytes().all(|c| c.is_ascii_hexdigit()));
-    let mut v = fund_after(app, account, outputs, fee, parent)?;
+    let mut v = fund_after(app, account, &from, outputs, fee, parent)?;
     v["payload"] = json!(hex::encode(&payload));
     Ok(v)
 }
@@ -139,7 +150,7 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
 /// des Kontos (bestaetigt, groesste zuerst), genau `fee` Gebuehr, Wechselgeld zurueck; als Angebot gemerkt
 /// (/api/chainsend sendet nur genau dieses)
 pub fn fund(app: &App, account: &str, outputs: Vec<Value>, fee: u64) -> Result<Value, String> {
-    fund_after(app, account, outputs, fee, None)
+    fund_after(app, account, &payer(account, &Value::Null)?, outputs, fee, None)
 }
 
 /// Die Kotia-Coins einer Adresse, die ein Befehl ausgeben darf: bestaetigt (oder `also`), reif, nicht gesperrt
@@ -193,7 +204,7 @@ pub fn split(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         return gone(&b["sent"], &|m, p| call(m, p));
     }
     let (n, value) = split_of(b)?;
-    let from = crate::home::home_address(account).ok_or("this account has no Kotia address")?;
+    let from = payer(account, b)?;
     let coins = usable(app, &from, &|_| false)?;
     if coins.iter().filter(|c| c["sats"].as_u64().unwrap_or(0) >= value).count() as u64 >= n {
         return Ok(json!({"ready": true}));
@@ -202,14 +213,14 @@ pub fn split(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         return Ok(json!({"wait": true}));
     }
     let mine = crate::home::script_of(&from).ok_or("this account has no Kotia address")?;
-    fund(app, account, vec![json!({"value": value, "script": mine}); n as usize], b["fee"].as_u64().unwrap_or(0))
+    fund_after(app, account, &from, vec![json!({"value": value, "script": mine}); n as usize], b["fee"].as_u64().unwrap_or(0), None)
 }
 
-/// Wie fund; mit `parent` zuerst (und als einzige unbestaetigte) die Ausgaben dieser Transaktion an das Konto
-pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, parent: Option<&str>) -> Result<Value, String> {
+/// Wie fund, bezahlt von `from`; mit `parent` zuerst (und als einzige unbestaetigte) die Ausgaben dieser Transaktion an `from`.
+/// Das Angebot gehoert der Anmeldung (`account`): nur sie kann es senden
+fn fund_after(app: &App, account: &str, from: &str, mut outputs: Vec<Value>, fee: u64, parent: Option<&str>) -> Result<Value, String> {
     let h = crate::home::home();
-    let from = crate::home::home_address(account).ok_or("this account has no Kotia address")?;
-    let mine = crate::home::script_of(&from).ok_or("this account has no Kotia address")?;
+    let mine = crate::home::script_of(from).ok_or("this account has no Kotia address")?;
     let dust = crate::wallets::dust_hex(NET, &mine);
     // Kotia-Relay (qKotia policy/policy.cpp IsStandardTx, "multi-op-return"): mehr als ein OP_RETURN nur, wenn sie
     // hoechstens die Haelfte der Ausgaben sind -> mit Ausgaben an die eigene Adresse (je genau Staub) auffuellen; sie
@@ -222,7 +233,7 @@ pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, p
     }
     let need: u64 = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum();
     let from_parent = |c: &Value| parent.is_some_and(|p| c["txid"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(p)));
-    let mut coins = usable(app, &from, &from_parent)?;
+    let mut coins = usable(app, from, &from_parent)?;
     if parent.is_some() && !coins.iter().any(from_parent) {
         return Err("The first transaction is not in the mempool (yet): its change cannot be spent.".into());
     }
@@ -231,7 +242,7 @@ pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, p
     let sum = |l: &[Value]| l.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
     if sum(&coins) < need + fee {
         let p = crate::wallets::params(NET).ok_or("unknown chain")?;
-        let mut more = crate::waiting::change(&|m, q| call(m, q), p, &from, &|_| {})?;
+        let mut more = crate::waiting::change(&|m, q| call(m, q), p, from, &|_| {})?;
         more.retain(|c| !coins.iter().any(|k| k["txid"] == c["txid"] && k["vout"] == c["vout"]));
         more.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
         coins.extend(more);
@@ -245,7 +256,7 @@ pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, p
         }
     }
     if inputs.is_empty() || total < need + fee {
-        let there = crate::wallets::coins_on(app, NET, &from).unwrap_or_default();
+        let there = crate::wallets::coins_on(app, NET, from).unwrap_or_default();
         return Err(format!("Not enough KOT on {from}: {} needed (with fee), {} free.{}", crate::fmt_pep(need + fee), crate::fmt_pep(total), crate::waiting::note(&there, &coins, "KOT")));
     }
     let change = total - need - fee;
@@ -266,6 +277,16 @@ mod tests {
     fn a_parent_must_be_a_full_txid() {
         let ok = |p: &str| p.len() == 64 && p.bytes().all(|c| c.is_ascii_hexdigit());
         assert!(ok(&"ab".repeat(32)) && !ok("ab") && !ok(&"zz".repeat(32)));
+    }
+
+    /// Ohne `from` zahlt Account 1; genannt werden kann nur eine Kotia-Adresse, die ein Schluessel oeffnet
+    #[test]
+    fn another_account_can_pay() {
+        let (one, two) = (crate::home::address(&[1; 20]), crate::home::address(&[2; 20]));
+        assert_eq!(payer(&one, &json!({})).unwrap(), one);
+        assert_eq!(payer(&one, &json!({"from": two})).unwrap(), two);
+        assert!(payer(&one, &json!({"from": crate::b58check(crate::home::home().p2sh, &[2; 20])})).is_err(), "P2SH");
+        assert!(payer(&one, &json!({"from": crate::b58check(113, &[2; 20])})).is_err() && payer(&one, &json!({"from": ""})).is_err());
     }
 
     #[test]
