@@ -41,6 +41,37 @@ struct Sent {
     change: Option<(String, u32, u64)>,
 }
 
+thread_local! {
+    /// Was der Nutzer fuer diese Anfrage als Satz gewaehlt hat (je kB); ohne Wahl gilt der uebliche von v1 (FEE_PER_KB)
+    static RATE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Der Satz dieser Anfrage je kB: was der Nutzer gewaehlt hat, sonst der uebliche
+pub fn per_kb(usual: u64) -> u64 {
+    RATE.get().unwrap_or(usual)
+}
+
+/// `f` mit dem Satz des Nutzers (`rate` in sat je Byte, null = der uebliche). Nutzer 2026-12-26: jede Netzgebuehr ist
+/// einstellbar. Unter dem Mindestsatz der Kette `net` nimmt sie kein Knoten an.
+pub fn at_rate<T>(net: &str, rate: &Value, f: impl FnOnce() -> Result<T, (u16, String)>) -> Result<T, (u16, String)> {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            RATE.set(None);
+        }
+    }
+    let least = crate::wallets::min_rate(net);
+    if let Some(r) = rate.as_f64() {
+        let per_kb = (r * 1000.0).ceil();
+        if !(r >= least && per_kb <= 1e9) {
+            return Err((400, format!("The fee must be at least {least} sat/vByte (otherwise the chain will not take it).")));
+        }
+        RATE.set(Some(per_kb as u64));
+    }
+    let _back = Back;
+    f()
+}
+
 fn sent() -> &'static Mutex<Vec<Sent>> {
     static S: OnceLock<Mutex<Vec<Sent>>> = OnceLock::new();
     S.get_or_init(Default::default)
@@ -50,15 +81,42 @@ fn sent() -> &'static Mutex<Vec<Sent>> {
 /// Coins und das eigene Wechselgeld, nicht fremde unbestaetigte Eingaenge. Die Coins nennt der eigene Knoten; was
 /// diese Box gerade eingereicht hat, gilt als verbraucht, sein Wechselgeld als verfuegbar, bis die Teiler es selbst
 /// nennen oder PENDING_FOR um ist.
+/// Laeuft der Knoten hier, sieht er jede wartende Transaktion, auch die, die nicht hier entstand (Sendefeld, Tausch, dieselben
+/// Woerter in einer anderen Arcade): auch ihr Wechselgeld zaehlt, und was er nicht mehr nennt, ist ausgegeben (D4)
 fn coins(app: &App, account: &str, script_hex: &str) -> Result<Vec<(String, u32, u64)>, String> {
-    let mut all: Vec<(String, u32, u64)> = crate::utxos(app, account)?.into_iter()
-        .filter_map(|c| Some((c["txid"].as_str()?.to_string(), c["vout"].as_u64()? as u32, c["sats"].as_u64()?)))
-        .collect();
+    let arc = address(account).ok_or("P2PKH addresses only")?;
+    let own = crate::arc::own();
+    let change = if own { crate::wallets::waiting_change(crate::arc::NET, &arc)? } else { Vec::new() };
+    let there = crate::wallets::coins_on(app, crate::arc::NET, &arc)?;
     let mut s = sent().lock().unwrap();
     let t = now();
     s.retain(|x| x.at + PENDING_FOR > t);
-    merge_sent(&mut all, &s, script_hex);
-    Ok(all)
+    Ok(usable(&there, &change, &s, script_hex, own))
+}
+
+/// Was auf `arc` noch auf seinen Block wartet und nicht schon in `counted` steht, fuer eine Absage aus Geldmangel
+pub fn waits(app: &App, arc: &str, counted: &[(String, u32, u64)]) -> String {
+    let there = crate::wallets::coins_on(app, crate::arc::NET, arc).unwrap_or_default();
+    crate::waiting::note(&there, &counted.iter().map(|c| json!({"txid": c.0, "vout": c.1})).collect::<Vec<_>>(), "tARC")
+}
+
+/// Dieses Konto auf ARCADE
+fn address(account: &str) -> Option<String> {
+    Some(crate::b58check(crate::home::arcade().pkh, &crate::home::key_hash(account)?))
+}
+
+/// `there`: was der Knoten nennt; `change`: davon eigenes Wechselgeld, das noch wartet; `own`: er laeuft hier
+fn usable(there: &[Value], change: &[Value], s: &[Sent], script_hex: &str, own: bool) -> Vec<(String, u32, u64)> {
+    let of = |c: &Value| Some((c["txid"].as_str()?.to_string(), c["vout"].as_u64()? as u32, c["sats"].as_u64()?));
+    // im Block und frei (wie main.rs utxos)
+    let settled = there.iter().filter(|c| c["confirmations"].as_u64() != Some(0) && !crate::wallets::blocked(c));
+    let mut all: Vec<_> = settled.chain(change).filter_map(of).collect();
+    merge_sent(&mut all, s, script_hex);
+    if own {
+        let known: std::collections::HashSet<_> = there.iter().filter_map(of).collect();
+        all.retain(|c| known.contains(c));
+    }
+    all
 }
 
 /// Eigene Sendungen einrechnen: ihre Eingaben sind weg, ihr Wechselgeld da (wenn nicht schon weiter ausgegeben)
@@ -86,14 +144,7 @@ pub fn fund_outputs(app: &App, account: &str, outs: Vec<(u64, String)>, label: &
 
 /// Ein Angebot fuer den Browser ablegen (nur dieses wird gesendet)
 fn offer(app: &App, account: &str, label: &str, tx: Value) -> Value {
-    let mut id = [0u8; 8];
-    getrandom::getrandom(&mut id).ok();
-    let id = hex::encode(id);
-    let mut offers = app.offers.lock().unwrap();
-    if offers.len() > 200 {
-        offers.clear();
-    }
-    offers.insert(id.clone(), (label.to_string(), tx.clone(), account.to_string()));
+    let id = crate::wallets::keep_offer(app, label, &tx, account);
     json!({"offer": id, "tx": tx, "chain": crate::arc::NET})
 }
 
@@ -174,7 +225,7 @@ pub fn claim_of(address: &str) -> Option<String> {
 /// v1 tx.rs estimate_size + fee_for_size (ARCADE: anteilig); `lens` = Skriptlaengen aller Ausgaben samt Wechselgeld
 fn fee_for(n_in: usize, lens: &[usize]) -> u64 {
     let size = 10 + 148 * n_in + lens.iter().map(|l| 9 + l).sum::<usize>();
-    (size as u64 * FEE_PER_KB).div_ceil(1000)
+    (size as u64 * per_kb(FEE_PER_KB)).div_ceil(1000)
 }
 
 
@@ -205,7 +256,7 @@ fn build(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str, claim:
     let short = if claim.is_some() { total < fee + DUST } else { total < need + fee + keep };
     if inputs.is_empty() || short {
         let t = |v: u64| format!("{}.{:08}", v / crate::COIN, v % crate::COIN);
-        return Err((400, format!("Not enough tARC on {arc}: about {} tARC needed, {} there.", t(need + fee + keep + DUST), t(total))));
+        return Err((400, format!("Not enough tARC on {arc}: about {} tARC needed, {} there.{}", t(need + fee + keep + DUST), t(total), waits(app, &arc, &list))));
     }
     let mut outputs: Vec<Value> = outs.iter().map(|(v, s)| json!({"value": v, "script": s})).collect();
     let rest = total - need - fee;
@@ -261,7 +312,7 @@ pub fn change_of(tx: &Value, txid: &str) -> Option<(String, u32, u64)> {
 /// Ein Angebot auf ARCADE senden (aus send_offer): genau das Angebot, dann beim Knoten einreichen
 pub fn send(tx: &Value, hexs: &str) -> Result<String, (u16, String)> {
     let t = checked(tx, hexs)?;
-    crate::arc::broadcast(hexs.trim()).map_err(|e| (502, format!("the ARCADE chain refused it: {e}")))?;
+    crate::arc::broadcast(hexs.trim()).map_err(|e| (502, crate::wallets::refused("the ARCADE chain", e)))?;
     // die txid kommt aus den signierten Bytes
     let txid = t.txid.to_hex();
     note(tx, &txid, false);
@@ -273,6 +324,22 @@ pub fn send(tx: &Value, hexs: &str) -> Result<String, (u16, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_user_may_choose_the_fee_for_one_request() {
+        let usual = fee_for(1, &[25, 25]);
+        // doppelter Satz = doppelte Gebuehr, danach gilt wieder der uebliche
+        assert_eq!(at_rate(crate::arc::NET, &json!(400), || Ok(fee_for(1, &[25, 25]))).unwrap(), 2 * usual);
+        assert_eq!(at_rate(crate::arc::NET, &json!(100), || Ok(fee_for(1, &[25, 25]))).unwrap(), usual / 2);
+        assert_eq!(at_rate(crate::arc::NET, &Value::Null, || Ok(fee_for(1, &[25, 25]))).unwrap(), usual);
+        assert_eq!(fee_for(1, &[25, 25]), usual);
+        // auch nach einem Fehler; unter dem Mindestsatz wird gar nicht erst gebaut
+        assert!(at_rate(crate::arc::NET, &json!(400), || Err::<(), _>((400, "nein".into()))).is_err());
+        assert_eq!(fee_for(1, &[25, 25]), usual);
+        for bad in [json!(99.9), json!(0), json!(-5), json!(1e12)] {
+            assert!(at_rate(crate::arc::NET, &bad, || -> Result<(), (u16, String)> { panic!("gebaut") }).is_err(), "{bad}");
+        }
+    }
 
     /// v1 arcade_outputs: bis 1028 Bytes Class C, darueber Class B - Marker und Datenschluessel genau wie v1
     /// (arcl/extract.rs = v1 extract.rs class_b_marker/class_b_keys), je 0.01, eigener Schluessel zuerst
@@ -307,6 +374,24 @@ mod tests {
         let sent = vec![mk("t1", ("aa".repeat(32), 0), ("bb".repeat(32), 1, 5000)), mk("t2", ("bb".repeat(32), 1), ("cc".repeat(32), 1, 4000))];
         merge_sent(&mut all, &sent, &s);
         assert_eq!(all, vec![("cc".repeat(32), 1, 4000)]);
+    }
+
+    /// Erst eine Nachricht, dann eine Zahlung aus dem Sendefeld, dann wieder eine Nachricht: das Wechselgeld der ersten ist
+    /// ausgegeben, das der Zahlung ist da (27.12.2026: "missing_coin")
+    #[test]
+    fn the_own_node_knows_what_is_left() {
+        let s = "76a914".to_string() + &"0c".repeat(20) + "88ac";
+        let (first, paid, gift) = ("e1".repeat(32), "e2".repeat(32), "e3".repeat(32));
+        let c = |t: &str, n: u32, sats: u64, conf: u64| json!({"txid": t, "vout": n, "sats": sats, "confirmations": conf, "coinbase": false});
+        let sent = [Sent { at: now(), height: None, txid: first.clone(), claim: None, script: s.clone(), spent: vec![("e0".repeat(32), 0)], change: Some((first.clone(), 1, 900)) }];
+        let there = [c("e4", 0, 50, 7), c(&paid, 1, 800, 0), c(&gift, 0, 70, 0)];
+        let change = [there[1].clone()];
+        assert_eq!(usable(&there, &change, &sent, &s, true), [("e4".to_string(), 0, 50), (paid.clone(), 1, 800)]);
+        // sieht der Knoten das Wechselgeld der Nachricht noch, bleibt es verfuegbar, auch wenn er es nicht als eigenes erkennt
+        let there = [c(&first, 1, 900, 0)];
+        assert_eq!(usable(&there, &[], &sent, &s, true), [(first.clone(), 1, 900)]);
+        // geliehen: dort weiss es nur diese Box
+        assert_eq!(usable(&[], &[], &sent, &s, false), [(first, 1, 900)]);
     }
 
     #[test]

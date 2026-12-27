@@ -142,7 +142,10 @@ ARCADE testnet ist die einzige Heimat des Admins. Pepecoin testnet und Kotia sin
   und der Faucet sind weg. `txread.rs` und `insc.rs` behalten das neutrale Tx-Lesen und die Inschrift-Regeln.
 - **Schreiben** (`arcpay.rs`, alles wie arcade-v1.20261130): Die Box baut die unsignierte Transaktion, der Browser
   signiert, die Box prüft das Angebot und reicht bei arcnode ein (`arcwrite::broadcast`).
-  - Gebühr: 2 × MIN_FEE_PER_KB = 0,002 tARC je kB, **anteilig** (`fee_for_size`).
+  - Gebühr: üblich 2 × MIN_FEE_PER_KB = 0,002 tARC je kB (200 sat/vByte), **anteilig** (`fee_for_size`). Seit 2026-12-27
+    ist das der Vorschlag: der Nutzer kann sie ändern, mindestens MIN_FEE_PER_KB (100 sat/vByte, `arcpay::at_rate`).
+  - Coins: bestätigte und das eigene Wechselgeld, auch solange es auf seinen Block wartet. Was davon noch da ist, sagt der
+    eigene Knoten (`arcpay::usable`).
   - Größe: wie `estimate_size`, 10 + 148 je Eingabe + (9 + Skript) je Ausgabe, Wechselgeld mitgezählt.
   - Mindestrest: DUST = 0,001.
   - Daten: Class C bis 1028 Bytes (`ARCADE_CLASS_C_MAX`). Darüber nimmt v1 Class B, arcpay lehnt ab.

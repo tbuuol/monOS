@@ -801,21 +801,58 @@ pub fn hashes_at(net: &str, height: u32) -> Vec<String> {
     ask_all(net, "getblockhash", json!([height])).iter().filter_map(|a| a["r"].as_str().map(|s| s.to_ascii_lowercase())).collect()
 }
 
-/// Eine signierte Transaktion an ALLE Teiler geben (Swaps: ein einzelner koennte sie annehmen und liegen lassen).
-/// Gut, sobald einer genau diese Transaktion nennt oder sie schon hat.
+/// Eine signierte Transaktion an ALLE Teiler zugleich geben (ein einzelner koennte sie annehmen und liegen lassen). Gut,
+/// sobald einer genau diese Transaktion nennt oder sie schon hat - die anderen bekommen sie im Hintergrund weiter, gewartet
+/// wird auf sie nicht (Website-Plan 2026-12-26, PFG2). Auch wenn das Netz ruht: sonst haenge eine Swap-Rueckzahlung.
 pub fn send_all(net: &str, hexs: &str) -> Result<String, String> {
     let l = lendable().iter().find(|l| l.net == net).ok_or("unknown chain")?;
     let raw = hex::decode(hexs).map_err(|_| "not a transaction")?;
     let t = Tx::parse_with(&raw, &l.params.format).map_err(|_| "transaction unreadable")?;
     let want = t.txid.to_hex();
-    let answers = ask_all(net, "sendrawtransaction", json!([hexs]));
-    sent(&answers, &want).map_err(|e| if e.is_empty() { format!("no arcade sharing {} answered", l.name) } else { e })?;
+    if !is_on(net) {
+        return Err(format!("borrowing {} is off (Admin: Chains)", l.name));
+    }
+    let peers: Vec<String> = sharers(net).into_iter().take(8).collect();
+    if peers.is_empty() {
+        return Err(format!("no linked arcade shares {} right now. Nothing was sent.", l.name));
+    }
+    let calls = vec![("sendrawtransaction".to_string(), json!([hexs]))];
+    let (tx, rx) = mpsc::channel();
+    for peer in peers {
+        let (net, calls, tx) = (net.to_string(), calls.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(ask_once(&peer, &net, &calls).map(|a| a.into_iter().next().unwrap_or(Value::Null)));
+        });
+    }
+    drop(tx);
+    first_yes(&rx, &want).map_err(|e| if e.is_empty() { format!("No arcade sharing {} answered. {}", l.name, crate::wallets::UNHEARD) } else { e })?;
     crate::lent::sent(net, &t);
     Ok(want)
 }
 
+/// Die erste Zusage zaehlt; abgelehnt ist erst, wenn alle geantwortet haben (jeder haelt seine eigene Frist). Err("") heisst:
+/// niemand hat geantwortet, oder nicht alle und keiner klar - dann weiss niemand, ob sie hinausging
+fn first_yes(rx: &mpsc::Receiver<Result<Value, String>>, want: &str) -> Result<(), String> {
+    let (mut said, mut silent) = (Vec::new(), false);
+    while let Ok(a) = rx.recv() {
+        match a {
+            Ok(a) if a.is_object() => said.push(a),
+            _ => silent = true,
+        }
+        if sent(&said, want).is_ok() {
+            return Ok(());
+        }
+    }
+    match sent(&said, want) {
+        Err(why) if !silent && !why.is_empty() => Err(why),
+        Err(why) if !why.is_empty() => Err(format!("{why} – and not every arcade answered. {}", crate::wallets::UNHEARD)),
+        _ => Err(String::new()),
+    }
+}
+
+/// Hat eine der Antworten genau diese Transaktion genommen? Sonst der Grund: der, den die meisten nennen
 fn sent(answers: &[Value], want: &str) -> Result<String, String> {
-    let mut why = String::new();
+    let mut why: Vec<(usize, String)> = Vec::new();
     for a in answers {
         if a["r"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(want)) {
             return Ok(want.to_string());
@@ -825,10 +862,14 @@ fn sent(answers: &[Value], want: &str) -> Result<String, String> {
             if e.contains("already in") || e.contains("already-in-mempool") || e.contains("already known") {
                 return Ok(want.to_string());
             }
-            why = e;
+            match why.iter_mut().find(|w| w.1 == e) {
+                Some(w) => w.0 += 1,
+                None => why.push((1, e)),
+            }
         }
     }
-    Err(why)
+    let most = why.iter().map(|w| w.0).max().unwrap_or(0);
+    Err(why.into_iter().find(|w| w.0 == most).map(|w| w.1).unwrap_or_default())
 }
 
 /// Ein Fork von ein paar Bloecken ist kein Widerspruch: so weit unter der Spitze wird verglichen, und nach so langer Zeit
@@ -993,6 +1034,28 @@ mod tests {
             g.offers.remove(p);
         }
         g.pool.remove("xpool");
+    }
+
+    /// G4 + PFG2: eine Zusage reicht, abgelehnt ist erst, wenn alle geantwortet haben, und Schweigen ist keine Absage
+    #[test]
+    fn one_yes_is_enough_and_silence_is_no_refusal() {
+        let ask = |answers: Vec<Result<Value, String>>| {
+            let (tx, rx) = mpsc::channel();
+            answers.into_iter().for_each(|a| tx.send(a).unwrap());
+            drop(tx);
+            first_yes(&rx, "AB")
+        };
+        let e = |m: &str| -> Result<Value, String> { Ok(json!({"e": {"code": -26, "message": m}})) };
+        let yes = || -> Result<Value, String> { Ok(json!({"r": "ab"})) };
+        assert_eq!(ask(vec![e("dust"), Err("timeout".into()), yes()]), Ok(()));
+        assert_eq!(ask(vec![e("txn-already-in-mempool")]), Ok(()));
+        assert_eq!(ask(vec![e("odd"), e("dust"), e("dust")]), Err("dust".into()), "what most of them say");
+        assert_eq!(ask(vec![Err("timeout".into()), Err("timeout".into())]), Err(String::new()));
+        assert_eq!(ask(vec![]), Err(String::new()));
+        let half = ask(vec![e("dust"), Err("timeout".into())]).unwrap_err();
+        assert!(half.starts_with("dust") && crate::wallets::unsure(&half), "{half}");
+        // eine andere Transaktion ist keine Zusage
+        assert!(ask(vec![Ok(json!({"r": "cd"}))]).is_err());
     }
 
     #[test]

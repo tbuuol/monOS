@@ -234,7 +234,9 @@ struct Lender;
 
 fn answer(a: &Value) -> Result<&Value, String> {
     if let Some(e) = a.get("e") {
-        return Err(format!("lender: {}", e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string())));
+        // [Kennzahl, Text] vom Knoten: der Text genuegt; "lender" nur, wenn wirklich ein Teiler antwortete
+        let t = e[1].as_str().or_else(|| e.as_str()).map_or_else(|| e.to_string(), str::to_string);
+        return Err(if own() { t } else { format!("lender: {t}") });
     }
     a.get("r").ok_or_else(|| "no answer".to_string())
 }
@@ -545,8 +547,13 @@ mod tests {
         assert_eq!(stage_of(&json!({"stage": "live", "height": 8, "net_height": 9})), Err((8, 9)));
         assert_eq!(stage_of(&json!({"stage": "init", "height": 8, "net_height": 3})), Err((8, 8)));
         let c = |t: &str, by: Value| json!({"address": "a", "txid": t, "vout": 1, "value": 5, "height": 7, "confirmations": 3, "coinbase": true, "script": "76", "spent_in_mempool": by});
-        assert_eq!(coins_of(&json!({"height": 9, "coins": [c("aa", Value::Null), c("bb", json!("cc"))]})),
+        assert_eq!(coins_of(&json!({"height": 9, "coins": [c("aa", Value::Null), c("bb", json!("cc"))]}), true),
             vec![json!({"txid": "aa", "vout": 1, "sats": 5, "confirmations": 3, "height": 7, "coinbase": true})]);
+        // ohne den Mempool: auch der dort ausgegebene, nicht der wartende
+        let mut young = c("dd", Value::Null);
+        young["confirmations"] = json!(0);
+        let r = coins_of(&json!({"height": 9, "coins": [c("aa", Value::Null), c("bb", json!("cc")), young]}), false);
+        assert_eq!(r.iter().map(|c| c["txid"].as_str().unwrap()).collect::<Vec<_>>(), ["aa", "bb"]);
     }
 
     #[test]
@@ -575,7 +582,7 @@ pub fn call(calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
 /// Ueber share::ask_node (HTTP/1.0), nicht wallets::share_batch: arcnode (tiny_http) schickt HTTP/1.1-Antworten ab 32 KiB
 /// in Stuecken (chunked), ein groesserer Block kaeme dort nicht an
 fn node(calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
-    crate::share::ask_node(NODE, calls).map_err(|e| format!("ARCADE node: {e}"))
+    crate::share::ask_node(NODE, calls).map_err(|e| crate::wallets::silent(NODE, &e))
 }
 
 fn node_one(method: &str, params: Value) -> Result<Value, String> {
@@ -599,12 +606,22 @@ fn stage_of(s: &Value) -> Result<(), (u64, u64)> {
 
 /// Die Coins einer Adresse am eigenen Knoten, in der Form von chainds getaddresscoins
 pub fn node_coins(address: &str) -> Result<Vec<Value>, String> {
-    Ok(coins_of(&node_one("getaddresscoins", json!([[address]]))?))
+    Ok(coins_of(&node_one("getaddresscoins", json!([[address]]))?, true))
 }
 
-/// Ohne die Coins, die eine wartende Transaktion schon ausgibt
-fn coins_of(r: &Value) -> Vec<Value> {
-    r["coins"].as_array().into_iter().flatten().filter(|c| c["spent_in_mempool"].is_null())
+/// Der eigene Knoten fuer waiting.rs, gefragt und beantwortet wie chaind: `getaddresscoins [adresse, false]` ist der Stand
+/// ohne den Mempool
+pub fn ask(method: &str, q: Value) -> Result<Value, String> {
+    if method != "getaddresscoins" {
+        return node_one(method, q);
+    }
+    Ok(json!({"coins": coins_of(&node_one(method, json!([[q[0]]]))?, q[1] != false)}))
+}
+
+/// `with_pool`: ohne die Coins, die eine wartende Transaktion schon ausgibt, und mit denen, die sie bringt; sonst wie im
+/// letzten Block
+fn coins_of(r: &Value, with_pool: bool) -> Vec<Value> {
+    r["coins"].as_array().into_iter().flatten().filter(|c| if with_pool { c["spent_in_mempool"].is_null() } else { c["confirmations"] != 0 })
         .map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["value"], "confirmations": c["confirmations"], "height": c["height"], "coinbase": c["coinbase"]}))
         .collect()
 }

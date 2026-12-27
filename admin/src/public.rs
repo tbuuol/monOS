@@ -181,8 +181,15 @@ struct Req<'a> {
 
 type Out = (u16, Value, Option<String>); // Status, Antwort, Set-Cookie
 
+/// Eine Absage. "unsure": der Knoten schwieg - beim Senden weiss dann niemand, ob die Zahlung hinausging, und die Seite sieht
+/// nach (/api/txstate), statt "try again" zu sagen (Website-Plan 2026-12-26, G9)
 fn bad(code: u16, msg: impl Into<String>) -> Out {
-    (code, json!({"error": msg.into()}), None)
+    let msg = msg.into();
+    let mut v = json!({"error": msg});
+    if crate::wallets::unsure(&msg) {
+        v["unsure"] = json!(true);
+    }
+    (code, v, None)
 }
 fn ok(v: Value) -> Out {
     (200, v, None)
@@ -299,17 +306,23 @@ fn me(app: &App, p: &Pub, pk: &str) -> Out {
     let Some(a) = p.accounts.lock().unwrap().get(pk).cloned() else { return bad(401, "please sign in") };
     // das Konto in Kotia-Form (derselbe Schluessel, home.rs)
     let addr = crate::home::norm(a["address"].as_str().unwrap_or(""));
-    // der Name: die IP, die das Konto am laengsten haelt (MoonBrix, names.rs)
-    let held = crate::names::tag_of(app, &addr);
-    let (conf, unconf) = match crate::wallets::coins_on(app, crate::mbx::NET, &addr) {
-        Ok(u) => (
-            u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) > 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>(),
-            u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) == 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>(),
-        ),
-        Err(_) => (0, 0),
+    // der Name: die IP, die das Konto am laengsten haelt (MoonBrix, names.rs). Ohne Antwort der letzte bekannte, und
+    // "name_unknown" sagt, dass es vielleicht einen gibt
+    let (held, unknown) = match crate::names::look(&addr) {
+        Ok(n) => (n, false),
+        Err(n) => (n, true),
     };
-    let guest = if held.is_none() { json!(guest_name(&addr)) } else { Value::Null };
-    ok(json!({"pubkey": pk, "tag": held, "held": held, "guest": guest, "address": addr, "confirmed": conf, "unconfirmed": unconf,
+    // Antwortet der Knoten nicht, ist das Guthaben unbekannt (null) und nicht 0 (Website-Plan 2026-12-26, K2)
+    let (conf, unconf, silent) = match crate::wallets::coins_on(app, crate::mbx::NET, &addr) {
+        Ok(u) => (
+            json!(u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) > 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>()),
+            json!(u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) == 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>()),
+            Value::Null,
+        ),
+        Err(e) => (Value::Null, Value::Null, json!(e)),
+    };
+    let guest = if held.is_none() && !unknown { json!(guest_name(&addr)) } else { Value::Null };
+    ok(json!({"pubkey": pk, "tag": held, "held": held, "guest": guest, "name_unknown": unknown, "address": addr, "confirmed": conf, "unconfirmed": unconf, "silent": silent,
         "names_ready": crate::names::ready(app), "home": crate::home::describe(),
         "apps": {"test": address_on(&a, "test"), "arctest": address_on(&a, crate::arc::NET)}}))
 }
@@ -376,7 +389,17 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             ok(json!({"nonce": nonce, "message": login_message(p, &nonce)}))
         }
         // die Apps, die der Betreiber eingeschaltet hat (oeffentlich, ohne Anmeldung)
-        ("GET", "/api/apps") => ok(crate::apps::public_list(app)),
+        // find=: eine App zu ihrer Kennung oder zu einer Karte, auch der einer aelteren Version (alte Links, D10)
+        ("GET", "/api/apps") => match r.query.split('&').find_map(|kv| kv.strip_prefix("find=")) {
+            Some(t) => {
+                let mut a = crate::apps::find(app, &crate::explorer::pct_decode(t)).unwrap_or(Value::Null);
+                if let Some(l) = a["id"].as_str().and_then(|id| crate::apps::listed(app)["apps"].as_array()?.iter().find(|x| x["id"] == id).cloned()) {
+                    a = l;
+                }
+                ok(json!({"app": a}))
+            }
+            None => ok(crate::apps::listed(app)),
+        },
         // der oeffentliche Feed (social.rs): jeder darf lesen; angemeldet steht dabei, was von einem selbst ist
         ("GET", x) if x.starts_with("/api/social/") => {
             if !p.limit(&format!("feed:{}", r.ip), 1200, 3600) {
@@ -446,7 +469,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             }
             // Speicher eingeschriebener Seiten (pagestore.rs), vom App-Fenster fuer die Seite gefragt
             if let Some(t) = path.strip_prefix("/api/storage/") {
-                let t = t.to_ascii_lowercase();
+                let t = crate::explorer::pct_decode(t);
                 return match r.method {
                     "GET" => match crate::pagestore::items(app, &pk, &t) { Ok(i) => ok(json!({"ok": true, "items": i})), Err(e) => bad(400, e) },
                     "POST" => match crate::pagestore::op(app, &pk, &t, r.body) {
@@ -501,10 +524,12 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 let key = p.accounts.lock().unwrap()[pk.as_str()]["test_pub"].as_str().and_then(|k| hex::decode(k).ok());
                 let res = match rest.split_once('/') {
                     // Arbeit an einem Repo (repoask.rs): dieselbe Karte, bis zu zwei Transaktionen
-                    Some((id, "build")) if crate::repoask::has(id) => crate::repoask::build(app, &pk, id),
+                    // `rate`: der Satz des Nutzers auf ARCADE, wo die Gebuehr beim Bau feststeht (arcpay.rs)
+                    Some((id, "build")) => crate::arcpay::at_rate(crate::arc::NET, &r.body["rate"], || {
+                        if crate::repoask::has(id) { crate::repoask::build(app, &pk, id) } else { crate::sendreq::build(app, &pk, id, key.as_deref(), r.body) }
+                    }),
                     Some((id, "send")) if crate::repoask::has(id) => crate::repoask::send(app, &pk, id, r.body),
                     Some((id, "deny")) if crate::repoask::has(id) => crate::repoask::deny(app, &pk, id),
-                    Some((id, "build")) => crate::sendreq::build(app, &pk, id, key.as_deref(), r.body),
                     Some((id, "send")) => crate::sendreq::send(app, &pk, id, r.body),
                     Some((id, "deny")) => crate::sendreq::deny(app, &pk, id),
                     _ => Err((404, "unknown".to_string())),
@@ -552,7 +577,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     return bad(409, "sign in again: this app needs your wallet of its own chain");
                 };
                 let w = crate::claim::Who { account: &pk, address: &me, net, page: &page };
-                return match crate::claim::api(app, &w, op, r.body) {
+                return match crate::arcpay::at_rate(net, &r.body["rate"], || crate::claim::api(app, &w, op, r.body)) {
                     Ok(v) => ok(v),
                     Err((c, e)) => bad(c, e),
                 };
@@ -778,6 +803,27 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                         Err(e) => bad(400, e),
                     }
                 }
+                // ging diese Transaktion hinaus? (waiting.rs, PB2)
+                ("GET", "/api/txstate") => {
+                    let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or("");
+                    if !p.limit(&format!("txstate:{pk}"), 1200, 3600) {
+                        return bad(429, "too many requests");
+                    }
+                    match crate::waiting::state(q("chain="), q("txid=")) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(503, e),
+                    }
+                }
+                // wartet diese Zahlung schon auf ihren Block? (waiting.rs, LW1)
+                ("POST", "/api/paying") => {
+                    if !p.limit(&format!("paying:{pk}"), 1200, 3600) {
+                        return bad(429, "too many requests");
+                    }
+                    match crate::waiting::api(r.body) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(400, e),
+                    }
+                }
                 // ... ein vom Browser kodierter Befehl als Angebot (gesendet ueber /api/chainsend) und die Coins fuer die
                 // Teile einer grossen Datei (mbx::split)
                 ("POST", "/api/mbtx" | "/api/mbsplit") => {
@@ -843,15 +889,26 @@ const PUBLIC_WORKERS: usize = 16;
 fn only_reads(method: &str, path: &str) -> bool {
     match method {
         "GET" => {
-            matches!(path, "/api/home" | "/api/apps" | "/api/me" | "/api/chainparams" | "/api/feehint" | "/api/wallets" | "/api/coins" | "/api/mweb"
+            matches!(path, "/api/home" | "/api/apps" | "/api/me" | "/api/chainparams" | "/api/feehint" | "/api/txstate" | "/api/wallets" | "/api/coins" | "/api/mweb"
                 | "/api/dust" | "/api/payto" | "/api/faucet" | "/api/swaps" | "/api/omni/status")
                 || path.strip_prefix("/api/arc/").is_some_and(|op| {
                     matches!(op, "me" | "msgs" | "waiting" | "name" | "payto" | "profile" | "follows" | "search" | "contacts")
                 })
                 || path.starts_with("/api/social/")
         }
-        "POST" => matches!(path, "/api/wallets" | "/api/mb" | "/api/old/find" | "/api/omni/wallet" | "/api/omni/q" | "/api/ord/view"
+        "POST" => matches!(path, "/api/wallets" | "/api/mb" | "/api/paying" | "/api/old/find" | "/api/omni/wallet" | "/api/omni/q" | "/api/ord/view"
             | "/api/ord/content" | "/api/ord/check" | "/api/ord/mapblock"),
+        _ => false,
+    }
+}
+
+/// Senden auf eine geliehene Kette wartet auf fremde Arcades, bis zu einer Minute: das haelt keinen anderen auf (Website-Plan
+/// 2026-12-26, G3 - nur das, alles andere bleibt nacheinander). Doppelt senden kann es nicht: das Angebot nimmt pay_send
+/// heraus, bevor es sendet.
+fn waits_for_others(app: &App, r: &Req) -> bool {
+    r.method == "POST" && match r.path {
+        "/api/chainsend" => r.body["offer"].as_str().is_some_and(|id| crate::wallets::offer_is_lent(app, id)),
+        "/api/swaps/locksend" | "/api/swaps/sign" => crate::swaps::sends_lent(app, r.path, r.body),
         _ => false,
     }
 }
@@ -875,7 +932,7 @@ fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http:
         let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
         let r = Req { method: req.method().as_str(), path, query, body: &body, ip: if ip.is_empty() { "lokal".into() } else { ip }, cookie };
         let (code, v, set) = {
-            let _one_at_a_time = (!only_reads(r.method, r.path)).then(|| route_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            let _one_at_a_time = (!only_reads(r.method, r.path) && !waits_for_others(app, &r)).then(|| route_lock.lock().unwrap_or_else(|e| e.into_inner()));
             route(app, p, &r)
         };
         let mut resp = tiny_http::Response::from_string(v.to_string())
@@ -970,7 +1027,7 @@ mod login_tests {
     /// anderen; ein Weg, den es nicht gibt, auch
     #[test]
     fn only_questions_run_side_by_side() {
-        for (m, p) in [("GET", "/api/me"), ("GET", "/api/coins"), ("POST", "/api/wallets"), ("POST", "/api/mb"), ("GET", "/api/feehint"),
+        for (m, p) in [("GET", "/api/me"), ("GET", "/api/coins"), ("POST", "/api/wallets"), ("POST", "/api/mb"), ("POST", "/api/paying"), ("GET", "/api/feehint"), ("GET", "/api/txstate"),
             ("GET", "/api/arc/msgs"), ("GET", "/api/social/feed_posts"), ("POST", "/api/ord/view"), ("POST", "/api/omni/q")] {
             assert!(only_reads(m, p), "{m} {p} liest nur");
         }

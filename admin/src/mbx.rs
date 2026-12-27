@@ -35,6 +35,11 @@ pub fn call(method: &str, params: Value) -> Result<Value, String> {
     crate::wallets::share_rpc(port()?, method, params)
 }
 
+/// Dieselbe Frage kurz (wallets.rs share_quick): Stand und Namen fragt jede offene Seite, sie duerfen niemanden aufhalten
+pub fn quick(method: &str, params: Value) -> Result<Value, String> {
+    crate::wallets::share_quick(port()?, method, params)
+}
+
 /// Die Ketten mit MoonBrix in dieser Reihenfolge (Apps: Kotia zuerst; Upload nur hierhin, Nutzer 2026-12-19 H1)
 // "ltc" = Litecoin main (Nutzer 2026-12-20: MoonBrix-Index auf ltcmain, Aktivierung sendet er selbst)
 // "btc" (Nutzer 2026-12-25): bis zur Aktivierung zeigt die Seite Karte und Reiter nur seinem Konto
@@ -46,6 +51,9 @@ pub fn call_on(net: &str, method: &str, params: Value) -> Result<Value, String> 
         return Err(format!("MoonBrix does not run on {net} here"));
     }
     let port = crate::wallets::own_port(net).ok_or_else(|| format!("the {net} node does not run here"))?;
+    if matches!(method, "mb_status" | "mb_owner") {
+        return crate::wallets::share_quick(port, method, params);
+    }
     crate::wallets::share_rpc(port, method, params)
 }
 
@@ -69,12 +77,12 @@ pub fn read(net: Option<&str>, method: &str, params: Value) -> Result<Value, Str
         return Err("unknown MoonBrix method".into());
     }
     let net = net.unwrap_or(NET);
-    let mut v = call_on(net, method, params)?;
+    let mut v = call_on(net, method, params).map_err(|e| crate::wallets::plain(net, &e))?;
     // mb_status: dazu die Spitze der Kette, damit die Seite sieht, ob MoonBrix schon bis oben gelesen hat (eine
     // Aktivierung zaehlt nur, wenn vorher keine andere stand - erst nach dem Aufholen sicher zu sagen)
     if method == "mb_status" && v.is_object() {
         if let Some(port) = crate::wallets::own_port(net) {
-            v["tip"] = crate::wallets::share_rpc(port, "getblockcount", json!([])).unwrap_or(Value::Null);
+            v["tip"] = crate::wallets::share_quick(port, "getblockcount", json!([])).unwrap_or(Value::Null);
         }
     }
     Ok(v)
@@ -101,7 +109,15 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         return Err("This command needs Taproot, which Kotia does not have.".into());
     }
     let mut outputs: Vec<Value> = placed["scripts"].as_array().cloned().unwrap_or_default().into_iter().map(|s| json!({"value": 0, "script": s})).collect();
-    for p in b["pay"].as_array().cloned().unwrap_or_default() {
+    let pays = b["pay"].as_array().cloned().unwrap_or_default();
+    // dieselbe Zahlung ist schon unterwegs (anderes Geraet, neu geladene Seite): nicht noch einmal (LW1)
+    if let (Some(to), Some(from)) = (pays.first().and_then(|p| p["to"].as_str()), crate::home::home_address(account)) {
+        let p = crate::wallets::params(NET).ok_or("unknown chain")?;
+        if let Some(t) = crate::waiting::same_command(&|m, q| call(m, q), p, &from, to, &payload)? {
+            return Err(crate::waiting::already(&t.txid.to_hex()));
+        }
+    }
+    for p in pays {
         let to = p["to"].as_str().unwrap_or("");
         let v = p["value"].as_u64().ok_or("pay: value missing")?;
         let s = crate::home::script_of(to).ok_or_else(|| format!("{to} is not a Kotia address."))?;
@@ -211,6 +227,15 @@ pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, p
         return Err("The first transaction is not in the mempool (yet): its change cannot be spent.".into());
     }
     coins.sort_by_key(|c| (!from_parent(c), std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0))));
+    // reicht das bestaetigte Geld nicht, zaehlt danach auch das eigene Wechselgeld, das noch auf seinen Block wartet (D4)
+    let sum = |l: &[Value]| l.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
+    if sum(&coins) < need + fee {
+        let p = crate::wallets::params(NET).ok_or("unknown chain")?;
+        let mut more = crate::waiting::change(&|m, q| call(m, q), p, &from, &|_| {})?;
+        more.retain(|c| !coins.iter().any(|k| k["txid"] == c["txid"] && k["vout"] == c["vout"]));
+        more.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
+        coins.extend(more);
+    }
     let (mut inputs, mut total) = (Vec::new(), 0u64);
     for c in &coins {
         inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]}));
@@ -220,8 +245,8 @@ pub fn fund_after(app: &App, account: &str, mut outputs: Vec<Value>, fee: u64, p
         }
     }
     if inputs.is_empty() || total < need + fee {
-        return Err(format!("Not enough KOT on {from}: {} needed (with fee). Coins from staking (P2PK) do not count: send them to {from} first.",
-            crate::fmt_pep(need + fee)));
+        let there = crate::wallets::coins_on(app, NET, &from).unwrap_or_default();
+        return Err(format!("Not enough KOT on {from}: {} needed (with fee), {} free.{}", crate::fmt_pep(need + fee), crate::fmt_pep(total), crate::waiting::note(&there, &coins, "KOT")));
     }
     let change = total - need - fee;
     if change >= dust {

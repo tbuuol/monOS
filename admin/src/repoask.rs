@@ -390,6 +390,15 @@ pub fn send(app: &App, account: &str, id: &str, b: &Value) -> Out {
         return Err((409, "this request is already answered".into()));
     }
     let again = |e: String| {
+        if crate::wallets::unsure(&e) {
+            // der Knoten schwieg beim Senden: vielleicht ging es hinaus. Dann fragt die Bitte nicht noch einmal
+            change(id, |x| {
+                x.state = "failed";
+                x.step.clear();
+                x.error = "the ARCADE node went silent while sending: look at the repository before you try again".into();
+            });
+            return (502, e);
+        }
         // nichts gesendet: die Bitte wartet weiter, von vorn
         change(id, |x| {
             x.status = "pending";
@@ -406,7 +415,7 @@ pub fn send(app: &App, account: &str, id: &str, b: &Value) -> Out {
         return Ok(json!({"ok": true, "txid": txid}));
     };
     for (bytes, _) in &j.blobs {
-        arc::put_blob(bytes).map_err(&again)?;
+        arc::put_blob(bytes).map_err(|e| again(crate::wallets::plain(arc::NET, &e)))?;   // hier ist noch nichts gesendet
     }
     arc::broadcast(&fhex).map_err(again)?;
     arcpay::note(&ftx, &ftxid, true);

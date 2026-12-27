@@ -114,8 +114,8 @@ fn pushes(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// v1 legs.rs price: 10 + 148 je Eingabe + Ausgaben, hoechstens 20 Bytes je Unterschriftspruefung; dazu die kleinste
-/// Ausgabe fuer jede, die darunter liegt
-fn price(inputs: usize, outs: &[(u64, Vec<u8>)], change: bool) -> u64 {
+/// Ausgabe fuer jede, die darunter liegt. `per_kb`: der Satz; den eigenen Anteil waehlt der Nutzer (Nutzer 2026-12-26)
+fn price(inputs: usize, outs: &[(u64, Vec<u8>)], change: bool, per_kb: u64) -> u64 {
     let (mut raw, mut checks) = (10 + 148 * inputs, 0);
     for (_, s) in outs {
         raw += 8 + crate::varint(s.len()).len() + s.len();
@@ -126,13 +126,13 @@ fn price(inputs: usize, outs: &[(u64, Vec<u8>)], change: bool) -> u64 {
         checks += 1;
     }
     let small = outs.iter().filter(|(v, s)| s.first() != Some(&0x6a) && *v > 0 && *v < DUST).count() as u64;
-    (raw.max(checks * 20) as u64 * FEE_PER_KB).div_ceil(1000) + small * DUST
+    (raw.max(checks * 20) as u64 * per_kb).div_ceil(1000) + small * DUST
 }
 
 /// Was der Verkaeufer fuer die fertige Transaktion zuruecklegt (v1 swap_fee): drei Eingaben, zwei P2PKH, die Daten
 fn swap_fee(data: &[u8]) -> u64 {
     let p2pkh = [&[0x76, 0xa9, 20][..], &[0; 20], &[0x88, 0xac]].concat();
-    price(3, &[(0, p2pkh.clone()), (0, p2pkh), (0, data.to_vec())], false)
+    price(3, &[(0, p2pkh.clone()), (0, p2pkh), (0, data.to_vec())], false, FEE_PER_KB)
 }
 
 /// Ein Los, wie der Schluessel des Topfs es unterschrieben hat
@@ -202,6 +202,7 @@ fn complete(l: &Lot, kind_token: bool, price_: u64, me: &[u8], coins: &[(String,
         tx.outs.push((DUST, me.to_vec()));
     }
     let need = price_ + if kind_token { DUST } else { 0 };
+    let fee = |ins: usize, outs: &[(u64, Vec<u8>)], change: bool| price(ins, outs, change, crate::arcpay::per_kb(FEE_PER_KB));
     let mut coins: Vec<_> = coins.iter().collect();
     coins.sort_by_key(|c| c.2);
     let (mut mine, mut have) = (Vec::new(), 0u64);
@@ -209,13 +210,13 @@ fn complete(l: &Lot, kind_token: bool, price_: u64, me: &[u8], coins: &[(String,
         tx.ins.push((c.0.clone(), c.1));
         mine.push(c.2);
         have += c.2;
-        if have >= need + price(tx.ins.len(), &tx.outs, true) {
+        if have >= need + fee(tx.ins.len(), &tx.outs, true) {
             break;
         }
     }
-    let (with, without) = (price(tx.ins.len(), &tx.outs, true), price(tx.ins.len(), &tx.outs, false));
+    let (with, without) = (fee(tx.ins.len(), &tx.outs, true), fee(tx.ins.len(), &tx.outs, false));
     if have < need + without || mine.is_empty() {
-        return Err(format!("not enough coins to claim it: it needs about {}", crate::fmt_pep(need + price(tx.ins.len().max(3), &tx.outs, false))));
+        return Err(format!("not enough coins to claim it: it needs about {}", crate::fmt_pep(need + fee(tx.ins.len().max(3), &tx.outs, false))));
     }
     let left = have.saturating_sub(need + with);
     if left >= DUST {
@@ -483,7 +484,12 @@ fn coins(app: &App, w: &Who) -> Result<Vec<(String, u32, u64)>, (u16, String)> {
     if w.net == crate::arc::NET {
         return crate::arcpay::spendable(app, w.address).map_err(|e| (503, e));
     }
-    Ok(crate::wallets::spendable(app, w.net, w.address).map_err(|e| (503, e))?.iter()
+    let mut list = crate::wallets::spendable(app, w.net, w.address).map_err(|e| (503, e))?;
+    if list.is_empty() {
+        // die Gebuehr darf auch aus eigenem Wechselgeld kommen, das noch auf seinen Block wartet
+        list = crate::wallets::waiting_change(w.net, w.address).map_err(|e| (503, e))?;
+    }
+    Ok(list.iter()
         .filter_map(|c| Some((c["txid"].as_str()?.to_string(), c["vout"].as_u64()? as u32, c["sats"].as_u64()?))).collect())
 }
 
@@ -544,7 +550,13 @@ fn send(app: &App, w: &Who, b: &Value) -> Out {
     let hexs = hex::encode(&raw);
     let txid = hex::encode(crate::dsha(&raw).iter().rev().copied().collect::<Vec<_>>());
     let sent = if o.net == crate::arc::NET { crate::arc::broadcast(&hexs).map(|_| crate::arcpay::note(&o.offer, &txid, false)) } else { crate::wallets::broadcast_own(o.net, &hexs) };
-    sent.map_err(|e| (502, if e.contains("spent") || e.contains("conflict") { "the claim was refused: that lot was just taken".to_string() } else { format!("the network refused it: {e}") }))?;
+    if let Err(e) = sent {
+        // schwieg der Knoten, sieht das Fenster mit dieser Nummer nach, was daraus wurde; die Bitte bleibt so lange stehen
+        if crate::wallets::unsure(&e) {
+            return Ok(json!({"ok": true, "txid": txid, "piece": o.what, "lot": o.lot, "unsure": true}));
+        }
+        return Err((502, if e.contains("spent") || e.contains("conflict") { "the claim was refused: that lot was just taken".to_string() } else { format!("the network refused it: {e}") }));
+    }
     with(|m| m.remove(id));
     crate::log(&format!("Gewinn abgeholt: {} ({txid})", o.what));
     Ok(json!({"ok": true, "txid": txid, "piece": o.what, "lot": o.lot}))
@@ -600,7 +612,10 @@ mod tests {
             assert_eq!(2_000_000 + mine.iter().sum::<u64>(), paid + fee);
             // der Topf bekommt seine zwei Muenzen und den Preis, auf den Satoshi
             assert_eq!(tx.outs.iter().filter(|o| o.1 == ps).map(|o| o.0).sum::<u64>(), 2_000_000 + 5_000_000);
-            assert_eq!((fee, change), (price(tx.ins.len(), &tx.outs[..tx.outs.len() - 1], true), Some(tx.outs.len() - 1)));
+            assert_eq!((fee, change), (price(tx.ins.len(), &tx.outs[..tx.outs.len() - 1], true, FEE_PER_KB), Some(tx.outs.len() - 1)));
+            // der Satz des Nutzers gilt nur fuer das, was er dazulegt
+            let low = crate::arcpay::at_rate(crate::arc::NET, &json!(200), || complete(&l, token, 5_000_000, &me, &coins).map_err(|e| (400, e))).unwrap();
+            assert_eq!(low.2, price(low.0.ins.len(), &low.0.outs[..low.0.outs.len() - 1], true, 200_000));
             assert!(complete(&l, token, 5_000_000, &me, &coins[..1]).is_err());
             assert!(complete(&l, token, 5_000_000, &me, &[]).is_err());
         }

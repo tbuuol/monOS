@@ -58,6 +58,7 @@ pub struct Ask {
     pub what: String,  // token, market, state: was die Bitte tut, in den Worten des Ledgers
     pub plan: Value,   // und die Frage an ihn: {op, args}, beim Bau und beim Senden noch einmal gestellt
     pub fee: u64,
+    pub tried: u64, // wann gesendet wurde, als der Knoten dabei schwieg ("approved" mit txid)
 }
 
 impl Ask {
@@ -74,7 +75,7 @@ impl Ask {
             to: s("to")?, to_address: s("to_address")?, amount: s("amount")?, sats: v["sats"].as_u64()?,
             inscription: s("inscription")?, name: s("name")?, label: s("label")?, note: s("note")?, r#ref: s("ref")?,
             status: s("status")?, txid: s("txid")?, error: s("error")?, created: v["created"].as_u64()?, offer: String::new(),
-            what: s("what").unwrap_or_default(), plan: v["plan"].clone(), fee: v["fee"].as_u64().unwrap_or(0),
+            what: s("what").unwrap_or_default(), plan: v["plan"].clone(), fee: v["fee"].as_u64().unwrap_or(0), tried: 0,
         })
     }
 }
@@ -294,7 +295,7 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
         id: String::new(), account: t.account.clone(), address: t.address.clone(), net: t.net, card: t.card.clone(), page: t.page.clone(),
         kind, to: to.chars().take(120).collect(), to_address, amount: amount.chars().take(40).collect(), sats, inscription, name,
         label: clip("label", 60), note: clip("note", 140), r#ref, status: "pending".into(), txid: String::new(), error: String::new(),
-        created: now(), offer: String::new(), what, plan, fee: 0,
+        created: now(), offer: String::new(), what, plan, fee: 0, tried: 0,
     })
 }
 
@@ -320,7 +321,7 @@ pub fn file_credit(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Val
         id: String::new(), account: t.account.clone(), address: t.address.clone(), net: t.net, card: t.card.clone(), page: t.page.clone(),
         kind: "credit".into(), to: to.into(), to_address: to.into(), amount: crate::fmt_pep(sats), sats, inscription: String::new(), name: memo.into(),
         label: b["label"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(60).collect(), note: String::new(), r#ref: String::new(),
-        status: "pending".into(), txid: String::new(), error: String::new(), created: now(), offer: String::new(), what: String::new(), plan: Value::Null, fee: 0,
+        status: "pending".into(), txid: String::new(), error: String::new(), created: now(), offer: String::new(), what: String::new(), plan: Value::Null, fee: 0, tried: 0,
     })
 }
 
@@ -337,7 +338,7 @@ pub fn file_plan(app: &App, t: &crate::viewer::Ticket, kind: &str, op: &str, arg
         id: String::new(), account: t.account.clone(), address: t.address.clone(), net: t.net, card: t.card.clone(), page: t.page.clone(),
         kind: kind.into(), to: to.clone(), to_address: to, amount: String::new(), sats, inscription: String::new(), name: String::new(),
         label: String::new(), note: String::new(), r#ref: String::new(), status: "pending".into(), txid: String::new(), error: String::new(),
-        created: now(), offer: String::new(), what: v["what"].as_str().unwrap_or("").into(), plan, fee: 0,
+        created: now(), offer: String::new(), what: v["what"].as_str().unwrap_or("").into(), plan, fee: 0, tried: 0,
     });
     if !v["updates"].is_null() {
         r["updates"] = v["updates"].clone();
@@ -376,8 +377,35 @@ pub fn new_id() -> String {
     base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b)
 }
 
+/// Bitten, bei denen der Knoten beim Senden schwieg: nachsehen, ob die Zahlung hinausging. Bis das klar ist, wird nicht noch
+/// einmal gefragt; gesendet wird hier nie etwas (Website-Plan 2026-12-26, PB2)
+fn settle(app: &App, want: impl Fn(&Ask) -> bool) {
+    let open: Vec<Ask> = with(app, |s| s.rows.values().filter(|a| a.status == "approved" && !a.txid.is_empty() && want(a)).cloned().collect());
+    for a in open {
+        let Ok(v) = crate::waiting::state(a.net, &a.txid) else { continue };
+        match went(&v, now().saturating_sub(a.tried)) {
+            Some(true) => set(app, &a.id, |x| x.status = "sent".into()),
+            Some(false) => set(app, &a.id, |x| {
+                x.status = "pending".into();
+                x.txid.clear();
+            }),
+            None => {}
+        }
+    }
+}
+
+/// Ging sie hinaus? Der Knoten kennt sie: ja. Er kennt sie nach einer Minute sicher nicht: nein. Sonst: noch offen
+fn went(state: &Value, age: u64) -> Option<bool> {
+    if state["known"] == true {
+        Some(true)
+    } else {
+        (state["sure"] == true && age > 60).then_some(false)
+    }
+}
+
 /// GET /r/send/<id>: wie die Bitte steht (mit Bestaetigungen, wenn gesendet)
 pub fn status(app: &App, id: &str) -> (u16, Value) {
+    settle(app, |a| a.id == id);
     let Some(a) = with(app, |s| s.rows.get(id).cloned()) else { return (404, json!({"error": "no such request"})) };
     let conf = if a.status == "sent" && !a.txid.is_empty() {
         appchain::confirmations(a.net, &a.txid)
@@ -391,6 +419,7 @@ pub fn status(app: &App, id: &str) -> (u16, Value) {
 
 /// Die offenen Bitten dieser App an dieses Konto
 pub fn waiting(app: &App, account: &str, card: &str) -> Value {
+    settle(app, |a| a.account == account && a.card == card);
     let mut rows: Vec<Ask> = with(app, |s| s.rows.values().filter(|a| a.account == account && a.card == card && a.status == "pending").cloned().collect());
     rows.sort_by_key(|a| a.created);
     json!({"requests": rows.iter().map(|a| for_window(app, a)).collect::<Vec<_>>()})
@@ -478,6 +507,15 @@ pub fn send(app: &App, account: &str, id: &str, b: &Value) -> Result<Value, (u16
             crate::log(&format!("App-Bitte {} gesendet: {txid}", a.kind));
             Ok(json!({"ok": true, "txid": txid}))
         }
+        Err((c, e)) if crate::wallets::unsure(&e) => {
+            // der Knoten schwieg: ob sie hinausging, klaert `settle`
+            set(app, id, |x| {
+                x.txid = b["hex"].as_str().and_then(|h| crate::swaps::txid_of(a.net, h.trim()).ok()).unwrap_or_default();
+                x.fee = fee;
+                x.tried = now();
+            });
+            Err((c, e))
+        }
         Err((c, e)) => {
             // nicht gesendet: die Bitte wartet weiter (z. B. falsches Passwort, neu signieren)
             set(app, id, |x| x.status = "pending".into());
@@ -515,6 +553,15 @@ fn fail(app: &App, id: &str, why: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_payment_nobody_answered_for_is_looked_up_first() {
+        let v = |known: bool, sure: bool| json!({"known": known, "height": null, "sure": sure});
+        assert_eq!(went(&v(true, true), 0), Some(true));
+        // gleich danach kann der Knoten sie noch annehmen; erst nach einer Minute gilt sein Nein
+        assert_eq!((went(&v(false, true), 5), went(&v(false, true), 61)), (None, Some(false)));
+        assert_eq!(went(&v(false, false), 9999), None, "geliehen: ein Nein ist keines");
+    }
 
     #[test]
     fn amounts() {

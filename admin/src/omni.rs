@@ -126,6 +126,8 @@ pub trait Node {
     fn call(&self, method: &str, params: Value) -> Result<Value, String>;
     /// unverbrauchte Muenzen einer Adresse (wie /api/coins: txid, vout, sats, confirmations, height, coinbase)
     fn coins(&self, address: &str) -> Result<Vec<Value>, String>;
+    /// was der Kaeufer dem Verkaeufer schon bezahlt hat und noch wartet (`paying`)
+    fn paying(&self, buyer: &str, seller: &str) -> Result<(u64, Option<String>), String>;
 }
 
 struct Live<'a> {
@@ -139,6 +141,10 @@ impl Node for Live<'_> {
     }
     fn coins(&self, address: &str) -> Result<Vec<Value>, String> {
         crate::wallets::coins_on(self.app, site().net, address)
+    }
+    fn paying(&self, buyer: &str, seller: &str) -> Result<(u64, Option<String>), String> {
+        let p = crate::wallets::params(site().net).ok_or("unknown chain")?;
+        paying(site().net, &|m, q| self.call(m, q), p, buyer, seller)
     }
 }
 
@@ -585,6 +591,26 @@ pub fn mark_output() -> Result<(u64, Vec<u8>), String> {
         }
         None => Ok((0, marker_script())),
     }
+}
+
+/// Ist das eine DEx-Zahlung: die Kennzeichnung (Exodus bzw. leerer Marker), aber keine Nutzlast (OP_RETURN mit mehr als dem
+/// Marker, oder Multisig = Class B)?
+fn is_dex_payment(t: &arcade_chain::Tx) -> bool {
+    let Ok((_, mark)) = mark_output() else { return false };
+    let payload = |s: &[u8]| (s.first() == Some(&0x6a) && s != marker_script().as_slice() && s.windows(OMNI_MARKER.len()).any(|w| w == OMNI_MARKER)) || crate::msgs::multisig_keys(s).is_some();
+    t.outputs.iter().any(|o| o.script_pubkey == mark) && !t.outputs.iter().any(|o| payload(&o.script_pubkey))
+}
+
+/// Was `buyer` an `seller` schon bezahlt hat und noch auf seinen Block wartet: (sat, die juengste solche Transaktion).
+/// Omni bucht eine Zahlung erst im Block; bis dahin steht die Reservierung offen da (Website-Plan 2026-12-26, LW1)
+pub fn paying(net: &str, ask: crate::waiting::Ask, p: &arcade_chain::params::ChainParams, buyer: &str, seller: &str) -> Result<(u64, Option<String>), String> {
+    with_site(net, || {
+        let (_, to) = parse_address(seller).map_err(|_| "Invalid seller address".to_string())?;
+        let l: Vec<arcade_chain::Tx> = crate::waiting::from_to(ask, p, buyer, seller)?.into_iter().filter(is_dex_payment).collect();
+        let sats = l.iter().flat_map(|t| &t.outputs).filter(|o| o.script_pubkey == to).map(|o| o.value).sum();
+        Ok((sats, l.last().map(|t| t.txid.to_hex())))
+    })
+    .unwrap_or_else(|| Err(format!("no Omni on {net}")))
 }
 
 /// Zeile der Bestaetigungskarte: was die Exodus-Ausgabe kostet (nur wo es Exodus gibt)
@@ -1336,6 +1362,11 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
             if !ctx.divisible(id) && amount < to_pay {
                 return Err(format!("Paying less than required: {} {} to pay for {tokens} tokens", format_money(to_pay), site().coin));
             }
+            // schon unterwegs (anderes Geraet, neu geladene Seite)? Dann nicht noch einmal
+            let (sats, txid) = node.paying(&spec.from, &seller)?;
+            if let Some(t) = txid.filter(|_| sats as i64 + amount > to_pay) {
+                return Err(crate::waiting::already(&t));
+            }
             spec.layout = Layout::DexPay { seller_script, amount: amount as u64 };
             spec.lines = vec![("Seller".into(), seller), ("Property".into(), pid_line(&ctx, id)), ("Pays".into(), format!("{} {}", format_mp(amount, true), site().unit)),
                 ("For".into(), format!("{tokens} tokens (accepted, {} blocks left)", accept["blocksleft"]))];
@@ -1534,10 +1565,12 @@ mod tests {
         coins: HashMap<String, Vec<Value>>,
         calls: RefCell<Vec<(String, Value)>>,
         dryrun: Box<dyn Fn(&[u8]) -> Result<Value, String>>,
+        /// was der Kaeufer dem Verkaeufer schon bezahlt hat und noch wartet
+        paying: (u64, Option<String>),
     }
     impl Mock {
         fn new() -> Mock {
-            Mock { answers: HashMap::new(), coins: HashMap::new(), calls: RefCell::new(Vec::new()), dryrun: Box::new(|_| Err("no dryrun".into())) }
+            Mock { answers: HashMap::new(), coins: HashMap::new(), calls: RefCell::new(Vec::new()), dryrun: Box::new(|_| Err("no dryrun".into())), paying: (0, None) }
         }
         fn on(mut self, m: &str, v: Value) -> Mock {
             self.answers.insert(m.to_string(), v);
@@ -1570,6 +1603,9 @@ mod tests {
         }
         fn coins(&self, address: &str) -> Result<Vec<Value>, String> {
             Ok(self.coins.get(address).cloned().unwrap_or_default())
+        }
+        fn paying(&self, _buyer: &str, _seller: &str) -> Result<(u64, Option<String>), String> {
+            Ok(self.paying.clone())
         }
     }
 
@@ -1981,7 +2017,7 @@ mod tests {
         be["ecosystem"] = json!(1);
         assert_eq!(build(&m, &be).unwrap_err(), "Properties must be in the same ecosystem");
         // zu grosse Nutzlast: Class B waere noetig
-        let m2 = Mock { answers: m.answers.clone(), coins: m.coins.clone(), calls: RefCell::new(Vec::new()), dryrun: Box::new(|_| Ok(json!({"valid": true}))) };
+        let m2 = Mock { answers: m.answers.clone(), coins: m.coins.clone(), calls: RefCell::new(Vec::new()), dryrun: Box::new(|_| Ok(json!({"valid": true}))), paying: (0, None) };
         struct Big(Mock);
         impl Node for Big {
             fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -1989,6 +2025,7 @@ mod tests {
                 self.0.call(method, params)
             }
             fn coins(&self, a: &str) -> Result<Vec<Value>, String> { Node::coins(&self.0, a) }
+            fn paying(&self, b: &str, s: &str) -> Result<(u64, Option<String>), String> { self.0.paying(b, s) }
         }
         assert!(build(&Big(m2), &b).unwrap_err().contains("Class B"));
     }
@@ -2158,6 +2195,38 @@ mod tests {
         let mut bn = b.clone();
         bn["fromaddress"] = json!(p2pkh(27).0);
         assert_eq!(build(&m, &bn).unwrap_err(), "No matching accept order on the distributed exchange");
+    }
+
+    /// LW1: was schon unterwegs ist, wird nicht noch einmal bezahlt; der Rest einer Teilzahlung schon
+    #[test]
+    fn a_reservation_is_not_paid_twice() {
+        let (seller, buyer) = (p2pkh(28), p2pkh(29));
+        let offer = json!({"propertyid": 5, "seller": seller.0, "accepts": [{"buyer": buyer.0, "amount": "3", "amounttopay": "0.03000000", "blocksleft": 9}]});
+        let mut m = mock_with(&[(&buyer, &[9_000_000])]).on("omni_getproperty", property(true, true, false, "x")).on("omni_getactivedexsells", json!([offer]));
+        let b = |amount: &str| json!({"fn": "dexpay", "fromaddress": buyer.0, "toaddress": seller.0, "propertyid": 5, "amount": amount, "fee": 700});
+        assert!(plan(&m, &b("0.03")).is_ok());
+        let t = "ab".repeat(32);
+        m.paying = (3_000_000, Some(t.clone()));
+        assert_eq!(plan(&m, &b("0.03")).unwrap_err(), format!("This is already paid and waits for its block (transaction {t}). Nothing was sent again."));
+        m.paying = (1_000_000, Some(t));
+        assert!(plan(&m, &b("0.03")).is_err() && plan(&m, &b("0.02")).is_ok(), "the rest of it");
+    }
+
+    /// Woran eine wartende DEx-Zahlung zu erkennen ist: Kennzeichnung ohne Nutzlast; eine gewoehnliche Ueberweisung, ein
+    /// Befehl oder eine fremde Zahlung zaehlt nicht
+    #[test]
+    fn only_a_dex_payment_counts_as_one() {
+        use crate::waiting::tests::{addr, node, tx};
+        let p = crate::wallets::params("ltctest").unwrap();
+        let ((me, mine), (seller, theirs)) = (addr(1), addr(2));
+        let (c1, c2, c3) = ("a1".repeat(32), "a2".repeat(32), "a3".repeat(32));
+        let index = vec![(me.clone(), c1.clone(), 0, 900), (me.clone(), c2.clone(), 0, 900), (me.clone(), c3.clone(), 0, 900)];
+        let pay = tx("ltctest", &[(&c1, 0)], &[(0, marker_script()), (500, theirs.clone()), (300, mine.clone())]);
+        let plain = tx("ltctest", &[(&c2, 0)], &[(400, theirs.clone()), (300, mine.clone())]);
+        let command = tx("ltctest", &[(&c3, 0)], &[(0, [vec![0x6a, 8], b"omni\0\0\0\0".to_vec()].concat()), (546, theirs), (300, mine)]);
+        let found = |pool: Vec<(String, String)>| paying("ltctest", &node(index.clone(), pool), p, &me, &seller).unwrap();
+        assert_eq!(found(vec![plain.clone(), command.clone()]), (0, None));
+        assert_eq!(found(vec![plain, command, pay.clone()]), (500, Some(pay.0)));
     }
 
     /// Eine Muenze mit Inscription oder Runes zahlt nie fuer Omni, auch wenn sie die groesste ist; fehlt dann Geld, steht es

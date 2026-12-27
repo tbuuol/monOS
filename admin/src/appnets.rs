@@ -345,6 +345,20 @@ pub fn inscription(txid: &str) -> Option<(&'static str, Insc)> {
     a.into_iter().find_map(|(net, o)| o.ix.lock().unwrap().insc.get(txid).cloned().map(|i| (net, i)))
 }
 
+/// Zu welcher App eine Karte oder eine Spielseite gehoert, auch einer aelteren Version: (Netz, Ersteller, Name). Eine Karte
+/// zaehlt fuer eine Spielseite nur, wenn beide vom selben Ersteller sind (wie beim Oeffnen, apps.rs)
+pub fn app_of(txid: &str) -> Option<(&'static str, String, String)> {
+    let a: Vec<(&'static str, Arc<One>)> = all().lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
+    a.into_iter().find_map(|(net, o)| {
+        let ix = o.ix.lock().unwrap();
+        let c = ix.cards.iter().find(|c| c.txid == txid).or_else(|| {
+            let creator = &ix.insc.get(txid)?.creator;
+            ix.cards.iter().find(|c| c.game["play"] == txid && c.creator == *creator)
+        })?;
+        Some((net, c.creator.clone(), c.game["name"].as_str().unwrap_or("").to_string()))
+    })
+}
+
 /// Auf welcher Chain eine Inschrift steht (tARC oder tPEP)
 pub fn net_of(txid: &str) -> Option<&'static str> {
     let a: Vec<(&'static str, Arc<One>)> = all().lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();

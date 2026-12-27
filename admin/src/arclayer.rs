@@ -151,10 +151,11 @@ fn quote(app: &App, addr: &str, payloads: &Value) -> Out {
     for p in &list {
         fee += arcpay::record_fee(&[message_out(p)?]);
     }
-    let have: u64 = arcpay::spendable(app, addr).map_err(|e| (503, format!("tARC coins of {addr}: {e}")))?.iter().map(|c| c.2).sum();
+    let coins = arcpay::spendable(app, addr).map_err(|e| (503, format!("tARC coins of {addr}: {e}")))?;
+    let have: u64 = coins.iter().map(|c| c.2).sum();
     if have < fee {
         let t = |v: u64| crate::fmt_pep(v);
-        return Err((400, format!("Not enough tARC on {addr}: about {} tARC needed for {} transactions, {} there. Nothing was sent.", t(fee), list.len(), t(have))));
+        return Err((400, format!("Not enough tARC on {addr}: about {} tARC needed for {} transactions, {} there. Nothing was sent.{}", t(fee), list.len(), t(have), arcpay::waits(app, addr, &coins))));
     }
     Ok(json!({"fee": fee, "transactions": list.len(), "have": have}))
 }
@@ -209,6 +210,11 @@ fn picture_type(b: &[u8]) -> Option<&'static str> {
 
 /// `addr`: die ARCADE-Adresse dieser Anmeldung (bewiesen, public.rs test_key_of)
 pub fn api(app: &App, addr: &str, method: &str, op: &str, query: &str, b: &Value) -> Out {
+    // `rate`: der Satz des Nutzers fuer Eintraege, die hier gebaut werden (Nutzer 2026-12-26: jede Gebuehr ist einstellbar)
+    arcpay::at_rate(crate::arc::NET, &b["rate"], || route(app, addr, method, op, query, b))
+}
+
+fn route(app: &App, addr: &str, method: &str, op: &str, query: &str, b: &Value) -> Out {
     let q = |k: &str| query.split('&').find_map(|x| x.split_once('=').filter(|x| x.0 == k)).map(|x| crate::explorer::pct_decode(x.1)).unwrap_or_default();
     match (method, op) {
         ("GET", "me") => me(app, addr),
