@@ -95,7 +95,7 @@ fn waiting_change(node: &dyn Node, n: &Net, address: &str, mine: &str) -> Result
     let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
     let ask = |m: &str, q: Value| node.call(m, q);
     let mark = |l: &mut Vec<Value>| crate::ordguard::mark(n.net, l, &|calls| Ok(calls.iter().map(|(m, q)| node.call(m, q.clone())).collect()));
-    let mut l = crate::waiting::change(&ask, p, address, &mark)?;
+    let mut l = crate::waiting::change(&ask, p, address, &[], &mark)?;
     l.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
     Ok(l.iter().map(|c| json!({"txid": c["txid"], "vout": c["vout"], "amount": c["sats"], "script": mine, "sequence": SEQ})).collect())
 }

@@ -6,7 +6,7 @@
 //! entschluesselt wird nur im Browser (web/arcade/arcmsg.js), unterschrieben auch.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
@@ -33,6 +33,13 @@ const PICTURE: usize = 60_000;
 const CAND: &str = "msg.v1.cand";
 const PROFILE: &str = "msg.v1.profile";
 const TAGS: &str = "ledger.v1.tag_by_address";
+/// Der letzte eigene Eintrag eines @name ({h, t}), und wann er frei wird (Schluessel: Zeitpunkt, dann der Name)
+const SEEN: &str = "ledger.v1.tag_seen";
+const DUE: &str = "ledger.v1.tag_due";
+/// So lange gehoert ein @name nach dem letzten eigenen Eintrag: 365 Tage und 30 Tage Frist (arcledger chains.rs, Expiry)
+const TAG_KEEPS: u64 = (365 + 30) * 86_400;
+/// So viele Zeilen hat eine Seite des Verlaufs
+const LINES: usize = 50;
 
 fn down(e: String) -> (u16, String) {
     (503, e)
@@ -49,13 +56,23 @@ fn keys() -> Result<Keys, String> {
     if let Some(k) = K.lock().unwrap().as_ref().filter(|k| k.0 == h) {
         return Ok(k.clone());
     }
-    let tags: HashMap<String, String> = ledger::rows(NET, TAGS)?.into_iter()
-        .filter_map(|(k, v)| Some((String::from_utf8(hex::decode(k).ok()?).ok()?, v.as_str()?.to_string()))).collect();
-    let list = key_list(ledger::rows(NET, PROFILE)?.into_iter().map(|x| x.1), &tags);
+    let list = key_list(ledger::rows(NET, PROFILE)?.into_iter().map(|x| x.1), &*names(h)?);
     let rev = hex::encode(&crate::sha256(list.to_string().as_bytes())[..8]);
     let k = (h, rev, list);
     *K.lock().unwrap() = Some(k.clone());
     Ok(k)
+}
+
+/// Adresse -> @name, der ganze Stand nach Block `h`
+fn names(h: u32) -> Result<Arc<HashMap<String, String>>, String> {
+    static N: Mutex<Option<(u32, Arc<HashMap<String, String>>)>> = Mutex::new(None);
+    if let Some(n) = N.lock().unwrap().as_ref().filter(|n| n.0 == h) {
+        return Ok(n.1.clone());
+    }
+    let m: Arc<HashMap<String, String>> = Arc::new(ledger::rows(NET, TAGS)?.into_iter()
+        .filter_map(|(k, v)| Some((String::from_utf8(hex::decode(k).ok()?).ok()?, v.as_str()?.to_string()))).collect());
+    *N.lock().unwrap() = Some((h, m.clone()));
+    Ok(m)
 }
 
 fn key_list(rows: impl Iterator<Item = Value>, tags: &HashMap<String, String>) -> Value {
@@ -69,6 +86,95 @@ fn own_key(addr: &str) -> Result<Value, String> {
     Ok(k.2.as_array().into_iter().flatten().find(|x| x["address"] == addr).map_or(Value::Null, |x| json!({"pubkey": x["pubkey"], "height": x["height"]})))
 }
 
+/// Bis wann ein @name gehoert. Nur, wenn der Ledger genau diesen Zeitpunkt auch als Ende vorgemerkt hat: sonst weiss es hier
+/// niemand, und die Seite nennt kein Datum
+fn tag_until(tag: &str) -> Option<u64> {
+    let key = hex::encode(tag);
+    let end = ledger::row(NET, SEEN, &key).ok()??["t"].as_u64()? + TAG_KEEPS;
+    ledger::row(NET, DUE, &format!("{end:016x}{key}")).ok()?.map(|_| end)
+}
+
+/// Der Verlauf dieser Adresse aus dem eigenen Knoten, das Neueste zuerst, LINES je Seite; `before`: die letzte txid der Seite davor
+fn history(addr: &str, before: &str) -> Out {
+    if !crate::arc::own() {
+        return Err((503, "only an arcade with its own ARCADE node knows the history of an address".into()));
+    }
+    let all = crate::arc::one("getaddresshistory", json!([addr])).map_err(down)?;
+    let mut list: Vec<&Value> = all["txs"].as_array().into_iter().flatten().rev().collect();
+    if !before.is_empty() {
+        let at = list.iter().position(|x| x["txid"] == before).ok_or((409, "the newest blocks have changed, please open the list again".to_string()))?;
+        list.drain(..=at);
+    }
+    let more = list.len() > LINES;
+    list.truncate(LINES);
+    let ask = |m: &str, f: &dyn Fn(&&Value) -> Value| crate::arc::call(&list.iter().map(|x| (m.to_string(), f(x))).collect::<Vec<_>>()).map_err(down);
+    let raws = if list.is_empty() { Vec::new() } else { ask("getrawtransaction", &|x| json!([x["txid"], true]))? };
+    let ids: Vec<Value> = if list.is_empty() { Vec::new() } else { ask("getblockhash", &|x| json!([x["height"]]))? };
+    let times = if ids.is_empty() { Vec::new() } else { crate::arc::call(&ids.iter().map(|h| ("getblockheader".to_string(), json!([h["r"]]))).collect::<Vec<_>>()).map_err(down)? };
+    let mut items: Vec<Value> = list.iter().zip(raws).map(|(x, r)| line(addr, x, r["r"]["hex"].as_str().unwrap_or(""))).collect();
+    items.iter_mut().zip(times).for_each(|(i, t)| i["time"] = t["r"]["time"].clone());
+    if let Some(n) = ledger::height(NET).and_then(|h| names(h).ok()) {
+        for w in items.iter_mut().flat_map(|i| i["with"].as_array_mut().into_iter().flatten()) {
+            w["tag"] = json!(w["address"].as_str().and_then(|a| n.get(a)));
+        }
+    }
+    Ok(json!({"items": items, "more": more, "height": all["height"]}))
+}
+
+/// Eine Zeile des Verlaufs: {txid, height, in, out, fee, mined, record, with}. "with": bei Geld hierher, von wem; bei Geld von
+/// hier, an wen (und wie viel). "record": ein Eintrag (Nachricht, Beitrag, Name ...), der hoechstens den kleinsten Betrag bewegt
+fn line(addr: &str, x: &Value, raw: &str) -> Value {
+    let (got, gave) = (x["received"].as_u64().unwrap_or(0), x["spent"].as_u64().unwrap_or(0));
+    let mut v = json!({"txid": x["txid"], "height": x["height"], "in": got, "out": gave, "fee": null, "mined": false, "record": null, "with": []});
+    let p = crate::arc::params();
+    let Some(t) = hex::decode(raw).ok().and_then(|r| arcade_chain::Tx::parse_with(&r, &p.format).ok()) else { return v };
+    if t.is_coinbase() {
+        v["mined"] = json!(true);
+        return v;
+    }
+    let mut with: Vec<(String, u64)> = Vec::new();
+    let mut add = |a: Option<String>, sats: u64| if let Some(a) = a.filter(|a| a != addr) {
+        match with.iter_mut().find(|w| w.0 == a) {
+            Some(w) => w.1 += sats,
+            None => with.push((a, sats)),
+        }
+    };
+    let from: Vec<Option<String>> = t.inputs.iter().map(|i| crate::explorer::input_address(p, i)).collect();
+    if gave > got {
+        t.outputs.iter().filter(|o| o.value > 0).for_each(|o| add(crate::explorer::address_of(p, &o.script_pubkey), o.value));
+        // alles kam von hier: die Gebuehr ist, was fehlt
+        if from.iter().all(|a| a.as_deref() == Some(addr)) {
+            v["fee"] = json!(gave.saturating_sub(t.outputs.iter().map(|o| o.value).sum()));
+        }
+    } else {
+        from.into_iter().for_each(|a| add(a, 0));
+    }
+    let moved = if gave > got { with.iter().map(|w| w.1).max().unwrap_or(0) } else { got - gave };
+    if moved <= arcade_arc::params::DUST {
+        v["record"] = json!(t.outputs.iter().find_map(|o| record(&o.script_pubkey)));
+    }
+    v["with"] = with.into_iter().map(|(a, sats)| json!({"address": a, "sats": sats, "tag": null})).collect();
+    v
+}
+
+/// Was ein OP_RETURN dieser Kette traegt: "message", "name", "file" oder "entry" (alles andere von arcade-v1)
+fn record(s: &[u8]) -> Option<&'static str> {
+    let data = match s {
+        [0x6a, 0x4c, _, d @ ..] | [0x6a, 0x4d, _, _, d @ ..] => d,
+        [0x6a, 1..=0x4b, d @ ..] => d,
+        _ => return None,
+    };
+    if data.starts_with(b"abl") {
+        return Some("file");
+    }
+    let p = data.strip_prefix(crate::MARKER)?;
+    Some(match p.strip_prefix(&[0, 0, 0, 0xc8]) {
+        Some([b'a', b'r', b'c', b'm', _, k, ..]) if PRIVATE.contains(k) => "message",
+        Some([b'I', b'N', b'S', b'C', ..]) => "name",
+        _ => "entry",
+    })
+}
+
 pub(crate) fn me(app: &App, addr: &str) -> Out {
     let (mut conf, mut wait, mut error) = (0, 0, Value::Null);
     match crate::wallets::coins_on(app, NET, addr) {
@@ -80,7 +186,8 @@ pub(crate) fn me(app: &App, addr: &str) -> Out {
     }
     let tag = ledger::holder(NET, "address", addr).map_err(down)?.map(|h| h.0);
     let claiming = if tag.is_none() { arcpay::claim_of(addr) } else { None };
-    Ok(json!({"address": addr, "tag": tag, "claiming": claiming, "confirmed": conf, "unconfirmed": wait, "error": error,
+    let until = tag.as_deref().and_then(tag_until);
+    Ok(json!({"address": addr, "tag": tag, "tag_until": until, "claiming": claiming, "confirmed": conf, "unconfirmed": wait, "error": error,
         "unit": crate::home::arcade().unit, "msgkey": own_key(addr).map_err(down)?, "height": ledger::height(NET)}))
 }
 
@@ -220,6 +327,7 @@ fn route(app: &App, addr: &str, method: &str, op: &str, query: &str, b: &Value) 
         ("GET", "me") => me(app, addr),
         ("GET", "msgs") => msgs(&q("after"), &q("rev")),
         ("GET", "waiting") => waiting(),
+        ("GET", "history") => history(addr, &q("before")),
         ("GET", "name") => {
             let mut v = crate::name_check_for(&q("q"), Some(addr));
             if v["ok"] == true && v["free"] == true {
@@ -282,6 +390,54 @@ mod tests {
         for bad in [mk(3, 40), mk(4, 40), "zz".into(), String::new(), hex::encode(b"arcm\x02\x01aaaaaa")] {
             assert!(message_out(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// Der Verlauf nennt das Gegenueber, die Gebuehr und was nur ein Eintrag war
+    #[test]
+    fn a_line_of_the_history_names_the_other_side() {
+        let p = crate::arc::params();
+        let pay = |h: u8, v: u64| {
+            let mut s = vec![0x76, 0xa9, 20];
+            s.extend([h; 20]);
+            s.extend([0x88, 0xac]);
+            (v, s)
+        };
+        let key = [2u8; 33];
+        let me = crate::b58check(p.p2pkh_version, &crate::hash160(&key));
+        let you = crate::b58check(p.p2pkh_version, &[9; 20]);
+        let mine = { let mut s = vec![0x76, 0xa9, 20]; s.extend(crate::hash160(&key)); s.extend([0x88, 0xac]); s };
+        let tx = |outs: &[(u64, Vec<u8>)]| {
+            let mut r = vec![1u8, 0, 0, 0, 1];
+            r.extend([7; 32]);
+            r.extend([0, 0, 0, 0, 1 + 71 + 1 + 33, 71]);
+            r.extend([0x30; 71]);
+            r.push(33);
+            r.extend(key);
+            r.extend([0xff; 4]);
+            r.push(outs.len() as u8);
+            for (v, s) in outs {
+                r.extend(v.to_le_bytes());
+                r.push(s.len() as u8);
+                r.extend(s);
+            }
+            r.extend([0; 4]);
+            hex::encode(r)
+        };
+        let x = |got: u64, gave: u64| json!({"txid": "t", "height": 5, "received": got, "spent": gave});
+        let v = line(&me, &x(600_000, 1_000_000), &tx(&[pay(9, 380_000), (600_000, mine.clone())]));
+        assert_eq!((v["fee"].clone(), v["with"].clone(), v["record"].clone()), (json!(20_000), json!([{"address": you, "sats": 380_000, "tag": null}]), Value::Null));
+        // derselbe Vorgang aus der Sicht des Empfaengers
+        let v = line(&you, &x(380_000, 0), &tx(&[pay(9, 380_000), (600_000, mine.clone())]));
+        assert_eq!((v["fee"].clone(), v["with"][0]["address"].clone()), (Value::Null, json!(me)));
+        let data = |b: &[u8]| { let mut s = vec![0x6a, b.len() as u8]; s.extend(b); (0u64, s) };
+        for (b, want) in [(&b"arcd\x00\x00\x00\xc8arcm\x01\x01xx"[..], "message"), (b"arcd\x00\x00\x00\xc8arcm\x01\x03xx", "entry"), (b"arcd\x00\x00\x00\xc8INSC\x01\x03\x01a", "name"), (b"ablbzz", "file"), (b"arcd\x00\x00\x00\x00", "entry")] {
+            assert_eq!(line(&me, &x(900_000, 1_000_000), &tx(&[data(b), pay(9, 1_000), (900_000, mine.clone())]))["record"], want);
+        }
+        // zahlt der Eintrag wirklich jemanden, ist es eine Zahlung
+        assert!(line(&me, &x(100_000, 1_000_000), &tx(&[data(b"arcdxx"), pay(9, 800_000), (100_000, mine.clone())]))["record"].is_null());
+        assert_eq!(line(&me, &x(5, 0), "zz")["with"], json!([]), "unreadable: only what the node counted");
+        assert_eq!(record(&[0x51]), None);
+        assert!(tag_until("alice").is_none(), "no ledger, no date");
     }
 
     #[test]

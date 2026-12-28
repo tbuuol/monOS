@@ -223,7 +223,7 @@ pub fn chain_params() -> Value {
         Some(json!({"chain": net, "name": name,
             "unit": unit(net), "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
             "testnet": is_testnet(net), "account": account, "source": match src { Src::Own(_) => "own", Src::Borrowed => "borrowed" },
-            "send": true}))
+            "send": true, "pace": crate::pace::of(net)}))
     }).collect();
     let mut offered = Vec::new();
     for c in st["chains"].as_array().cloned().unwrap_or_default() {
@@ -329,6 +329,11 @@ pub(crate) fn share_rpc(port: &str, method: &str, params: Value) -> Result<Value
     rpc(port, method, params, LONG)
 }
 
+/// Eine Frage, die hoechstens `wait` dauern darf (explorer.rs)
+pub(crate) fn share_within(port: &str, method: &str, params: Value, wait: Duration) -> Result<Value, String> {
+    rpc(port, method, params, wait)
+}
+
 /// Eine kurze Frage: wartet hoechstens `QUICK`, und einen Knoten, der eben schwieg, gar nicht erst
 pub(crate) fn share_quick(port: &str, method: &str, params: Value) -> Result<Value, String> {
     static QUIET_SINCE: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
@@ -419,11 +424,12 @@ fn mark_held(net: &str, port: &str, list: &mut [Value]) {
 }
 
 /// Das eigene Wechselgeld auf `from`, das noch auf seinen Block wartet und schon wieder ausgegeben werden darf (waiting.rs):
-/// eine zweite Aktion vor dem naechsten Block geht (Website-Plan 2026-12-26, D4). Nur am eigenen Knoten
-pub fn waiting_change(net: &str, from: &str) -> Result<Vec<Value>, String> {
+/// eine zweite Aktion vor dem naechsten Block geht (Website-Plan 2026-12-26, D4). Nur am eigenen Knoten. `more`: weitere eigene
+/// Adressen, von denen die wartende Zahlung auch genommen haben kann (waiting.rs)
+pub fn waiting_change(net: &str, from: &str, more: &[&str]) -> Result<Vec<Value>, String> {
     let (p, Src::Own(port)) = chain_of(net)? else { return Ok(Vec::new()) };
     let ask = |m: &str, q: Value| if net == crate::arc::NET { crate::arc::ask(m, q) } else { share_rpc(port, m, q) };
-    crate::waiting::change(&ask, p, from, &|l| mark_held(net, port, l)).map_err(|e| plain(net, &e))
+    crate::waiting::change(&ask, p, from, more, &|l| mark_held(net, port, l)).map_err(|e| plain(net, &e))
 }
 
 /// Reicht das bestaetigte Geld in `coins` nicht fuer `need`, zaehlt danach auch dieses Wechselgeld
@@ -525,6 +531,8 @@ struct Entry {
     list: Vec<Coin>,
     /// eigenes Geld, das mit einer von hier gesendeten Transaktion zurueckkommt und noch auf ihren Block wartet
     waiting: Vec<(String, u32, u64)>,
+    /// was mindestens zwei Teiler als unterwegs hierher melden (borrow.rs pool_pays): nur zum Ansehen, nie Guthaben
+    announced: Vec<(String, u32, u64)>,
 }
 /// (txid, vout, sats, Hoehe)
 type Coin = (String, u32, u64, u64);
@@ -551,11 +559,14 @@ fn lent_state(net: &str, addrs: &[(String, Vec<u8>)]) -> Option<Vec<Entry>> {
     let p = params(net)?;
     let names: Vec<String> = addrs.iter().map(|a| a.0.clone()).collect();
     let coins = crate::lent::coins(net, &names)?;
-    let mut waiting = crate::lent::coming(net, &addrs.iter().map(|a| a.1.as_slice()).collect::<Vec<_>>());
+    let scripts: Vec<&[u8]> = addrs.iter().map(|a| a.1.as_slice()).collect();
+    let (mut waiting, mut announced) = (crate::lent::coming(net, &scripts), crate::borrow::pool_pays(net, &scripts, 2));
     Some(coins.into_iter().enumerate().map(|(n, cs)| {
-        let mut e = Entry { ok: true, status: "own index".into(), waiting: waiting.get_mut(n).map(std::mem::take).unwrap_or_default(), ..Default::default() };
+        let mut e = Entry { ok: true, status: "own index".into(), waiting: waiting.get_mut(n).map(std::mem::take).unwrap_or_default(),
+            announced: announced.get_mut(n).map(std::mem::take).unwrap_or_default(), ..Default::default() };
         // schon im Block und damit im Index: nicht doppelt
         e.waiting.retain(|w| !cs.iter().any(|c| c.txid == w.0 && c.vout == w.1));
+        e.announced.retain(|w| !cs.iter().any(|c| c.txid == w.0 && c.vout == w.1) && !e.waiting.iter().any(|x| x.0 == w.0 && x.1 == w.1));
         for c in cs.into_iter().filter(|c| !crate::lent::leaving(net, &c.txid, c.vout)) {
             e.coins += 1;
             add_coin(&mut e, &(c.txid, c.vout, c.sats, c.height), c.coinbase, c.confirmations, p.coinbase_maturity);
@@ -633,6 +644,11 @@ fn wallet_row(c: &Value, addrs: &Value) -> Option<Value> {
                                 let mut item = json!({"type": t, "address": a, "ready": ready, "confirmed": confirmed, "unconfirmed": unconfirmed, "immature": unripe_sats(&cs), "coins": cs.len()});
                                 maturing_fields(&mut item, young, least, pegout_maturity_of(p));
                                 held_fields(&mut item, &cs, &net);
+                                if unconfirmed > 0 {
+                                    // davon das eigene Wechselgeld, das schon wieder ausgegeben werden darf; der Rest ist von anderen unterwegs
+                                    let more: Vec<&str> = ns.iter().map(|n| n.1.as_str()).filter(|x| *x != a.as_str()).collect();
+                                    item["change"] = json!(waiting_change(&net, a, &more).map_or(0, |l| l.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>()));
+                                }
                                 item
                             }
                             Err(_) if behind.is_some() => json!({"type": t, "address": a, "ready": false}),
@@ -654,7 +670,7 @@ fn wallet_row(c: &Value, addrs: &Value) -> Option<Value> {
                 for ((t, a, _), e) in ns.iter().zip(borrowed_state(&net, &list)) {
                     items.push(json!({"type": t, "address": a, "ready": e.ok, "confirmed": if e.ok { json!(e.confirmed) } else { Value::Null },
                         "unconfirmed": if e.ok { json!(e.waiting.iter().map(|w| w.2).sum::<u64>()) } else { Value::Null }, "immature": e.immature,
-                        "coins": e.coins + e.waiting.len(), "status": e.status}));
+                        "coins": e.coins + e.waiting.len(), "status": e.status, "announced": e.announced.iter().map(|w| w.2).sum::<u64>()}));
                 }
             }
         }
@@ -809,9 +825,16 @@ impl Hint {
     }
 }
 
+/// Der Vorschlag und die Sekunden je Block ("next block, about 2 min")
+pub fn fee_hint(net: &str) -> Value {
+    let mut v = hint(net);
+    v["pace"] = json!(crate::pace::of(net));
+    v
+}
+
 /// Ein Vorschlag aus dem Mempool (sat/vByte), kurz gemerkt (Hint). Einen Teiler fragt immer nur einer: haengt er, warten die
 /// anderen nicht mit, sie bekommen den letzten Stand.
-pub fn fee_hint(net: &str) -> Value {
+fn hint(net: &str) -> Value {
     static H: Mutex<BTreeMap<String, Hint>> = Mutex::new(BTreeMap::new());
     let min = min_rate(net);
     let Ok((_, src)) = chain_of(net) else { return json!({"min": min}) };
@@ -932,9 +955,16 @@ pub fn coins_on(_app: &App, net: &str, address: &str) -> Result<Vec<Value>, Stri
 /// weiter coins_on, und das gibt nach mehr als SEND_LAG Bloecken Rueckstand keine her.
 pub fn coins_shown(app: &App, net: &str, address: &str) -> Result<Value, String> {
     let (p, src) = chain_of(net)?;
-    let Src::Own(port) = src else { return coins_on(app, net, address).map(|c| json!({"coins": c})) };
     let script = hex::decode(script_to(p, address)?).unwrap_or_default();
     kind_of(&script).ok_or("This address type is not kept here.")?;
+    let Src::Own(port) = src else {
+        let e = borrowed_state(net, &[(address.to_string(), script)]).pop().filter(|e| e.ok);
+        let Some(e) = e else { return coins_on(app, net, address).map(|c| json!({"coins": c})) };
+        // unterwegs hierher, erst gemeldet: nur in dieser Ansicht
+        let mut list: Vec<Value> = e.announced.iter().map(|c| json!({"txid": c.0, "vout": c.1, "sats": c.2, "height": Value::Null, "confirmations": 0, "coinbase": false, "announced": true})).collect();
+        list.extend(lent_coins(&e));
+        return Ok(json!({"coins": list}));
+    };
     let say = |e: String| plain(net, &e);
     let behind = own_stage(net, port).map_err(say)?.err();
     let mut v = json!({"coins": own_coins(net, port, address, p).map_err(say)?});
@@ -993,14 +1023,14 @@ pub fn pay_to(_app: &App, net: &str, to: &str) -> Result<String, String> {
     let t = to.trim();
     let Some((ip, tld)) = name_parts(t) else { return Ok(t.to_string()) };
     let v = crate::mbx::call("mb_ip", json!([tld, ip]))?;
-    let owner = v["owner"].as_str().ok_or_else(|| format!("{t} is not claimed"))?.to_string();
+    let owner = v["owner"].as_str().ok_or_else(|| format!("Nobody has the name {t} on Kotia."))?.to_string();
     if net == crate::mbx::NET {
         return Ok(owner);
     }
     let (p, _) = chain_of(net)?;
     let w = crate::mbx::call("mb_wallets", json!([owner]))?;
     w["proofs"].as_array().into_iter().flatten().find(|x| x[0] == net).and_then(|x| x[1].as_str().map(String::from))
-        .ok_or_else(|| format!("{t} hasn't proven a {} address (wallet proofs): paste their address, or ask them to publish one", p.name))
+        .ok_or_else(|| format!("{t} has not linked a {} address yet.", p.name))
 }
 
 /// `name.tld` (auch `1.2.3.4.tld`): (Name oder IP, TLD); eine Adresse hat keinen Punkt
@@ -1057,8 +1087,10 @@ pub(crate) fn offer_is_lent(app: &App, id: &str) -> bool {
 /// `all`: alles senden - alle Coins der Adresse, die Gebuehr geht ab, kein Wechselgeld (die Adresse ist danach leer).
 /// `pegin` (MWEB, Nutzer 2026-12-21): an eine MWEB-Adresse der Kette (tmweb1 / ltcmweb1) - der Browser hat den MWEB-Teil schon gebaut und gibt dessen
 /// Kernel-ID; der Ausgang ist dann OP_9 <Kernel-ID> ueber `amount` (der Peg-in), der MWEB-Teil kommt beim Senden dazu.
+/// `also` (Website-Plan 2026-12-26, B5; OK 2026-12-28): weitere Adressen desselben Accounts. Reicht `from` nicht, kommt der Rest
+/// der Reihe nach von ihnen, das Wechselgeld geht an `from`. "used" sagt, was von wo kommt: die Karte nennt es vorher.
 #[allow(clippy::too_many_arguments)]
-pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amount: u64, all: bool, fee: u64, pegin: Option<&str>) -> Result<Value, String> {
+pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str], to: &str, amount: u64, all: bool, fee: u64, pegin: Option<&str>) -> Result<Value, String> {
     let (p, src) = chain_of(net)?;
     let to_tag = name_parts(to.trim()).map(|_| to.trim().to_lowercase());
     let mweb_to = crate::mweb::is_address(net, to);
@@ -1080,22 +1112,46 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         return Err(format!("Too little: at least {} {} (dust limit for this address).", fmt_pep(to_dust), unit(net)));
     }
     let mut coins = coins_on(app, net, from)?;
+    let all_there = coins.clone();
     coins.retain(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0) && !unripe(c) && !pegout_maturing(c));
     // nie ausgegeben: Muenzen mit Inscription oder Runes (Nutzer 2026-12-22), auch nicht bei "All" oder einem Peg-in
     let held_note = crate::ordguard::note(&coins, net, unit(net));
     let ((held_n, held_sats), (unchecked_n, _)) = crate::ordguard::sums(&coins);
     coins.retain(|c| !blocked(c));
     coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
-    let left = if src == Src::Borrowed { coins.len().saturating_sub(MAX_INPUTS) } else { 0 };
-    coins.truncate(coins.len() - left);
+    // mehr Eingaenge passen nicht in eine Transaktion (Standardgroesse): die groessten zuerst
+    let most = merge_most(kind, src);
+    let left = coins.len().saturating_sub(most);
+    coins.truncate(most);
     if !all {
-        add_change(&mut coins, amount + fee, || waiting_change(net, from))?;
+        add_change(&mut coins, amount + fee, || waiting_change(net, from, also))?;
     }
-    let waits = || crate::waiting::note(&coins_on(app, net, from).unwrap_or_default(), &coins, unit(net));
+    let waits = || crate::waiting::note(&all_there, &coins, unit(net));
+    let owned = |c: &Value| json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"], "address": from, "kind": kind});
+    let (mut more, mut back) = (Vec::new(), Vec::new());
+    let tokens = |a: &str| crate::omni::holds_tokens(net, a);
+    let own: Vec<&str> = std::iter::once(from).chain(also.iter().copied()).collect();
+    if !all && !also.is_empty() && sum(&coins) < amount + fee {
+        // liegen auf `from` Token, soll auch dort genug Wechselgeld fuer ihre Gebuehr ankommen
+        let rest = if kind != "native" && tokens(from) { TOKEN_KEEP.max(dust) } else { dust };
+        let others = |change: bool| from_others(p, from, also, (amount + fee + rest).saturating_sub(sum(&coins)), most.saturating_sub(coins.len()), &|a| {
+            let mut l = coins_on(app, net, a)?;
+            l.retain(|c| mined(c) && !blocked(c));
+            if change {
+                l.extend(waiting_change(net, a, &own)?);
+            }
+            Ok(l)
+        }, &tokens);
+        (more, back) = others(false)?;
+        // reicht ihr bestaetigtes Geld nicht, zaehlt wie bei `from` auch ihr eigenes Wechselgeld, das noch auf seinen Block wartet (D4)
+        if sum(&coins) + net_of(&more, &back) < amount + fee {
+            (more, back) = others(true)?;
+        }
+    }
     let (mut inputs, mut total) = (Vec::new(), 0u64);
     let amount = if all {
         for c in &coins {
-            inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]}));
+            inputs.push(owned(c));
             total += c["sats"].as_u64().unwrap_or(0);
         }
         if inputs.is_empty() || total < fee + to_dust {
@@ -1104,14 +1160,29 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         total - fee
     } else {
         for c in &coins {
-            inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]}));
+            inputs.push(owned(c));
             total += c["sats"].as_u64().unwrap_or(0);
             if total >= amount + fee + dust || total == amount + fee {
                 break;
             }
         }
+        // nur wenn `from` allein nicht reicht: dann sind seine Coins hier schon alle dabei
+        total += net_of(&more, &back);
+        inputs.append(&mut more);
         if inputs.is_empty() || total < amount + fee {
-            return Err(format!("Not enough {} on {from}: {} needed (with fee {}). \"All\" sends everything that is left.{held_note}{}", unit(net), fmt_pep(amount + fee), fmt_pep(fee), waits()));
+            // die Gebuehr kennt erst die zweite Runde: davor steht sie nicht da
+            let with = if fee > 0 { format!(" (with fee {})", fmt_pep(fee)) } else { " and the fee".into() };
+            let (at, here) = if also.is_empty() { (from.to_string(), "") } else { ("your addresses on this chain".into(), " on the address you chose") };
+            let rest = if coins.is_empty() { String::new() } else { format!(" \"All\" sends everything that is left{here}.") };
+            let mut there = Vec::new();
+            for a in also.iter().filter(|a| **a != from) {
+                let kind = kind_of(&hex::decode(script_to(p, a)?).unwrap_or_default()).unwrap_or("");
+                let (l, change) = (coins_on(app, net, a)?, sum(&waiting_change(net, a, &own)?));
+                let free = l.iter().filter(|c| mined(c) && !blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>() + change;
+                let waiting = l.iter().filter(|c| !mined(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
+                there.push((kind, if kind != "native" && free > 0 && tokens(a) { free.min(TOKEN_KEEP) } else { 0 }, waiting.saturating_sub(change)));
+            }
+            return Err(format!("Not enough {} on {at}: {} needed{with}.{rest}{held_note}{}{}", unit(net), fmt_pep(amount + fee), waits(), others_note(unit(net), &there)));
         }
         amount
     };
@@ -1122,6 +1193,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         outputs.push(json!({"value": change, "script": mine}));
     }
     let fee = total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>();
+    outputs.extend(back.iter().map(|(_, s, sats)| json!({"value": sats, "script": s})));
     let mut tx = json!({"version": if kind == "legacy" { 1 } else { 2 }, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": net, "kind": kind});
     if mweb_to {
         tx["pegin"] = json!(to_script[4..]);
@@ -1130,8 +1202,104 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         tx["time"] = json!(now());
     }
     let id = store_offer(app, net, &tx, account);
-    Ok(json!({"offer": id, "tx": tx, "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": is_testnet(net), "all": all, "left": left, "min_rate": min_rate(net),
+    Ok(json!({"offer": id, "tx": tx, "used": used(&tx["inputs"]), "keeps": back.iter().map(|b| json!({"address": b.0, "sats": b.2})).collect::<Vec<_>>(), "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": is_testnet(net), "all": all, "left": left, "min_rate": min_rate(net),
         "held": held_sats, "held_coins": held_n, "held_what": crate::ordguard::what(net), "held_unchecked": unchecked_n}))
+}
+
+fn sum(coins: &[Value]) -> u64 {
+    coins.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum()
+}
+
+/// Steht der Coin schon in einem Block?
+fn mined(c: &Value) -> bool {
+    c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
+}
+
+/// Was die Eingaenge der anderen Adressen bringen, ohne das, was dorthin zurueckgeht
+fn net_of(more: &[Value], back: &[(String, String, u64)]) -> u64 {
+    more.iter().map(|i| i["amount"].as_u64().unwrap_or(0)).sum::<u64>() - back.iter().map(|b| b.2).sum::<u64>()
+}
+
+/// Was auf den anderen eigenen Adressen liegt und trotzdem nicht mitkommt, fuer eine Absage aus Geldmangel: (Art, das Geld fuer
+/// die Gebuehren ihrer Token, was noch auf seinen Block wartet und kein eigenes Wechselgeld ist)
+fn others_note(unit: &str, there: &[(&str, u64, u64)]) -> String {
+    let mut s = String::new();
+    for (kind, kept, waiting) in there {
+        let at = match *kind {
+            "legacy" => "Legacy",
+            "nested" => "Nested SegWit",
+            _ => "Native SegWit",
+        };
+        if *kept > 0 {
+            s += &format!(" {} {unit} stay on your {at} address for the fees of its tokens; choose that address to use them.", fmt_pep(*kept));
+        }
+        if *waiting > 0 {
+            s += &format!(" {} {unit} on your {at} address wait for the next block; you can use them after it.", fmt_pep(*waiting));
+        }
+    }
+    s
+}
+
+/// So viel bleibt auf einer Adresse mit Omnilayer-Token liegen, wenn sie nur aushilft: ihre Token brauchen Geld fuer die Gebuehr
+/// (0,001 LTC, tLTC oder tBTC)
+const TOKEN_KEEP: u64 = 100_000;
+
+/// Eingaenge fuer mindestens `need` sat von den Adressen `also`, eine nach der anderen, die groessten Coins zuerst; so viele, wie
+/// da sind, hoechstens `most`. Dazu, was auf eine Adresse mit Token zurueckgeht, wenn dort sonst weniger als TOKEN_KEEP laege:
+/// (Adresse, Skript, sat). `coins`: was dort frei ist; `tokens`: ob dort Token liegen
+type Others = (Vec<Value>, Vec<(String, String, u64)>);
+fn from_others(p: &ChainParams, from: &str, also: &[&str], need: u64, most: usize, coins: &dyn Fn(&str) -> Result<Vec<Value>, String>, tokens: &dyn Fn(&str) -> bool) -> Result<Others, String> {
+    let (mut out, mut back, mut got) = (Vec::new(), Vec::new(), 0u64);
+    for a in also.iter().filter(|a| **a != from) {
+        if got >= need || out.len() >= most {
+            break;
+        }
+        let s = hex::decode(script_to(p, a)?).unwrap_or_default();
+        let kind = kind_of(&s).ok_or("Sending from this address type is not possible here.")?;
+        let script = hex::encode(&s);
+        let mut list = coins(a)?;
+        // wartendes Wechselgeld zuletzt
+        list.sort_by_key(|c| (!mined(c), std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0))));
+        // Token gibt es nur auf Legacy und Nested
+        let keep = if kind != "native" && !list.is_empty() && tokens(a) { TOKEN_KEEP } else { 0 };
+        let there = sum(&list);
+        if there <= keep {
+            continue;
+        }
+        let (mut taken, mut returns) = (0u64, 0u64);
+        for c in list {
+            if got + taken - returns >= need || out.len() >= most {
+                break;
+            }
+            let sats = c["sats"].as_u64().unwrap_or(0);
+            // der letzte Coin, der den Rest dort unter TOKEN_KEEP bringt, muss mehr wert sein als das, was zurueckgeht
+            let after = if there - taken - sats < keep { keep } else { 0 };
+            if taken + sats <= after {
+                break;
+            }
+            taken += sats;
+            returns = after;
+            out.push(json!({"txid": c["txid"], "vout": c["vout"], "script": script, "amount": sats, "address": a, "kind": kind}));
+        }
+        if returns > 0 {
+            back.push((a.to_string(), script, returns));
+        }
+        got += taken - returns;
+    }
+    Ok((out, back))
+}
+
+/// Von welcher Adresse wie viel kommt: [{address, kind, sats, coins}], in der Reihenfolge der Eingaenge
+fn used(inputs: &Value) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    for i in inputs.as_array().into_iter().flatten() {
+        let sats = i["amount"].as_u64().unwrap_or(0);
+        match out.iter_mut().find(|o| o["address"] == i["address"]) {
+            Some(o) => (o["sats"], o["coins"]) = (json!(o["sats"].as_u64().unwrap_or(0) + sats), json!(o["coins"].as_u64().unwrap_or(0) + 1)),
+            None => out.push(json!({"address": i["address"], "kind": i["kind"], "sats": sats, "coins": 1})),
+        }
+    }
+    json!(out)
 }
 
 /// Die Coins, die eine Bitte einer App ausgeben darf: bestaetigt, reif, ohne Inscription oder Runes; groesste zuerst
@@ -1225,7 +1393,7 @@ pub fn fund_on(app: &App, from: &str, net: &str, mut outputs: Vec<Value>, fee: u
     let dust = dust_hex(net, &mine);
     let need = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>() + fee;
     let mut coins = spendable(app, net, from)?;
-    add_change(&mut coins, need, || waiting_change(net, from))?;
+    add_change(&mut coins, need, || waiting_change(net, from, &[]))?;
     let waits = || crate::waiting::note(&coins_on(app, net, from).unwrap_or_default(), &coins, unit(net));
     let (mut inputs, mut total) = (Vec::new(), 0u64);
     for c in &coins {
@@ -1317,6 +1485,42 @@ mod tests {
         assert_eq!(l.iter().map(|c| c["txid"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "y", "x"]);
         assert_eq!(add_change(&mut l, 5_000, || Err("silent".into())), Err("silent".to_string()));
         assert_eq!(l.len(), 3);
+    }
+
+    /// B5: der Rest kommt von den anderen eigenen Adressen, die groessten Coins zuerst; wo Token liegen, bleibt Geld fuer ihre
+    /// Gebuehren, und nie wird mehr zurueckgelegt als genommen
+    #[test]
+    fn the_rest_comes_from_the_other_own_addresses() {
+        let p = params("ltctest").unwrap();
+        let wpkh = |n: u8| { let mut s = vec![0u8, 20]; s.extend([n; 20]); s };
+        let legacy = crate::b58check(p.p2pkh_version, &[1; 20]);
+        let nested = crate::b58check(p.p2sh_version, &[2; 20]);
+        let _ = wpkh;
+        let c = |n: u64, sats: u64| json!({"txid": format!("{n:064x}"), "vout": 0, "sats": sats});
+        let there = |a: &str| Ok(if a == legacy { vec![c(1, 50_000), c(2, 900_000)] } else { vec![c(3, 300_000), c(4, 40_000)] });
+        let sats = |l: &Vec<Value>| l.iter().map(|i| i["amount"].as_u64().unwrap()).collect::<Vec<_>>();
+        let ask = |need: u64, most: usize, tokens: bool| from_others(p, "from", &["from", &nested, &legacy], need, most, &there, &|a| tokens && a == nested).unwrap();
+        let (l, back) = ask(200_000, 10, false);
+        assert_eq!((sats(&l), back.len(), l[0]["kind"].clone(), l[0]["address"].clone()), (vec![300_000], 0, json!("nested"), json!(nested)));
+        assert_eq!(sats(&ask(320_000, 10, false).0), [300_000, 40_000]);
+        assert_eq!(sats(&ask(400_000, 10, false).0), [300_000, 40_000, 900_000], "then the next address");
+        // Token auf der Nested-Adresse: 300.000 genommen, dort laegen nur 40.000 -> 100.000 gehen zurueck
+        let (l, back) = ask(200_000, 10, true);
+        assert_eq!((sats(&l), back), (vec![300_000], vec![(nested.clone(), script_to(p, &nested).unwrap(), 100_000)]));
+        let (l, back) = ask(250_000, 10, true);
+        assert_eq!((sats(&l), back.len(), back[0].2), (vec![300_000, 40_000, 900_000], 1, 100_000));
+        assert_eq!(sats(&ask(5_000_000, 2, false).0).len(), 2, "never more than fit into one transaction");
+        let few = |_: &str| Ok(vec![c(5, 90_000)]);
+        assert_eq!(from_others(p, "x", &[&nested], 10, 9, &few, &|_| true).unwrap(), (vec![], vec![]), "all of it is for the tokens");
+        // eigenes Wechselgeld dort, das noch auf seinen Block wartet, kommt erst nach dem bestaetigten Geld
+        let young = |_: &str| Ok(vec![json!({"txid": "aa", "vout": 0, "sats": 900, "confirmations": 0}), json!({"txid": "bb", "vout": 0, "sats": 50, "confirmations": 3})]);
+        assert_eq!(sats(&from_others(p, "x", &[&nested], 40, 9, &young, &|_| false).unwrap().0), [50]);
+        let (l, back) = from_others(p, "x", &[&nested], 60, 9, &young, &|_| false).unwrap();
+        assert_eq!((sats(&l), net_of(&l, &back)), (vec![50, 900], 950));
+        assert_eq!(others_note("tBTC", &[("nested", 0, 0), ("legacy", 49_311, 0), ("native", 0, 5_000)]),
+            " 0.00049311 tBTC stay on your Legacy address for the fees of its tokens; choose that address to use them. 0.00005000 tBTC on your Native SegWit address wait for the next block; you can use them after it.");
+        let u = used(&json!([{"address": "a", "kind": "nested", "amount": 5}, {"address": "b", "kind": "legacy", "amount": 7}, {"address": "a", "kind": "nested", "amount": 1}]));
+        assert_eq!(u, json!([{"address": "a", "kind": "nested", "sats": 6, "coins": 2}, {"address": "b", "kind": "legacy", "sats": 7, "coins": 1}]));
     }
 
     /// Bis zu 6 Bloecke zurueck ist alles wie sonst; sonst nennt der Hinweis den wahren Grund (I2, I5)

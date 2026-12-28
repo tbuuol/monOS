@@ -732,7 +732,9 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     let all = b["all"] == true;
                     let amount = if all { Some(0) } else { b["amount"].as_str().and_then(parse_amount) };
                     let Some(amount) = amount else { return bad(400, "amount unreadable (at most 8 decimal places)") };
-                    match crate::wallets::pay_offer(app, &addr, b["chain"].as_str().unwrap_or(""), b["from"].as_str().unwrap_or(""), b["to"].as_str().unwrap_or(""), amount, all, b["fee"].as_u64().unwrap_or(0), b["pegin"].as_str()) {
+                    // weitere Adressen desselben Accounts, wenn "from" nicht reicht (Legacy, Nested, Native: hoechstens zwei andere)
+                    let also: Vec<&str> = b["also"].as_array().into_iter().flatten().filter_map(Value::as_str).take(3).collect();
+                    match crate::wallets::pay_offer(app, &addr, b["chain"].as_str().unwrap_or(""), b["from"].as_str().unwrap_or(""), &also, b["to"].as_str().unwrap_or(""), amount, all, b["fee"].as_u64().unwrap_or(0), b["pegin"].as_str()) {
                         Ok(v) => ok(v),
                         Err(e) => bad(400, e),
                     }
@@ -825,6 +827,13 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                         Err(e) => bad(503, e),
                     }
                 }
+                // dasselbe fuer viele auf einmal (Activity der Seite): {"list": [[Kette, txid], ...]}, hoechstens 50
+                ("POST", "/api/txstate") => {
+                    if !p.limit(&format!("txstate:{pk}"), 1200, 3600) {
+                        return bad(429, "too many requests");
+                    }
+                    ok(crate::waiting::states(&r.body["list"]))
+                }
                 // wartet diese Zahlung schon auf ihren Block? (waiting.rs, LW1)
                 ("POST", "/api/paying") => {
                     if !p.limit(&format!("paying:{pk}"), 1200, 3600) {
@@ -903,11 +912,11 @@ fn only_reads(method: &str, path: &str) -> bool {
             matches!(path, "/api/home" | "/api/apps" | "/api/me" | "/api/chainparams" | "/api/feehint" | "/api/txstate" | "/api/wallets" | "/api/coins" | "/api/mweb"
                 | "/api/dust" | "/api/payto" | "/api/faucet" | "/api/swaps" | "/api/omni/status")
                 || path.strip_prefix("/api/arc/").is_some_and(|op| {
-                    matches!(op, "me" | "msgs" | "waiting" | "name" | "payto" | "profile" | "follows" | "search" | "contacts")
+                    matches!(op, "me" | "msgs" | "waiting" | "name" | "payto" | "profile" | "follows" | "search" | "contacts" | "history")
                 })
                 || path.starts_with("/api/social/")
         }
-        "POST" => matches!(path, "/api/wallets" | "/api/mb" | "/api/paying" | "/api/old/find" | "/api/omni/wallet" | "/api/omni/q" | "/api/ord/view"
+        "POST" => matches!(path, "/api/wallets" | "/api/mb" | "/api/paying" | "/api/txstate" | "/api/old/find" | "/api/omni/wallet" | "/api/omni/q" | "/api/ord/view"
             | "/api/ord/content" | "/api/ord/check" | "/api/ord/mapblock"),
         _ => false,
     }
@@ -1047,7 +1056,7 @@ mod login_tests {
     #[test]
     fn only_questions_run_side_by_side() {
         for (m, p) in [("GET", "/api/me"), ("GET", "/api/coins"), ("POST", "/api/wallets"), ("POST", "/api/mb"), ("POST", "/api/paying"), ("GET", "/api/feehint"), ("GET", "/api/txstate"),
-            ("GET", "/api/arc/msgs"), ("GET", "/api/social/feed_posts"), ("POST", "/api/ord/view"), ("POST", "/api/omni/q")] {
+            ("GET", "/api/arc/msgs"), ("GET", "/api/arc/history"), ("POST", "/api/txstate"), ("GET", "/api/social/feed_posts"), ("POST", "/api/ord/view"), ("POST", "/api/omni/q")] {
             assert!(only_reads(m, p), "{m} {p} liest nur");
         }
         for (m, p) in [("GET", "/api/challenge"), ("POST", "/api/login"), ("POST", "/api/logout"), ("POST", "/api/me"), ("GET", "/api/lwq-ticket"),

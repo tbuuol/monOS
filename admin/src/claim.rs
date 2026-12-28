@@ -487,7 +487,7 @@ fn coins(app: &App, w: &Who) -> Result<Vec<(String, u32, u64)>, (u16, String)> {
     let mut list = crate::wallets::spendable(app, w.net, w.address).map_err(|e| (503, e))?;
     if list.is_empty() {
         // die Gebuehr darf auch aus eigenem Wechselgeld kommen, das noch auf seinen Block wartet
-        list = crate::wallets::waiting_change(w.net, w.address).map_err(|e| (503, e))?;
+        list = crate::wallets::waiting_change(w.net, w.address, &[]).map_err(|e| (503, e))?;
     }
     Ok(list.iter()
         .filter_map(|c| Some((c["txid"].as_str()?.to_string(), c["vout"].as_u64()? as u32, c["sats"].as_u64()?))).collect())

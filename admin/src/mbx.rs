@@ -242,7 +242,7 @@ fn fund_after(app: &App, account: &str, from: &str, mut outputs: Vec<Value>, fee
     let sum = |l: &[Value]| l.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
     if sum(&coins) < need + fee {
         let p = crate::wallets::params(NET).ok_or("unknown chain")?;
-        let mut more = crate::waiting::change(&|m, q| call(m, q), p, from, &|_| {})?;
+        let mut more = crate::waiting::change(&|m, q| call(m, q), p, from, &[], &|_| {})?;
         more.retain(|c| !coins.iter().any(|k| k["txid"] == c["txid"] && k["vout"] == c["vout"]));
         more.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
         coins.extend(more);
