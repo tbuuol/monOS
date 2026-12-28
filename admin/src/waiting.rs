@@ -95,28 +95,32 @@ pub fn from_to(ask: Ask, p: &ChainParams, from: &str, to: &str) -> Result<Vec<Tx
 }
 
 /// Das Wechselgeld eigener wartender Transaktionen auf `from`, das ein Befehl ausgeben darf: jeder Eingang war ein eigener,
-/// freier Coin (oder wieder solches Wechselgeld). `mark` setzt "held" an Coins mit Inscription oder Runes (ordguard.rs)
-pub fn change(ask: Ask, p: &ChainParams, from: &str, mark: &dyn Fn(&mut Vec<Value>)) -> Result<Vec<Value>, String> {
+/// freier Coin (oder wieder solches Wechselgeld). `more`: weitere eigene Adressen dieser Kette, von denen eine Zahlung auch genommen
+/// haben kann (Paket 5). `mark` setzt "held" an Coins mit Inscription oder Runes (ordguard.rs)
+pub fn change(ask: Ask, p: &ChainParams, from: &str, more: &[&str], mark: &dyn Fn(&mut Vec<Value>)) -> Result<Vec<Value>, String> {
     let mut list: Vec<Value> = coins(ask, from, true)?.into_iter().filter(young).collect();
     if list.is_empty() {
         return Ok(list);
     }
     list.truncate(MOST);
-    let mut had = coins(ask, from, false)?;
-    mark(&mut had);
-    let mut free: HashSet<Out> = had.iter().filter(|c| c["held"].is_null()).filter_map(out_of).collect();
-    let own = hex::decode(crate::wallets::script_to(p, from)?).unwrap_or_default();
+    let (mut own, mut free): (Vec<Vec<u8>>, HashSet<Out>) = (Vec::new(), HashSet::new());
+    for a in std::iter::once(&from).chain(more) {
+        let mut had = coins(ask, a, false)?;
+        mark(&mut had);
+        free.extend(had.iter().filter(|c| c["held"].is_null()).filter_map(out_of));
+        own.push(hex::decode(crate::wallets::script_to(p, a)?).unwrap_or_default());
+    }
     let mut pool = Pool { ask, p, seen: HashMap::new() };
     list.retain(|c| out_of(c).is_some_and(|o| ours(&mut pool, &o.0, &own, &mut free, 0) && free.contains(&o)));
     Ok(list)
 }
 
-/// Gibt `txid` nur freie eigene Coins aus? Dann ist auch frei, was sie an die eigene Adresse zurueckgibt
-fn ours(pool: &mut Pool, txid: &str, own: &[u8], free: &mut HashSet<Out>, depth: usize) -> bool {
+/// Gibt `txid` nur freie eigene Coins aus? Dann ist auch frei, was sie an eigene Adressen zurueckgibt
+fn ours(pool: &mut Pool, txid: &str, own: &[Vec<u8>], free: &mut HashSet<Out>, depth: usize) -> bool {
     let Some(t) = pool.get(txid).cloned() else { return false };
     let all = !t.inputs.is_empty() && ins(&t).iter().all(|i| free.contains(i) || (depth < DEEP && ours(pool, &i.0, own, free, depth + 1) && free.contains(i)));
     if all {
-        free.extend(t.outputs.iter().enumerate().filter(|(_, o)| o.script_pubkey == own).map(|(n, _)| (txid.to_string(), n as u32)));
+        free.extend(t.outputs.iter().enumerate().filter(|(_, o)| own.contains(&o.script_pubkey)).map(|(n, _)| (txid.to_string(), n as u32)));
     }
     all
 }
@@ -177,6 +181,59 @@ pub fn state(net: &str, txid: &str) -> Result<Value, String> {
     let q = if net == crate::arc::NET { json!([id, true]) } else { json!([id]) };
     let tip = || crate::wallets::share_quick(port, "getblockcount", json!([])).ok()?.as_u64();
     told(crate::wallets::share_quick(port, "getrawtransaction", q), &tip).map_err(|e| crate::wallets::plain(net, &e))
+}
+
+/// So viele Transaktionen beantwortet `states` auf einmal
+const MANY: usize = 50;
+
+/// POST /api/txstate: der Stand mehrerer eigener Transaktionen (Activity der Seite). {"states": [{chain, txid, known, height,
+/// sure} oder {chain, txid, error}], "tips": {Kette: Hoehe}}; die Ketten nebeneinander: eine, die haengt, haelt keine auf
+pub fn states(list: &Value) -> Value {
+    let mut by: Vec<(String, Vec<String>)> = Vec::new();
+    for x in list.as_array().into_iter().flatten().take(MANY) {
+        let (Some(net), Some(id)) = (x[0].as_str(), x[1].as_str()) else { continue };
+        match by.iter_mut().find(|b| b.0 == net) {
+            Some(b) => b.1.push(id.to_string()),
+            None => by.push((net.to_string(), vec![id.to_string()])),
+        }
+    }
+    let got: Vec<(String, Vec<Value>, Option<u64>)> = std::thread::scope(|s| {
+        let all: Vec<_> = by.into_iter().map(|(net, ids)| s.spawn(move || {
+            let l = ids.iter().map(|id| {
+                let mut v = known(&net, id).unwrap_or_else(|e| json!({"error": e}));
+                (v["chain"], v["txid"]) = (json!(net), json!(id));
+                v
+            }).collect();
+            let tip = match crate::wallets::own_port(&net) {
+                Some(port) if net != crate::arc::NET => crate::wallets::share_quick(port, "getblockcount", json!([])).ok().and_then(|h| h.as_u64()),
+                Some(_) => crate::arc::node_height().ok(),
+                None => crate::lent::height(&net).map(u64::from),
+            };
+            (net, l, tip)
+        })).collect();
+        all.into_iter().filter_map(|t| t.join().ok()).collect()
+    });
+    let mut tips = json!({});
+    for (net, _, tip) in &got {
+        tips[net] = json!(tip);
+    }
+    json!({"states": got.into_iter().flat_map(|g| g.1).collect::<Vec<_>>(), "tips": tips})
+}
+
+/// `state` fuer eine Liste. Geliehen fragt es zuerst den Index nach einem Ausgang, der noch da ist (meist das Wechselgeld):
+/// das kostet keinen Block von einem Teiler
+fn known(net: &str, txid: &str) -> Result<Value, String> {
+    if crate::wallets::own_port(net).is_none() {
+        if let (Some(tip), Some(n)) = (crate::lent::height(net), crate::lent::confirmations(net, txid)) {
+            return Ok(json!({"known": true, "height": (u64::from(tip) + 1).saturating_sub(n), "sure": true}));
+        }
+        // sie wartet noch: dafuer genuegt, was Teiler melden und was von hier hinausging
+        let h = arcade_chain::Hash256::from_hex(txid).map_err(|_| "txid: 64 hex characters".to_string())?;
+        if crate::borrow::pool_tx(net, &h).is_some() {
+            return Ok(json!({"known": true, "height": null, "sure": false}));
+        }
+    }
+    state(net, txid)
 }
 
 /// Die Antwort des eigenen Knotens: nur "No such ..." heisst unbekannt, jeder andere Fehler heisst "weiss ich gerade nicht".
@@ -300,15 +357,22 @@ pub(crate) mod tests {
         let p = crate::wallets::params("ltctest").unwrap();
         let ((me, mine), (_, theirs)) = (addr(1), addr(2));
         let (c, held, foreign) = ("aa".repeat(32), "cc".repeat(32), "bb".repeat(32));
-        let index = vec![(me.clone(), c.clone(), 0, 900), (me.clone(), held.clone(), 0, 100), (addr(2).0, foreign.clone(), 1, 900)];
+        let (second, both) = (addr(3).0, "dd".repeat(32));
+        let index = vec![(me.clone(), c.clone(), 0, 900), (me.clone(), held.clone(), 0, 100), (addr(2).0, foreign.clone(), 1, 900), (second.clone(), both.clone(), 0, 300)];
         let mark = |l: &mut Vec<Value>| l.iter_mut().filter(|x| x["txid"] == "cc".repeat(32).as_str()).for_each(|x| x["held"] = json!("inscription"));
         let a = tx("ltctest", &[(&c, 0)], &[(100, theirs.clone()), (700, mine.clone())]);
         let b = tx("ltctest", &[(&a.0, 1)], &[(100, theirs.clone()), (500, mine.clone())]);
         let gift = tx("ltctest", &[(&foreign, 1)], &[(60, mine.clone())]);
-        let moved = tx("ltctest", &[(&held, 0)], &[(50, theirs), (40, mine)]);
-        let ask = node(index, vec![a, b.clone(), gift, moved]);
-        let l = change(&ask, p, &me, &mark).unwrap();
-        assert_eq!(l.iter().map(|x| (x["txid"].as_str().unwrap().to_string(), x["sats"].as_u64().unwrap())).collect::<Vec<_>>(), [(b.0, 500)]);
+        let moved = tx("ltctest", &[(&held, 0)], &[(50, theirs.clone()), (40, mine.clone())]);
+        let ask = node(index.clone(), vec![a, b.clone(), gift, moved]);
+        let told = |l: &[Value]| l.iter().map(|x| (x["txid"].as_str().unwrap().to_string(), x["sats"].as_u64().unwrap())).collect::<Vec<_>>();
+        let l = change(&ask, p, &me, &[], &mark).unwrap();
+        assert_eq!(told(&l), [(b.0, 500)]);
+        // aus zwei eigenen Adressen bezahlt: eigenes Wechselgeld nur, wenn beide genannt sind
+        let mix = tx("ltctest", &[(&c, 0), (&both, 0)], &[(1_000, theirs), (190, mine)]);
+        let ask2 = node(index, vec![mix.clone()]);
+        assert!(change(&ask2, p, &me, &[], &mark).unwrap().is_empty());
+        assert_eq!(told(&change(&ask2, p, &me, &[&second], &mark).unwrap()), [(mix.0, 190)]);
         let all = coins(&ask, &me, true).unwrap();
         assert_eq!(note(&all, &[], "tLTC"), " 0.00000600 tLTC on this address wait for the next block; you can use them after it.");
         assert_eq!(note(&all, &l, "tLTC"), " 0.00000100 tLTC on this address wait for the next block; you can use them after it.", "the change counted already");

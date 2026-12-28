@@ -50,6 +50,7 @@ mod ord;
 mod oldaddr;
 mod ordguard;
 mod waiting;
+mod pace;
 mod arc;
 mod appnets;
 mod arcpay;
@@ -801,6 +802,7 @@ fn main() {
     std::thread::spawn(arc::run);
     // Atomic Swaps (Testnet): Wachposten fuer Sperren, Secret, Abholen und Refunds (swaps.rs)
     std::thread::spawn(swaps::run);
+    std::thread::spawn(pace::run);
     // Swaps auf Pepecoin (geliehen) und Kotia: der Waechter liest die Bloecke selbst (chainwatch.rs)
     for net in chainwatch::NETS {
         std::thread::spawn(move || chainwatch::run(net));

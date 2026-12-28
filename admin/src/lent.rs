@@ -120,9 +120,13 @@ pub fn tx_height(net: &str, txid: &str) -> Option<u32> {
     one(net, "getrawtransaction", json!([txid]))?["height"].as_u64()?.try_into().ok()
 }
 
-/// Eine bestaetigte Transaktion (lentd nennt den Block und holt ihn noch einmal)
+/// Eine bestaetigte Transaktion und ihr Block (lentd nennt ihn und holt ihn noch einmal)
+pub fn tx(net: &str, txid: &str) -> Option<(u32, Vec<u8>)> {
+    let r = one(net, "getrawtransaction", json!([txid]))?;
+    Some((r["height"].as_u64()?.try_into().ok()?, hex::decode(r["hex"].as_str()?).ok()?))
+}
 pub fn raw_tx(net: &str, txid: &str) -> Option<Vec<u8>> {
-    hex::decode(one(net, "getrawtransaction", json!([txid]))?["hex"].as_str()?).ok()
+    tx(net, txid).map(|t| t.1)
 }
 
 /// Sind diese Ausgaenge verbraucht (in einem Block)? None: der Index ist nicht da

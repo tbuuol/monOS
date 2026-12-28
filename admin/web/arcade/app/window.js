@@ -12,7 +12,8 @@
 //   swap     arcade.swap.trade: Tausch zwischen zwei @name-Spielern im selben Raum, eine Transaktion (trade.rs)
 import { makeMedia } from './media.js?v=1';
 import { makeDoors } from './doors.js?v=2';
-import * as K from '../kit.js?v=2';
+import * as K from '../kit.js?v=3';
+import * as H from '../activity.js?v=2';
 import { back } from '../back.js?v=1';
 const $ = (s) => document.querySelector(s);
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -53,7 +54,10 @@ const get = (url) => call(url), post = (url, body = {}) => call(url, body);
 // Was kit.js (Karte, Gebuehr, Senden) von diesem Fenster braucht. ARCADE und Kotia stehen fest, jede andere Kette nennt die
 // Bitte, um die es geht
 const chains = new Map([['arctest', { name: 'ARCADE', unit: 'tARC', testnet: true }], ['kot', { name: 'Kotia', unit: 'KOT', testnet: false }]]);
-K.setup({ api: call, esc, chain: (net) => chains.get(net) || null, full() {}, live: (_id, run) => { $('#run').textContent = run ? run.text : ''; } });
+// Was von hier aus gesendet wird, steht auch in der Activity des Arcade-Tabs (dieselbe verschluesselte Liste, offen erst nach dem Passwort)
+H.setup({ api: call, who: () => acct?.address || null, full() {} });
+const thisApp = () => (appInfo && appInfo.name) || 'An app';
+K.setup({ api: call, esc, chain: (net) => chains.get(net) || null, full() {}, log: H.log, live: (_id, run) => { $('#run').textContent = run ? run.text : ''; } });
 /** Was aus einer Zahlung wurde, oben ueber der App; ein Fehler bleibt, bis man ihn wegklickt */
 function notice(text, bad = false) {
   const t = document.createElement('div'), s = document.createElement('span'), b = document.createElement('button');
@@ -784,7 +788,7 @@ const pep = (s) => (s / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
 async function unlockWith(pw, note) {
   if (acct) return acct;
   C = C || await loadC();
-  const V = await import('../vault.js?v=1'), W = await import('../wallet.js?v=16');
+  const V = await import('../vault.js?v=1'), W = await import('../wallet.js?v=17');
   const me = await get('/api/me'), blob = await sealedBlob(V, note), id = await localId();
   if (!blob) throw new Error('Open the Arcade page in this browser and sign in with your 12 words first (or unlock it there).');
   // im Block koennen mehrere Wallets liegen: gemeint ist das angemeldete, sein Account 1 (wallet.js homeAccount, Electrum-Pfad 44'/10')
@@ -799,6 +803,7 @@ async function unlockWith(pw, note) {
     if (!a.address) throw new Error('Reload the Arcade tab and sign in again: this app needs your wallet of its own chain.');
   }
   V.setTab(blob); vaultNew = false;
+  await H.open(one.words, id).catch(() => {});
   acct = a;
   return acct;
 }
@@ -853,7 +858,8 @@ async function sendCard(r) {
     if (ok === 'again') continue;
     try {
       if (r.kind === 'repo') await sendRepo(path, build, o, hex);
-      else await K.sendTx(`${path}/send`, { offer: o.offer, hex }, { chain: r.net, hex });
+      else await K.sendTx(`${path}/send`, { offer: o.offer, hex }, { chain: r.net, hex, log: { n: 0, kind: 'app', text: `${thisApp()}: ${ASKS[r.kind] || 'send coins'}`,
+        ...(r.to_address ? { addr: r.to_tag ? `${r.to_tag} (${r.to_address})` : r.to_address } : {}), ...(['coins', 'credit'].includes(r.kind) ? { sats: r.sats } : {}), fee: k.fee } });
       notice(`Sent. ${K.arrival(fee.rate, fee.level, ['coins', 'credit', 'inscription', 'token'].includes(r.kind) ? 'It arrives' : 'It counts')}`);
       return true;
     } catch (e) {
@@ -1091,7 +1097,7 @@ async function allowed(kind) {
 async function arcMod() {
   if (!AR) {
     AR = (async () => {
-      const m = await import('../arc.js?v=11');
+      const m = await import('../arc.js?v=12');
       arcMe = await get('/api/arc/me');
       let params = null;
       m.setup({ api: call, esc, pep, me: () => ({ arc: arcMe }), acct: () => acct, loadParams: async () => (params ??= await get('/api/chainparams')), msg() {}, toast() {}, setBusy() {},
@@ -1585,7 +1591,7 @@ const doors = makeDoors({
   /** Der ARCADE-Schluessel des Spielers (m/44'/1'/0'/0/0), nach dem Ja der Karte schon offen */
   async arcadeKey() {
     if (!acct && !await this.one(() => keyCard('Unlock your words', [`${appInfo.name || 'This app'} asks a service in your name.`], 'Unlock', 'No'))) throw new Error('Cancelled.');
-    const W = await import('../wallet.js?v=16');
+    const W = await import('../wallet.js?v=17');
     me ??= await get('/api/arc/me');
     return { C, key: W.keyFor(acct, { chain: 'arctest', testnet: true }, 'legacy'), address: me.address };
   },
@@ -1622,7 +1628,7 @@ async function moonbrixDoor(m) {
   try { return await moonbrixSend(m, ticker, int); } finally { sendBusy = false; }
 }
 async function moonbrixSend(m, ticker, int) {
-  const MB = await import('../moonbrix.js?v=6');
+  const MB = await import('../moonbrix.js?v=7');
   const p = await mbRead('mb_property', [ticker]);
   if (!p) throw new Error(`there is no ${ticker}`);
   const to = String(m.to || '').trim();
@@ -1664,7 +1670,7 @@ async function moonbrixSend(m, ticker, int) {
     if (!ok) throw new Error('declined');
     if (ok === 'again') continue;
     try {
-      const got = await K.sendTx('/api/chainsend', { offer: o.offer, hex }, { chain: 'kot', hex });
+      const got = await K.sendTx('/api/chainsend', { offer: o.offer, hex }, { chain: 'kot', hex, log: { n: 0, kind: p.kind === 4 ? 'nft' : 'token', text: `${thisApp()}: send ${what}`, addr: to, fee: o.tx.fee } });
       notice(`Sent: ${what}. ${K.arrival(fee.rate, fee.level)}`);
       return { txid: got.txid };
     } catch (e) {

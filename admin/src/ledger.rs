@@ -238,6 +238,16 @@ pub fn rows_after(net: &str, table: &str, after: &str, limit: usize) -> Result<V
     Ok(list.into_iter().filter_map(|mut r| Some((r[0].as_str()?.to_string(), r[1].take()))).collect())
 }
 
+/// Die Zeile mit genau diesem Schluessel (hex)
+pub fn row(net: &str, table: &str, key: &str) -> Result<Option<Value>, String> {
+    let (code, mut v) = ask(net, "/rows", &[("table", table), ("limit", "1"), ("prefix", key)])?;
+    if code != 200 {
+        return Err(v["error"].as_str().unwrap_or(DOWN).to_string());
+    }
+    let mut r = v["rows"][0].take();
+    Ok((r[0].as_str() == Some(key)).then(|| r[1].take()))
+}
+
 /// Private Nachrichten im Mempool, noch in keinem Block: {txid, from, payload} (arcledger live.rs)
 pub fn waiting(net: &str) -> Result<Vec<Value>, String> {
     let (code, mut v) = ask(net, "/waiting", &[])?;

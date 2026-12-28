@@ -21,6 +21,7 @@
 //! nicht.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -116,6 +117,9 @@ struct Pool {
     txs: HashMap<Hash256, (Vec<u8>, std::collections::HashSet<String>)>,
     /// ausgegebener Coin -> die wartende Transaktion, die ihn ausgibt (die letzte gemeldete)
     spends: HashMap<(Hash256, u32), Hash256>,
+    /// Skript einer Ausgabe (nur seine Pruefzahl) -> die wartenden Transaktionen, die dorthin zahlen
+    pays: HashMap<u64, Vec<Hash256>>,
+    seed: std::hash::RandomState,
 }
 
 impl Pool {
@@ -129,6 +133,12 @@ impl Pool {
         for i in t.inputs.iter().filter(|_| !t.is_coinbase()) {
             self.spends.insert((i.prevout.txid, i.prevout.vout), t.txid);
         }
+        for o in t.outputs.iter().filter(|o| o.value > 0) {
+            let l = self.pays.entry(self.seed.hash_one(&o.script_pubkey)).or_default();
+            if l.last() != Some(&t.txid) {
+                l.push(t.txid);
+            }
+        }
         while self.order.len() > POOL_KEEP {
             if let Some(old) = self.order.pop_front() {
                 self.txs.remove(&old);
@@ -137,6 +147,13 @@ impl Pool {
         if self.spends.len() > 4 * POOL_KEEP {
             let txs = &self.txs;
             self.spends.retain(|_, by| txs.contains_key(by));
+        }
+        if self.pays.len() > 8 * POOL_KEEP {
+            let txs = &self.txs;
+            self.pays.retain(|_, l| {
+                l.retain(|t| txs.contains_key(t));
+                !l.is_empty()
+            });
         }
     }
 }
@@ -239,7 +256,29 @@ pub fn pool_tx(net: &str, txid: &Hash256) -> Option<Vec<u8>> {
 pub fn pool_spends(net: &str, txid: &Hash256, vout: u32) -> usize {
     let g = st().lock().unwrap();
     let Some((_, who)) = g.pool.get(net).and_then(|p| p.txs.get(p.spends.get(&(*txid, vout))?)) else { return 0 };
+    linked(&g, net, who)
+}
+
+/// So viele von ihnen sind gerade verbunden und teilen die Kette
+fn linked(g: &St, net: &str, who: &std::collections::HashSet<String>) -> usize {
     who.iter().filter(|p| g.offers.get(*p).is_some_and(|o| o.contains_key(net))).count()
+}
+
+/// Was wartende Transaktionen an diese Skripte zahlen, je Skript (txid, Nummer, sat): nur, was mindestens `least` der gerade
+/// verbundenen Teiler melden (geprueft ist daran nichts als die Form; darum zaehlt es bis zum Block nicht als Guthaben)
+pub fn pool_pays(net: &str, scripts: &[&[u8]], least: usize) -> Vec<Vec<(String, u32, u64)>> {
+    let mut out = vec![Vec::new(); scripts.len()];
+    let Some(l) = lendable().iter().find(|l| l.net == net) else { return out };
+    let g = st().lock().unwrap();
+    let Some(p) = g.pool.get(net) else { return out };
+    for (s, out) in scripts.iter().zip(&mut out) {
+        for id in p.pays.get(&p.seed.hash_one(*s)).into_iter().flatten().take(50) {
+            let Some(t) = p.txs.get(id).filter(|x| linked(&g, net, &x.1) >= least).and_then(|x| Tx::parse_with(&x.0, &l.params.format).ok()) else { continue };
+            out.extend(t.outputs.iter().enumerate().filter(|(n, o)| o.script_pubkey == *s && !p.spends.get(&(*id, *n as u32)).is_some_and(|by| p.txs.contains_key(by)))
+                .map(|(n, o)| (id.to_hex(), n as u32, o.value)));
+        }
+    }
+    out
 }
 
 pub fn settings_from(v: &Value) -> BTreeMap<String, bool> {
@@ -992,6 +1031,9 @@ pub fn status() -> Value {
 mod tests {
     use super::*;
 
+    /// Zwei Tests stellen Teiler von DigiByte: sie laufen nacheinander
+    static DGB: Mutex<()> = Mutex::new(());
+
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!("{}/src/testdata/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap().trim().to_string()
     }
@@ -1036,6 +1078,50 @@ mod tests {
         g.pool.remove("xpool");
     }
 
+    /// B2: Geld auf dem Weg wird genannt, sobald zwei verbundene Teiler es melden, und nur, solange es niemand weiter ausgibt
+    #[test]
+    fn money_on_its_way_is_named_by_two_linked_sharers() {
+        let mk = |from: u8, script: &[u8]| {
+            let mut raw = vec![1u8, 0, 0, 0, 1];
+            raw.extend([from; 32]);
+            raw.extend([0, 0, 0, 0, 0, 255, 255, 255, 255, 2, 9, 0, 0, 0, 0, 0, 0, 0, script.len() as u8]);
+            raw.extend(script);
+            raw.extend([5, 0, 0, 0, 0, 0, 0, 0, 1, 0x52, 0, 0, 0, 0]);
+            (Tx::parse(&raw).unwrap(), raw)
+        };
+        let ((a, raw_a), (b, raw_b)) = (mk(1, &[0x51]), mk(2, &[0x51]));
+        let _alone = DGB.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = st().lock().unwrap();
+        let pool = g.pool.entry("dgb".into()).or_default();
+        for p in ["qa", "qb"] {
+            pool.put(&a, &raw_a, p);
+        }
+        pool.put(&b, &raw_b, "qa");
+        for p in ["qa", "qb"] {
+            g.offers.insert(p.into(), json!({"dgb": {"h": 1}}).as_object().unwrap().clone());
+        }
+        drop(g);
+        let at = |n: u32, v: u64| vec![(a.txid.to_hex(), n, v)];
+        assert_eq!(pool_pays("dgb", &[&[0x51], &[0x53], &[0x52]], 2), vec![at(0, 9), vec![], at(1, 5)], "only one sharer names the other one");
+        assert_eq!(pool_pays("dgb", &[&[0x51]], 1)[0].len(), 2);
+        // gibt eine andere wartende Transaktion den Coin schon weiter, ist er nicht mehr unterwegs
+        let mut raw = vec![1u8, 0, 0, 0, 1];
+        raw.extend(a.txid.0);
+        raw.extend([0, 0, 0, 0, 0, 255, 255, 255, 255, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x54, 0, 0, 0, 0]);
+        let c = Tx::parse(&raw).unwrap();
+        st().lock().unwrap().pool.get_mut("dgb").unwrap().put(&c, &raw, "qa");
+        assert_eq!(pool_pays("dgb", &[&[0x51], &[0x52]], 2), vec![vec![], at(1, 5)]);
+        for p in ["qa", "qb"] {
+            on_gone(p, &json!({"net": "dgb", "ids": [a.txid.to_hex(), b.txid.to_hex(), c.txid.to_hex()]}));
+        }
+        assert_eq!(pool_pays("dgb", &[&[0x51], &[0x52]], 1), vec![vec![], vec![]]);
+        let mut g = st().lock().unwrap();
+        g.pool.remove("dgb");
+        for p in ["qa", "qb"] {
+            g.offers.remove(p);
+        }
+    }
+
     /// G4 + PFG2: eine Zusage reicht, abgelehnt ist erst, wenn alle geantwortet haben, und Schweigen ist keine Absage
     #[test]
     fn one_yes_is_enough_and_silence_is_no_refusal() {
@@ -1072,6 +1158,7 @@ mod tests {
 
     #[test]
     fn a_sharer_against_the_majority_is_left_out_and_a_tie_rests() {
+        let _alone = DGB.lock().unwrap_or_else(|e| e.into_inner());
         let by = |v: &[(&str, &str)]| -> BTreeMap<String, String> { v.iter().map(|(p, h)| (p.repeat(64), h.to_string())).collect() };
         let offers = |v: &[&str]| v.iter().for_each(|p| on_offer(&p.repeat(64), &json!({"dgb": {"h": 100}})));
         let who = || { let mut v: Vec<String> = sharers("dgb").iter().map(|p| p[..1].to_string()).collect(); v.sort(); v.concat() };

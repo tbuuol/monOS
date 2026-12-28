@@ -7,11 +7,11 @@
 // Grosse Dateien (Plan 2026-12-25, Paket 5): putFile teilt sie auf - eine Transaktion teilt die Coins auf, dann je Teil ein
 // Befehl 14, zuletzt der Kopf (15). Senden ueber das Mesh fuer Ketten ohne eigenen Knoten (hier laufen alle drei selbst).
 import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=16';
+import * as W from './wallet.js?v=17';
 import * as T from './ordtx.js?v=3';
-import * as D from './ord.js?v=20';
-import * as MB from './moonbrix.js?v=6';
-import * as K from './kit.js?v=2';
+import * as D from './ord.js?v=22';
+import * as MB from './moonbrix.js?v=7';
+import * as K from './kit.js?v=3';
 
 let X = null;
 export function setup(ctx) { X = ctx; }
@@ -56,15 +56,16 @@ function mbCommit(priv, payload) {
  *  geht nichts an andere: wen der Befehl meint, steht in ihm selbst (Feld `to`, Nutzer 2026-12-25).
  *  `opts.parent`: eigene unbestaetigte Transaktion, deren Wechselgeld diese ausgibt (steht im Block danach; Name-Claim wie
  *  auf Kotia); `opts.ask === false`: der Nutzer hat diesen Schritt schon mit dem vorigen bestaetigt. `opts.fee`: siehe kit.js feeFor.
- *  `opts.by`: welcher Account sendet (sonst Account 1) */
+ *  `opts.by`: welcher Account sendet (sonst Account 1); `opts.log`: die Zeile in der Activity (moonbrix.js entry), false: keine */
 export async function sendCmd(net, box, cmd, what, lines, opts = {}) {
   const pay = opts.pay || [], parent = opts.parent || '', ask = opts.ask !== false, fee = opts.fee || {}, by = opts.by || X.acct();
-  if (net === 'kot') { const r = await X.mbSend(box, cmd, { what, lines, pay, parent, ask, fee, warn: opts.warn, by }); return r && r.txid; }
+  if (net === 'kot') { const r = await X.mbSend(box, cmd, { what, lines, pay, parent, ask, fee, warn: opts.warn, by, log: opts.log }); return r && r.txid; }
   await K.feeFor(net, fee);
   const k = keysOf(net, by), from = X.accountRow?.(by) || [];
   if (cmd.to && cmd.to === k.segScript) throw new Error('This is your own address.');
   const payload = MB.encode(cmd), coin = (v) => coins(net, v);
-  const put = (offer, hex) => K.sendTx('/api/ord/send', { chain: net, offer, hex }, { chain: net, note: (t) => X.msg(box, t, 'wait') });
+  const line = MB.entry(cmd, what, lines, opts.log), sats = pay.reduce((a, p) => a + p.value, 0);
+  const put = (offer, hex, o) => K.sendTx('/api/ord/send', { chain: net, offer, hex }, { chain: net, note: (t) => X.msg(box, t, 'wait'), log: line && { n: by.n, ...(sats ? { sats } : {}), ...o, ...line } });
   for (;;) {   // aendert der Nutzer in der Karte die Gebuehr, wird mit ihr neu gebaut
     const o = await X.api('/api/ord/mb', { chain: net, address: k.segAddr, x: C.bytesToHex(T.xonly(k.tap.priv).x), payload: MB.hex(payload), rate: fee.rate,
       ...(pay.length ? { pay } : {}), ...(parent ? { parent } : {}) });
@@ -83,14 +84,15 @@ export async function sendCmd(net, box, cmd, what, lines, opts = {}) {
       if (rest.length !== want.length || rest.some((x, i) => x.script !== want[i][0] || x.value !== want[i][1])) throw new Error('The offer pays someone else – nothing signed.');
       const s = W.signMeasured(tx, k.seg, 'native');
       rows = [['Fee', coin(tx.fee)]];
-      go = () => put(o.offer, s.hex);
+      go = () => put(o.offer, s.hex, { fee: tx.fee });
     } else {
       if (pay.length || parent) throw new Error('This command is too large for an OP_RETURN here – shorten it (e.g. the message).');
       const s = D.checkAndSignCommit(o, k, mbCommit(k.tap.priv, payload));
       rows = [['Fee', `${coin((o.commit ? o.commit.fee : 0) + o.reveal.fee)} for two transactions`], ['Output', `${coin(o.postage)} stay yours`]];
+      const both = { group: `mb ${o.commit_txid}`, sum: true };   // zwei Transaktionen, eine Zeile
       go = async () => {
-        if (o.phase === 'commit') await put(o.commit_offer, s.commit.hex);
-        try { return await put(o.reveal_offer, s.reveal.hex); } catch (err) {
+        if (o.phase === 'commit') await put(o.commit_offer, s.commit.hex, { ...both, fee: o.commit.fee });
+        try { return await put(o.reveal_offer, s.reveal.hex, { ...both, fee: o.reveal.fee }); } catch (err) {
           throw Object.assign(new Error(`${err.moved ? K.MOVED : err.message} The first of two transactions is out. Do the same again: then only the second one is sent.`), { unsure: err.unsure, txid: err.txid, moved: err.moved });
         }
       };
@@ -174,7 +176,7 @@ function partCost(net, k, bytes, rate, dust) {
 }
 
 /** Eine Aufteilung der Coins senden oder auf sie warten; fertig, wenn `n` Coins zu `value` bestaetigt sind */
-async function coinsFor(net, box, k, rec, n, value, rate, same, tell) {
+async function coinsFor(net, box, k, rec, n, value, rate, same, tell, log) {
   let again = !!rec.split;   // gleich nach dem Block kennt der Index die neuen Coins noch nicht: erst noch einmal fragen
   for (let turn = 0; turn < 480; turn++) {
     let o, hex, fee = 0;
@@ -198,7 +200,7 @@ async function coinsFor(net, box, k, rec, n, value, rate, same, tell) {
     if (o.tx && again) again = false;
     else if (o.tx) {
       again = true;
-      const r = await K.sendTx(net === 'kot' ? '/api/chainsend' : '/api/ord/send', { chain: net, offer: o.offer, hex }, { chain: net, note: tell });
+      const r = await K.sendTx(net === 'kot' ? '/api/chainsend' : '/api/ord/send', { chain: net, offer: o.offer, hex }, { chain: net, note: tell, log: log && { n: 0, fee: o.tx.fee, ...log } });
       rec.split = r.txid; begun.put(rec);
     }
     tell(`Step 1 of 3: your coins are being split into ${n} pieces, waiting for the next block … (${Math.floor(turn / 4)} min)`);
@@ -210,17 +212,19 @@ function checkSplit(tx, own) {
   if (tx.inputs.some((i) => i.script !== own) || tx.outputs.some((x) => x.script !== own)) throw new Error('The offer moves coins somewhere else than to yourself – nothing signed.');
 }
 
-/** Eine Datei einschreiben -> ihre id (txid) oder null (abgebrochen). Passt sie in eine Transaktion, ist es genau eine */
-export async function putFile(net, box, f, what, fee = {}) {
+/** Eine Datei einschreiben -> ihre id (txid) oder null (abgebrochen). Passt sie in eine Transaktion, ist es genau eine. `log`: die Zeile
+ *  in der Activity, wenn sie zu etwas Groesserem gehoert (Veroeffentlichen) */
+export async function putFile(net, box, f, what, fee = {}, log = null) {
   jobs += 1;
-  try { return await put(net, box, f, what, fee); } finally { jobs -= 1; }
+  try { return await put(net, box, f, what, fee, log); } finally { jobs -= 1; }
 }
-async function put(net, box, f, what, fee) {
+async function put(net, box, f, what, fee, log) {
   const P = PART(net), n = Math.ceil(f.data.length / P);
   if (!f.data.length) throw new Error(`${f.name} is empty.`);
   if (n > MOST) throw new Error(`${f.name}: ${num(f.data.length)} bytes – at most ${num(fileMax(net))} are possible.`);
-  if (n === 1) return sendCmd(net, box, { cmd: 'inscribe', mime: f.mime, name: f.name, data: f.data }, what, [['File', `${f.name} (${f.mime}, ${num(f.data.length)} bytes)`]], { fee });
+  if (n === 1) return sendCmd(net, box, { cmd: 'inscribe', mime: f.mime, name: f.name, data: f.data }, what, [['File', `${f.name} (${f.mime}, ${num(f.data.length)} bytes)`]], { fee, log });
   const same = sameOwner(f.name), k = keysOf(net), sha = shaOf(f.data), parts = Array.from({ length: n }, (_, i) => f.data.subarray(i * P, (i + 1) * P)), hashes = parts.map(shaOf);
+  const line = log ?? { kind: 'app', group: `file ${net} ${sha}`, text: `Inscribe ${f.name}`, sum: true };   // alle Teile in einer Zeile
   const old = begun.find(net, sha), rec = old || { net, sha, part: P, split: '', parts: Array(n).fill(null) };
   /** Welche Teile stehen schon in einem Block: derselbe Inhalt, vom selben Absender (sonst gilt der Kopf nicht) */
   const there = async () => {
@@ -262,11 +266,11 @@ async function put(net, box, f, what, fee) {
       }
       const need = rec.parts.map((t, i) => (t ? -1 : i)).filter((i) => i >= 0);
       if (need.length) {
-        await coinsFor(net, box, k, rec, need.length, cost.value, fee.rate, same, tell);
+        await coinsFor(net, box, k, rec, need.length, cost.value, fee.rate, same, tell, line);
         for (const [j, i] of need.entries()) {
           same();
           tell(`Step 2 of 3: sending part ${j + 1} of ${need.length} …`);
-          rec.parts[i] = await sendPart(net, box, parts[i], fee, same);
+          rec.parts[i] = await sendPart(net, box, parts[i], fee, same, line);
           begun.put(rec);
         }
       }
@@ -280,7 +284,7 @@ async function put(net, box, f, what, fee) {
     }
     tell('Step 3 of 3: tying the parts together …');
     same();
-    const id = await sendCmd(net, box, { cmd: 'meta', head: { mime: f.mime, name: f.name, sha: C.hexToBytes(sha) }, parts: rec.parts }, what, [], { ask: false, fee });
+    const id = await sendCmd(net, box, { cmd: 'meta', head: { mime: f.mime, name: f.name, sha: C.hexToBytes(sha) }, parts: rec.parts }, what, [], { ask: false, fee, log: line });
     await waitFor(net, box, f.name, async () => !!(await mb(net, 'mb_inscription', [id, false])), id);
     begun.drop(rec);
     X.msg(box, `${f.name} is on the chain.`, 'ok');
@@ -290,11 +294,11 @@ async function put(net, box, f, what, fee) {
     throw Object.assign(e.moved ? halted(f.name, `Nothing is lost: go back to the wallet it belongs to and ${go}`) : new Error(`${e.message} Nothing is lost: ${go}`), { begun: true });
   } finally { run(); }
 }
-async function sendPart(net, box, data, fee, same) {
+async function sendPart(net, box, data, fee, same, log) {
   for (let t = 0; ; t++) {
     same();
     try {
-      const id = await sendCmd(net, box, { cmd: 'part', data }, '', [], { ask: false, fee });
+      const id = await sendCmd(net, box, { cmd: 'part', data }, '', [], { ask: false, fee, log });
       if (!id) throw new Error('The page is locked.');
       return id;
     } catch (e) {   // ein Commit fuer genau diesen Teil steht noch im Mempool (Unterbrechung zwischen Commit und Reveal)
@@ -381,19 +385,20 @@ async function publish(box, rate) {
   MB.encode(cmd);
   if (!((await mb(net, 'mb_owner', [keysOf(net).addr]))?.ips || []).some((x) => x.tld === tld && x.ip === ip)) throw new Error(`${ip}.${tld} is not yours any more.`);
   let run = null;
+  const log = { kind: 'app', group: `app ${net} ${Date.now()}`, text: `Publish “${name}”`, sum: true };   // Dateien und App: ein Vorhaben
   try {
   const ids = {};
   for (const [k, f] of [['play', play], ['cover', cover], ['icon', icon]]) {
     if (!f) continue;
     same();
-    const id = await putFile(net, box, f, `Inscribe ${k === 'play' ? 'the play page' : `the ${k}`}?`, fee);
+    const id = await putFile(net, box, f, `Inscribe ${k === 'play' ? 'the play page' : `the ${k}`}?`, fee, log);
     if (!id) { X.msg(box, run ? 'Cancelled – the files already sent stay on the chain and can be used again.' : 'Cancelled.', 'muted'); return; }
     ids[k] = id;
     run ||= K.begin(`Publishing “${name}”`);
     await waitFor(net, box, f.name, async () => !!(await mb(net, 'mb_inscription', [id, false])), id);
   }
   same();
-  const id = await sendCmd(net, box, app(ids), `Publish “${name}”?`, [['On', `${ip}.${tld}`], ['Asks for', rightsList.join(', ') || 'nothing']], { fee });
+  const id = await sendCmd(net, box, app(ids), `Publish “${name}”?`, [['On', `${ip}.${tld}`], ['Asks for', rightsList.join(', ') || 'nothing']], { fee, log });
   if (!id) { X.msg(box, 'Cancelled – the files stay on the chain and can be used again.', 'muted'); return; }
   await waitFor(net, box, name, async () => (await mb(net, 'mb_apps', [tld, ip])).some((a) => a.txid === id), id);
   X.msg(box, `“${name}” is published on ${ip}.${tld}. The operator of an arcade switches it on in the admin.`, 'ok');

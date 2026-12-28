@@ -6,21 +6,23 @@
 // diese Seite ganz (mwebtx.js, Range-Proofs und Signaturen mit secp256k1-zkp aus Litecoin als WebAssembly), die Box gibt
 // sie nur weiter (/api/mwebsend); fuer einen Peg-in baut die Seite den MWEB-Teil, die Box den normalen Teil (/api/chainpay
 // mit pegin). Gebuehr wie Litecoin: Satz x (100 vByte je MWEB-Gewicht + Bytes der Peg-out-Ausgaenge). Was gesendet ist,
-// steht als "ausstehend" da, bis der Block es zeigt.
+// steht als "ausstehend" da, bis der Block es zeigt; haengt es, gibt "Release these coins" seine Coins wieder frei.
 // Stand (Nutzer 2026-12-21): nach jedem Scan VERSCHLUESSELT nur in diesem Browser (AES-GCM, Schluessel aus dem Scan-Key,
 // also aus den 12 Woertern; ohne Entsperren unlesbar), die Box speichert nichts. Beim naechsten Mal nur die neuen
 // Bloecke; stimmt der Block-Hash des gespeicherten Stands nicht mehr (Reorg), alles weg und der ganze Index neu. Der
-// erste Scan nimmt immer den ganzen Index ab Block 0, die Box gibt jedem dasselbe.
+// erste Scan nimmt immer den ganzen Index ab Block 0, die Box gibt jedem dasselbe. Er dauert, darum startet ihn nur der Nutzer
+// ("Scan now"); was danach dazukommt, liest die Seite von selbst, auf jeder Kette (Paket 5).
 import * as M from './mwebcore.js?v=4';
 import * as C from './crypto.js?v=17';
 import * as T from './mwebtx.js?v=3';
 import * as Z from './mwebzkp.js?v=1';
-import * as K from './kit.js?v=2';
+import * as K from './kit.js?v=3';
 
 let X = null;
-/** helpers: {api, esc, acct, top, changed, found} – acct(): der offene Account; top(): die hoechste Nummer dieses Wallets;
- *  changed(): Konto und Coins neu zeichnen, wenn MWEB gerade gewaehlt ist; found(kette, nummer): bis zu welchem Account der
- *  Scan Coins fand (Wiederfinden auf einem neuen Geraet) */
+/** helpers: {api, esc, acct, top, changed, found, settled, came} – acct(): der offene Account; top(): die hoechste Nummer dieses
+ *  Wallets; changed(kette): was die Seite von MWEB zeigt, neu zeichnen; found(kette, nummer): bis zu welchem Account der Scan Coins
+ *  fand (Wiederfinden auf einem neuen Geraet); settled(kette, txid, hoehe): eine eigene Sendung steht im Block; came(kette, coins):
+ *  Coins von jemand anderem sind angekommen */
 export function setup(helpers) { X = helpers; }
 
 /** Ketten mit MWEB-Index auf dieser Box: tLTC, seit 2026-12-22 auch LTC main (Nutzer, Plan mweb-ltcmain-plan-2026-12-22.md) */
@@ -39,8 +41,10 @@ const nNow = () => X.acct()?.n || 0;
 /** Pfad-Nummern, die auf MWEB noch gefunden werden */
 export const LAST = LOOK - RECEIVE - 1;
 
-let st = null;      // {words, chain, keys, a, subs, addrs: Map Nummer -> Adresse, height, hash, tip, coins: Map id -> coin, inputs: [Uint8Array], times, scanned, error, saved, pending: []}
-let busy = false;
+// Je Kette ein Stand: {words, chain, keys, a, addrs: Map Nummer -> Adresse, height, hash, tip, coins: Map id -> coin, inputs: [Uint8Array],
+// times, scanned, error, saved, pending: [], restored: null = noch nicht nachgesehen, wanted: "Scan now" gedrueckt, going: laufender Scan}
+const states = new Map();
+let one = null;     // {words, keys, subs}: Schluessel und Unteradressen des Wallets, fuer alle Ketten dieselben
 
 /** Betrag in Satoshi (BigInt) als Zahl mit 8 Stellen */
 export const amount = (v) => {
@@ -50,16 +54,18 @@ export const amount = (v) => {
 
 function state(chain) {
   const a = X.acct();
-  if (!a) { st = null; return null; }
-  if (!st || st.words !== a.words || st.chain !== chain) {
-    const same = st?.words === a.words ? st : null, keys = same?.keys || M.keysOf(a.words);
-    const a32 = M._t.b32(keys.a);
-    st = { words: a.words, chain, keys, a: keys.a, subs: same?.subs || null, addrs: new Map(), height: 0, hash: null, tip: 0, coins: new Map(), inputs: [], times: new Map(), scanned: 0, error: '', started: false, saved: false, pending: [],
+  if (!a) { forget(); return null; }
+  if (one?.words !== a.words) { states.clear(); one = { words: a.words, keys: M.keysOf(a.words), subs: null }; }
+  if (!states.has(chain)) {
+    const a32 = M._t.b32(one.keys.a);
+    states.set(chain, { words: a.words, chain, keys: one.keys, a: one.keys.a, addrs: new Map(), height: 0, hash: null, tip: 0, coins: new Map(), inputs: [], times: new Map(), scanned: 0, error: '', saved: false, pending: [],
       slot: `arcade-mweb:${chain}:${C.bytesToHex(C.sha256(C.concatBytes(TXT.encode('arcade-mweb-slot'), a32)).subarray(0, 8))}`,
-      key: C.sha256(C.concatBytes(TXT.encode('arcade-mweb-state'), a32)), restored: null };
+      key: C.sha256(C.concatBytes(TXT.encode('arcade-mweb-state'), a32)), restored: null, wanted: false, going: null });
   }
-  return st;
+  return states.get(chain);
 }
+/** Der Stand, falls es ihn schon gibt: rechnet nichts und haelt so auch beim ersten Zeichnen nicht auf */
+const there = (chain) => (one && one.words === X?.acct()?.words && states.get(chain)) || null;
 
 // ------------------------------------------------------------------ Stand: verschluesselt in diesem Browser
 const TXT = new TextEncoder();
@@ -97,7 +103,7 @@ async function restore(s) {
 }
 function drop(s) { try { localStorage.removeItem(s.slot); } catch { /* egal */ } }
 /** Beim Sperren, Abmelden und beim Wechsel des Wallets: der Scan-Key bleibt nicht im Speicher */
-export function forget() { st = null; }
+export function forget() { states.clear(); one = null; }
 
 const addrAt = (s, n) => { if (!s.addrs.has(n)) s.addrs.set(n, addressFor(s.keys, s.chain, n)); return s.addrs.get(n); };
 const addressFor = (keys, chain, n) => M.addressOf(M.subaddress(keys, slotOf(n)), HRP[chain]);
@@ -116,13 +122,15 @@ function b64bytes(s) {
 /** Die Spend-Pubkeys der eigenen Unteradressen: erst gerechnet, wenn es etwas zu scannen gibt, und in kleinen Stuecken, damit
  *  die Seite dabei nicht stehen bleibt (Ladezeiten, Nutzer 2026-12-26) */
 async function subsOf(s) {
-  if (s.subs) return s.subs;
+  const w = one;
+  if (w?.subs) return w.subs;
   const out = [];
   for (let i = 0; i < LOOK; i++) {
     if (i % 10 === 0) await new Promise((r) => setTimeout(r, 0));
     out.push([C.bytesToHex(M.spendKey(s.keys, i).toBytes(true)), i]);
   }
-  return (s.subs = out);
+  if (w && w === one) w.subs = out;
+  return out;
 }
 
 /** Worker fuer den Scan (je Kern einer, hoechstens 8) */
@@ -156,7 +164,7 @@ const PART = 500; // Ausgaenge je Paket an einen Worker
 // weit wie der gespeicherte Stand (z. B. nach einem Neuaufbau) – dann bleibt alles, wie es ist
 async function load(s, from) {
   let p = null;
-  const jobs = [];
+  const jobs = [], fresh = [];
   let after = '', height = s.height, hash = s.hash;
   const base = s.scanned, run = s.run = { base, total: 0 };
   try {
@@ -181,7 +189,7 @@ async function load(s, from) {
         else if (kind === 'T' && len === 4) s.times.set(h, (v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24)) >>> 0);
       }
       if (!after) {
-        if (r.next) X.api(`/api/mweb?chain=${s.chain}&op=status`).then((q) => { run.total = Math.max(0, (q.outputs || 0) - base); tick(); }, () => { /* dann ohne Balken */ });
+        if (r.next) X.api(`/api/mweb?chain=${s.chain}&op=status`).then((q) => { run.total = Math.max(0, (q.outputs || 0) - base); tick(s.chain); }, () => { /* dann ohne Balken */ });
         else run.total = recs.length;
       }
       if (recs.length && !p) p = pool(s.a, await subsOf(s));
@@ -191,8 +199,8 @@ async function load(s, from) {
         part.forEach((x, j) => buf.set(x, j * REC));
         jobs.push(p.scan(buf, hs.slice(k, k + PART)).then((m) => {
           s.scanned += m.n;
-          m.found.forEach((f) => s.coins.set(f.id, { ...f, value: BigInt(f.value) }));
-          tick();
+          m.found.forEach((f) => { if (!s.coins.has(f.id)) fresh.push(f.id); s.coins.set(f.id, { ...f, value: BigInt(f.value) }); });
+          tick(s.chain);
         }));
       }
       if (!r.next) break;
@@ -209,13 +217,27 @@ async function load(s, from) {
   s.height = height; s.hash = hash;
   spent(s);
   s.inputs = [];
+  if (from > 0) tellCame(s, fresh);
   settle(s);
   return 'ok';
 }
 
 /** Ausstehende Sendungen, die der Block jetzt zeigt (ein Eingang ausgegeben oder ein Ausgang gefunden), sind erledigt */
 function settle(s) {
-  s.pending = s.pending.filter((p) => !(p.ins.some((id) => s.coins.get(id)?.spent) || p.outs.some((id) => s.coins.has(id))));
+  const done = [];
+  s.pending = s.pending.filter((p) => {
+    const h = p.outs.map((id) => s.coins.get(id)?.height).find(Boolean) || p.ins.map((id) => s.coins.get(id)?.spent).find(Boolean);
+    if (h) done.push([p.txid, h]);
+    return !h;
+  });
+  done.forEach(([txid, h]) => X.settled?.(s.chain, txid, h));
+}
+/** Neue Coins, die jemand anderes geschickt hat: nicht das Wechselgeld (Unteradresse 0; Account 2, 3 … bekommen es auf derselben wie
+ *  Zahlungen, darum zaehlt dort nur ein Block, in dem sie nichts ausgegeben haben) und nichts aus einer eigenen Sendung */
+function tellCame(s, ids) {
+  const own = new Set(s.pending.flatMap((p) => p.outs)), all = [...s.coins.values()];
+  const came = ids.filter((id) => !own.has(id)).map((id) => s.coins.get(id)).filter((c) => c.index > 0 && !(ownerOf(c.index) && all.some((x) => x.spent === c.height && ownerOf(x.index) === ownerOf(c.index))));
+  if (came.length) X.came?.(s.chain, came.map((c) => ({ n: ownerOf(c.index), id: c.id, sats: Number(c.value), height: c.height, at: (s.times.get(c.height) || 0) * 1000 || Date.now() })));
 }
 
 /** Welche eigenen Ausgaenge ausgegeben sind: die Eingaenge nach ihren Output-IDs durchsehen */
@@ -228,66 +250,96 @@ function spent(s) {
   }
 }
 
-let last = 0;
-function tick(force) {
+const lately = new Map();   // Kette -> wann zuletzt neu gezeichnet wurde
+function tick(chain, force) {
   const t = Date.now();
-  if (force || t - last > 500) { last = t; X.changed(); }
+  if (force || t - (lately.get(chain) || 0) > 500) { lately.set(chain, t); X.changed(chain); }
 }
 
-/** Laden + Scannen anstossen: beim ersten Mal den ganzen Index, danach nur neue Bloecke */
-export async function update(chain) {
+/** Den gemerkten Stand laden und nur die neuen Bloecke lesen. Gibt es keinen, geschieht nichts: den ersten Scan startet nur scan() */
+export const follow = (chain) => go(chain);
+/** "Scan now": der erste Scan nimmt den ganzen Index. Bricht er ab, setzt der Takt der Seite ihn von selbst fort (follow) */
+export function scan(chain) {
   const s = state(chain);
-  if (!s || busy) return;
-  busy = true;
-  s.started = true;
+  if (!s) return Promise.resolve();
+  s.wanted = true;
+  return s.going ? s.going.then(() => (s.height ? null : go(chain))) : go(chain);
+}
+function go(chain) {
+  const s = state(chain);
+  if (!s || (s.restored === false && !s.height && !s.wanted)) return Promise.resolve();
+  s.going ??= read(s).finally(() => { s.going = null; tick(chain, true); });
+  if (s.wanted && !s.height) tick(chain, true);
+  return s.going;
+}
+async function read(s) {
   try {
     if (s.restored === null) s.restored = await restore(s);
+    if (!s.height && !s.wanted) return;
     let how = await load(s, s.height ? s.height + 1 : 0);
     if (how === 'reorg') {
       // Nutzer 2026-12-21: bei einem Reorg alles neu, dann kann beim Rueckbau nichts schiefgehen
-      drop(s); reset(s); s.restored = false;
+      drop(s); reset(s); s.restored = false; s.wanted = true;
       how = await load(s, 0);
     }
     if (how === 'ok' && s.hash) await save(s);
     s.error = '';
-    if (how === 'ok' && X.acct()?.words === s.words) X.found?.(chain, Math.max(0, ...[...s.coins.values()].map((c) => c.index - RECEIVE)));
+    if (how === 'ok' && X.acct()?.words === s.words) X.found?.(s.chain, Math.max(0, ...[...s.coins.values()].map((c) => c.index - RECEIVE)));
   } catch (e) {
     s.error = e.message;
-  } finally {
-    busy = false;
-    tick(true);
   }
 }
 
 /** Resync (Nutzer 2026-12-21, Knopf nur bei MWEB): gespeicherten Stand loeschen und den ganzen Index neu scannen */
 export async function resync(chain) {
   const s = state(chain);
-  if (!s || busy) return;
-  drop(s); reset(s); s.restored = false; s.started = false;
-  tick(true);
-  await update(chain);
+  if (!s || s.going) return;
+  drop(s); reset(s); s.restored = false;
+  await scan(chain);
 }
-export const busyNow = () => busy;
+/** Laeuft auf dieser Kette gerade ein Scan? */
+export const busyNow = (chain) => !!there(chain)?.going;
+/** Vor dem Senden: wartet still auf einen laufenden Scan */
+export async function scanned(chain) {
+  const s = state(chain);
+  if (!s) throw new Error('Locked – please unlock first.');
+  if (s.restored === null && !s.going) go(chain);
+  while (s.going) await s.going;
+  if (!s.height) throw new Error(s.error || 'Your MWEB coins have not been read in this browser yet. Press “Scan now” first.');
+}
 
-/** Fuer das Konto: {ready, balance (BigInt), status} */
+/** Das Guthaben, wenn es hier schon gelesen ist (BigInt), sonst null; rechnet nichts, fuer das Menue der Ketten */
+export function balance(chain) {
+  const s = there(chain);
+  return s?.height ? freeCoins(s).reduce((x, c) => x + c.value, 0n) : null;
+}
+/** Fuer das Konto: {ready, balance (BigInt), coins, status, progress, error, needs: der erste Scan fehlt noch, asleep: noch nicht nachgesehen} */
 export function summary(chain) {
   const s = state(chain);
   if (!s) return null;
   const free = freeCoins(s);
-  const balance = free.reduce((x, c) => x + c.value, 0n);
-  const ready = s.height > 0;
+  const ready = s.height > 0, needs = !ready && s.restored === false && !s.wanted;
   const n = (x) => x.toLocaleString('en-US');
   const building = s.tip && s.height + 6 < s.tip ? ` The box is still building its MWEB index (block ${n(s.height)} of ${n(s.tip)}); the balance may still change.` : '';
   // Balken: beim ersten Scan immer, danach nur, wenn die neuen Ausgaenge mehr als ein Paket sind (sonst flackert er nur)
   const total = s.run?.total || 0, done = s.run ? Math.min(total, s.scanned - s.run.base) : 0;
   const progress = total && (!s.height || total > PART) ? { done, total, pct: Math.floor((100 * done) / total) } : null;
   const status = s.error ? s.error
-    : progress ? `${s.height ? 'Scanning new MWEB outputs' : 'Scanning the MWEB index'} here in this browser … ${n(done)} of ${n(total)} outputs · ${progress.pct}%`
-    : !s.started || (busy && !s.height) ? `Scanning the MWEB index here in this browser … ${n(s.scanned)} outputs checked`
-      : `Scanned ${n(s.scanned)} MWEB outputs up to block ${n(s.height)} here in this browser, with your scan key.${s.saved ? ' The result is kept encrypted in this browser; next time only new blocks.' : ''}${building}`;
-  return { ready, balance, coins: free.length, status, progress, error: !!s.error };
+    : needs ? 'Your MWEB coins have not been read in this browser yet.'
+    : progress ? `${s.height ? 'Reading new MWEB outputs' : 'Reading the MWEB index'} here in this browser … ${n(done)} of ${n(total)} outputs · ${progress.pct}%`
+    : !ready ? (s.scanned ? `Reading the MWEB index here in this browser … ${n(s.scanned)} outputs checked` : 'Loading …')
+      : `Read ${n(s.scanned)} MWEB outputs up to block ${n(s.height)} here in this browser, with your scan key.${s.saved ? ' The result is kept encrypted in this browser; next time only new blocks.' : ''}${building}`;
+  return { ready, balance: free.reduce((x, c) => x + c.value, 0n), waits: waiting(s), coins: free.length, status, progress, error: !!s.error, needs, asleep: !ready && s.restored === null };
 }
 
+/** Was dem Account `n` mit dem naechsten Block (wieder) gehoert: das Wechselgeld seiner Sendungen und was er sich selbst schickte */
+function waiting(s, n = nNow()) {
+  return s.pending.reduce((x, p) => {
+    const back = p.ins.length && (p.n || 0) === n ? p.ins.reduce((y, id) => y + (s.coins.get(id)?.value || 0n), 0n) - BigInt(p.amount) - BigInt(p.fee) : 0n;
+    return x + (back > 0n ? back : 0n) + (p.kind !== 'pegout' && String(p.to).trim().toLowerCase() === addrAt(s, n) ? BigInt(p.amount) : 0n);
+  }, 0n);
+}
+export const waits = (chain) => { const s = state(chain); return s?.height > 0 ? waiting(s) : 0n; };
 /** Coins des Accounts `n`, die ausgegeben werden koennen: nicht ausgegeben und nicht in einer ausstehenden Sendung */
 function freeCoins(s, n = nNow()) {
   const held = new Set(s.pending.flatMap((p) => p.ins));
@@ -299,16 +351,30 @@ function when(s, h) {
   return t ? new Date(t * 1000).toLocaleString() : '';
 }
 
+const HANGS = 30 * 60e3;   // so lange wartet eine Sendung hoechstens still
+/** Haengende Sendungen: ihre Coins sind so lange gesperrt, "Release" gibt sie wieder frei (`data-release`). '' = es haengt keine */
+export function hangingHtml(chain, unit) {
+  const s = there(chain), e = X.esc;
+  return !s ? '' : s.pending.filter((p) => (p.n || 0) === nNow() && p.ins.length && Date.now() - p.time > HANGS).map((p) => `<div class="hang"><p class="msg wait small">${amount(BigInt(p.amount) + BigInt(p.fee))} ${e(unit)} to ${e(String(p.to).slice(0, 20))}… still waits for its block. If it no longer goes through, release its coins. You can then send them again.</p>
+    <div class="row tight"><button type="button" class="alt sm" data-release="${e(p.txid)}">Release these coins</button></div></div>`).join('');
+}
+/** Eine haengende Sendung loslassen. Kommt sie doch noch in den Block, zeigt es der Scan, und ihre Coins sind weg wie sonst auch */
+export async function release(chain, txid) {
+  const s = state(chain);
+  if (!s) return;
+  s.pending = s.pending.filter((p) => p.txid !== txid);
+  await save(s);
+  tick(chain, true);
+}
+
 /** Mitte: eigene unverbrauchte Coins, darunter die History je Block */
 export function coinsHtml(chain, unit) {
   const s = state(chain);
   const e = X.esc;
   if (!s) return '<p class="muted">Unlock first (in the wallet on the left).</p>';
   if (!s.height) return `<p class="muted">${e(summary(chain).status)}</p>`;
-  const coins = [...s.coins.values()].filter(at(nNow())), waits = s.pending.filter((p) => (p.n || 0) === nNow());
+  const coins = [...s.coins.values()].filter(at(nNow()));
   const free = coins.filter((c) => !c.spent).sort((x, y) => y.height - x.height);
-  const pend = waits.length ? `<h3>Pending</h3><div class="list log">${waits.map((p) => `<div class="li"><div><b>${e(KIND[p.kind] || p.kind)}</b><div class="muted small">to <span class="mono">${e(String(p.to).slice(0, 24))}…</span> · ${e(new Date(p.time).toLocaleString())} · <span class="mono">${e(p.txid.slice(0, 16))}…</span><br>waits for the next block${p.kind === 'pegout' ? ' (spendable there after 6 blocks)' : ''}</div></div>
-    <div class="amt ${p.kind === 'pegin' ? 'pos">+' : 'neg">−'}${amount(BigInt(p.amount) + BigInt(p.fee))} <small>${e(unit)}</small></div></div>`).join('')}</div>` : '';
   const list = free.length ? `<div class="list log">${free.map((c) => `<div class="li"><div><b>Coin</b><div class="muted small"><span class="mono">Block ${e(c.height.toLocaleString('en-US'))}</span> · <span class="mono">${e(c.id.slice(0, 16))}…</span></div></div>
     <div class="amt pos">${amount(c.value)} <small>${e(unit)}</small></div></div>`).join('')}</div>`
     : '<div class="empty"><p>No MWEB coins yet.</p><p class="muted">Share your MWEB address (right, Receive).</p></div>';
@@ -325,13 +391,12 @@ export function coinsHtml(chain, unit) {
     return `<div class="li"><div><b>${e(what)}</b><div class="muted small"><span class="mono">Block ${e(x.h.toLocaleString('en-US'))}</span>${when(s, x.h) ? ` · ${e(when(s, x.h))}` : ''}${parts ? ` · ${parts}` : ''}</div></div>
       <div class="amt ${net >= 0n ? 'pos' : 'neg'}">${net >= 0n ? '+' : ''}${amount(net)} <small>${e(unit)}</small></div></div>`;
   }).join('');
-  return `${pend}${list}<h3>History</h3>${hist ? `<div class="list log">${hist}</div>` : '<p class="muted">Nothing yet.</p>'}`;
+  return `${list}<h3>Block by block</h3>${hist ? `<div class="list log">${hist}</div>` : '<p class="muted">Nothing yet.</p>'}`;
 }
 
 
 // ------------------------------------------------------------------ Senden
 const show = (v) => amount(v);
-const KIND = { mweb: 'Sending (MWEB → MWEB)', pegout: 'Peg-out (MWEB → normal address)', pegin: 'Peg-in (to MWEB)' };
 const WASM = new URL('./mweb.wasm?v=1', import.meta.url).href;
 // Litecoin chainparams: testnet4 tmweb, main ltcmweb - der Schluessel ist der Kettenname dieser Seite (ltc, nicht ltcmain)
 export const HRP = { ltctest: 'tmweb', ltc: 'ltcmweb' };
@@ -349,8 +414,7 @@ export function feeOf(rate, nOutputs, pegoutScripts = []) {
 /** Plan einer Sendung aus MWEB: Coins des Accounts `n` (groesste zuerst), Gebuehr, Wechselgeld. to: MWEB-Adresse oder Skript (Peg-out) */
 export function plan(chain, { n = nNow(), pegout, amount, all, rate }) {
   const s = state(chain);
-  if (!s || !s.height) throw new Error('MWEB is not scanned yet.');
-  if (busy) throw new Error('The MWEB scan is still running – a moment, please.');
+  if (!s || !s.height) throw new Error('Your MWEB coins have not been read in this browser yet. Press “Scan now” first.');
   const coins = freeCoins(s, n).sort((x, y) => (y.value > x.value ? 1 : y.value < x.value ? -1 : 0));
   if (coins.some((c) => !c.commit)) throw new Error('Your MWEB coins were scanned before sending existed – please press Resync once.');
   const scripts = pegout ? [pegout] : [];
@@ -383,8 +447,9 @@ function keysNow() {
   return T.secretsOf(a.words);
 }
 
-/** MWEB -> MWEB (to = MWEB-Adresse) oder Peg-out (pegout = Skript Uint8Array): bauen, pruefen, senden, ausstehend merken */
-export async function send(chain, { to, pegout, p, note = null }) {
+/** MWEB -> MWEB (to = MWEB-Adresse) oder Peg-out (pegout = Skript Uint8Array): bauen, pruefen, senden, ausstehend merken.
+ *  `log`: was in der Activity steht (kit.js sendTx) */
+export async function send(chain, { to, pegout, p, note = null, log = null }) {
   const s = state(chain), keys = keysNow(), own = s.keys;
   await ready();
   const outs = [];
@@ -399,24 +464,25 @@ export async function send(chain, { to, pegout, p, note = null }) {
     s.pending.push({ txid, n: p.n, kind: pegout ? 'pegout' : 'mweb', to, amount: p.amount.toString(), fee: p.fee.toString(), time: Date.now(),
       ins: p.coins.map((c) => c.id), outs: tx.outputs.map((o) => C.bytesToHex(o.id)) });
     await save(s);
-    tick(true);
+    tick(chain, true);
   };
   let r;
   // `sure` false: nach ihrem Block kennt der Knoten eine reine MWEB-Transaktion nicht mehr mit Nummer
-  try { r = await K.sendTx('/api/mwebsend', { chain, hex }, { chain, txid, sure: false, note }); } catch (err) { if (err.unsure) await waits(); throw err; }
+  try { r = await K.sendTx('/api/mwebsend', { chain, hex }, { chain, txid, sure: false, note, log }); } catch (err) { if (err.unsure) await waits(); throw err; }
   await waits();
   return r;
 }
 
+/** Die MWEB-Gebuehr eines Peg-in. Darin die 41 vByte, die Litecoin je Peg-in zaehlt (GetTransactionWeight 164 Gewicht; Nutzer
+ *  2026-12-22: in die MWEB-Gebuehr statt in den normalen Teil) */
+export const peginFee = (rate) => BigInt(Math.ceil((100 * T.weight(1) + 41) * rate));
 /** Peg-in: der MWEB-Teil. Auf MWEB kommt genau `amount` an (Nutzer 2026-12-21: die MWEB-Gebuehr kommt oben drauf);
  *  der Kernel hat pegin = amount + MWEB-Gebuehr, die normale Transaktion baut die Box mit OP_9 <Kernel-ID> ueber pegin */
 export async function peginPart(chain, to, amount, rate) {
   const keys = keysNow();
   await ready();
   if (amount <= 0n) throw new Error('Please enter an amount for the peg-in.');
-  // dazu die 41 vByte, die Litecoin je Peg-in zaehlt (GetTransactionWeight 164 Gewicht; Nutzer 2026-12-22: in die
-  // MWEB-Gebuehr statt in den normalen Teil)
-  const fee = BigInt(Math.ceil((100 * T.weight(1) + 41) * rate));
+  const fee = peginFee(rate);
   const pegin = amount + fee;
   const tx = T.build({ keys, coins: [], outs: [{ to: T.parseAddress(to, HRP[chain]), value: amount }], fee, pegin });
   T.verify(tx.mweb);
@@ -433,6 +499,6 @@ export async function peginSent(chain, to, part, txid, amountIn) {
   while (n >= 0 && addrAt(s, n) !== addr) n--;
   if (n < 0) return;
   s.pending.push({ txid, n, kind: 'pegin', to, amount: part.arrives.toString(), fee: '0', time: Date.now(), ins: [], outs: part.outs, from: amountIn?.toString() });
-  await save(s);
-  tick(true);
+  if (s.height) await save(s);   // noch nie gescannt: gemerkt wird es erst mit dem ersten Scan, der findet den Ausgang ohnehin
+  tick(chain, true);
 }

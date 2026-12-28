@@ -1420,6 +1420,15 @@ fn info(node: &dyn Node) -> Value {
         "functions": FUNCTIONS.iter().map(|f| f.0).collect::<Vec<_>>()})
 }
 
+/// Liegen auf dieser Adresse Omnilayer-Token? Schweigt der Knoten: ja, dann bleibt dort lieber etwas Geld fuer ihre Gebuehren
+pub fn holds_tokens(net: &str, address: &str) -> bool {
+    let Some(port) = SITES.iter().find(|s| s.net == net).and_then(|s| crate::wallets::own_port(s.net)) else { return false };
+    match crate::wallets::share_quick(port, "omni_getallbalancesforaddress", json!([address])) {
+        Ok(v) => v.as_array().is_some_and(|l| !l.is_empty()),
+        Err(e) => !e.contains("not found"),
+    }
+}
+
 /// Token der genannten Adressen (hoechstens 4): je Property Guthaben, reserviert, eingefroren, eigene unbestaetigte
 /// Ausgaenge und das Verfuegbare (wie OmniLite: Guthaben minus eigene unbestaetigte)
 pub fn wallet(node: &dyn Node, b: &Value) -> Result<Value, String> {

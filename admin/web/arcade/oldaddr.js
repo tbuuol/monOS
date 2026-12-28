@@ -5,16 +5,19 @@
 // Klick, Schritt fuer Schritt: die Box baut, die Seite prueft und signiert. Gespeichert wird nichts, Schluessel bleiben hier.
 //   Reihenfolge (LTC): Omni-NFTs, Omni-Guthaben (brauchen einen Coin der alten Adresse), freie LTC-20 (als Transfer
 //   eingeschrieben), dann die Coins: mit Runen einzeln, mit Inschrift 1:1, das Geld zuletzt.
-import * as W from './wallet.js?v=16';
+import * as W from './wallet.js?v=17';
 import * as T from './ordtx.js?v=3';
-import * as D from './ord.js?v=20';
-import * as K from './kit.js?v=2';
+import * as D from './ord.js?v=22';
+import * as K from './kit.js?v=3';
 
 /** Dogecoins Coin-Type, mit dem frueher alles abgeleitet wurde, und die Plaetze /0/i, die v1 benutzte */
 export const OLD = 3;
 export const SLOTS = 8;
-let X = null;   // Helfer aus app.js (api, esc, pep, msg, toast, confirmCard, unlock, acct, chain, chainParams, setBusy, txLink, changed)
-export function setup(x) { X = x; }
+let X = null;   // Helfer aus app.js (api, esc, pep, msg, toast, note, confirmCard, unlock, acct, chain, chainParams, show, setBusy, txLink, changed)
+export function setup(x) {
+  if (!X) x.note.register('old', { html: (i) => `<span class="nf-txt">${x.esc(i.text)}</span><div class="nf-acts"><button type="button" data-act="show">Show</button></div>`, act: (i) => X.show(i.data?.chain) });
+  X = x;
+}
 const e = (s) => X.esc(s);
 
 /** Ketten, deren Adressen heute anders sind als frueher */
@@ -23,11 +26,11 @@ const typesOf = (c) => [...W.typesOf(c), ...(W.typesOf(c).length > 1 ? ['taproot
 const cpOf = (chain) => (X.chainParams()?.chains || []).find((c) => c.chain === chain);
 
 // ------------------------------------------------------------------ Finden
-let S = { acct: null, keys: {}, data: {}, fees: {}, busy: false, timer: null };   // fees: Kette -> selbst eingetragene Gebuehr
+let S = { acct: null, keys: {}, data: {}, fees: {}, told: new Set(), busy: false, timer: null };   // fees: Kette -> selbst eingetragene Gebuehr; told: schon gemeldete Ketten
 /** Nach Sperren, Abmelden oder Kontowechsel ist alles Alte vergessen */
 function fresh() {
   const a = X.acct();
-  if (S.acct !== a) { clearTimeout(S.timer); S = { acct: a, keys: {}, data: {}, fees: {}, busy: false, timer: null, asked: false }; }
+  if (S.acct !== a) { clearTimeout(S.timer); S = { acct: a, keys: {}, data: {}, fees: {}, told: new Set(), busy: false, timer: null, asked: false }; }
   return !!a;
 }
 
@@ -58,7 +61,21 @@ export async function look(chains = null) {
   try { r = await X.api('/api/old/find', { chains: ask }); } catch { if (mine === S && !chains) S.asked = false; return; }
   if (mine !== S) return;
   Object.assign(S.data, r.chains || {});
-  draw();
+  draw(); tell();
+}
+/** Jede Kette, auf der noch etwas liegt, steht oben in den Meldungen, bis dort nichts mehr ist (B20). Wer sie wegklickt, sieht sie
+ *  bei der naechsten Anmeldung wieder */
+function tell() {
+  for (const [chain, d] of Object.entries(S.data)) {
+    const id = `old ${chain}`, { out, wait } = steps(d);
+    if (d.error) continue;
+    if (!out.length && !wait.length) { X.note.remove(id); continue; }
+    const tokens = (d.omni || []).some((a) => a.tokens.some((t) => positive(t.balance))) || (d.ltc20 || []).some((t) => positive(t.total));
+    const what = [d.plain?.coins ? `${X.pep(d.plain.sats)} ${d.unit}` : '', d.inscribed?.coins ? count(d.inscribed.coins, 'inscription') : '', d.runes?.coins ? 'runes' : '', tokens ? 'tokens' : ''].filter(Boolean).join(', ');
+    const text = `Old addresses on ${cpOf(chain)?.name || chain}: ${what ? `${what} can be moved` : 'the rest waits for the next block'}`;
+    if (X.note.get(id)) X.note.update(id, { text }); else if (!S.told.has(chain)) X.note.add({ id, kind: 'info', type: 'old', text, data: { chain } });
+    S.told.add(chain);
+  }
 }
 
 const positive = (s) => /[1-9]/.test(String(s ?? ''));
@@ -127,16 +144,14 @@ export function draw() {
   const html = `<div class="box" id="oldin"><h2>Old addresses</h2>
     <p class="muted small">The first Arcade versions derived this chain's addresses with Dogecoin's path. This is still there, and it belongs to your words:</p>
     <div class="kv">${rows.join('')}</div>
-    ${next ? `<label for="oldfee">Network fee (sat/vByte)</label><div class="inrow"><input id="oldfee" inputmode="decimal" autocomplete="off"><button type="button" class="link hidden" id="olduse">Use suggestion</button></div>
-    <p class="muted small feebox" id="oldhint">Loading the fee level …</p>
+    ${next ? `<div id="oldfeel"></div>
     <div class="row"><button type="button" id="oldgo">${e(label(next))}</button></div>` : ''}
     ${notes.map((n) => `<p class="muted small">${n}</p>`).join('')}<div id="oldres"></div></div>`;
   if (el._html === `${chain} ${html}`) return;   // nichts Neues: was dort eingetragen ist, bleibt stehen
   el._html = `${chain} ${html}`; el.innerHTML = html;
   if (!next) return;
   const q = (s) => el.querySelector(s), mine = S;
-  const fee = K.feeField({ input: q('#oldfee'), hint: q('#oldhint'), use: q('#olduse'), chain, changed: (own) => { mine.fees[chain] = own; } });
-  if (S.fees[chain]) K.put(fee.input, S.fees[chain]);
+  const fee = K.feeLine(q('#oldfeel'), { id: 'oldfee', chain, value: S.fees[chain] || '', changed: (own) => { mine.fees[chain] = own; } });
   q('#oldgo').onclick = () => go(q('#oldin'), chain, c, d, next, fee);
 }
 const list = (d, want, text) => { const l = (d.contents || []).filter(want).slice(0, 6).map(text); return l.length ? `: <span class="mono brk">${e(l.join(' · '))}</span>` : ''; };
@@ -209,7 +224,7 @@ function ownKeys(a, c) {
 async function go(box, chain, c, d, s, field) {
   const btn = box.querySelector('#oldgo');
   let fee;
-  try { fee = { rate: field.rate(), level: field.level() }; } catch (err) { return X.msg(box, err.message); }
+  try { fee = { rate: field.rate(), level: field.level() }; } catch (err) { field.open(); return X.msg(box, err.message); }
   if (!await X.unlock(box)) return;
   if (!fresh() || !S.keys[chain]) return;
   S.busy = true; X.setBusy(true); btn.disabled = true;
@@ -253,8 +268,9 @@ function again(chain, ms) {
   }, ms);
 }
 /** Die Karte eines Schritts -> true, 'again' (die Gebuehr wurde geaendert) oder null */
-const askCard = (box, chain, fee, title, lines) => K.askFee(fee, (f) => X.confirmCard(box, title, lines, 'Sign and send', { chain, fee: f }));
-const sendTx = (box, path, body, chain) => K.sendTx(path, body, { chain, note: (t) => X.msg(box, t, 'wait') });
+const askCard = (box, chain, fee, title, lines, details) => K.askFee(fee, (f) => X.confirmCard(box, title, lines, 'Sign and send', { chain, fee: f, details }));
+/** `log`: die Zeile in der Activity von Account 1, zu dem alles umzieht */
+const sendTx = (box, path, body, chain, log) => K.sendTx(path, body, { chain, log: { n: 0, ...log }, note: (t) => X.msg(box, t, 'wait') });
 
 // Jeder Schritt liefert die Nummer der gesendeten Transaktion, null (abgebrochen) oder 'again'
 async function moveCoins({ box, chain, c, d, fee: chosen, old, own, fmt }) {
@@ -276,11 +292,12 @@ async function moveCoins({ box, chain, c, d, fee: chosen, old, own, fmt }) {
   X.msg(box, '', 'muted');
   const held = new Map(d.held || []), n = o.tx.inputs.filter((i) => held.has(`${i.txid}:${i.vout}`)).length, from = o.tx.inputs.filter((i) => i.address in old).length;
   const what = { runes: 'one coin with runes, on its own', small: 'one inscription on a very small coin, filled up to the dust limit', each: `${count(from, 'coin')}, each whole and on its own`, coins: [n ? `${count(n, 'coin')} with inscriptions, each whole and on its own` : '', from > n ? `${count(from - n, 'free coin')}${from - n > 1 ? ' together' : ''}` : ''].filter(Boolean).join('; ') }[o.step];
-  const ok = await askCard(box, chain, chosen, 'Move to your new address?', [['Chain', c.name], ['What', what], ['Value', fmt(signed.moved)], ['To', `${own.to} (${W.TYPE_NAMES[own.keys[own.to].type]}, yours)`],
-    ['Fee', `${fmt(signed.fee)} (${signed.vsize} vByte)${o.soft ? ` – of it ${fmt(o.soft)} because the chain charges extra for very small outputs` : ''}`],
-    ...(signed.helped ? [['Fee paid by', 'a free coin of your new address']] : []), ...(o.left ? [['Then still there', `${count(o.left, 'coin')} – next step`]] : [])]);
+  const ok = await askCard(box, chain, chosen, 'Move to your new address?', [['What', what], ['Value', fmt(signed.moved)], ['To', `your ${W.TYPE_NAMES[own.keys[own.to].type]} address`], ['Chain', c.name],
+    ['Fee', `${fmt(signed.fee)}${o.soft ? ` – of it ${fmt(o.soft)} because the chain charges extra for very small outputs` : ''}`],
+    ...(signed.helped ? [['Fee paid by', 'a free coin of your new address']] : []), ...(o.left ? [['Then still there', `${count(o.left, 'coin')} – next step`]] : [])],
+    [['Address', own.to], ['Size', `${signed.vsize} vByte at ${rate} sat/vByte`]]);
   if (ok !== true) return ok;
-  return (await sendTx(box, '/api/chainsend', { offer: o.offer, hex: signed.hex }, chain)).txid;
+  return (await sendTx(box, '/api/chainsend', { offer: o.offer, hex: signed.hex }, chain, { kind: 'self', text: 'Moved from your old addresses', addr: own.to, sats: signed.moved - signed.fee, fee: signed.fee })).txid;
 }
 
 async function moveOmni({ box, chain, c, s, fee: chosen, old, own, fmt }) {
@@ -299,11 +316,11 @@ async function moveOmni({ box, chain, c, s, fee: chosen, old, own, fmt }) {
   }
   X.msg(box, '', 'muted');
   const what = s.kind === 'nft' ? `${s.name} (#${s.id}), number${s.from === s.to ? ` ${s.from}` : `s ${s.from} – ${s.to}`}` : s.tokens.map((t) => `${t.balance} ${t.name} (#${t.propertyid})`).join(', ');
-  const ok = await askCard(box, chain, chosen, 'Move these Omni tokens?', [['Chain', c.name], ['What', what], ['From', from], ['To', `${to} (${W.TYPE_NAMES[s.at.kind]}, yours – Omni does not know Native SegWit)`],
+  const ok = await askCard(box, chain, chosen, 'Move these Omni tokens?', [['What', what], ['To', `your ${W.TYPE_NAMES[s.at.kind]} address (Omni does not know Native SegWit)`], ['Chain', c.name],
     ...(req.fn === 'funded_sendall' ? [['Goes along', `the free coins of the old address, to ${own.to}`]] : []),
-    ['Fee', `${fmt(o.tx.fee)} (${signed.vsize} vByte)`], ...(s.left > 1 ? [['Then still there', `${s.left - 1} more, one per block`]] : [])]);
+    ['Fee', fmt(o.tx.fee)], ...(s.left > 1 ? [['Then still there', `${s.left - 1} more, one per block`]] : [])], [['From', from], ['Address', to], ['Size', `${signed.vsize} vByte at ${rate} sat/vByte`]]);
   if (ok !== true) return ok;
-  return (await sendTx(box, '/api/omni/send', { offer: o.offer, hex: signed.hex, chain }, chain)).txid;
+  return (await sendTx(box, '/api/omni/send', { offer: o.offer, hex: signed.hex, chain }, chain, { kind: s.kind === 'nft' ? 'nft' : 'token', text: `${s.kind === 'nft' ? `${s.name} NFTs` : 'Omni tokens'} moved from an old address`, addr: to, fee: o.tx.fee })).txid;
 }
 
 /** Freies LTC-20-Guthaben: eine Transfer-Inschrift auf die alte Adresse (bezahlt von der neuen); danach zieht sie mit den
@@ -316,13 +333,14 @@ async function moveTick({ box, chain, c, d, s, fee: chosen, old, own, acct, fmt 
   const signed = D.checkAndSignCommit(o, k, T.commitFor(tap.priv, type, body), false, old[t.address].script);
   X.msg(box, '', 'muted');
   const fees = (o.commit?.fee || 0) + o.reveal.fee;
-  const ok = await askCard(box, chain, chosen, `Get ${amount} ${t.tick} ready to move?`, [['Chain', c.name], ['What', `${amount} ${t.tick} (${d.token_name})`], ['Step 1 of 2', 'an inscription on the old address that carries the amount (now)'],
-    ['Step 2 of 2', 'that inscription moves to your new address with the coins (after the next block)'], ['Paid by', own.by.native], ['Fee', `${fmt(fees)} for both transactions`], ['Goes along', `${fmt(o.postage)} under the inscription – it stays yours`]]);
+  const ok = await askCard(box, chain, chosen, `Get ${amount} ${t.tick} ready to move?`, [['What', `${amount} ${t.tick} (${d.token_name})`], ['Chain', c.name], ['Step 1 of 2', 'an inscription on the old address that carries the amount (now)'],
+    ['Step 2 of 2', 'that inscription moves to your new address with the coins (after the next block)'], ['Fee', `${fmt(fees)} for both transactions`], ['Goes along', `${fmt(o.postage)} under the inscription – it stays yours`]], [['Paid by', own.by.native]]);
   if (ok !== true) return ok;
   const end = K.begin('Getting tokens ready to move …');   // zwischen beiden Teilen nicht schliessen (LW2)
+  const log = { kind: 'token', group: `tick ${o.reveal_offer}`, text: `${amount} ${t.tick} got ready to move`, addr: t.address, fee: fees };
   try {
-    if (o.phase !== 'reveal') await sendTx(box, '/api/ord/send', { offer: o.commit_offer, hex: signed.commit.hex }, chain);
-    try { return (await sendTx(box, '/api/ord/send', { offer: o.reveal_offer, hex: signed.reveal.hex }, chain)).txid; } catch (err) {
+    if (o.phase !== 'reveal') await sendTx(box, '/api/ord/send', { offer: o.commit_offer, hex: signed.commit.hex }, chain, log);
+    try { return (await sendTx(box, '/api/ord/send', { offer: o.reveal_offer, hex: signed.reveal.hex }, chain, log)).txid; } catch (err) {
       throw new Error(`The first half was sent, the second not yet (${err.message}). Press the button again in a moment – it is finished then, nothing is lost.`);
     }
   } finally { end(); }

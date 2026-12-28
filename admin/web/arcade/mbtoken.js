@@ -5,9 +5,9 @@
 // frei, angeboten, reserviert. Bezahlt wird immer genau der volle Preis der Annahme, ganz oder gar nicht.
 //
 // Halten, senden, handeln: der offene Account (H.myAddr, H.send). Eine IP hat nur Account 1 (H.mainAddr): dort entstehen neue Token und NFTs.
-import * as MB from './moonbrix.js?v=6';
+import * as MB from './moonbrix.js?v=7';
 import * as TD from './tokdata.js?v=2';
-import * as KIT from './kit.js?v=2';
+import * as KIT from './kit.js?v=3';
 
 let X = null, H = null;
 /** `h`: die Helfer aus mbtools.js (Kette, Lesen, Senden, Felder) */

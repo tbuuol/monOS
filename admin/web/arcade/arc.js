@@ -6,10 +6,10 @@
 // sind und an wen wir schreiben, weiss nur dieser Tab. Gesendetes steht als eigene Kopie auf der Chain, an den eigenen
 // Schluessel (wie arcade-v1). Gespeichert wird nichts, weder hier noch auf der Box.
 import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=16';
+import * as W from './wallet.js?v=17';
 import * as M from './arcmsg.js?v=3';
 import * as G from './arcgroups.js?v=3';
-import * as K from './kit.js?v=2';
+import * as K from './kit.js?v=3';
 
 export const NET = 'arctest';
 export const NAME = 'ARCADE';
@@ -24,8 +24,9 @@ const arc = () => X.me()?.arc || {};
 export const mine = arc;
 const get = (op, q) => X.api(`/api/arc/${op}${q ? `?${new URLSearchParams(q)}` : ''}`);
 const post = (op, b) => X.api(`/api/arc/${op}`, b);
-/** Senden; reisst dabei die Verbindung ab, sieht die Seite nach, statt es noch einmal zu senden (PB2) */
-const sendTx = (box, body, op = 'send') => K.sendTx(`/api/arc/${op}`, body, { chain: NET, note: (t) => X.msg(box, t, 'wait') });
+/** Senden; reisst dabei die Verbindung ab, sieht die Seite nach, statt es noch einmal zu senden (PB2). Nachrichten, Profil und Adressbuch
+ *  bekommen keine eigene Zeile in der Activity: der Verlauf der Chain fasst sie je Tag zusammen */
+const sendTx = (box, body, op = 'send', log = false) => K.sendTx(`/api/arc/${op}`, body, { chain: NET, note: (t) => X.msg(box, t, 'wait'), log });
 /** Nur zeichnen, wenn sich etwas geaendert hat -> true, wenn gezeichnet wurde: was offen, getippt oder markiert ist, bleibt (LW3) */
 function put(el, html) { if (el._html === html) return false; el._html = html; el.innerHTML = html; return true; }
 /** Hier tippt gerade jemand, oder eine Rueckfrage steht offen */
@@ -84,7 +85,7 @@ async function write(box, op, body, isRecord, what, lines, yes, more = {}) {
     if (!ok) { X.msg(box, 'Cancelled. Nothing was sent.', 'muted'); return null; }
   }
   X.msg(box, 'Sending …', 'wait');
-  const sent = await sendTx(box, { ...(more.send ? body : {}), offer: offer.offer, hex: s.hex }, more.send);
+  const sent = await sendTx(box, { ...(more.send ? body : {}), offer: offer.offer, hex: s.hex }, more.send, more.log ? { fee: s.fee, ...more.log } : false);
   X.msg(box, '', 'muted');
   return more.send ? { ...sent, blob: offer.blob } : sent.txid;
 }
@@ -96,14 +97,22 @@ async function piece(box, payload, k, rate) {
 const hexOf = (t) => C.bytesToHex(new TextEncoder().encode(t));
 
 // ------------------------------------------------------------------ Der @name
+/** Bis wann er gehoert: jede Nachricht und jeder Beitrag verlaengert ihn (13 Monate, die Regel des ARCADE-Ledgers). '' : weiss gerade niemand */
+const until = () => { const t = arc().tag_until; return t ? new Date(t * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : ''; };
+/** Laeuft er bald ab, steht das oben in den Meldungen, bis er verlaengert ist */
+function nameEnds() {
+  const a = arc(), soon = a.tag && a.tag_until && a.tag_until * 1000 - Date.now() < 60 * 86400e3;
+  if (a.address && !a.error) X.note?.live('arc-tag', soon ? { kind: 'wait', text: `@${a.tag} is yours until ${until()}. Any message or post renews it.` } : null);
+}
 let nameTimer = null;
 export function nameBox() {
   const el = $('#names'), a = arc(), on = document.activeElement;
+  nameEnds();
   if (!el || el.querySelector('.ask') || (on?.id === 'atn' && el.contains(on))) return;
   const head = `<h2>Your @name <span class="hx">${NAME}</span></h2>`;
   if (!a.address) { put(el, `<div class="box">${head}<p class="msg wait">${esc(a.error || 'Loading …')}</p></div>`); return; }
   if (a.tag) {
-    put(el, `<div class="box">${head}<p class="name">@${esc(a.tag)}</p><p class="muted small">Others in the Arcade network write to it and pay to it. It stays yours as long as you use it.</p></div>`);
+    put(el, `<div class="box">${head}<p class="name">@${esc(a.tag)}</p><p class="muted small">Others in the Arcade network write to it and pay to it.</p><p class="muted small">${until() ? `Yours until ${until()} · every message or post renews it.` : 'It stays yours as long as you use it.'}</p></div>`);
     return;
   }
   if (a.claiming) {
@@ -136,7 +145,7 @@ export function nameBox() {
     const tag = good;
     // INSC 01 03 Laenge Name (arcade-ledger tags.rs)
     const want = record(`${DATA}${hexOf('INSC')}0103${tag.length.toString(16).padStart(2, '0')}${hexOf(tag)}`);
-    if (!await write(box, 'claim', { tag }, (s) => s === want, `Claim @${tag}?`, [['Name', `@${tag}`]], 'Claim')) return;
+    if (!await write(box, 'claim', { tag }, (s) => s === want, `Claim @${tag}?`, [['Name', `@${tag}`]], 'Claim', { log: { n: 0, kind: 'name', text: `Claim @${tag}` } })) return;
     X.toast(`@${tag} is being claimed – yours with the next block.`);
     document.activeElement?.blur();
     X.reload();
@@ -903,6 +912,14 @@ async function showCard(a) {
   const to = p.tag ? `@${p.tag}` : p.address;
   if ($('#cmsg')) $('#cmsg').onclick = () => writeTo(p, to);
   if ($('#cpay')) $('#cpay').onclick = () => X.pay(to);
+}
+/** Von aussen (Activity, Senden): das Gespraech mit diesem @name oder dieser Adresse oeffnen; `said` steht schon im Schreibfeld */
+export function talkTo(to, said = '') {
+  const k = find(to);
+  if (!k) return false;
+  writeTo(k, k.tag ? `@${k.tag}` : k.address);
+  if (said) talks.set(talk(), said);
+  return true;
 }
 /** Dieser Person schreiben: das Gespraech mit ihr, wenn es schon eines gibt, sonst ein neues; auch am Handy gleich im Chat (E20) */
 function writeTo(p, to) {

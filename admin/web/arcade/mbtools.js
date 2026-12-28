@@ -11,11 +11,11 @@
 // Accounts (Website-Plan Paket 4): Namen, TLDs, Dateien, Apps und neue Token gehoeren dem Wallet und liegen auf Account 1. Token und
 // NFTs halten, verschicken und handeln kann jeder Account fuer sich: dafuer bekommt mbtoken.js den offenen.
 
-import * as U from './upload.js?v=20';
+import * as U from './upload.js?v=22';
 import * as T from './ordtx.js?v=3';
-import * as K from './mbtoken.js?v=4';
-import * as KIT from './kit.js?v=2';
-import * as MB from './moonbrix.js?v=6';
+import * as K from './mbtoken.js?v=5';
+import * as KIT from './kit.js?v=3';
+import * as MB from './moonbrix.js?v=7';
 
 let X = null;
 export function setup(ctx) {
@@ -128,7 +128,7 @@ async function sendOn(n, box, c, what, lines, opts) {
   return await U.sendCmd(n, box, c, what, lines, opts) || null;
 }
 
-/** Einen Befehl senden; ok -> Meldung, und der Kasten faengt wieder leer an. `opts`: pay, parent, warn, fee, by (sonst Account 1) */
+/** Einen Befehl senden; ok -> Meldung, und der Kasten faengt wieder leer an. `opts`: pay, parent, warn, fee, by (sonst Account 1), log (moonbrix.js entry) */
 async function send(box, c, what, lines, opts = {}) {
   return working(async () => {
     try {
@@ -224,16 +224,16 @@ async function claimOn(box, raw, { coins = null, parent = '' } = {}) {
     // beide Befehle sofort: das Benennen gibt das Wechselgeld des Claims aus und steht im Block direkt dahinter
     // (Spec: Befehle gelten in der Reihenfolge der Transaktionen) -> Neuladen verliert nichts (Nutzer 2026-12-19)
     ip = await nextFreeIp(PUBLIC_TLD);
-    const fee = feeHere();   // gilt fuer beide
-    const r = coins ? await withCoins(box, name, ip, fee, coins)
+    const fee = feeHere(), log = { group: `name ${net()} ${ip} ${Date.now()}`, text: `Get ${name}.${PUBLIC_TLD}`, sum: true };   // beides gilt fuer beide
+    const r = coins ? await withCoins(box, name, ip, fee, coins, log)
       : await send(box, { cmd: 'ipClaim', tld: PUBLIC_TLD, ip }, `Get ${name}.${PUBLIC_TLD}?`,
-        [['Transaction 1', `claim the free IP ${ip}.${PUBLIC_TLD}`], ['Transaction 2', `name it “${name}” – sent right after this one without asking again (about the same fee), both in the same block`]], { fee, parent });
+        [['Transaction 1', `claim the free IP ${ip}.${PUBLIC_TLD}`], ['Transaction 2', `name it “${name}” – sent right after this one without asking again (about the same fee), both in the same block`]], { fee, parent, log });
     if (!r || !r.txid) return;
     const w = { net: net(), addr: me, name, ip, at: Date.now() };
     watchClaim(w);
     try {
       // auf tLTC/LTC genauso (Nutzer 2026-12-20): das Benennen gibt das Wechselgeld des Claims aus
-      if (!await sendRaw(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, { parent: r.txid, ask: false, fee })) throw new Error('not sent');
+      if (!await sendRaw(box, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }, { parent: r.txid, ask: false, fee, log })) throw new Error('not sent');
       return true;
     } catch (err) {
       clearTimeout(waitTimer); wait = null;
@@ -248,7 +248,7 @@ async function claimOn(box, raw, { coins = null, parent = '' } = {}) {
 }
 
 /** Coins vom Faucet holen und mit ihnen gleich die IP claimen: das Wechselgeld bezahlt danach den Namen -> {txid} des Claims oder null */
-async function withCoins(box, name, ip, fee, coins) {
+async function withCoins(box, name, ip, fee, coins, log) {
   const one = { cmd: 'ipClaim', tld: PUBLIC_TLD, ip }, full = `${name}.${PUBLIC_TLD}`;
   const size = [one, { cmd: 'ipName', tld: PUBLIC_TLD, ip, name }].reduce((a, c) => a + 210 + MB.encode(c).length, 0);   // je Transaktion ein Eingang
   await KIT.feeFor(net(), fee);
@@ -263,7 +263,7 @@ async function withCoins(box, name, ip, fee, coins) {
   const got = await coins.get();
   X.msg(box, 'Your coins are on their way. Requesting your name …', 'wait');
   for (let n = 1; ; n++) {
-    try { return await sendRaw(box, one, { parent: got.txid, ask: false, fee }); } catch (err) {
+    try { return await sendRaw(box, one, { parent: got.txid, ask: false, fee, log }); } catch (err) {
       if (n < 4 && /not in the mempool/.test(err.message)) { await new Promise((r) => { setTimeout(r, 1500); }); continue; }   // der Knoten hat die Zahlung noch nicht einsortiert
       throw new Error(`Your ${coin(coins.amount)} ${unit()} are on their way, but the name could not be requested yet (${err.message}). Enter it again after the next block.`);
     }

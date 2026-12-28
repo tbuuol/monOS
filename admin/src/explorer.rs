@@ -16,12 +16,14 @@
 //! Gebaut sind summary, blocks, block, tx, address, mempool, search (und chains); auf tPEP und tARC dazu die Seiten des
 //! Arcade-Ledgers (ledger.rs, seit 2026-12-22): Tokens, Inschriften, @namen, Reaktionen, App-Eintraege. Ord-Inschriften,
 //! BRC-Tokens, Namen und Maps nicht: dafuer wird kein Index gemeldet, die App blendet diese Seiten dann selbst aus.
-//! Eine Transaktion findet der TX-Index des eigenen Knotens. Grenzen (offen gesagt): solange er noch aufbaut, nur in hier
-//! schon gelesenen und den letzten Bloecken; Wartende zeigt chaind nur mit Groesse und Gebuehr. Adressen: Guthaben aus den unverbrauchten Coins, kein Verlauf.
+//! Eine Transaktion gibt der eigene Knoten selbst her, auch eine wartende (seit 2026-12-28, eigene Transaktionsseite /tx/:
+//! kein ganzer Block mehr je Eingang). Grenze (offen gesagt): solange sein TX-Index noch aufbaut, nur in hier schon gelesenen
+//! und den letzten Bloecken. Adressen: Guthaben aus den unverbrauchten Coins, kein Verlauf.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, Tx};
@@ -49,10 +51,16 @@ const KNOWN_MOST: usize = 400_000;
 /// Geliehen: so lange gilt eine Antwort (s); eine Adresse laenger
 const KEEP: u64 = 20;
 const KEEP_ADDRESS: u64 = 120;
-/// Geliehen: so viele Abfragen zugleich
+/// Geliehen: so viele Abfragen zugleich; ebenso viele schwere auf eigenen Ketten (Bloecke von der Festplatte)
 const AT_ONCE: usize = 4;
-/// Geliehen und ARCADE: so viele Vor-Transaktionen werden fuer Werte und Gebuehr geholt
+/// So lange wartet eine schwere Abfrage einer eigenen Kette auf einen freien Platz
+const PATIENCE: Duration = Duration::from_secs(3);
+/// So viele Vor-Transaktionen werden fuer Werte und Gebuehr geholt, und so lange (alte Bloecke von Bitcoin liegen auf der
+/// Festplatte: bis zu einer halben Sekunde je Stueck)
 const PREVS: usize = 50;
+const PREVS_TIME: Duration = Duration::from_secs(3);
+/// Von so vielen Ausgaben sagt die Antwort, ob sie schon ausgegeben sind
+const SPENT_OF: usize = 50;
 /// geliehen kostet jede einen ganzen Block von einem Teiler
 const PREVS_LENT: usize = 5;
 
@@ -87,7 +95,7 @@ impl Ctx {
             return Ok(Vec::new());
         }
         let a = match self.src {
-            Src::Own(_) => return Ok(calls.into_iter().map(|(m, p)| self.call(&m, p)).collect()),
+            Src::Own(port) => return crate::wallets::share_batch(port, &calls.iter().map(|(m, p)| (m.as_str(), p.clone())).collect::<Vec<_>>()),
             Src::Arc => crate::arc::call(&calls)?,
             Src::Borrowed => crate::borrow::call(self.net, &calls)?.1,
         };
@@ -127,17 +135,30 @@ fn ctx(key: &str) -> Result<Ctx, String> {
     at.and_then(|i| v.into_iter().nth(i)).ok_or_else(|| format!("{key} is not a chain on this arcade"))
 }
 
-/// Laufende Abfragen an Teiler; gibt den Platz beim Verlassen wieder frei
-struct Slot;
+/// Ein Platz fuer eine laufende Abfrage (an Teiler, oder eine schwere am eigenen Knoten); beim Verlassen wieder frei
+struct Slot(&'static AtomicUsize);
 static BUSY: AtomicUsize = AtomicUsize::new(0);
+static BUSY_OWN: AtomicUsize = AtomicUsize::new(0);
 impl Slot {
-    fn take() -> Option<Slot> {
-        BUSY.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < AT_ONCE).then_some(n + 1)).ok().map(|_| Slot)
+    fn take(busy: &'static AtomicUsize) -> Option<Slot> {
+        busy.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < AT_ONCE).then_some(n + 1)).ok().map(|_| Slot(busy))
+    }
+    fn wait(busy: &'static AtomicUsize, most: Duration) -> Option<Slot> {
+        let until = Instant::now() + most;
+        loop {
+            if let Some(s) = Slot::take(busy) {
+                return Some(s);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 impl Drop for Slot {
     fn drop(&mut self) {
-        BUSY.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -150,7 +171,7 @@ fn kept(key: String, keep: u64, ask: impl FnOnce() -> R) -> R {
             return r.clone();
         }
     }
-    let _slot = Slot::take().ok_or("many are reading borrowed chains right now – try again in a moment")?;
+    let _slot = Slot::take(&BUSY).ok_or("many are reading borrowed chains right now – try again in a moment")?;
     let r = ask();
     let mut g = k.lock().unwrap();
     if g.len() >= 500 {
@@ -233,6 +254,11 @@ fn answer(app: &App, name: &str, a: &Value) -> R {
         let keep = if name == "address" { KEEP_ADDRESS } else { KEEP };
         return kept(format!("{} {name} {a}", x.net), keep, || read(app, &x, name, a));
     }
+    // was Bloecke von der Festplatte liest, laeuft auch am eigenen Knoten nicht beliebig oft zugleich
+    let _slot = match name {
+        "tx" | "block" | "address" => Some(Slot::wait(&BUSY_OWN, PATIENCE).ok_or("many are reading this chain right now – try again in a moment")?),
+        _ => None,
+    };
     read(app, &x, name, a)
 }
 
@@ -465,25 +491,31 @@ fn block(x: &Ctx, id: &str) -> R {
 
 // ------------------------------------------------------------------ Transaktionen
 
-/// Eine Transaktion und ihre Hoehe (None: wartet): hier gelesene Bloecke, unser TX-Index (eigener
-/// Knoten, geliehen lentd), sonst die letzten SCAN_BACK Bloecke
+/// Eine Transaktion und ihre Hoehe (None: wartet). Der eigene Knoten gibt sie selbst her; baut sein TX-Index noch auf, hier
+/// gelesene Bloecke und (mit `scan`) die letzten SCAN_BACK. Geliehen: was Teiler melden, dann unser Index (lentd)
 fn find_tx(x: &Ctx, txid: &Hash256, scan: bool) -> Result<Option<(Tx, Option<u32>)>, String> {
     if x.src == Src::Arc && own_node(x) {
         // arcnode kennt jede Transaktion, auch die wartenden
         let Ok(v) = x.call("getrawtransaction", json!([txid.to_hex(), true])) else { return Ok(None) };
         return Ok(tx_from(x, v["hex"].as_str()).map(|t| (t, tx_height(&v))));
     }
-    let mut at = known().lock().unwrap().get(&(x.key, txid.0)).copied();
-    if !matches!(x.src, Src::Own(_)) && at.is_none() {
-        if let Some(t) = crate::borrow::pool_tx(x.net, txid).and_then(|r| Tx::parse_with(&r, &x.p.format).ok()) {
-            return Ok(Some((t, None)));
+    if matches!(x.src, Src::Own(_)) {
+        match x.call("getrawtransaction", json!([txid.to_hex()])) {
+            Ok(v) => match told(x, &v) {
+                Some(Told::Plain(t)) if t.txid == *txid => return Ok(Some((*t, tx_height(&v)))),
+                Some(Told::Private) => return Err(PRIVATE.into()),
+                _ => {}
+            },
+            Err(e) if e == crate::wallets::SILENT => return Err(crate::wallets::plain(x.net, &e)),
+            Err(_) => {}
         }
-        at = borrowed_tx_height(x, txid);
+    } else if let Some(t) = crate::borrow::pool_tx(x.net, txid).and_then(|r| Tx::parse_with(&r, &x.p.format).ok()) {
+        return Ok(Some((t, None)));
+    } else if let Some((h, raw)) = crate::lent::tx(x.net, &txid.to_hex()) {
+        // unser Index nennt den Block, lentd holt ihn und sieht nach
+        return Ok(Tx::parse_with(&raw, &x.p.format).ok().filter(|t| t.txid == *txid).map(|t| (t, Some(h))));
     }
-    // eigener Knoten: sein TX-Index nennt den Block (chaind getrawtransaction {height, hex}; Nutzer 2026-12-22, tPEP selbst)
-    if matches!(x.src, Src::Own(_)) && at.is_none() {
-        at = x.call("getrawtransaction", json!([txid.to_hex()])).ok().and_then(|v| tx_height(&v));
-    }
+    let at = known().lock().unwrap().get(&(x.key, txid.0)).copied();
     let in_block = |h: u32| -> Result<Option<(Tx, Option<u32>)>, String> {
         let b = raw_block(x, &hash_at(x, h)?, h)?;
         Ok(b.txs.into_iter().find(|t| t.txid == *txid).map(|t| (t, Some(h))))
@@ -508,6 +540,26 @@ fn find_tx(x: &Ctx, txid: &Hash256, scan: bool) -> Result<Option<(Tx, Option<u32
     Ok(None)
 }
 
+/// Was der eigene Knoten als Transaktion hergibt: eine gewoehnliche (ein MWEB-Teil ist abgetrennt, so steht sie im Block), oder
+/// eine reine MWEB-Transaktion, in der es nichts zu zeigen gibt
+enum Told {
+    Plain(Box<Tx>),
+    Private,
+}
+
+fn told(x: &Ctx, v: &Value) -> Option<Told> {
+    let raw = hex::decode(v["hex"].as_str()?).ok()?;
+    let part = if x.p.format.mweb { crate::mweb::split(&raw).ok()? } else { None };
+    match part {
+        Some((_, _, true)) => Some(Told::Private),
+        Some((plain, _, false)) => Tx::parse_with(&plain, &x.p.format).ok().map(|t| Told::Plain(Box::new(t))),
+        None => Tx::parse_with(&raw, &x.p.format).ok().map(|t| Told::Plain(Box::new(t))),
+    }
+}
+
+/// Von MWEB zu MWEB: Betrag, Absender und Empfaenger stehen nirgends lesbar, und im Block bleibt keine Transaktion zurueck
+const PRIVATE: &str = "a private MWEB transaction";
+
 /// Die Hoehe aus chainds getrawtransaction (None: sie wartet noch oder ist nicht bekannt)
 fn tx_height(v: &Value) -> Option<u32> {
     v["height"].as_u64().and_then(|h| u32::try_from(h).ok())
@@ -517,16 +569,10 @@ fn tx_from(x: &Ctx, hexs: Option<&str>) -> Option<Tx> {
     Tx::parse_with(&hex::decode(hexs?).ok()?, &x.p.format).ok()
 }
 
-/// Geliehen: in welchem Block eine Transaktion steht, sagt nur unser eigener Index. Ob sie dort wirklich steht, sieht find_tx
-/// im geprueften Block nach.
-fn borrowed_tx_height(x: &Ctx, txid: &Hash256) -> Option<u32> {
-    crate::lent::tx_height(x.net, &txid.to_hex())
-}
-
-/// Die Vor-Transaktionen der Eingaenge: ARCADE hoechstens PREVS, in einer Anfrage; geliehen hoechstens PREVS_LENT, zugleich
-/// (unser Index nennt den Block, der dafuer noch einmal geholt wird)
+/// Die Vor-Transaktionen der Eingaenge: hoechstens PREVS, am eigenen Knoten einzeln und hoechstens PREVS_TIME lang, bei ARCADE
+/// in einer Anfrage; geliehen hoechstens PREVS_LENT, zugleich (unser Index nennt den Block, der dafuer noch einmal geholt wird)
 fn prevs(x: &Ctx, t: &Tx) -> HashMap<[u8; 32], Tx> {
-    if matches!(x.src, Src::Own(_)) || t.is_coinbase() {
+    if t.is_coinbase() {
         return HashMap::new();
     }
     let mut ids: Vec<Hash256> = Vec::new();
@@ -543,17 +589,40 @@ fn prevs(x: &Ctx, t: &Tx) -> HashMap<[u8; 32], Tx> {
         });
         return got.into_iter().flatten().map(|t| (t.txid.0, t)).collect();
     }
+    if let Src::Own(port) = x.src {
+        return own_prevs(x, port, &ids);
+    }
     x.many(ids.iter().map(|i| ("getrawtransaction".to_string(), json!([i.to_hex()]))).collect()).unwrap_or_default().into_iter()
         .filter_map(|r| tx_from(x, r.ok()?.as_str())).map(|t| (t.txid.0, t)).collect()
 }
 
-/// Wer die ersten 20 Ausgaben ausgab: arcnode sagt es genau; geliehen weiss unser Index nur, dass es geschah
+/// Dasselbe am eigenen Knoten: vier zugleich, jede fuer sich, und nach PREVS_TIME ist Schluss (was fehlt, steht ohne Wert da)
+fn own_prevs(x: &Ctx, port: &str, ids: &[Hash256]) -> HashMap<[u8; 32], Tx> {
+    let (until, next, got) = (Instant::now() + PREVS_TIME, AtomicUsize::new(0), Mutex::new(HashMap::new()));
+    std::thread::scope(|s| {
+        for _ in 0..ids.len().min(4) {
+            s.spawn(|| loop {
+                let left = until.saturating_duration_since(Instant::now());
+                let Some(id) = ids.get(next.fetch_add(1, Ordering::SeqCst)).filter(|_| left > Duration::from_millis(5)) else { return };
+                let v = crate::wallets::share_within(port, "getrawtransaction", json!([id.to_hex()]), left);
+                if let Some(Told::Plain(t)) = v.ok().and_then(|v| told(x, &v)).filter(|t| matches!(t, Told::Plain(t) if t.txid == *id)) {
+                    got.lock().unwrap().insert(id.0, *t);
+                }
+            });
+        }
+    });
+    got.into_inner().unwrap()
+}
+
+/// Wer die ersten Ausgaben ausgab: arcnode sagt es genau; der eigene Knoten (gettxout) und bei geliehenen Ketten unser Index
+/// wissen nur, dass es geschah
 fn spends(x: &Ctx, t: &Tx) -> Vec<Value> {
     let id = t.txid.to_hex();
-    let n = t.outputs.len().min(20);
+    let n = t.outputs.len().min(SPENT_OF);
     let ask = |m: &str, f: &dyn Fn(usize) -> Value| x.many((0..n).map(|k| (m.to_string(), f(k))).collect()).unwrap_or_default();
     match x.src {
-        Src::Own(_) => Vec::new(),
+        Src::Own(_) => ask("gettxout", &|k| json!([id, k])).into_iter().enumerate()
+            .map(|(k, r)| if matches!(r, Ok(Value::Null)) && t.outputs[k].script_pubkey.first() != Some(&0x6a) { json!({"txid": null, "vin": null}) } else { Value::Null }).collect(),
         Src::Arc if own_node(x) => ask("getspender", &|k| json!([id, k])).into_iter().map(|r| r.unwrap_or(Value::Null)).collect(),
         Src::Arc => Vec::new(),
         Src::Borrowed => crate::lent::spent(x.net, &id, n).unwrap_or_default().into_iter().enumerate()
@@ -562,7 +631,7 @@ fn spends(x: &Ctx, t: &Tx) -> Vec<Value> {
 }
 
 /// Adresse eines Ausgabe-Skripts (P2PKH, P2SH; SegWit auf Ketten mit bech32)
-fn address_of(p: &ChainParams, s: &[u8]) -> Option<String> {
+pub(crate) fn address_of(p: &ChainParams, s: &[u8]) -> Option<String> {
     if s.len() == 25 && s[0] == 0x76 && s[1] == 0xa9 && s[2] == 20 && s[23] == 0x88 && s[24] == 0xac {
         return Some(crate::b58check(p.p2pkh_version, &s[3..23]));
     }
@@ -575,6 +644,17 @@ fn address_of(p: &ChainParams, s: &[u8]) -> Option<String> {
         return Some(segwit_encode(hrp, ver, &s[2..]));
     }
     None
+}
+
+/// Zum Anzeigen: auch ein Ausgang an den blossen Schluessel (P2PK, so zahlt Kotia den Stake aus) bekommt die Adresse dieses Schluessels.
+/// Fuer Guthaben zaehlt allein `address_of`
+fn shown_address(p: &ChainParams, s: &[u8]) -> Option<String> {
+    let key = match s {
+        [33, key @ .., 0xac] if key.len() == 33 => key,
+        [65, key @ .., 0xac] if key.len() == 65 => key,
+        _ => return address_of(p, s),
+    };
+    Some(crate::b58check(p.p2pkh_version, &crate::hash160(key)))
 }
 
 fn segwit_encode(hrp: &str, ver: u8, prog: &[u8]) -> String {
@@ -622,11 +702,14 @@ fn last_push(s: &[u8]) -> Option<&[u8]> {
 }
 
 /// Wer eine Eingabe ausgibt, aus ihr selbst (ohne die Vor-Transaktion): P2PKH, P2WPKH, P2SH (auch P2SH-P2WPKH)
-fn input_address(p: &ChainParams, i: &arcade_chain::tx::TxIn) -> Option<String> {
+pub(crate) fn input_address(p: &ChainParams, i: &arcade_chain::tx::TxIn) -> Option<String> {
     if i.script_sig.is_empty() && i.witness.len() == 2 && i.witness[1].len() == 33 {
         return p.bech32_hrp.map(|hrp| segwit_encode(hrp, 0, &crate::hash160(&i.witness[1])));
     }
     let push = last_push(&i.script_sig)?;
+    if push.first() == Some(&0x30) && (67..=73).contains(&push.len()) && i.script_sig.len() == push.len() + 1 {
+        return None; // nur eine Unterschrift: der Coin lag auf einem blossen Schluessel, und der steht hier nicht
+    }
     if (push.len() == 33 && (push[0] == 2 || push[0] == 3)) || (push.len() == 65 && push[0] == 4) {
         // P2PKH nur, wenn davor eine Signatur steht (sonst koennte es ein Redeem-Skript sein)
         if i.script_sig.len() > push.len() + 1 + 8 {
@@ -636,19 +719,43 @@ fn input_address(p: &ChainParams, i: &arcade_chain::tx::TxIn) -> Option<String> 
     Some(crate::b58check(p.p2sh_version, &crate::hash160(push)))
 }
 
-/// Ist ein Ausgang noch unverbraucht? Some(bool) nur, wo das hier gewusst wird (Coins der Adresse)
-fn unspent(x: &Ctx, addr: &str, txid: &str, vout: u32) -> Option<bool> {
-    let coins = coins(x, addr).ok()?;
-    Some(coins.iter().any(|c| c["txid"].as_str() == Some(txid) && c["vout"].as_u64() == Some(vout as u64)))
+/// Die Zeit des Blocks auf dieser Hoehe
+fn block_time(x: &Ctx, h: u32) -> Option<u64> {
+    if x.src == Src::Borrowed {
+        return borrowed_rows(x, h + 1, 1).ok()?.first()?["time"].as_u64();
+    }
+    let id = hash_at(x, h).ok()?;
+    if x.src == Src::Arc && own_node(x) {
+        return x.call("getblockheader", json!([id])).ok()?["time"].as_u64();
+    }
+    header(x, &id).ok().map(|v| v.1)
+}
+
+/// Ein Ausgang ohne Adresse, der mit MWEB zu tun hat: "in" = dorthin eingezahlt (OP_9 <Kernel>), "pool" = der gemeinsame Topf
+/// (HogAddr, OP_8 <Kennung>)
+fn mweb_out(x: &Ctx, s: &[u8]) -> Value {
+    match s {
+        [0x59, 0x20, ..] if x.p.format.mweb && s.len() == 34 => json!("in"),
+        [0x58, 0x20, ..] if x.p.format.mweb && s.len() == 34 => json!("pool"),
+        _ => Value::Null,
+    }
 }
 
 fn tx(x: &Ctx, id: &str) -> R {
     let txid = Hash256::from_hex(id.trim()).map_err(|_| format!("{id} is not a txid"))?;
-    let Some((t, height)) = find_tx(x, &txid, true)? else {
-        if x.call("getmempoolentry", json!([txid.to_hex()])).is_ok() {
-            return Err(format!("{} is waiting in the mempool: this arcade shows its inputs and outputs once it is in a block", txid.to_hex()));
-        }
-        return Err(format!("no transaction {} found on {} (this arcade finds transactions in blocks it has read here and in the last {SCAN_BACK} blocks)", txid.to_hex(), x.p.name));
+    let tid = txid.to_hex();
+    let found = match find_tx(x, &txid, true) {
+        // MWEB zu MWEB: dass sie wartet, ist alles, was jemand wissen kann
+        Err(e) if e == PRIVATE => return Ok(json!({"txid": tid, "height": null, "confirmations": 0, "private": true, "coinbase": false, "fee": null, "in": null,
+            "out": null, "inputs": [], "outputs": [], "size": null, "rbf": false, "genesis": null, "unit": x.unit, "name": x.p.name, "seen": waits_since(x, &tid).0})),
+        r => r?,
+    };
+    let Some((t, height)) = found else {
+        // "gibt es nicht" sagt nur ein Index, der bis zum neuesten Block reicht
+        let sure = if x.src == Src::Borrowed { crate::lent::height(x.net).is_some() } else { crate::waiting::state(x.net, &tid).is_ok_and(|v| v["sure"] == true) };
+        return Err(if sure { format!("no transaction {tid} found on {}", x.p.name) } else {
+            format!("{tid} is not known here yet: this arcade is still reading the newest blocks of {}. Please try again in a few minutes.", x.p.name)
+        });
     };
     let mut total_in = 0u64;
     let mut all_known = true;
@@ -661,48 +768,46 @@ fn tx(x: &Ctx, id: &str) -> R {
                 return json!({"coinbase": true});
             }
             // Wert und Adresse aus der Vor-Transaktion, wenn sie hier ohne Suche greifbar ist
-            let prev = match x.src {
-                Src::Own(_) => find_tx(x, &i.prevout.txid, false).ok().flatten().map(|f| f.0),
-                _ => before.get(&i.prevout.txid.0).cloned(),
-            };
-            let o = prev.as_ref().and_then(|p| p.outputs.get(i.prevout.vout as usize));
+            let o = before.get(&i.prevout.txid.0).and_then(|p| p.outputs.get(i.prevout.vout as usize));
             match o {
                 Some(o) => total_in += o.value,
                 None => all_known = false,
             }
-            let a = o.and_then(|o| address_of(x.p, &o.script_pubkey)).or_else(|| input_address(x.p, i));
-            json!({"txid": i.prevout.txid.to_hex(), "vout": i.prevout.vout, "value": o.map(|o| o.value), "address": a,
+            let a = match o {
+                Some(o) => shown_address(x.p, &o.script_pubkey),
+                None => input_address(x.p, i),
+            };
+            json!({"txid": i.prevout.txid.to_hex(), "vout": i.prevout.vout, "value": o.map(|o| o.value), "address": a, "mweb": o.map_or(Value::Null, |o| mweb_out(x, &o.script_pubkey)),
                 "tag": null})
         })
         .collect();
-    let tid = txid.to_hex();
     let outputs: Vec<Value> = t
         .outputs
         .iter()
         .enumerate()
         .map(|(k, o)| {
-            let a = address_of(x.p, &o.script_pubkey);
-            let op_return = o.script_pubkey.first() == Some(&0x6a);
-            // verbraucht: nur wo die Coins der Adresse hier gelesen werden koennen (der Nachfolger ist unbekannt)
-            let spent = match (&a, k < 20) {
-                _ if !matches!(x.src, Src::Own(_)) => spent_by.get(k).cloned().unwrap_or(Value::Null),
-                (Some(a), true) if height.is_some() => match unspent(x, a, &tid, k as u32) {
-                    Some(false) => json!({"txid": Value::Null, "vin": Value::Null}),
-                    _ => Value::Null,
-                },
-                _ => Value::Null,
-            };
-            json!({"vout": k, "value": o.value, "address": a, "tag": null, "op_return": op_return,
-                "spent_by": spent, "inscriptions": []})
+            json!({"vout": k, "value": o.value, "address": shown_address(x.p, &o.script_pubkey), "tag": null, "op_return": o.script_pubkey.first() == Some(&0x6a),
+                "mweb": mweb_out(x, &o.script_pubkey), "spent_by": spent_by.get(k).cloned().unwrap_or(Value::Null), "inscriptions": []})
         })
         .collect();
     let out: u64 = t.outputs.iter().map(|o| o.value).sum();
     let tipn = tip(x)?;
+    // gestakt (Kotia): es kommt mehr heraus als hinein, das ist die Belohnung und keine Gebuehr
+    let staked = x.p.format.block_sig && t.is_coinstake();
+    let (seen, pool_fee) = if height.is_none() { waits_since(x, &tid) } else { (None, None) };
+    let fee = if t.is_coinbase() || staked { None } else if all_known { Some(total_in.saturating_sub(out)) } else { pool_fee };
     Ok(json!({"txid": tid, "height": height, "confirmations": height.map(|h| tipn.saturating_sub(h) + 1).unwrap_or(0),
-        "coinbase": t.is_coinbase(), "size": t.raw.len(), "rbf": t.inputs.iter().any(|i| i.sequence < 0xffff_fffe),
-        "fee": if t.is_coinbase() || !all_known { Value::Null } else { json!(total_in.saturating_sub(out)) },
+        "time": height.and_then(|h| block_time(x, h)), "seen": seen,
+        "coinbase": t.is_coinbase(), "staked": staked, "reward": if staked && all_known { json!(out.saturating_sub(total_in)) } else { Value::Null },
+        "size": t.raw.len(), "rbf": t.inputs.iter().any(|i| i.sequence < 0xffff_fffe), "fee": fee,
         "in": if all_known { json!(total_in) } else { Value::Null }, "out": out, "inputs": inputs, "outputs": outputs,
-        "genesis": null, "unit": x.unit}))
+        "genesis": null, "unit": x.unit, "name": x.p.name}))
+}
+
+/// Seit wann eine Transaktion wartet und was sie zahlt (sat), vom Mempool des eigenen Knotens
+fn waits_since(x: &Ctx, txid: &str) -> (Option<u64>, Option<u64>) {
+    let Ok(e) = (if matches!(x.src, Src::Own(_)) { x.call("getmempoolentry", json!([txid])) } else { Err(String::new()) }) else { return (None, None) };
+    (e["time"].as_u64(), e["fee"].as_f64().map(|f| (f * 1e8).round() as u64))
 }
 
 // ------------------------------------------------------------------ Adressen, Mempool, Suche
@@ -851,14 +956,30 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_key_is_shown_with_its_address_and_never_counted() {
+        // derselbe Schluessel wie oben, als P2PK-Ausgang (so zahlt Kotia den Stake aus)
+        let p = &arcade_chain::params::BITCOIN_MAIN;
+        let s = hex::decode("210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac").unwrap();
+        assert_eq!(shown_address(p, &s).as_deref(), Some("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"));
+        assert_eq!(address_of(p, &s), None);
+        assert_eq!(shown_address(p, &[]), None);
+        // wer so einen Coin ausgibt, zeigt nur die Unterschrift: daraus wird keine Adresse geraten
+        let sig = [vec![71u8, 0x30], vec![1u8; 70]].concat();
+        let raw = [hex::decode("0100000001").unwrap(), vec![7u8; 32], vec![0, 0, 0, 0, sig.len() as u8], sig, hex::decode("ffffffff010100000000000000015100000000").unwrap()].concat();
+        let t = arcade_chain::Tx::parse_with(&raw, &p.format).unwrap();
+        assert_eq!(input_address(p, &t.inputs[0]), None);
+    }
+
+    #[test]
     fn borrowed_reads_are_kept_and_limited() {
         let n = std::cell::Cell::new(0);
         let ask = || { n.set(n.get() + 1); Ok(json!(n.get())) };
         assert_eq!(kept("t a".into(), 60, ask), Ok(json!(1)));
         assert_eq!(kept("t a".into(), 60, ask), Ok(json!(1)), "kept");
         assert_eq!(kept("t a".into(), 0, ask), Ok(json!(2)), "too old");
-        let slots: Vec<_> = (0..AT_ONCE).map(|_| Slot::take().unwrap()).collect();
+        let slots: Vec<_> = (0..AT_ONCE).map(|_| Slot::take(&BUSY).unwrap()).collect();
         assert!(kept("t b".into(), 60, ask).is_err(), "all places taken");
+        assert!(Slot::wait(&BUSY, Duration::from_millis(30)).is_none() && Slot::wait(&BUSY_OWN, Duration::ZERO).is_some(), "own chains have their own places");
         drop(slots);
         assert!(kept("t b".into(), 60, ask).is_ok(), "that refusal is not kept");
     }
@@ -879,6 +1000,28 @@ mod tests {
         assert_eq!(tx_height(&json!({"height": 1565428, "hex": "01"})), Some(1_565_428));
         assert_eq!(tx_height(&json!({"height": null, "hex": "01"})), None, "waiting");
         assert_eq!(tx_height(&json!("01")), None, "a sharer's answer: only the hex");
+    }
+
+    /// Was der Knoten hergibt, wird so gezeigt, wie es im Block steht: der MWEB-Teil ist ab, eine reine MWEB-Zahlung hat nichts
+    #[test]
+    fn mweb_parts_are_cut_off_and_private_ones_say_so() {
+        let x = Ctx { key: "ltctest", net: "ltctest", unit: "tLTC", src: Src::Own(""), p: &arcade_chain::params::LITECOIN_TEST };
+        let private = [&[2u8, 0, 0, 0, 0, 8, 0, 0, 1][..], &[0x11; 50], &[0; 4]].concat();
+        assert!(matches!(told(&x, &json!({"hex": hex::encode(&private)})), Some(Told::Private)));
+        let mut c = vec![2u8, 0, 0, 0, 0, 9, 1];
+        c.extend([0xaa; 36]);
+        c.extend([0, 0xff, 0xff, 0xff, 0xff, 1]);
+        c.extend(5u64.to_le_bytes());
+        c.extend([34, 0x59, 0x20]);
+        c.extend([0x33; 32]);
+        c.extend([2, 1, 0xaa, 1, 0xbb, 1]);
+        c.extend([0x11; 50]);
+        c.extend([0; 4]);
+        let Some(Told::Plain(t)) = told(&x, &json!({"hex": hex::encode(&c)})) else { panic!("a peg-in has a plain part") };
+        assert_eq!((t.outputs[0].value, mweb_out(&x, &t.outputs[0].script_pubkey)), (5, json!("in")));
+        assert_eq!(mweb_out(&x, &[&[0x58, 0x20][..], &[1; 32]].concat()), json!("pool"));
+        let btc = Ctx { p: &arcade_chain::params::BITCOIN_MAIN, ..x };
+        assert_eq!(mweb_out(&btc, &t.outputs[0].script_pubkey), Value::Null, "only where the chain has MWEB");
     }
 
     #[test]

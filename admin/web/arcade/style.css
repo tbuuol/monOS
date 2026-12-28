@@ -298,8 +298,6 @@ input, textarea, select { width:100%; color:var(--text); background:var(--field)
 textarea { resize:vertical; }
 input:focus, textarea:focus, select:focus { outline:none; border-color:var(--pri); box-shadow:0 0 0 1px var(--pri), 0 0 14px rgba(var(--pri-rgb), .35); }
 input::placeholder, textarea::placeholder { color:rgba(var(--pri-rgb), .35); }
-.at { position:relative; } .at::before { content:"@"; position:absolute; left:11px; top:9px; color:var(--pri); font-family:var(--mono); }
-.at input { padding-left:28px; }
 .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; }
 button { cursor:pointer; border:0; border-radius:0; padding:.7em 1.35em; color:var(--bg0); background:var(--pri);
   font:var(--head-weight) .84rem var(--head); text-transform:uppercase; letter-spacing:.14em;
@@ -716,7 +714,6 @@ button.card.bar { flex-direction:row; align-items:stretch; min-height:0; }
   .muted { font-size:.92rem; }
   label { margin:.7em 0 .25em; font-size:.66rem; }
   input, textarea, select { padding:.45em .65em; font-size:.92rem; }
-  .at::before { left:.65em; top:.45em; } .at input { padding-left:1.6em; }
   .row { margin-top:.7em; gap:6px; }
   button, a.btn { padding:.55em 1.1em; font-size:.74rem; }
   .chips button { padding:.3em .8em; font-size:.66rem; }
@@ -1007,3 +1004,46 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 #mbtact .row2 label { grid-row:1; } #mbtact .row2 input { grid-row:2; }
 #mbtact .box + .box, #dexbuy .box { margin-top:1.1em; } #dexbuy:not(:empty) { margin-bottom:1.1em; }
 #mbpane h3 { margin:1em 0 .3em; font-size:.95rem; }
+
+/* ================================================================== Wallet: Senden, Activity, Receive (Website-Plan Paket 5, 2026-12-28) */
+#acctbox .msg:empty, #sendbox .msg:empty, #recvbox .msg:empty { display:none; }
+#types small { font:.92em var(--mono); letter-spacing:0; }
+.way { margin:2px 0 0; color:var(--ok); }
+#movebox .row { margin-top:10px; }
+.movef { margin-top:12px; padding:10px 12px 12px; background:var(--field); border-left:2px solid var(--pri); }
+.movef h3, #coins h3, .askd h3 { margin:1.1em 0 .3em; font:var(--head-weight) .95rem var(--head); letter-spacing:.06em; color:var(--text); } .movef h3 { margin-top:0; }
+#quick, .trouble { display:none; }
+/* Empfaenger, Betrag, Gebuehr: jede Zeile hat ihren Platz schon vorher, beim Tippen springt nichts */
+.tom { min-height:1.7em; } .tom .msg { margin:.3em 0 0; overflow-wrap:anywhere; } .tom .row { margin-top:6px; }
+.chips.own .on { color:var(--bg0); background:var(--pri); }
+.amof { min-height:1.5em; margin:4px 0 0; } .amof.bad { color:var(--warn); }
+.feeline { display:flex; align-items:baseline; justify-content:space-between; gap:0 1em; margin:10px 0 0; padding-top:10px; border-top:1px solid var(--edge-soft); }
+.feet { min-width:0; } .feet b { color:var(--text); font-weight:600; } .feeline .link { flex:none; padding:0; }
+.feeown .inrow { max-width:16rem; } .feeown label { margin-top:8px; }
+.askd { margin-top:10px; } .askd > summary { cursor:pointer; color:var(--muted); font-size:.85rem; } .askd > .kv { margin-top:4px; } .askd .kv > span { overflow-wrap:anywhere; }
+/* Activity: links ein Zeichen (rein, raus, verschoben), der angeklickte Eintrag klappt seine Knoepfe auf */
+.acts .li { justify-content:flex-start; align-items:flex-start; gap:.8em; } .li.act[role="button"] { cursor:pointer; }
+.ai { flex:none; display:grid; place-items:center; width:2.1rem; height:2.1rem; color:var(--muted); background:rgba(var(--pri-rgb), .07); box-shadow:inset 0 0 0 1px currentColor; font:700 1.05rem/1 var(--mono); }
+.ai.out { color:var(--acc); } .ai.inc { color:var(--ok); }
+.acw { flex:1; min-width:0; overflow-wrap:anywhere; } .acts .amt { flex:none; text-align:right; }
+.acts .act.on { background:rgba(var(--pri-rgb), .1); border-left-color:var(--pri); border-bottom-color:transparent; }
+.actmore { padding:0 10px 12px calc(12px + 2.9rem); background:rgba(var(--pri-rgb), .1); border-left:2px solid var(--pri); border-bottom:1px solid var(--edge-soft); }
+.actmore .row { margin-top:0; } .actmore p { margin:.5em 0 0; }
+.hang { margin-bottom:10px; } #coinsh { margin-top:1.6em; } #coinline { margin:0; } #coins { margin-top:8px; }
+/* unten: die letzte Zahlung braucht den meisten Platz, die Schrift ist kleiner statt abgeschnitten (B16) */
+body[data-view="wallet"] .stats { grid-template-columns:minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); }
+body[data-view="wallet"] .stats .v { font-size:1.02rem; line-height:1.45; letter-spacing:.02em; }
+
+/* Handy: Antippbares ist mindestens 40 px hoch, "Send" und "Receive" stehen gleich unter dem Guthaben (B16, PB8) */
+@media (max-width:700px), (orientation:portrait) {
+  button, a.btn, select, summary, .ocheck, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) { min-height:40px; }
+  summary { padding-top:9px; }
+  button.link { margin-top:-9px; margin-bottom:-9px; }   /* im Satz: die Flaeche waechst, die Zeile nicht */
+  .toast .x, .firststeps .x, .nf-item .x, .swaphead .x { min-width:40px; }
+  a.li, .li.act { min-height:44px; }
+  #quick { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:12px 0 4px; } #quick button { min-height:50px; font-size:.95rem; }
+  .trouble { display:flex; align-items:center; gap:.5em; margin-top:3px; font:.72rem var(--mono); color:var(--acc); } .trouble.bad { color:var(--warn); }
+  .trouble i { flex:none; width:.7em; height:.7em; border-radius:50%; background:currentColor; box-shadow:0 0 8px currentColor; } .trouble span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  body[data-view="wallet"] .stats { grid-template-columns:1fr 1fr; } body[data-view="wallet"] .stats > div:first-child { grid-column:1 / -1; border-right:0; border-bottom:1px solid var(--edge-soft); }
+  .actmore { padding-left:12px; }
+}

@@ -67,7 +67,7 @@ export function segwitAddress(hrp, version, program) {
 }
 
 // ------------------------------------------------------------------ Schluessel und Adressen
-const b58 = (version, payload) => {
+export const b58 = (version, payload) => {
   const v = C.concatBytes(Uint8Array.of(version), payload);
   const chk = C.sha256(C.sha256(v)).subarray(0, 4);
   const all = C.concatBytes(v, chk);

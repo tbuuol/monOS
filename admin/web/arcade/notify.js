@@ -7,10 +7,11 @@
 // erst den Stand und aendert nur ihren Eintrag (PCD6, 2026-12-26) – vorher loeschten sie sich gegenseitig die Meldungen, und
 // darin liegt auch der zweite Schritt einer Rune.
 // Dazu Hinweise nur dieses Tabs (live): was gerade laeuft, eine neue Version. Nie gespeichert, auch gesperrt zu sehen.
-import { safe } from './kit.js?v=2';
+import { safe } from './kit.js?v=3';
 
 const MAX = 40;
-const types = {};        // type -> { html(item) -> String, act(item, name) }
+const FRESH = 10 * 60e3; // so lange steht eine einfache Meldung in der Kopfzeile, danach nur noch in der Liste (B28)
+const types = {};        // type -> { html(item) -> String, act(item, name), passes: sie veraltet wie eine einfache }
 const here = new Map();  // Hinweise nur dieses Tabs
 let esc = (v) => String(v ?? ''), seen = new Set();
 const newest = (a, b) => b.t - a.t;
@@ -114,8 +115,9 @@ function render() {
   if (!n) return;
   const l = listEl(), stored = list(), rows = [...[...here.values()].reverse(), ...stored];
   if (!rows.length) { n.classList.add('hidden'); n.innerHTML = ''; l.innerHTML = ''; hide(); return; }
-  const last = rows[0], worst = rows.some((i) => i.kind === 'err') ? 'err' : rows.some((i) => i.kind === 'wait') ? 'wait' : 'ok';
-  const short = last.type && types[last.type]?.short ? types[last.type].short(last) : last.text;
+  const now = rows.filter((i) => i.live || (i.type && !types[i.type]?.passes) || Date.now() - i.t < FRESH), last = now[0];
+  const worst = now.some((i) => i.kind === 'err') ? 'err' : now.some((i) => i.kind === 'wait') ? 'wait' : 'ok';
+  const short = !last ? `${rows.length} notice${rows.length === 1 ? '' : 's'}` : last.type && types[last.type]?.short ? types[last.type].short(last) : last.text;
   n.classList.remove('hidden');
   n.className = `notif ${worst}${n.classList.contains('ping') ? ' ping' : ''}`;
   n.innerHTML = `<button type="button" class="nf-btn" aria-haspopup="true" aria-label="Notifications: ${rows.length}"><i class="nf-dot"></i><span class="nf-last">${esc(short)}</span><b class="nf-n">${rows.length}</b></button>`;
