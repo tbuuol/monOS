@@ -5,7 +5,7 @@
 //
 // Field forms: str = varint length + UTF-8, var = LEB128 (7 bits, low first), ip = 4 bytes, id = 32 bytes in the order a
 // txid is shown, key = 33 bytes (compressed), addr = kind of address + its hash (Addr in wire.rs).
-import { read } from './kit.js?v=2';
+import { read } from './kit.js?v=3';
 
 const te = new TextEncoder();
 export const MARKER = te.encode('MB');
@@ -40,6 +40,16 @@ class Wr {
     throw new Error('this kind of address cannot receive in MoonBrix');
   }
   done() { return Uint8Array.from(this.b); }
+}
+
+/** Die Zeile dieses Befehls in der Activity (kit.js sendTx `log`): `what` ist die Frage der Karte, `lines` ihre Zeilen, `more` was der
+ *  Aufrufer dazu weiss. false: Nachrichten und der Schluessel dafuer stehen dort nicht */
+export function entry(c, what, lines = [], more = null) {
+  const t = c.cmd, to = lines.find(([k]) => k === 'To')?.[1];
+  if (more === false || t === 'message' || t === 'msgKey') return false;
+  const kind = /^nft/.test(t) ? 'nft' : /^swap/.test(t) ? 'swap' : /^(ip|tld|list|wallets)/.test(t) ? 'name'
+    : /^(propCreate|tokenSend|mint|sell|sellCancel|accept|pay)$/.test(t) ? 'token' : /^(app|inscribe|part|meta|move|file|folder)/.test(t) ? 'app' : 'other';
+  return { kind, text: String(what || '').replace(/\?$/, ''), ...(to ? { addr: to } : {}), ...more };
 }
 
 export const hex = (u) => Array.from(u, (b) => b.toString(16).padStart(2, '0')).join('');

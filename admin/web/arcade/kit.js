@@ -1,16 +1,19 @@
 // Gemeinsame Bausteine der Nutzer-Seite (Paket 2, Nutzer 2026-12-26). Jeder Reiter benutzt dieselben:
 //   num, read, sats, numLine   getippte Zahlen: "5,000" wird nie still zu 5
+//   about, blocks, nextBlock   wie lange etwas dauert: neben jeder Zahl von Bloecken steht die Zeit (Paket 5)
 //   level, feeField, arrival   Netzgebuehr: vorbelegt ist der Vorschlag fuer den naechsten Block, aendern kann sie der Nutzer immer
+//   feeLine                    dieselbe Gebuehr als eine Zeile, das Feld erst nach "change" (Paket 5)
 //   begin                      was gerade laeuft: steht im Kopf, der Browser fragt beim Schliessen, das Handy bleibt wach
 //   say                        Saetze statt roher Fehlertexte
-//   card                       die eine Bestaetigungs-Karte (echtes Geld: rot, Tastatur auf "Cancel")
-//   txidOf, sendTx             senden; reisst die Verbindung ab, nachsehen statt noch einmal senden
+//   card                       die eine Bestaetigungs-Karte (echtes Geld: rot, Tastatur auf "Cancel"; Technisches unter "Details")
+//   txidOf, sendTx             senden; reisst die Verbindung ab, nachsehen statt noch einmal senden. Jede steht vorher in der Activity
 //   safe, marks                Merker je Konto im Browser, verschluesselt mit einem Schluessel aus den 12 Woertern
 //   renew, remember, clear     eine Ansicht still neu zeichnen: Getipptes bleibt, getauscht wird nur, was sich geaendert hat
 //   watchVersion               "A new version is ready"
 import { bytesToHex, hexToBytes, sha256 } from './crypto.js?v=17';
 
-let X = null;   // Helfer aus app.js: api, esc, chain(net) -> {name, unit, testnet} oder null, live(id, Meldung oder null), full() (Speicher voll), mine(Adresse) -> eigener Account oder leer
+let X = null;   // Helfer aus app.js: api, esc, chain(net) -> {name, unit, testnet} oder null, live(id, Meldung oder null), full() (Speicher voll), mine(Adresse) -> eigener Account oder leer,
+// log {start, sent, failed, unsure, own} -> die Activity (activity.js)
 export function setup(x) { X = x; }
 const e = (v) => X.esc(v);
 
@@ -85,6 +88,24 @@ export function numLine(input, unit = '', { quiet = false } = {}) {
   show();
 }
 
+// ------------------------------------------------------------------ Zeit (Paket 5)
+/** Sekunden, grob gesagt: "15 s", "2 min", "1 h 40 min", "14 h", "3 days" */
+export function about(secs) {
+  const s = Math.max(0, Number(secs) || 0), m = Math.round(s / 60);
+  if (s < 50) return `${Math.max(5, Math.round(s / 5) * 5)} s`;
+  if (m < 60) return `${m} min`;
+  const five = Math.round(m / 5) * 5, h = Math.floor(five / 60);
+  if (h < 10) return `${h} h${five % 60 ? ` ${five % 60} min` : ''}`;
+  return m < 2880 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} days`;
+}
+/** So lange dauert ein Block dieser Kette gerade (Sekunden, von der Box gemessen); 0: nicht bekannt */
+export const pace = (chain) => levels.get(chain)?.pace || X.chain(chain)?.pace || 0;
+const soon = (secs) => `next block${secs ? `, about ${about(secs)}` : ''}`;
+/** "next block, about 2 min" */
+export const nextBlock = (chain) => soon(pace(chain));
+/** "42 blocks, about 1 h 40 min" */
+export const blocks = (n, chain) => `${fmt(n)} block${Number(n) === 1 ? '' : 's'}${pace(chain) ? `, about ${about(n * pace(chain))}` : ''}`;
+
 // ------------------------------------------------------------------ Netzgebuehr (Nutzer 2026-12-26)
 // Ueberall steht der Vorschlag fuer den naechsten Block im Feld; wer etwas Eigenes eintraegt, behaelt es.
 const levels = new Map();   // Kette -> letzte Antwort
@@ -110,7 +131,7 @@ export function rateIn(input, lv) {
   return r;
 }
 /** Was nach dem Senden gesagt wird: nur wer den Vorschlag zahlt, bekommt den naechsten Block versprochen */
-export const arrival = (rate, lv, it = 'It arrives') => (lv && rate < lv.start ? 'The fee is below the suggestion, so it can take hours or days.' : blind(lv) ? `${it} as soon as a block takes it.` : `${it} with the next block.`);
+export const arrival = (rate, lv, it = 'It arrives') => (lv && rate < lv.start ? 'The fee is below the suggestion, so it can take hours or days.' : blind(lv) ? `${it} as soon as a block takes it.` : `${it} with the next block${lv.pace ? `, in about ${about(lv.pace)}` : ''}.`);
 const blind = (lv) => !lv || lv.suggest === undefined || lv.suggest === null;
 const hintText = (lv) => (blind(lv) ? `At least ${lv.min} sat/vByte. There is no suggestion for the next block right now${lv.note ? `: ${lv.note.replace(/\.$/, '')}` : ''}.`
   : `At least ${lv.min} sat/vByte${lv.start > lv.min ? `, suggested for the next block: ${lv.start}` : ', which is also the suggestion for the next block'}.${lv.note ? ` ${lv.note}` : ''}`);
@@ -170,6 +191,31 @@ export function feeField({ input, hint, use = null, chain, changed = null }) {
   if (levels.has(chain)) f.show(levels.get(chain));
   level(chain).then((x) => f.show(x), () => f.show(null));
   return f;
+}
+/** Die Gebuehr als eine Zeile (Paket 5): "Fee 0.00000141 tLTC · next block, about 2 min", rechts "change". Dahinter liegt das Feld von
+ *  feeField, zu sehen erst nach dem Klick (oder wenn niemand einen Vorschlag kennt). `id`: das Feld; `value`: ein Satz, den der Nutzer
+ *  schon gewaehlt hat. -> wie feeField, dazu quote(Text): was die eben gebaute Zahlung wirklich kostet, und open() */
+export function feeLine(el, { id, chain, value = '', changed = null }) {
+  el.innerHTML = `<p class="feeline small"><span class="feet"></span><button type="button" class="link" aria-expanded="false" aria-controls="${id}box">change</button></p>
+    <div class="feeown hidden" id="${id}box"><label for="${id}">Network fee (sat/vByte)</label><div class="inrow"><input id="${id}" inputmode="decimal" autocomplete="off"><button type="button" class="link hidden" id="${id}use">Use suggestion</button></div>
+    <p class="muted small feebox" id="${id}hint">Loading the fee level …</p></div>`;
+  const q = (s) => el.querySelector(s), btn = q('.feeline button'), input = q(`#${id}`);
+  let f = null, cost = '', last = null;
+  if (value) input.value = value;
+  const paint = () => {
+    const lv = f?.level() || lastLevel(chain), r = Number(num(input.value).v), less = lv && r > 0 && r < lv.min, low = lv && r > 0 && r < lv.start;
+    q('.feet').innerHTML = `${cost ? `Fee <b>${e(cost)}</b>` : 'Network fee'} <span class="${low ? 'low' : 'muted'}">· ${e(!lv ? 'being read …' : less ? `needs at least ${lv.min} sat/vByte` : low ? 'below the suggestion, can take hours or days' : blind(lv) ? 'no suggestion right now' : soon(lv.pace))}</span>`;
+  };
+  const open = (on = true) => { q('.feeown').classList.toggle('hidden', !on); btn.textContent = on ? 'close' : 'change'; btn.setAttribute('aria-expanded', String(on)); };
+  f = feeField({ input, hint: q(`#${id}hint`), use: q(`#${id}use`), chain, changed: (v) => {
+    if (input.value !== last) { last = input.value; cost = ''; changed?.(v); }   // der Takt setzt auch denselben Vorschlag noch einmal ein
+    paint();
+  } });
+  const show = f.show;
+  f.show = (x) => { show(x); paint(); if (!x && !f.level()) open(); };
+  btn.onclick = () => { const on = q('.feeown').classList.contains('hidden'); open(on); if (on) { input.focus(); input.select(); } };
+  paint();
+  return Object.assign(f, { open, quote: (t) => { cost = t; paint(); } });
 }
 /** Der Takt der Seite: alle sichtbaren Gebuehrenfelder auffrischen */
 export function freshFees() {
@@ -260,21 +306,22 @@ let cards = 0;
 const float = (d) => { const o = document.querySelector('#toasts'); if (o) o.append(d); return !!o; };
 export function dropCards() { document.querySelectorAll('.ask').forEach((d) => { d.dataset.drop = '1'; d.remove(); }); }
 /** Fragt nach und liefert true, false oder {rate, second}: dann hat der Nutzer eine Gebuehr geaendert, und die Karte muss neu
- *  gebaut werden. `opt`: ein Warnsatz, oder {chain, warn, fee: {rate, level}, second: {key, rate, level}} – mit `chain` kommt die
+ *  gebaut werden. `opt`: ein Warnsatz, oder {chain, warn (Satz oder mehrere), fee: {rate, level}, second: {key, rate, level}} – mit `chain` kommt die
  *  rote Karte bei echtem Geld von selbst (C4); mit `fee` laesst sich die Gebuehr in der Zeile "Fee" aendern, mit `second` eine
- *  zweite in der Zeile `key`. */
+ *  zweite in der Zeile `key`. `details`: Zeilen, die erst hinter "Details" stehen (Adressen, Groesse, Satz); Warnungen sind immer zu sehen. */
 export function card(box, title, lines, ok = 'Send', opt = '') {
   const o = typeof opt === 'string' ? { warn: opt } : opt || {}, real = isReal(o.chain), id = `ask${++cards}`;
-  const warns = [real ? `REAL MONEY on ${X.chain(o.chain)?.name || o.chain}. What is sent cannot be undone – check everything carefully.` : '', o.warn || ''].filter(Boolean);
+  const warns = [real ? `REAL MONEY on ${X.chain(o.chain)?.name || o.chain}. What is sent cannot be undone – check everything carefully.` : '', ...[].concat(o.warn || [])].filter(Boolean);
   const before = box.querySelector('.ask'), inRun = [...runs.values()].some((r) => !r.inner);
   if (before) { before.dataset.drop = '1'; before.remove(); }
   return new Promise((resolve) => {
     const d = document.createElement('div');
-    const fees = [o.fee && { ...o.fee, key: 'Fee', name: 'rate' }, o.second && { ...o.second, name: 'second' }].filter(Boolean).map((f) => ({ ...f, text: lines.find(([k]) => k === f.key)?.[1] || '', open: null }));
+    const fees = [o.fee && { ...o.fee, key: 'Fee', name: 'rate' }, o.second && { ...o.second, name: 'second' }].filter(Boolean).map((f) => ({ ...f, text: lines.find(([k]) => k === f.key)?.[1] || '', brief: !!o.details, open: null }));
+    const kv = (rows, main) => `<div class="kv">${rows.map(([k, v]) => `<b>${e(k)}</b><span${main && fees.some((f) => f.key === k) ? ` data-feerow="${e(k)}"` : ''}>${e(X.mine?.(v) ? `${X.mine(v)} (${v})` : v)}</span>`).join('')}</div>`;
     d.className = `ask confirm${warns.length ? ' danger' : ''}`;
     d.setAttribute('role', 'alertdialog');
     d.setAttribute('aria-labelledby', id);
-    d.innerHTML = `${warns.map((w) => `<p class="warnline">${e(w)}</p>`).join('')}<p class="askt" role="heading" aria-level="3" id="${id}">${e(title)}</p>${lines.length ? `<div class="kv">${lines.map(([k, v]) => `<b>${e(k)}</b><span${fees.some((f) => f.key === k) ? ` data-feerow="${e(k)}"` : ''}>${e(X.mine?.(v) ? `${X.mine(v)} (${v})` : v)}</span>`).join('')}</div>` : ''}
+    d.innerHTML = `${warns.map((w) => `<p class="warnline">${e(w)}</p>`).join('')}<p class="askt" role="heading" aria-level="3" id="${id}">${e(title)}</p>${lines.length ? kv(lines, true) : ''}${o.details?.length ? `<details class="askd"><summary>Details</summary>${kv(o.details)}</details>` : ''}
       <div class="row"><button type="button" class="yes">${e(ok)}</button><button type="button" class="alt no">Cancel</button></div>`;
     const loose = !box.isConnected && inRun && float(d);
     if (!loose) box.querySelector('h2') ? box.querySelector('h2').after(d) : box.prepend(d);
@@ -299,7 +346,7 @@ export function card(box, title, lines, ok = 'Send', opt = '') {
 }
 function feeRow(row, fee, opened, changed, enter) {
   const lv = fee.level, low = lv && fee.rate < lv.start;
-  row.innerHTML = `${e(fee.text)} <span class="muted">· ${fee.rate} sat/vByte · </span><span class="${low ? 'low' : 'muted'}">${low ? 'below the suggestion, can take hours or days' : blind(lv) ? 'no suggestion right now' : 'next block'}</span> <button type="button" class="link">change</button>`;
+  row.innerHTML = `${e(fee.text)} <span class="muted">·${fee.brief ? '' : ` ${fee.rate} sat/vByte ·`} </span><span class="${low ? 'low' : 'muted'}">${e(low ? 'below the suggestion, can take hours or days' : blind(lv) ? 'no suggestion right now' : soon(lv.pace))}</span> <button type="button" class="link">change</button>`;
   row.querySelector('button').onclick = () => {
     row.innerHTML = `${e(fee.text)}<span class="inrow"><input inputmode="decimal" autocomplete="off" aria-label="Network fee in sat/vByte" value="${fee.rate}"><span class="muted small">sat/vByte</span></span><span class="small muted" data-h>${lv ? e(hintText(lv)) : ''}</span>`;
     const input = row.querySelector('input'), h = row.querySelector('[data-h]');
@@ -351,8 +398,9 @@ export async function wentOut(chain, txid, sure = true) {
 /** Eine fertig signierte Transaktion absenden. Sie geht genau einmal hinaus. Kommt keine klare Antwort, sieht die Seite mit der
  *  vorher ausgerechneten Nummer nach und sagt, was daraus wurde. -> Antwort der Box ({txid, …}), bei "nachgesehen" {txid, found}.
  *  `hex`: die Transaktion; `txid`: ihre Nummer, wenn sie schon feststeht (MWEB: `sure` false, denn dort verschwindet eine
- *  Transaktion mit ihrem Block); `note`: wohin der Zwischenstand geschrieben wird. */
-export async function sendTx(path, body, { chain, hex = body.hex, txid = '', sure = true, note = null }) {
+ *  Transaktion mit ihrem Block); `note`: wohin der Zwischenstand geschrieben wird; `log`: was in der Activity steht ({kind, text, to,
+ *  sats …}, activity.js), false: nichts (Nachrichten). Die Zeile steht, bevor etwas hinausgeht: bricht danach alles ab, sieht sie nach */
+export async function sendTx(path, body, { chain, hex = body.hex, txid = '', sure = true, note = null, log = null }) {
   const who = X.who?.();
   if (gate) await gate;
   if (X.who?.() !== who) throw Object.assign(new Error(`${MOVED} ${NOT_SENT}`), { moved: true });   // unterschrieben hat noch das vorige Wallet
@@ -361,13 +409,17 @@ export async function sendTx(path, body, { chain, hex = body.hex, txid = '', sur
   try {
     let id = txid;
     if (!id) try { id = txidOf(hex, chain === 'kot'); } catch { id = ''; }
-    try { return await X.api(path, body); } catch (err) {
-      if (!err.unsure || !id) throw err;
+    if (log === false) X.log?.own(chain, id);
+    const line = log === false || !X.log ? null : await X.log.start({ chain, txid: id, sure, ...log }).catch(() => null);
+    const became = (what, ...a) => { if (line) X.log[what](line, ...a); };
+    try { const r = await X.api(path, body); became('sent', r?.txid || id); return r; } catch (err) {
+      if (!err.unsure || !id) { became('failed', err.message, id); throw err; }
       note?.('The connection broke while sending. Looking whether it went out …');
       end.say('Looking whether a payment went out …');
       const r = await wentOut(chain, id, sure);
-      if (r) return { txid: id, found: true };
-      if (r === false) throw Object.assign(new Error('Not sent. Nothing went out, you can try again.'), { txid: id });
+      if (r) { became('sent', id); return { txid: id, found: true }; }
+      if (r === false) { became('failed', 'Nothing went out.', id); throw Object.assign(new Error('Not sent. Nothing went out, you can try again.'), { txid: id }); }
+      became('unsure');
       throw Object.assign(new Error('It is not sure whether this payment went out. Look at your coins before you send again.'), { unsure: true, txid: id });
     }
   } finally { end(); setTimeout(() => { onWay -= 1; }); }   // erst danach: wer sendete, hat sich bis dahin gemerkt, was daraus wurde

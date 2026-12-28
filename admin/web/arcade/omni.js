@@ -1,17 +1,17 @@
 // Token (OmniLite auf tLTC und seit 2026-12-24 Litecoin main, Omni Core auf tBTC): zweiter Reiter "Omnilayer" in der Muenzliste.
 // Umbau 2026-12-06 (vom User abgenommenes Design): token-zentriert und einfacher.
-//   Adresse: genau die im Konto (links) gewaehlte; Omni kennt nur Legacy und P2SH – bei Native SegWit ein Hinweis mit
-//     Knopf "Switch to Nested SegWit" (schaltet das Konto um, alles zeichnet neu).
+//   Adresse: Omni kennt nur Legacy und P2SH. Der Reiter nimmt von selbst die, auf der die Tokens liegen (Website-Plan, Paket 5);
+//     Guthaben und "Receive" zeigen dann genau diese.
 //   Mitte: Tokens (Liste -> Details mit Haltern, Grants, Crowdsale, NFT-Bereichen, DEx-Angeboten), History, Tools.
 //   Rechts: die Box "Send" wird zu "Token actions" – mit gewaehltem Token nur die Aktionen, die zu Token und Rolle passen
 //     (Halter / Herausgeber), Property fest eingestellt; ohne Token: Token anlegen, alles senden, auf dem DEx kaufen, Daten.
 //   Senden wie bisher: die Box prueft wie OmniLite, baut die Transaktion und laesst sie im Trockenlauf pruefen, der
 //   Browser signiert (Schluessel bleiben hier), /api/chainsend.
-import * as W from './wallet.js?v=16';
+import * as W from './wallet.js?v=17';
 import * as TD from './tokdata.js?v=2';
-import * as KIT from './kit.js?v=2';
+import * as KIT from './kit.js?v=3';
 
-let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, acct, cp, cw, curType, setType, panel, setBusy, txLink, chainParams)
+let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, acct, cw, all, own, chain, panel, setBusy, txLink, chainParams, moved: dieser Reiter steht jetzt auf einer anderen Adresse)
 export function setup(helpers) { X = helpers; TD.setup(helpers, () => NET); }
 
 // Omnilayer auf tLTC und tBTC (Nutzer 2026-12-11): die Kette kommt aus dem Konto (X.chain()). Die Texte sind fuer tLTC
@@ -77,7 +77,7 @@ const newView = (key = '', addr = '') => ({
 });
 let st = newView();
 /** Beim Abmelden: nichts von diesem Konto bleibt */
-export function forget() { views.clear(); bodies.clear(); drafts.clear(); st = newView(); }
+export function forget() { views.clear(); bodies.clear(); drafts.clear(); homes.clear(); st = newView(); }
 /** Vor dem Zeichnen: Kette und Adresse des Kontos uebernehmen -> die Adresse oder null */
 function use(el) {
   NET = X.chain?.() || 'ltctest';
@@ -123,16 +123,40 @@ async function namesFor(ids) {
   await Promise.all([1, 2, 3, 4].map(async () => { while (left.length) await propName(left.pop()).catch(() => null); }));
 }
 
-// ------------------------------------------------------------------ Adresse: die des Kontos (nur Legacy / Nested SegWit)
-function addrs() { return (X.cw()?.addresses || []); }
-const tokenType = () => (['legacy', 'nested'].includes(X.curType()) ? X.curType() : null);
-function tokenAddr() { const t = tokenType(); return t ? addrs().find((a) => a.type === t) || null : null; }
-function noAddr(el) {
-  el.innerHTML = tokenType()
-    ? `<p class="muted">${X.cw()?.needs_unlock ? 'Unlock first (in the account on the left).' : 'Loading …'}</p>`
-    : `<p class="muted">Tokens need a Legacy or Nested SegWit address.</p><div class="row"><button type="button" class="alt onested">Switch to Nested SegWit</button></div>`;
-  el.querySelector('.onested')?.addEventListener('click', () => X.setType('nested'));
+// ------------------------------------------------------------------ Adresse: die, auf der die Tokens liegen (Website-Plan, Paket 5)
+// Der Reiter sieht auf Nested SegWit und Legacy nach und nimmt die Adresse mit Tokens (oder mit einem selbst angelegten Token). Haben
+// beide welche, stehen beide zur Wahl; ohne Tokens ist es Nested SegWit. Den letzten Stand merkt sich KIT.marks
+const BOTH = ['nested', 'legacy'], homes = new Map();   // "Kette Nested-Adresse" -> {have: Typen mit Tokens, pick: der gewaehlte, at, run, err}
+const addrs = () => X.cw()?.addresses || [];
+const typeOf = (h) => (!h?.have ? null : h.have.includes(h.pick) ? h.pick : h.have[0] || 'nested');
+const choice = (h) => h?.have?.length === 2;
+const keepHome = (h) => KIT.marks.set('omnihome', h.key, { have: h.have, pick: h.pick });
+function home() {
+  const net = X.chain?.() || 'ltctest', two = BOTH.map((t) => addrs().find((a) => a.type === t && a.address));
+  if (two.some((a) => !a)) return null;
+  const key = `${net} ${two[0].address}`;
+  let h = homes.get(key);
+  if (!h) { const m = KIT.marks.get('omnihome', key); homes.set(key, h = { key, net, two, have: m?.have || null, pick: m?.pick || '', at: 0, run: null, err: '' }); }
+  return h;
 }
+/** Auf beiden Adressen nachsehen, eine Frage zugleich */
+function look(h) {
+  h.run ??= (async () => {
+    const was = `${typeOf(h)} ${h.have}`;
+    try {
+      const r = await X.api('/api/omni/wallet', { addresses: h.two.map((a) => a.address), chain: h.net });
+      const mine = await Promise.all(h.two.map((a, i) => (r.addresses[i]?.tokens || []).length > 0 || issued(h.net, a.address).then((l) => l.length > 0, () => !!h.have?.includes(BOTH[i]))));
+      h.have = BOTH.filter((t, i) => mine[i]); h.err = '';
+      if (was !== `${typeOf(h)} ${h.have}`) keepHome(h);
+    } catch (err) { h.err = err.message; }
+    h.at = Date.now(); h.run = null;
+    if (homes.get(h.key) === h && was !== `${typeOf(h)} ${h.have}`) X.moved?.();
+  })();
+}
+/** Der Adresstyp, auf dem dieser Reiter gerade arbeitet; null, solange das noch niemand weiss */
+export function typeNow() { const h = home(); if (h && (!h.at || (!h.have && Date.now() - h.at > 15e3))) look(h); return typeOf(h); }
+function tokenAddr() { const t = typeNow(); return t ? addrs().find((a) => a.type === t) || null : null; }
+function noAddr(el) { const h = home(); el.innerHTML = h?.err && !h.have ? `<p class="msg wait">${e(h.err)}</p>` : '<p class="muted">Loading …</p>'; }
 
 /** Einen Token oeffnen; `act`, `pre`: die Aktion rechts und ihre Vorbelegung */
 function openToken(id, act = null, pre = {}) {
@@ -147,7 +171,8 @@ function backToAll() { st.detail = null; st.info = null; st.pre = {}; st.sub = '
 export function tokensPane(el) {
   if (!el) return;
   const a = use(el);
-  el.innerHTML = `<div class="tabs" id="osub">${[['list', 'Tokens'], ['hist', 'History'], ['tools', 'Tools']].map(([k, t]) => `<button type="button" data-s="${k}" class="${k === st.sub ? 'on' : ''}">${t}</button>`).join('')}</div>`;
+  el.innerHTML = `<div class="tabs" id="osub">${[['list', 'Tokens'], ['hist', 'History'], ['tools', 'Tools']].map(([k, t]) => `<button type="button" data-s="${k}" class="${k === st.sub ? 'on' : ''}">${t}</button>`).join('')}</div>${choice(home()) ? `<div class="chips" id="otype">${BOTH.map((t) => `<button type="button" data-t="${t}" class="${t === typeNow() ? 'on' : ''}">${e(W.TYPE_NAMES[t])}</button>`).join('')}</div>` : ''}`;
+  el.querySelectorAll('#otype button').forEach((b) => { b.onclick = () => { const h = home(); if (h && b.dataset.t !== typeOf(h)) { h.pick = b.dataset.t; keepHome(h); X.moved?.(); } }; });
   el.querySelectorAll('#osub button').forEach((b) => {
     b.onclick = () => { const had = st.detail; st.sub = b.dataset.s; st.detail = null; st.info = null; st.pre = {}; tokensPane(el); if (had) actionsPane(actEl()); };
   });
@@ -163,9 +188,10 @@ const fill = (body) => ({ list: drawList, hist: drawHistory, tools: drawTools })
 /** Nach einem Block / neuem Guthaben: Liste bzw. Details still neu (Formulare rechts bleiben, wenn sich nichts aendert) */
 export function tokensRefresh(el) {
   if (!el) return;
-  const was = st, a = use(el), body = el.querySelector('#obody');
+  const was = st, a = use(el), body = el.querySelector('#obody'), h = home();
   if (lists.has(NET)) lists.get(NET).p = null;
-  if (st !== was || !body) { tokensPane(el); actionsPane(actEl()); return; }
+  if (h && Date.now() - h.at > 20e3) look(h);
+  if (st !== was || !body || choice(h) !== !!el.querySelector('#otype')) { tokensPane(el); actionsPane(actEl()); return; }
   if (a) fill(body);
 }
 
@@ -216,7 +242,7 @@ async function drawList(body, addr) {
   const pend = (me.pending || []).length;
   // kompakte Kacheln statt Zeilen ueber die ganze Breite; "balance" nur, wenn es vom verfuegbaren Betrag abweicht (User 2026-12-16)
   const html = !toks.length
-    ? `${resv}<div class="empty"><p>No tokens on this address yet.</p><p class="muted">Receive tokens at this address (Coins tab, right: Receive), or create your own token with “Create token” on the right.${pend ? ` ${pend} unconfirmed Omni transaction(s) of this address are waiting for a block.` : ''}</p></div>`
+    ? `${resv}<div class="empty"><p>No tokens on this address yet.</p><p class="muted">“Receive” shows the address for tokens. Or create your own token with “Create token”.${pend ? ` ${pend} unconfirmed Omni transaction(s) of this address are waiting for a block.` : ''}</p></div>`
     : `${resv}<div class="otoks">${toks.map((t) => {
       const extra = [num(t.reserved) ? `reserved ${e(t.reserved)}` : '', num(t.frozen) ? `frozen ${e(t.frozen)}` : '',
         num(t.pending_out) ? `<span class="tag wait">−${e(t.pending_out)} pending</span>` : '', String(t.balance) !== String(t.available) ? `balance ${e(t.balance)}` : ''].filter(Boolean).join(' · ');
@@ -785,8 +811,8 @@ async function drawForm(host, addr, act, spot = null) {
     if (!host.isConnected || st !== my) return;
   }
   st.pre = {};
-  const tokLine = st.detail && st.info ? `<p class="muted small">${e(act.t)} · <b>${e(st.info.p.name || 'Property')}</b> <span class="mono">#${e(st.detail)}</span> from your ${e(W.TYPE_NAMES[tokenType()])} address <span class="mono brk">${e(addr)}</span></p>`
-    : `<p class="muted small">From your ${e(W.TYPE_NAMES[tokenType()])} address <span class="mono brk">${e(addr)}</span></p>`;
+  const tokLine = st.detail && st.info ? `<p class="muted small">${e(act.t)} · <b>${e(st.info.p.name || 'Property')}</b> <span class="mono">#${e(st.detail)}</span> from your ${e(W.TYPE_NAMES[typeNow()])} address <span class="mono brk">${e(addr)}</span></p>`
+    : `<p class="muted small">From your ${e(W.TYPE_NAMES[typeNow()])} address <span class="mono brk">${e(addr)}</span></p>`;
   const help = `${helpOf(act.k) ? `<p class="ohelp">${e(helpOf(act.k))}</p>` : ''}${act.warn ? `<p class="warnline">${e(act.warn)}</p>` : ''}`;
   if (act.empty) { host.innerHTML = `<div class="obox">${tokLine}${help}${act.note ? `<p class="muted small">${e(act.note)}</p>` : ''}<p class="muted">${e(act.empty)}</p></div>`; return; }
   const main = act.f.filter((f) => !f.more), more = act.f.filter((f) => f.more);
@@ -809,7 +835,7 @@ async function drawForm(host, addr, act, spot = null) {
   box.addEventListener('change', (ev) => { keep(ev); if (act.onchange) act.onchange(box, ev); sync(box, act); });
   sync(box, act);
   for (const x of act.f.filter((x) => x.kind === 'amt')) KIT.numLine($f(`of-${x.k}`), x.coin ? site().unit : '');
-  if (act.k !== 'freeze') for (const x of act.f.filter((x) => x.kind === 'to')) X.own($f(`of-${x.k}-own`), $f(`of-${x.k}`), NET, tokenType());
+  if (act.k !== 'freeze') for (const x of act.f.filter((x) => x.kind === 'to')) X.own($f(`of-${x.k}-own`), $f(`of-${x.k}`), NET, typeNow());
   box._fee = KIT.feeField({ input: $f('ofee'), hint: $f('ofeehint'), use: $f('ofeeuse'), chain: NET });
   const mf = $f('of-minacceptfee');
   if (mf && !mf.value) KIT.level(NET).catch(() => null).then((lv) => { if (mf.isConnected && !mf.value) { mf.value = acceptMinFee(lv?.min || 1); mf.dispatchEvent(new Event('input')); } });
@@ -932,13 +958,13 @@ async function submit(box, addr, act, b) {
       ok = await KIT.askFee(fee, (x) => X.confirmCard(box, `${title}?`, lines, 'Sign and send', { chain: net, fee: x }));
       if (!ok) { X.msg(box, 'Cancelled.', 'muted'); return; }
     }
-    const note = (t) => X.msg(box, t, 'wait'), clB = offer.tx.classb;
+    const note = (t) => X.msg(box, t, 'wait'), clB = offer.tx.classb, log = { ...entry(who, fn, title, offer), ...(clB ? { group: `omni ${KIT.txidOf(signed.hex)}` } : {}) };
     if (clB) run = KIT.begin(`${title}: a second transaction follows right away`);
     let r;
     try {
       // die Karte kann lange offen gewesen sein: eine Zahlung fuer eine abgelaufene Reservierung waere verloren
-      if (fn === 'dexpay') r = await payNow(net, addr, params.toaddress, params.propertyid, units8(params.amount), offer, signed, note);
-      else r = await KIT.sendTx('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: net }, { chain: net, note });
+      if (fn === 'dexpay') r = await payNow(net, addr, params.toaddress, params.propertyid, units8(params.amount), offer, signed, note, log);
+      else r = await KIT.sendTx('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: net }, { chain: net, note, log });
     } catch (err) {
       if (clB && err.unsure && err.txid) notes.add({ chain: net, txid: err.txid, fn, n: who.n });   // ging sie doch hinaus, holt man die Betraege damit zurueck
       throw err;
@@ -952,7 +978,7 @@ async function submit(box, addr, act, b) {
     // Class B (User 2026-12-16): gleich danach die Rueckholung der Multisig-Ausgaenge aus der txid, mit denselben Schluesseln
     if (clB) {
       try {
-        const back = await reclaimOne(net, r.txid, keys);
+        const back = await reclaimOne(net, r.txid, keys, log);
         res.insertAdjacentHTML('beforeend', `<p class="msg ok">Multisig outputs reclaimed: ${(back.value / 1e8).toFixed(8)} tLTC back to ${e(offer.from)} – ${txa(back.txid, net)}</p>`);
       } catch (err) {
         res.insertAdjacentHTML('beforeend', `<p class="msg err">Reclaiming the multisig outputs did not go through: ${e(err.message)} This browser keeps the transaction ID – Tools → Reclaim multisig outputs.</p>`);
@@ -961,6 +987,12 @@ async function submit(box, addr, act, b) {
     if (auto) autoPay(net, r.txid, addr, who, auto, fee.own ? { rate: fee.rate, own: true } : {}, res);
     if (/^issuance/.test(fn)) waitNew(net, st.key, r.txid, params.name, fn !== 'issuancefixed' ? 'grant' : null);
   } catch (err) { X.msg(box, err.message); X.toast(loc(err.message, net), 'err'); } finally { run?.(); X.setBusy(false); btns.forEach((x) => { x.disabled = false; }); }
+}
+/** Was in der Activity steht: "Send: 5 Quantum", dazu, an wen es ging */
+function entry(who, fn, title, offer) {
+  const g = (k) => offer.lines.find(([x]) => x === k)?.[1] || '', name = (g('Property') || g('Crowdsale')).replace(/ \(#\d+\)$/, '') || g('Name');
+  const what = [String(g('Amount') || g('Amount (burned)') || g('Tokens')).replace(/^(\d+)\.(\d*?)0+$/, (m, a, b) => (b ? `${a}.${b}` : a)), name].filter(Boolean).join(' ');
+  return { n: who.n, kind: /nonfungible/.test(fn) ? 'nft' : 'token', text: `${title.replace(/ \([^)]*\)$/, '')}${what ? `: ${what}` : ''}`, addr: g('To') || g('Seller'), fee: offer.tx.fee };
 }
 /** Gebuehr wie beim Senden von Muenzen: mit 0 bauen, signieren, vByte messen, mit vByte x Satz + 1 neu bauen -> [Angebot, signiert] */
 async function build(req, keys, rate) {
@@ -1062,13 +1094,13 @@ async function stillOwed(net, addr, seller, propertyid, toPay) {
   return acc;
 }
 /** Bezahlen: noch einmal nachsehen, merken, senden, festhalten, was daraus wurde */
-async function payNow(net, addr, seller, propertyid, sats, offer, signed, note) {
+async function payNow(net, addr, seller, propertyid, sats, offer, signed, note, log) {
   const name = paidName(net, addr, seller, propertyid, await stillOwed(net, addr, seller, propertyid, sats));
   const mark = (v) => KIT.marks.set(PAID, name, v && { at: Date.now(), sats: String(sats), ...v });
   for (const [k, m] of KIT.marks.all(PAID)) if (Date.now() - m.at > 30 * 864e5) KIT.marks.set(PAID, k, null);
   mark({ txid: KIT.txidOf(signed.hex), sure: false });
   try {
-    const r = await KIT.sendTx('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: net }, { chain: net, note });
+    const r = await KIT.sendTx('/api/omni/send', { offer: offer.offer, hex: signed.hex, chain: net }, { chain: net, note, log: { ...log, sats } });
     mark({ txid: r.txid, sure: true });
     return r;
   } catch (err) { if (!err.unsure) mark(null); throw err; }
@@ -1139,7 +1171,7 @@ async function autoPay(net, acceptTxid, addr, who, plan, fee, res) {
           if (!ok) return say(`Cancelled – nothing paid. ${later}`, 'err');
         }
         if (other()) return say(other(), 'err');
-        const r = await payNow(net, addr, plan.seller, plan.propertyid, toPay, offer, signed);
+        const r = await payNow(net, addr, plan.seller, plan.propertyid, toPay, offer, signed, null, entry(who, 'dexpay', 'Paid on the DEx', offer));
         return say(`${s.main ? 'Paid' : 'Paid automatically'}: ${sat8(toPay)} ${unit} to ${plan.seller}. ${KIT.arrival(fee.rate, fee.level, 'The tokens arrive')} `, 'ok', txa(r.txid, net));
       } catch (err) {
         if (err.txid) return say(err.message, 'err');   // vom Senden: gesagt ist, was daraus wurde
@@ -1190,8 +1222,9 @@ KIT.marks.adopt((id) => {   // bis v147 lagen sie offen da
   localStorage.removeItem(key);
 });
 
-/** Rueckholung einer eigenen Class-B-Transaktion: Angebot -> pruefen + signieren -> senden. keys: wie in submit(). */
-async function reclaimOne(net, txid, keys) {
+/** Rueckholung einer eigenen Class-B-Transaktion: Angebot -> pruefen + signieren -> senden. keys: wie in submit(). `log`: die Zeile der
+ *  Activity, zu der sie gehoert, oder {n}: eine eigene */
+async function reclaimOne(net, txid, keys, log) {
   let o = null, last = null;
   for (const [address, k] of Object.entries(keys)) {
     if (!['legacy', 'nested'].includes(k.type)) continue;
@@ -1201,8 +1234,9 @@ async function reclaimOne(net, txid, keys) {
   const s = checkReclaim(o, txid, keys);
   const unit = site(net).unit, id = String(txid).toLowerCase();
   if (!await askMain(net, 'Reclaim the multisig outputs?', [['Transaction', txid], ['Back to your address', `${sat8(s.value)} ${unit} to ${o.tx.inputs[0].address}`], ['Fee', `${sat8(o.tx.inputs.reduce((a, i) => a + i.amount, 0) - s.value)} ${unit}`]], 'Sign and send')) throw new Error('Cancelled – not reclaimed yet.');
+  const fee = o.tx.inputs.reduce((a, i) => a + i.amount, 0) - s.value;
   let r;
-  try { r = await KIT.sendTx('/api/omni/send', { offer: o.offer, hex: s.hex, chain: net }, { chain: net }); } catch (err) { if (err.status === 410) notes.drop(net, id); throw err; }
+  try { r = await KIT.sendTx('/api/omni/send', { offer: o.offer, hex: s.hex, chain: net }, { chain: net, log: log.group ? { ...log, fee: log.fee + fee } : { ...log, kind: 'self', text: 'Multisig amounts came back', sats: s.value, fee } }); } catch (err) { if (err.status === 410) notes.drop(net, id); throw err; }
   notes.drop(net, id);
   return { txid: r.txid, value: s.value };
 }
@@ -1225,7 +1259,7 @@ async function drawReclaims(body, out) {
         if (!await X.unlock(list)) return;
         const who = X.all().find((a) => a.n === (n.n || 0));
         if (!who) throw new Error(`This one belongs to Account ${n.n + 1}. Open it in the menu at the top first (“+ Add account”).`);
-        const back = await reclaimOne(n.chain, n.txid, myKeys(n.chain, who));
+        const back = await reclaimOne(n.chain, n.txid, myKeys(n.chain, who), { n: who.n });
         msg.innerHTML = `<span class="msg ok">Reclaimed ${(back.value / 1e8).toFixed(8)} tLTC – ${txa(back.txid, n.chain)}</span>`;
         b.closest('.row').remove();
       } catch (err) { msg.innerHTML = `<span class="msg err">${e(err.message)}</span>`; } finally { X.setBusy(false); b.disabled = false; }

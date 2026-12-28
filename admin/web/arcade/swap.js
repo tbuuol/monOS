@@ -11,8 +11,8 @@
 // Seit 2026-12-26 (Website-Plan, Paket 2): vor dem Sperren wird alles geprueft, auch das KOT fuer die Annahme; eine Karte nennt beide
 // Gebuehren (vorbelegt mit dem Vorschlag fuer den naechsten Block, aenderbar). Der letzte Stand bleibt stehen, bis der neue da ist.
 import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=16';
-import * as K from './kit.js?v=2';
+import * as W from './wallet.js?v=17';
+import * as K from './kit.js?v=3';
 
 let X = null;          // Hilfen aus app.js (setup)
 let ov = null;         // letzte Antwort von /api/swaps
@@ -225,9 +225,11 @@ async function buildLock(body, net, rate, scriptFor, value) {
   const out = hex(outScript(net, script));
   return { r, hex: signed.hex, fee: r.tx.fee, vout: r.tx.outputs.findIndex((o) => o.script === out) };
 }
-/** Die signierte Sperre absenden. Ist nicht klar, ob sie hinausging, merkt sich die Box sie trotzdem und sieht weiter nach */
-async function sendLock(box, built, net) {
-  try { return await K.sendTx('/api/swaps/locksend', { offer: built.r.offer, hex: built.hex }, { chain: net, note: (t) => X.msg(box, t, 'wait') }); } catch (err) {
+/** Die signierte Sperre absenden. Ist nicht klar, ob sie hinausging, merkt sich die Box sie trotzdem und sieht weiter nach. `sats`: was
+ *  darin liegt, `get`: was man dafuer bekommt (fuer die Activity) */
+async function sendLock(box, built, net, sats, get) {
+  const log = { n: 0, kind: 'swap', text: `Swap for ${coins(get.value)} ${chainOf(get.chain).unit}`, addr: built.r.lock.address, sats, fee: built.fee };
+  try { return await K.sendTx('/api/swaps/locksend', { offer: built.r.offer, hex: built.hex }, { chain: net, note: (t) => X.msg(box, t, 'wait'), log }); } catch (err) {
     throw err.unsure ? new Error('It is not sure whether your lock went out. This arcade keeps looking; “My swaps” shows what became of it. Please do not lock again.') : err;
   }
 }
@@ -239,7 +241,7 @@ function mbCmd(c) {
   if (c.op === 26) return { cmd: 'swapCancel', offer: c.offer };
   throw new Error('unexpected swap command');
 }
-const sendMb = (box, r, what, lines = [], warn = '') => X.mbSend(box, mbCmd(r.cmd), { what, lines, warn });
+const sendMb = (box, r, what, lines = [], warn = '', text = '') => X.mbSend(box, mbCmd(r.cmd), { what, lines, warn, log: text ? { text } : null });
 
 // eine Ausgabe der Sperre vorab (bzw. beim Abholen sofort) signieren
 async function presign(s, kind, key) {
@@ -319,6 +321,8 @@ export async function setPush(on) {
 }
 
 // ------------------------------------------------------------------ Daten
+/** Kommt eine Zahlung an uns aus einem eigenen Swap? `address`: woher sie kam. -> "a swap" oder '' (Activity) */
+export const via = (address) => (address && (ov?.mine || []).some((s) => [s.locks.a, s.locks.b].some((l) => l?.address === address)) ? 'a swap' : '');
 export async function load() {
   const who = X.acct(), r = await X.api('/api/swaps');
   if (who !== X.acct()) return ov;   // inzwischen abgemeldet
@@ -355,10 +359,10 @@ const waits = (w) => (w && Date.now() - w.at < 30 * 60e3 ? w.text : '');
 const now = (text) => ({ text, at: Date.now() });
 const legs = (give, get) => [['You give', `${give.amount} ${give.unit} (${give.name})`], ['You get', `${get.amount} ${get.unit} (${get.name})`]];
 
-let secEl = null, mask = null;
+let secEl = null, mask = null, failed = false;   // failed: die letzte Nachfrage ging nicht durch, der Takt fragt noch einmal
 setInterval(() => {
-  if (!ov || document.hidden || X.busy()) return;
-  if (mask?.isConnected || (secEl?.isConnected && (ov.mine || []).some(shown))) fresh();
+  if (!X.busy || document.hidden || X.busy()) return;
+  if (mask?.isConnected || (secEl?.isConnected && (failed || (ov?.mine || []).some(shown)))) fresh();
 }, 30_000);
 
 /** Nur zeichnen, wenn sich etwas geaendert hat -> true, wenn gezeichnet wurde */
@@ -375,6 +379,7 @@ async function fresh() {
   const who = X.acct();
   let err = null;
   try { await load(); } catch (x) { err = x; }
+  failed = !!err;
   if (who !== X.acct() || X.busy()) return;
   if (secEl?.isConnected) drawSection(err);
   if (mask?.isConnected) drawMask(err);
@@ -394,7 +399,7 @@ function drawSection(err = null) {
     secEl.querySelector('#swapopen').onclick = () => openMask();
     wire(secEl);
   }
-  stale(secEl, err);
+  stale(secEl, ov.mine.some(shown) ? err : null);   // ohne laufenden Swap steht hier nichts, was alt sein koennte
 }
 const wire = (el) => el.querySelectorAll('[data-act]').forEach((b) => { b.onclick = () => act(b, b.dataset.id, b.dataset.act); });
 
@@ -477,7 +482,7 @@ async function lockA(box, s) {
   const end = K.begin('Locking your side of a swap …');
   try {
     X.msg(box, 'Sending your lock …', 'wait');
-    await sendLock(box, built, net);
+    await sendLock(box, built, net, s.n, s.get);
     try {
       await load();
       const s2 = (ov.mine || []).find((x) => x.id === s.id);
@@ -507,7 +512,7 @@ async function finish(box, s) {
   if (!s.presigned.refund_b) { X.msg(box, 'Signing your refund …', 'wait'); await presign(s, 'refund_b', k); }
   const r = await X.api('/api/swaps/take', { offer: s.id });
   if (r.cmd.op !== 25 || r.cmd.key !== k.pubHex || r.cmd.h !== hex(C.sha256(secretOf(k, s.id)))) throw new Error('The acceptance does not carry your key – nothing signed.');
-  if (!await sendMb(box, r, 'Finish taking the offer?', legs(s.give, s.get))) return null;
+  if (!await sendMb(box, r, 'Finish taking the offer?', legs(s.give, s.get), '', 'Take a swap offer')) return null;
   onWay.set(s.id, now(TAKEN));
   return TAKEN;
 }
@@ -625,7 +630,7 @@ async function cancel(btn, id) {
     if (!await X.unlock(body)) return;
     X.msg(body, 'Building the withdrawal …', 'wait');
     const r = await X.api('/api/swaps/cancel', { offer: id });
-    if (!await sendMb(body, r, 'Withdraw your swap offer?')) return;
+    if (!await sendMb(body, r, 'Withdraw your swap offer?', [], '', 'Withdraw a swap offer')) return;
     onWay.set(id, now('Withdrawn. It is gone with the next Kotia block.'));
     X.toast('Offer withdrawn. It is gone with the next Kotia block.');
   } catch (err) { X.msg(body, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; fresh(); }
@@ -702,7 +707,7 @@ async function take(el, o, d) {
   let out = false;
   try {
     X.msg(el, 'Sending your lock …', 'wait');
-    await sendLock(el, built, net);
+    await sendLock(el, built, net, value, o.give);
     out = true;
     await load();
     const s = (ov.mine || []).find((x) => x.id === o.id);
@@ -712,7 +717,7 @@ async function take(el, o, d) {
     X.msg(el, 'Writing the acceptance …', 'wait');
     const r = await X.api('/api/swaps/take', { offer: o.id });
     if (Object.keys(c).some((x) => String(r.cmd[x]).toLowerCase() !== String(c[x]).toLowerCase())) throw new Error('The box names another lock than the one you sent – nothing written.');
-    await X.mbSend(el, mbCmd(c), { ask: false, fee: kot });
+    await X.mbSend(el, mbCmd(c), { ask: false, fee: kot, log: { text: 'Take a swap offer' } });
     onWay.set(o.id, now(TAKEN));
     told.set(o.id, ['Locked and taken. The maker has up to 2 hours to lock – you get a notification. Your refund is signed in case they do not.', 'ok']);
     X.toast('Locked and taken. The maker has up to 2 hours to lock their side.');
@@ -786,7 +791,7 @@ async function postOffer(body, el) {
   X.msg(body, '', 'muted');
   const okc = await sendMb(body, r, 'Post this swap offer on Kotia?', [
     ['You give', `${coins(n)} ${chainOf(x).unit} (${chainOf(x).name})`], ['You get', `${coins(m)} ${chainOf(y).unit} (${chainOf(y).name})`],
-    ['Minimum time', `${dmin} h`], ['Valid', `about ${dur(valid * pace)} (until Kotia block ${exp})`], ...realRow(x, y)], warnings(x, y));
+    ['Minimum time', `${dmin} h`], ['Valid', `about ${dur(valid * pace)} (until Kotia block ${exp})`], ...realRow(x, y)], warnings(x, y), `Swap offer: ${coins(n)} ${chainOf(x).unit} for ${coins(m)} ${chainOf(y).unit}`);
   if (!okc) return;
   posted = now(`Your offer (${coins(n)} ${chainOf(x).unit} for ${coins(m)} ${chainOf(y).unit}) is on its way. It shows up with the next Kotia block. Keep notifications on.`);
   X.toast('Offer posted. It shows up with the next Kotia block.');

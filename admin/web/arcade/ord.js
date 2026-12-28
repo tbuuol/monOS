@@ -1,20 +1,20 @@
 // Ordinals (Plan /state/log/ord-tool-plan-2026-12-11.md, Nutzer 2026-12-11 "Ja, so bauen"): dritter Reiter
 // "Ordinals" in der Muenzliste von tLTC und tBTC, seit 2026-12-20 auch Litecoin main (Nutzer, fuer alle).
 //   Adresse: nur die Native-SegWit-Adresse des Kontos (Ord ist auf SegWit beschraenkt; Taproot nur im Hintergrund fuer
-//     Commit/Reveal, nie waehlbar). Bei einem anderen Typ ein Hinweis mit Knopf "Switch to Native SegWit".
+//     Commit/Reveal, nie waehlbar). Der Reiter nimmt sie von selbst, egal was unter "Coins" gewaehlt ist (Website-Plan, Paket 5).
 //   Mitte: Inscriptions (mit Vorschau) | Tokens (LTC-20 / BRC-20) | Runes | Names.
 //   Rechts: "Ord actions".
 // Vorschau: Text als Text, Bilder nur als <img> aus einer data:-URL (dort laufen keine Skripte), alles andere als Download.
 // Seit 2026-12-26 (Website-Plan, Paket 2): beide Seiten zeigen dieselben Daten; der letzte Stand bleibt stehen, bis der neue da
 // ist, und jedes Formular bleibt, wie es verlassen wurde. Die Gebuehr ist mit dem Vorschlag fuer den naechsten Block belegt.
 
-import * as W from './wallet.js?v=16';
+import * as W from './wallet.js?v=17';
 import * as T from './ordtx.js?v=3';
 import * as C from './crypto.js?v=17';
 import * as M from './blockmap.js?v=1';
-import * as KIT from './kit.js?v=2';
+import * as KIT from './kit.js?v=3';
 
-let X = null;   // Helfer aus app.js (api, esc, msg, toast, note, confirmCard, unlock, txLink, cw, cp, curType, setType, panel, acct, pot, all, own, openAccount, chain, chainParams, setBusy)
+let X = null;   // Helfer aus app.js (api, esc, msg, toast, note, confirmCard, unlock, txLink, cw, panel, acct, pot, all, own, openAccount, chain, chainParams, setBusy)
 export function setup(helpers) {
   X = helpers;
   if (X.note && !revealTimer) {
@@ -39,6 +39,7 @@ const newView = (key = '', addr = '') => ({
   back: false,        // "Recover" soll gleich nachsehen
   pending: null,      // Commit ist draussen, der Reveal noch nicht: signiert liegt er nur in diesem Tab
   going: new Map(),   // Inschrift -> ihr Platz, als sie losgeschickt wurde
+  want: null,         // aus der Muenzliste heraus (B19): was auf diesem Coin liegt, soll gleich aufgehen
 });
 let st = newView();
 let paneEl = null, actEl = null;
@@ -62,10 +63,15 @@ function use() {
   if (st.key !== key) { st = views.get(key) || newView(key, a?.address || ''); views.set(key, st); }
   return a;
 }
-function noAddr(el) {
-  el.innerHTML = X.curType() === 'native' ? '<p class="muted">Loading …</p>'
-    : '<p class="muted">Ordinals use the Native SegWit address of this account.</p><div class="row"><button type="button" class="alt dnative">Switch to Native SegWit</button></div>';
-  el.querySelector('.dnative')?.addEventListener('click', () => X.setType('native'));
+const noAddr = (el) => { el.innerHTML = '<p class="muted">Loading …</p>'; };
+/** Aus der Muenzliste heraus: die Inschrift auf `coin` ({txid, vout, held}) geht auf, sobald der Reiter gezeichnet wird; liegen dort nur
+ *  Runes, ihre Liste; ohne `coin` die Liste der Inschriften */
+export function find(coin = null) { use(); st.sub = 'insc'; st.detail = null; st.want = coin; }
+function wanted(v) {
+  if (!v.want || !v.data) return false;
+  const c = v.want, i = (v.data.inscriptions || []).find((x) => String(x.satpoint || '').startsWith(`${c.txid}:${c.vout}:`));
+  v.want = null; v.detail = i?.id || null; v.sub = !i && /runes/.test(c.held || '') ? 'runes' : 'insc';
+  return true;
 }
 
 /** Schluessel dieses Accounts nur hier im Browser: SegWit (zahlt, empfaengt) und Taproot BIP86 (nur im Hintergrund) */
@@ -96,10 +102,11 @@ export function ordPane(el) {
   if (!el) return;
   paneEl = el;
   const a = use();
+  wanted(st);
   el.innerHTML = `<div class="tabs" id="dsub">${SUBS.map(([k, t]) => `<button type="button" data-s="${k}" class="${k === st.sub ? 'on' : ''}">${t}</button>`).join('')}</div><div id="dbody"></div>`;
   el.querySelectorAll('#dsub button').forEach((b) => { b.onclick = () => { st.sub = b.dataset.s; st.detail = null; ordPane(el); }; });
   const body = el.querySelector('#dbody');
-  if (!a || X.curType() !== 'native') { noAddr(body); return; }
+  if (!a) { noAddr(body); return; }
   if (st.data) draw(body); else body.innerHTML = '<p class="muted">Loading …</p>';
   if (!st.data || Date.now() - st.at > 15_000) ask();
 }
@@ -108,7 +115,7 @@ export function ordRefresh(el) {
   if (!el) return;
   const was = st, a = use();
   if (st !== was || !el.querySelector('#dbody')) { ordPane(el); actionsPane(actEl); return; }
-  if (a && X.curType() === 'native') ask();
+  if (a) ask();
 }
 /** Den Stand dieser Adresse holen, eine Frage zugleich. Gezeichnet wird nur, was sich geaendert hat; antwortet der Knoten nicht,
  *  bleibt der letzte Stand stehen (K2) */
@@ -119,6 +126,7 @@ function ask(v = st) {
   }).then(() => null, (err) => err).then((err) => {
     v.loading = null;
     if (st !== v) return;
+    if (wanted(v) && paneEl?.isConnected) return ordPane(paneEl);
     const body = paneEl?.isConnected ? paneEl.querySelector('#dbody') : null;
     if (body) { if (err) silent(body, v, err); else draw(body); }
     if (!err) shown(actEl)?._data?.();
@@ -168,7 +176,7 @@ function what(i, d) {
   if (i.name) return { t: `Name ${nameText(i.name)}`, note: 'The name goes along.' };
   if (i.map) { const h = mapHeight((d.maps || []).find((m) => m.inscription_id === i.id)); return { t: h ? `Block ${h}${d.map_suffix || ''}` : 'Block claim', note: 'The block goes along.' }; }
   const open = (d.transfers || []).find((x) => x.inscription_id === i.id);
-  if (open) return { t: `Transfer ${open.amount} ${open.tick}`, open: true, note: `${open.amount} ${open.tick} go to whoever gets it.` };
+  if (open) { const n = `${amt(open.amount)} ${open.tick}`; return { t: `Transfer ${n}`, open: true, note: `${n} go to whoever gets it.` }; }
   const j = says.get(`${d.chain} ${i.id}`), cut = (s) => String(s ?? '').slice(0, 40);
   if (j?.op === 'transfer') return { t: `Transfer ${cut(j.amt)} ${cut(j.tick)}`, used: !!d.transfers, note: d.transfers ? 'This transfer is used or not valid: sending it moves no tokens.' : '' };
   if (j?.op === 'deploy') return { t: `Deploy ${cut(j.tick)}`, note: String(j.self_mint) === 'true' ? `Whoever holds this inscription can mint ${cut(j.tick)}.` : '' };
@@ -317,6 +325,8 @@ async function blockPicture(el, height, chain = X.chain()) {
 }
 
 // ------------------------------------------------------------------ Aktionen (rechts)
+/** Der Inhalt in einem Wort, fuer die Activity */
+const sortOf = (t) => (/^text\/html/.test(t) ? 'a web page' : /^text\//.test(t) ? 'a text' : /^image\//.test(t) ? 'a picture' : /^audio\//.test(t) ? 'a sound' : /^video\//.test(t) ? 'a video' : t);
 const ACTS = [['insc', 'Inscribe'], ['send', 'Send'], ['tok', 'Tokens'], ['name', 'Names'], ['rune', 'Runes'], ['rec', 'Recover']];
 const DRAW = { insc: (b, v) => drawInscribe(b, v), send: (b, v) => drawSend(b, v), tok: (b, v) => drawTokenAct(b, v), name: (b, v) => drawNameAct(b, v), rune: (b, v) => drawRuneAct(b, v), rec: (b, v) => drawRecover(b, v) };
 
@@ -326,7 +336,7 @@ export function actionsPane(el) {
   if (el) actEl = el;
   if (!el || el.classList.contains('hidden')) return;
   const a = use(), v = st;
-  if (!a || X.curType() !== 'native') { noAddr(el); return; }
+  if (!a) { noAddr(el); return; }
   el.innerHTML = `<div class="tabs" id="dact">${ACTS.map(([k, t]) => `<button type="button" data-a="${k}" class="${k === v.act ? 'on' : ''}">${t}</button>`).join('')}</div>`;
   el.querySelectorAll('#dact button').forEach((b) => { b.onclick = () => { v.act = b.dataset.a; actionsPane(el); }; });
   const key = `${v.key} ${v.act}`;
@@ -367,7 +377,8 @@ async function askCard(f, fee, title, lines, warn = '') {
   if (!ok) X.msg(f.box, 'Cancelled. Nothing was sent.', 'muted'); else if (ok === 'again') f.took(fee);
   return ok;
 }
-const sendOffer = (f, offer, hex) => KIT.sendTx('/api/ord/send', { chain: f.v.chain, offer, hex }, { chain: f.v.chain, note: (t) => X.msg(f.box, t, 'wait') });
+/** `log`: was in der Activity steht (activity.js) */
+const sendOffer = (f, offer, hex, log) => KIT.sendTx('/api/ord/send', { chain: f.v.chain, offer, hex }, { chain: f.v.chain, note: (t) => X.msg(f.box, t, 'wait'), log: { n: f.v.who.n, ...log } });
 /** Gesendet: Satz im Formular und oben; `more`: Link in den eigenen Explorer */
 function done(f, text, r, fee, more = '') {
   const t = `${r.found ? 'It went out' : 'Sent'}: ${text}. ${KIT.arrival(fee.rate, fee.level)}`, link = X.txLink(f.v.chain, r.txid), id = `${String(r.txid).slice(0, 16)}…`;
@@ -492,11 +503,12 @@ async function inscribe(f, ctype, body, fee, { parent = null, what: text = '' } 
       if (!ok) return;
       if (ok === 'again') continue;
     }
-    const p = v.pending = { o, s, fee, commit: half ? o.commit_txid : '', looked: true };
+    const log = { kind: 'insc', group: `insc ${o.commit_txid}`, text: `Inscribed: ${text || `${sortOf(ctype)}, ${body.length.toLocaleString('en-GB')} bytes`}`, ...(half ? {} : { fee: o.commit.fee + o.reveal.fee }) };
+    const p = v.pending = { o, s, fee, log, commit: half ? o.commit_txid : '', looked: true };
     const end = KIT.begin('Inscribing …');   // zwischen Commit und Reveal nicht schliessen (LW2)
     try {
       if (!half) {
-        try { p.commit = (await sendOffer(f, o.commit_offer, s.commit.hex)).txid; } catch (err) {
+        try { p.commit = (await sendOffer(f, o.commit_offer, s.commit.hex, log)).txid; } catch (err) {
           if (!err.unsure) { v.pending = null; throw err; }
           p.commit = err.txid; drawPending(f, err); return;
         }
@@ -512,7 +524,7 @@ async function sendReveal(f) {
   const { v } = f, p = v.pending, id = p.s.reveal.txid;
   try {
     // war beim letzten Mal ungewiss, ob er hinausging: erst nachsehen
-    const r = !p.looked && await KIT.wentOut(v.chain, id) ? { txid: id, found: true } : await sendOffer(f, p.o.reveal_offer, p.s.reveal.hex);
+    const r = !p.looked && await KIT.wentOut(v.chain, id) ? { txid: id, found: true } : await sendOffer(f, p.o.reveal_offer, p.s.reveal.hex, p.log);
     v.pending = null;
     done(f, `inscription ${String(p.o.inscription_id).slice(0, 12)}…`, r, p.fee, v.chain in XPL ? xa(`inscription/${p.o.inscription_id}`, 'Open in the explorer', v.chain) : '');
   } catch (err) { p.looked = !err.unsure; drawPending(f, err); }
@@ -609,7 +621,7 @@ async function sendInscription(f) {
       const ok = await askCard(f, fee, 'Send inscription?', lines, warn);
       if (!ok) return;
       if (ok === 'again') continue;
-      const r = await sendOffer(f, o.offer, signed.hex);
+      const r = await sendOffer(f, o.offer, signed.hex, { kind: 'insc', text: `Sent inscription #${ins.number}${w.t ? ` (${w.t})` : ''}`, addr: to, fee: o.tx.fee });
       v.going.set(id, ins.satpoint);
       done(f, `inscription #${ins.number}${w.t ? ` (${w.t})` : ''}`, r, fee);
       box._data();
@@ -879,19 +891,19 @@ async function runeGo(f, op) {
     const k = keys(v), held = op === 'send' ? new Set(((await dataOf(v)).inscriptions || []).map((i) => String(i.satpoint).split(':').slice(0, 2).join(':'))) : null;
     for (;;) {
       X.msg(box, 'The box builds the transaction …', 'wait');
-      let o, signed, lines, sent;
+      let o, signed, lines, sent, text;
       if (op === 'mint') {
         o = await api('rune_mint', { chain, address: v.addr, rune: info.id, rate: fee.rate });
         if (o.id !== info.id) throw new Error('The box offered another rune – nothing signed.');
         signed = checkMint(o, k, info.id);
-        sent = `mint of ${fmtRune(ent.terms?.amount, div)} ${rune}`;
+        sent = `mint of ${fmtRune(ent.terms?.amount, div)} ${rune}`; text = `Minted ${fmtRune(ent.terms?.amount, div)} ${rune}`;
         lines = [['Rune', `${rune} ${sym} (${info.id})`], ['You get', `${fmtRune(ent.terms?.amount, div)} ${rune}`], ['To', `${v.addr} (Native SegWit)`],
           ['Rune output', `${coin(o.postage, unit)} (stays yours, carries the runes)`]];
       } else {
         o = await api('rune_send', { chain, address: v.addr, rune: info.id, amount: amountText, to, rate: fee.rate });
         if (o.id !== info.id || o.amount !== units.toString()) throw new Error('The box offered another rune or amount – nothing signed.');
         signed = checkRuneSend(o, k, k.c, info.id, units, to, held);
-        sent = `${amountText} ${rune}`;
+        sent = `${amountText} ${rune}`; text = `Sent ${sent}`;
         lines = [['Rune', `${rune} ${sym} (${info.id})`], ['Amount', `${KIT.fmt(amountText)} ${rune}`], ['To', to],
           ['Coins along', `${coin(o.postage, unit)} to the recipient${o.rest ? `, ${coin(o.postage, unit)} with your rest` : ''}`],
           ...(o.kept ? [['Stays with you', `the inscription${o.kept === 1 ? '' : 's'} on the same coin${o.kept === 1 ? '' : 's'} (for example the rune’s own)`]] : [])];
@@ -901,7 +913,7 @@ async function runeGo(f, op) {
       const ok = await askCard(f, fee, op === 'mint' ? 'Mint rune?' : 'Send runes?', lines);
       if (!ok) return;
       if (ok === 'again') continue;
-      const r = await sendOffer(f, o.offer, signed.hex);
+      const r = await sendOffer(f, o.offer, signed.hex, { kind: 'token', text, addr: to, fee: o.tx.fee });
       done(f, sent, r, fee, chain in XPL ? xa(`rune/${encodeURIComponent(rune)}`, 'Open the rune in the explorer', chain) : '');
       return;
     }
@@ -1013,7 +1025,7 @@ function presignReveal(o, k, plan, form, v, rate, commitTxid) {
     const tx = { version: 2, locktime: 0, inputs: [{ txid: commitTxid, vout: 0, sequence: REVEAL_SEQ, amount: value }], outputs: [{ value: o.postage, script: k.segScript }, { value: 0, script: plan.stone }] };
     const s = signReveal(k, commit, tx);
     X.note.add({ id: revealId(v.chain, commitTxid), kind: 'wait', type: 'reveal', text: `${o.rune}: reveal signed, sends itself after 6 blocks`,
-      data: { chain: v.chain, rune: o.rune, commit: commitTxid, hex: s.hex, txid: s.txid, form, address: v.addr, x: T.hex(T.xonly(k.tap.priv).x), rate, state: 'pending' } });
+      data: { chain: v.chain, rune: o.rune, commit: commitTxid, hex: s.hex, txid: s.txid, form, address: v.addr, n: v.who.n, x: T.hex(T.xonly(k.tap.priv).x), rate, state: 'pending' } });
   } catch (err) { X.toast(`The reveal could not be signed in advance (${err.message}) – “Finish etching” does it by hand.`, 'err'); }
 }
 
@@ -1072,7 +1084,7 @@ async function revealOne(i) {
       X.note.update(i.id, { kind: 'err', data: { ...d, state: 'stopped', error: 'The box offers another reveal than the one you signed – nothing sent. “Finish etching” shows it to you.' } });
       return;
     }
-    const r = await KIT.sendTx('/api/ord/send', { chain: d.chain, offer: o.offer, hex: d.hex }, { chain: d.chain });
+    const r = await KIT.sendTx('/api/ord/send', { chain: d.chain, offer: o.offer, hex: d.hex }, { chain: d.chain, log: { n: d.n || 0, kind: 'token', group: `etch ${d.commit}`, text: `Etched ${d.rune}` } });
     revealDone(d.chain, d.commit, r.txid, 'auto');
     X.toast(`${d.rune}: reveal sent by itself – the rune exists after the next block.`);
   } catch (err) { X.note.update(i.id, { data: { ...d, error: err.message } }); }
@@ -1151,7 +1163,7 @@ async function etchRun(f, x) {
         lines.push(['Commit', `${o.confirmations} blocks old`], ['Reveal fee', `${sat(o.tx.fee)}, already set aside`], ['Rune output', `${sat(o.postage)} to ${v.addr} (premine + ${plan.picture ? 'the picture inscription' : 'the name inscription'})`]);
         if (!await X.confirmCard(box, 'Etch – step 2 of 2: reveal?', lines, 'Sign and send', { chain: v.chain })) { X.msg(box, 'Cancelled. Nothing was sent.', 'muted'); return; }
       }
-      const r = await sendOffer(f, o.offer, signed.hex);
+      const r = await sendOffer(f, o.offer, signed.hex, { kind: 'token', group: `etch ${first ? KIT.txidOf(signed.hex) : o.tx.inputs[0].txid}`, text: first ? `Etching ${o.rune}, step 1 of 2` : `Etched ${o.rune}`, ...(first ? { fee: o.tx.fee + o.tx.outputs[0].value - o.postage } : {}) });
       if (first) presignReveal(o, k, plan, x, v, fee.rate, r.txid);
       else revealDone(v.chain, o.tx.inputs[0].txid, r.txid, 'hand');
       done(f, first ? `the commit for ${o.rune} (step 1 of 2)` : `the etching of ${o.rune}`, r, fee);
@@ -1270,7 +1282,7 @@ function drawRecover(box, v) {
         const ok = await askCard(f, fee, 'Bring back to SegWit?', lines);
         if (!ok) return;
         if (ok === 'again') continue;
-        const r = await sendOffer(f, o.offer, s.hex);
+        const r = await sendOffer(f, o.offer, s.hex, { kind: 'self', text: 'Brought back to Native SegWit', sats: o.tx.outputs[0].value, fee: o.tx.fee });
         done(f, `${coin(o.tx.outputs[0].value, unit)} back to your SegWit address`, r, fee);
         return;
       }

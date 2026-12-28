@@ -5,8 +5,8 @@
 // (die letzte Zahl im Ableitungspfad: …/0/1, …/0/2). Wie viele es gibt, steht nur in diesem Browser, verschluesselt mit einem
 // Schluessel aus den 12 Woertern (kit.js marks, "accounts:top"). Die Box erfaehrt weder das noch, welche Wallets hier liegen.
 import * as V from './vault.js?v=1';
-import * as W from './wallet.js?v=16';
-import * as K from './kit.js?v=2';
+import * as W from './wallet.js?v=17';
+import * as K from './kit.js?v=3';
 
 let X = null;   // Helfer aus app.js
 export function setup(x) { X = x; }
@@ -82,7 +82,7 @@ async function fill(draw, on, sums) {
   }
 }
 /** Das offene Wallet ist zu: nichts davon bleibt */
-export function forget() { close(); known.clear(); labels.clear(); clearTimeout(lookT); lookT = null; later.clear(); picked = ''; }
+export function forget() { close(); known.clear(); labels.clear(); allOwn.clear(); clearTimeout(lookT); lookT = null; later.clear(); picked = ''; }
 
 // ------------------------------------------------------------------ Das Menue hinter dem Namen
 let menu = null;
@@ -271,39 +271,57 @@ export function addWallet() {
 // ------------------------------------------------------------------ Eigene Accounts als Empfaenger
 const labels = new Map();   // Adresse -> "Account 2", fuer die Karte vor dem Senden
 export const nameOf = (address) => labels.get(address) || '';
-/** Unter "To": die anderen eigenen Accounts, ein Klick setzt die Adresse ein. `type`: legacy, nested, native oder mweb (sonst der,
- *  der im Wallet gewaehlt ist). Wer nur einen Account hat, sieht nichts davon */
+/** Unter "To": die anderen eigenen Accounts, ein Klick setzt die Adresse ein. Wer nur einen Account hat, sieht nichts davon */
 export function own(el, input, chain, type = '') {
   if (!el || !input) return;
-  const who = X.pot(), l = V.wallets();
-  if (!who || (l.length < 2 && !top())) { el.replaceChildren(); return; }
-  const to = [];   // {address, t}
-  const show = () => {
+  const show = (to) => {
+    if (!el.isConnected) return;
     X.putHtml(el, to.length ? `<span class="muted small">Your accounts</span>${to.map((x, i) => `<button type="button" data-i="${i}" title="${e(x.address)}">${e(x.t)}</button>`).join('')}` : '');
     el.querySelectorAll('button').forEach((b) => { b.onclick = () => K.put(input, to[Number(b.dataset.i)].address); });
   };
+  if (!list(chain, type, show)) el.replaceChildren();
+}
+/** Die anderen eigenen Accounts auf dieser Kette, erst die des offenen Wallets, dann die der anderen: `show([{address, t}])` nach jedem
+ *  Schritt. `type`: legacy, nested, native oder mweb (sonst der, der im Wallet gewaehlt ist). false: es gibt keine */
+export function list(chain, type, show) {
+  const who = X.pot(), l = V.wallets(), to = [];
+  if (!who || (l.length < 2 && !top())) return false;
   const from = (w, last, c, t) => {
     const mine = isOpen(w.id), ns = Array.from({ length: last + 1 }, (_, n) => n).filter((n) => to.length < 12 && !(mine && n === who.n));
-    const list = t === 'mweb' ? ns.map((n) => X.mwebAddress(w.words, chain, n)) : W.addressesOf({ words: w.words, n: 0 }, [c], ns).map((x) => x[chain][t]);
+    const got = t === 'mweb' ? ns.map((n) => X.mwebAddress(w.words, chain, n)) : W.addressesOf({ words: w.words, n: 0 }, [c], ns).map((x) => x[chain][t]);
     ns.forEach((n, i) => {
-      if (!list[i] || to.length >= 12) return;
+      if (!got[i] || to.length >= 12) return;
       const name = `${mine ? '' : `${label(w)} · `}Account ${n + 1}`;
-      to.push({ address: list[i], t: name }); labels.set(list[i], name);
+      to.push({ address: got[i], t: name }); labels.set(got[i], name);
     });
-    show();
+    show(to);
   };
   X.loadParams().then(async (p) => {
     const c = p.chains.find((x) => x.chain === chain), pick = type || X.curType(), t = pick === 'mweb' || (c && W.typesOf(c).includes(pick)) ? pick : c && W.typesOf(c).includes('native') ? 'native' : 'legacy';
-    if (!c || !el.isConnected || X.pot() !== who) return;
+    if (!c || X.pot() !== who) return;
     from(l.find((w) => isOpen(w.id)), top(), c, t);
     for (const w of l) {
       if (isOpen(w.id)) continue;
       const k = await meet(w);
       await askName(w, k);
-      if (!el.isConnected || X.pot() !== who) return;
+      if (X.pot() !== who) return;
       from(w, k.top, c, t);
     }
   }).catch((err) => console.warn('own accounts:', err.message));
+  return true;
+}
+/** Alle Adressen des offenen Wallets auf einer Kette -> Nummer ihres Accounts, auch die auf MWEB */
+const allOwn = new Map();   // "Kette hoechste Nummer" -> {who, map}
+export async function ours(chain) {
+  const who = X.acct(), k = `${chain} ${top()}`, had = allOwn.get(k), map = new Map();
+  if (!who) return map;
+  if (had?.who === who) return had.map;
+  const c = (await X.loadParams()).chains.find((x) => x.chain === chain), ns = Array.from({ length: top() + 1 }, (_, n) => n);
+  if (!c || X.acct() !== who) return map;
+  W.addressesOf(who, [c], ns).forEach((x, n) => Object.values(x[chain] || {}).forEach((a) => { if (a) map.set(a, n); }));
+  if (X.hasMweb(chain)) ns.forEach((n) => map.set(X.mwebAddress(who.words, chain, n), n));
+  allOwn.set(k, { who, map });
+  return map;
 }
 
 // ------------------------------------------------------------------ Wiederfinden: gibt es auf den Ketten schon Account 2, 3 …?

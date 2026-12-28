@@ -2,13 +2,12 @@
 // dieselbe Adresse zurueck, je Transaktion bleibt ein Coin. Die Box baut die Pakete (/api/chainmerge), diese Seite prueft
 // jedes gegen die eigene Adresse, signiert, misst die Groesse und rechnet daraus die Gebuehr; gesendet wird erst nach EINER
 // Bestaetigung fuer alle zusammen, ueber /api/chainsend. Coins mit Inscription oder Runes und unreife bleiben liegen.
-import * as W from './wallet.js?v=16';
+import * as W from './wallet.js?v=17';
 import * as T from './ordtx.js?v=3';
-import * as K from './kit.js?v=2';
+import * as K from './kit.js?v=3';
 
-let X = null;   // Helfer aus app.js (api, esc, pep, msg, toast, confirmCard, unlock, acct, chainParams, setBusy, changed)
+let X = null;   // Helfer aus app.js (api, esc, pep, msg, toast, confirmCard, unlock, acct, many, chainParams, setBusy, changed)
 export function setup(x) { X = x; }
-const e = (s) => X.esc(s);
 const count = (n, one) => `${n.toLocaleString('en-US')} ${one}${n === 1 ? '' : 's'}`;
 
 /** Gemint und noch nicht reif (die Reife der Kette steht am Coin) */
@@ -16,28 +15,29 @@ export const unripe = (c) => !!c.coinbase && !!c.maturity && c.confirmations < c
 /** Was ein Zusammenlegen nehmen darf: im Block, reif, nichts darauf */
 export const free = (c) => (c.confirmations > 0 || (c.confirmations == null && c.height > 0)) && !unripe(c) && !c.held && !(c.pegout && c.confirmations < c.pegout_maturity);
 
-/** Den Knopf ueber die Coin-Liste setzen; `at`: {chain, address, type, unit}. Ein offener Kasten bleibt stehen */
-export function draw(el, at, coins) {
-  if (!el || el.dataset.busy) return;
-  const n = at ? coins.filter(free).length : 0, id = at ? `${at.chain} ${at.address}` : '';
-  if (n < 2) { el.innerHTML = ''; el.dataset.id = ''; return; }
-  if (el.dataset.id === id) { const b = el.querySelector('#mgopen'); if (b) b.textContent = `Merge ${count(n, 'coin')} …`; return; }
-  el.dataset.id = id;
-  el.innerHTML = `<div class="row"><button type="button" class="alt sm" id="mgopen">Merge ${e(count(n, 'coin'))} …</button></div><div id="mgin" class="hidden"></div>`;
-  el.querySelector('#mgopen').onclick = () => { const b = el.querySelector('#mgin'); if (b.classList.toggle('hidden')) b.innerHTML = ''; else form(el, b, at); };
+/** So viele Coins lassen sich zusammenlegen */
+export const able = (coins) => coins.filter(free).length;
+/** Unter der Zeile "4 coins on this address" (app.js) das Formular auf- und zuklappen; `at`: {chain, address, type} */
+export function toggle(el, at) {
+  if (el.dataset.busy) return;
+  const id = `${at.chain} ${at.address}`, open = el.dataset.id === id && !!el.firstElementChild;
+  el.replaceChildren(); el.dataset.id = open ? '' : id;
+  if (!open) form(el, at);
 }
+/** Eine andere Adresse, oder es gibt nichts mehr zusammenzulegen: das Formular geht zu, ausser es sendet gerade */
+export function leave(el, id = '') { if (el && !el.dataset.busy && el.dataset.id !== id) { el.replaceChildren(); el.dataset.id = ''; } }
 
-function form(el, box, at) {
-  box.innerHTML = `<p class="muted small">All free coins of this address go back to the same address as one coin (many coins: one per transaction). Your balance only drops by the fee. Merging is not urgent, so a lower fee is fine too.</p>
-    <label for="mgfee">Network fee (sat/vByte)</label><div class="inrow"><input id="mgfee" inputmode="decimal" autocomplete="off"><button type="button" class="link hidden" id="mguse">Use suggestion</button></div>
-    <p class="muted small feebox" id="mghint">Loading the fee level …</p><div class="row"><button type="button" id="mggo">Next</button></div>`;
-  const q = (s) => box.querySelector(s), go = q('#mggo');
-  const f = K.feeField({ input: q('#mgfee'), hint: q('#mghint'), use: q('#mguse'), chain: at.chain });
+function form(el, at) {
+  el.innerHTML = `<div id="mgin"><p class="muted small">All free coins of this address become one coin on the same address (very many: one per transaction). Your balance only drops by the fee. It is not urgent, so a lower fee is fine too.</p>
+    <div id="mgfeel"></div><div class="row"><button type="button" id="mggo">Next</button><button type="button" class="link" id="mgno">Cancel</button></div></div>`;
+  const box = el.firstElementChild, q = (s) => box.querySelector(s), go = q('#mggo');
+  const f = K.feeLine(q('#mgfeel'), { id: 'mgfee', chain: at.chain });
+  q('#mgno').onclick = () => toggle(el, at);
   go.onclick = async () => {
     let fee;
-    try { fee = { rate: f.rate(), level: f.level() }; } catch (err) { return X.msg(box, err.message); }
+    try { fee = { rate: f.rate(), level: f.level() }; } catch (err) { f.open(); return X.msg(box, err.message); }
     el.dataset.busy = '1'; go.disabled = true; X.setBusy(true);
-    try { if (await merge(box, at, fee, (rate) => K.put(f.input, String(rate)))) { el.innerHTML = ''; el.dataset.id = ''; } } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { delete el.dataset.busy; go.disabled = false; X.setBusy(false); }
+    try { if (await merge(box, at, fee, (rate) => K.put(f.input, String(rate)))) { el.replaceChildren(); el.dataset.id = ''; } } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { delete el.dataset.busy; go.disabled = false; X.setBusy(false); }
   };
 }
 
@@ -83,10 +83,12 @@ async function merge(box, at, fee, took) {
     if (ok === 'again') took(fee.rate);
   }
   const m = o.packs.length, coins = o.packs.reduce((a, p) => a + p.tx.inputs.length, 0), end = K.begin('Merging coins …');
+  // alle Pakete zusammen sind eine Zeile in der Activity
+  const log = { kind: 'merge', group: `merge ${o.packs[0].offer}`, n: X.acct().n || 0, text: `${count(coins, 'coin')} merged into ${m === 1 ? 'one' : m}`, fee: o.packs.reduce((a, p) => a + p.tx.fee, 0) };
   try {
     for (let k = 0; k < m; k++) {
       if (m > 1) { X.msg(box, `Sending ${k + 1} of ${m} …`, 'wait'); end.say(`Merging coins: ${k + 1} of ${m} …`); }
-      try { await K.sendTx('/api/chainsend', { offer: o.packs[k].offer, hex: signed[k].hex }, { chain: at.chain, note: (t) => X.msg(box, t, 'wait') }); } catch (err) {
+      try { await K.sendTx('/api/chainsend', { offer: o.packs[k].offer, hex: signed[k].hex }, { chain: at.chain, log, note: (t) => X.msg(box, t, 'wait') }); } catch (err) {
         if (k || err.unsure) X.changed();
         throw new Error(m > 1 ? `${k} of ${m} went out. Then: ${err.message}${err.unsure ? '' : ' The other coins are untouched, you can merge them again.'}` : err.message);
       }
@@ -123,6 +125,7 @@ function ask(box, at, c, o, signed, fee) {
   const sum = o.packs.reduce((a, p) => a + p.tx.outputs[0].value, 0);
   const stay = [o.left ? `${count(o.left, 'more coin')} (merge again afterwards)` : '', o.young ? `${count(o.young, 'coin')} not mature yet` : '', o.held_coins ? `${count(o.held_coins, 'coin')} with ${o.held_what}` : '', o.held_unchecked ? `${count(o.held_unchecked, 'coin')} not checked for inscriptions yet` : ''].filter(Boolean);
   const warn = o.blind ? 'Inscriptions are NOT recognized on this chain: if one of these coins carries an inscription or a rune, merging can lose it.' : '';
-  return K.askFee(fee, (f) => X.confirmCard(box, `Merge ${count(coins, 'coin')} into ${m}?`, [['Chain', c.name], ['Address', at.address], ['Transactions', String(m)], ['Coins after', `${m} (together ${X.pep(sum)} ${o.unit})`],
-    ['Size', `${size.toLocaleString('en-US')} vByte`], ['Fee', `${X.pep(paid)} ${o.unit}${m > 1 ? ' for all together' : ''}`], ...(stay.length ? [['Stays as it is', stay.join('; ')]] : [])], m > 1 ? `Send all ${m}` : 'Send', { chain: at.chain, warn, fee: f }));
+  return K.askFee(fee, (f) => X.confirmCard(box, `Merge ${count(coins, 'coin')} into ${m === 1 ? 'one' : m}?`, [['Coins after', `${m === 1 ? 'one' : m} (${m === 1 ? '' : 'together '}${X.pep(sum)} ${o.unit})`],
+    ['Fee', `${X.pep(paid)} ${o.unit}${m > 1 ? ' for all together' : ''}`], ['Chain', c.name], ...(X.many() ? [['From', `Account ${(X.acct().n || 0) + 1}`]] : []), ...(stay.length ? [['Stays as it is', stay.join('; ')]] : [])], m > 1 ? `Sign and send all ${m}` : 'Sign and send',
+    { chain: at.chain, warn, fee: f, details: [['Address', at.address], ['Transactions', String(m)], ['Size', `${size.toLocaleString('en-US')} vByte at ${fee.rate} sat/vByte`]] }));
 }
