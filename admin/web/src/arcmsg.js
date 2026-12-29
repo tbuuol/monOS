@@ -117,7 +117,7 @@ export function parseBody(b) {
       if (typeof j.to_address === 'string') out.toAddress = j.to_address.slice(0, 64);
       // eine Zeile in einer Gruppe, die neue Mitglieder nennt (v1 grpsvc.rs ADDED_KEY)
       if (Array.isArray(j.v1_added)) out.added = j.v1_added.slice(0, 50);
-      if (j.file && typeof j.file === 'object') out.file = { name: String(j.file.name || 'attachment').slice(0, 120), size: Math.max(0, b.length - 8 - n) };
+      if (j.file && typeof j.file === 'object') out.file = { name: String(j.file.name || 'attachment').slice(0, 120), size: Math.max(0, b.length - 8 - n), bytes: b.slice(8 + n) };
       return out;
     } catch { /* als Text zeigen */ }
   }

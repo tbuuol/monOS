@@ -8,7 +8,7 @@
 import * as W from './wallet.js?v=17';
 import * as T from './ordtx.js?v=3';
 import * as D from './ordsign.js?v=1';
-import * as K from './kit.js?v=4';
+import * as K from './kit.js?v=5';
 
 /** Dogecoins Coin-Type, mit dem frueher alles abgeleitet wurde, und die Plaetze /0/i, die v1 benutzte */
 export const OLD = 3;

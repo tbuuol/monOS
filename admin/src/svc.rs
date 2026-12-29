@@ -505,7 +505,7 @@ fn ask(app: &App, b: &mut Value, cookie: &str, ip: &str) -> (u16, Value) {
     };
     let who = me.map_or_else(|| format!("ip:{ip}"), |m| m.0);
     if !crate::public::allow(&format!("svc:{who}"), 1200, 3600) {
-        return no(429, "too many requests, try again later");
+        return no(429, &crate::public::too_many());
     }
     let secs = b["timeout"].as_u64().unwrap_or(600).clamp(1, ASK_TIME);
     let req = json!({"service": service, "body": b["body"].take(), "grant": grant});
@@ -600,7 +600,7 @@ pub fn handle(app: &App, method: &str, op: &str, query: &str, b: &mut Value, coo
                 return (400, json!({"error": "service: 1-32 of a-z, 0-9 and -"}));
             }
             if !crate::public::allow(&format!("svcoffers:{ip}"), 300, 300) {
-                return (429, json!({"error": "too many requests"}));
+                return (429, json!({"error": crate::public::too_many()}));
             }
             (200, json!({"offers": listed(&st().lock().unwrap(), q("service"), crate::now())}))
         }

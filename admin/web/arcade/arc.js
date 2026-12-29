@@ -7,9 +7,10 @@
 // Schluessel (wie arcade-v1). Gespeichert wird nichts, weder hier noch auf der Box.
 import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=17';
-import * as M from './arcmsg.js?v=3';
-import * as G from './arcgroups.js?v=3';
-import * as K from './kit.js?v=4';
+import * as M from './arcmsg.js?v=4';
+import * as G from './arcgroups.js?v=4';
+import * as K from './kit.js?v=5';
+import * as T from './talk.js?v=1';
 
 export const NET = 'arctest';
 export const NAME = 'ARCADE';
@@ -179,21 +180,18 @@ export function firstSteps() {
       if (b.dataset.how === 'copy') X.copy(a.address, b);
       else if (b.dataset.how === 'ask') X.copy(`Hi! I am new in the Arcade network. Could you send a little ${UNIT} (testnet coins without value) to my address ${a.address}? Thank you!`, b);
       else if (b.dataset.how === 'claim') { X.showPanel('L'); $('#atn')?.focus(); }
-      else { if (b.dataset.how === 'msgs') panel = 'R'; location.hash = b.dataset.how; }   // der Knopf dazu steht im Feld "Contact" (E20)
+      else if (b.dataset.how === 'msgs') T.openCard('');   // der Knopf dazu steht rechts (E20)
+      else location.hash = b.dataset.how;
     };
   });
 }
 
-// ------------------------------------------------------------------ Messenger (arcade-v1)
-const fresh = () => ({ next: '', rev: '', keys: [], book: null, sent: [], unseen: new Set(), told: new Set(), first: true, rest: null, contacts: [], cwait: new Map() });
+// ------------------------------------------------------------------ Messenger (arcade-v1): was talk.js von dieser Ebene braucht (`messenger`)
+const fresh = () => ({ next: '', rev: '', keys: [], book: null, sent: [], first: true, rest: null, contacts: [], cwait: new Map() });
 let S = fresh();           // alles nur in diesem Tab
-let conv = null;           // Schluessel (hex) des Gegenuebers, "g:" + Gruppe, oder null = Inbox
-let makeGroup = false;     // die Mitte zeigt das Formular fuer eine neue Gruppe
-let composeNew = false, query = '', announced = false, polling = null, sending = false;
-let panel = '';            // welches Feld ein Sprung aus einem anderen Bereich zeigen soll
-const draft = { to: '' }, talks = new Map();   // Gespraech ('' = Posteingang, '+' = neues) -> halb geschriebene Nachricht (E10)
-const talk = () => (composeNew ? '+' : conv || '');   // zu welchem Gespraech das Schreibfeld gerade gehoert
-export function reset() { S = fresh(); conv = null; composeNew = makeGroup = false; query = ''; announced = false; panel = ''; draft.to = ''; talks.clear(); F = null; form = null; seen = ''; pending.follow.clear(); pending.profile = null; known.clear(); found = []; }
+let announced = false, polling = null;
+let crew = new Map();      // neue Gruppe: wer dabei sein soll, Gespraech -> Name
+export function reset() { S = fresh(); announced = false; crew.clear(); dues = null; F = null; form = null; seen = null; asked.clear(); pending.follow.clear(); pending.profile = null; known.clear(); found = []; }
 
 const mk = () => X.acct().msg;   // {secret, pubkey}: aus den 12 Woertern, wie arcade-v1
 const keyOn = () => !!arc().msgkey && arc().msgkey.pubkey === mk().pubkey;
@@ -202,252 +200,194 @@ function person(pub, from) {
   const all = S.keys.filter((k) => k.pubkey === pub);
   return all.find((k) => k.address === from) || all.sort((a, b) => a.height - b.height)[0] || null;
 }
+/** Ein Gespraech gehoert dem Schluessel des anderen; wer keinen hat, steht mit "p:" und seiner Adresse da: Karte ja, schreiben nein */
+const bare = (peer) => (String(peer).startsWith('p:') ? { address: peer.slice(2), tag: '', ...known.get(peer.slice(2)) } : null);
+const isGroup = (p) => String(p || '').startsWith('g:');
 function label(pub, from) {
   if (pub === mk().pubkey) return 'Note to yourself';
   if (isGroup(pub)) return S.book?.find(pub.slice(2))?.name || 'Group';
-  const p = person(pub, from), c = p && contactOf(p.address, p.tag);
+  const p = bare(pub) || person(pub, from), c = p && contactOf(p.address, p.tag);
   if (c && c.name !== `@${p.tag}`) return p.tag ? `${c.name} (@${p.tag})` : c.name;
-  return p?.tag ? `@${p.tag}` : p ? `${p.address.slice(0, 10)}…` : `unknown (${pub.slice(0, 8)})`;
+  return p?.tag ? `@${p.tag}` : p ? `${p.address.slice(0, 10)}…` : `unknown (${String(pub).slice(0, 8)})`;
+}
+/** Der kurze Name, fuer "pip: bin um acht da" */
+const short = (pub, from) => { const p = person(pub, from); return pub === mk().pubkey ? 'You' : (p && contactOf(p.address, p.tag)?.name) || (p?.tag ? `@${p.tag}` : label(pub, from)); };
+/** Die Person hinter einem Gespraech oder einer Zeile, fuer ihre Karte (person.js). `no`: warum man ihr nicht schreiben kann */
+function who(peer, at) {
+  if (!peer || isGroup(peer)) return null;
+  const b = bare(peer), p = b || person(peer, at), self = peer === mk().pubkey || p?.address === arc().address, name = self ? 'You' : label(peer, at);
+  return { address: p?.address || at || '', tag: p?.tag || '', name: p?.tag ? `@${p.tag}` : '', key: b ? '' : peer, label: name, self,
+    no: b ? `${name} has not turned on the messenger yet, so nobody can write to them.` : p ? '' : 'This sender has not published a messenger key, so there is no way to answer.' };
 }
 /** @name oder ARCADE-Adresse -> Eintrag der Schluesselliste; gesucht wird hier, die Box erfaehrt nicht, wer gemeint ist */
 export function find(to) {
   const t = to.trim(), n = t.replace(/^@/, '').toLowerCase();
   return S.keys.find((k) => k.tag === n) || S.keys.find((k) => k.address === t) || null;
 }
+/** Jemand aus einer Liste {address, tag}, fuer die Karte. Ein @name, den heute niemand haelt, hat keine Adresse */
+export function personOf(p) {
+  if (p.address && !p.address.startsWith('@')) { if (!known.has(p.address)) known.set(p.address, { address: p.address, tag: p.tag || '' }); return who(peerOf(p), p.address); }
+  const n = `@${String(p.tag || p.address || '').replace(/^@/, '')}`;
+  return { address: '', tag: '', name: '', key: '', self: false, label: n, no: `Nobody has the name ${n} right now.` };
+}
+/** Das Gespraech mit dieser Person {address, tag} */
+const peerOf = (p) => (S.keys.find((x) => x.address === p.address) || (p.tag && S.keys.find((x) => x.tag === p.tag)))?.pubkey || `p:${p.address}`;
 const text = (t) => (/^\u0000?arcade-group/.test(t || '') ? 'A group message this page cannot read.' : String(t || '').replace(/[\u0000-\u0008\u000b-\u001f]/g, ''));
-const isGroup = (p) => String(p || '').startsWith('g:');
+const called = (m) => (m.tag ? `@${m.tag}` : `${String(m.address).slice(0, 10)}…`);
 export const groupLine = (l) => (l.kind === 'left' ? 'left the group' : l.kind === 'update' ? 'changed the group’s details' : text(l.text));
-function all() {
-  const mails = S.book?.mails() || [], have = new Set(mails.map((x) => x.id)), me = mk().pubkey, at = (h) => (h === Infinity ? 'just now · waiting for the block' : `Block ${h.toLocaleString('en-US')}`);
+/** Alles, das Neueste zuerst. Eine Gruppe beginnt mit der Einladung; was davor geschrieben wurde (`old`), ist fuer uns nicht neu */
+function rows() {
+  const mails = S.book?.mails() || [], have = new Set(mails.map((x) => x.id)), me = mk().pubkey;
   return [
-    ...mails.map((x) => { const own = x.sender === me; return { in: !own, id: x.id, peer: own ? x.to || me : x.sender, from: own ? x.toAddress : x.from, text: text(x.text), file: x.file, when: at(x.h), sort: x.h }; }),
-    ...S.sent.filter((x) => !have.has(x.id)).map((x) => ({ in: false, id: x.id, peer: x.peer, text: text(x.text), when: at(Infinity), sort: Infinity })),
-    ...(S.book?.groups() || []).flatMap((g) => S.book.lines(g.root).map((l) => ({ in: l.from !== arc().address, id: l.id, peer: `g:${g.root}`, who: l.sender, from: l.from, kind: l.kind, text: groupLine(l), file: l.file, when: at(l.h), sort: l.h }))),
-  ].map((x, n) => ({ ...x, n })).sort((a, b) => (a.sort === b.sort ? b.n - a.n : b.sort - a.sort));
+    ...mails.map((x) => { const own = x.sender === me; return { in: !own, id: x.id, peer: own ? x.to || me : x.sender, at: own ? x.toAddress : x.from, text: text(x.text), file: x.file, h: x.h, t: x.t }; }),
+    ...S.sent.filter((x) => !have.has(x.id)).map((x) => ({ in: false, id: x.id, peer: x.peer, at: x.at, text: text(x.text), h: Infinity, t: x.t })),
+    ...groups().flatMap((g) => { const peer = `g:${g.root}`, by = g.by; return [{ in: by.key !== me, id: peer, peer, who: by.key, at: by.from, kind: 'invite', text: by.key === me ? 'created this group' : 'added you to this group', h: by.h, t: by.t },
+      ...S.book.lines(g.root).map((l) => ({ in: l.from !== arc().address, id: l.id, peer, who: l.sender, at: l.from, kind: l.kind, text: l.kind === 'added' ? `added ${l.added.map(called).join(', ')}` : groupLine(l), file: l.file, h: l.h, t: l.t, old: l.h < by.h }))]; }),
+  ].map((x, n) => ({ ...x, n })).sort((a, b) => (a.h === b.h ? b.n - a.n : b.h - a.h));
 }
 
-/** Neue Nachrichten holen und probieren; -> Zahl der neuen fuer uns. Nie zweimal zugleich */
+/** Neue Nachrichten holen und probieren; nie zweimal zugleich */
 export function poll() { return (polling ??= fetchNew().finally(() => { polling = null; })); }
 async function fetchNew() {
   const s = S;
   s.book ??= G.book(mk(), arc().address);
   if (s.first || s.cwait.size) await loadContacts().catch(() => {});
-  let n = 0, r;
+  let r;
   do {
     r = await get('msgs', { after: s.next, rev: s.rev });
-    if (s !== S) return 0;   // inzwischen abgemeldet
+    if (s !== S) return;   // inzwischen abgemeldet
     if (r.keys) { s.keys = r.keys; s.rev = r.rev; }
-    const had = roots(s), got = s.book.add(r.items);
-    n += news(s, had, got);
+    s.book.add(r.items);
     s.next = r.next;
   } while (r.more);
-  const w = await waits(s);
-  if (s !== S) return 0;
-  s.first = false;
-  return n + w.n;
-}
-const roots = (s) => new Set(s.book.groups().map((g) => g.root));
-/** Zahl der neuen fuer uns; jede zaehlt einmal, auch wenn sie erst wartet und dann in einem Block steht */
-function news(s, had, got) {
-  const ids = [...got.filter((e) => e.sender !== mk().pubkey).map((e) => e.id), ...s.book.groups().filter((g) => !had.has(g.root) && g.creator !== mk().pubkey).map((g) => `g:${g.root}`)].filter((id) => !s.told.has(id));
-  ids.forEach((id) => { s.told.add(id); if (!s.first) s.unseen.add(id); });
-  return s.first ? 0 : ids.length;
+  await waits(s);
+  if (s === S) s.first = false;
 }
 /** Was im Mempool wartet (Nutzer 2026-12-24): die Box gibt jedem dieselbe Liste. Ohne Antwort bleibt alles, wie es ist */
 async function waits(s) {
   let r;
-  try { r = await get('waiting'); } catch { return { n: 0 }; }
-  if (s !== S) return { n: 0 };
-  const had = roots(s), w = s.book.waiting(r.items);
-  return { n: news(s, had, w.fresh), gone: w.gone, changed: w.changed };
+  try { r = await get('waiting'); } catch { return {}; }
+  return s === S ? s.book.waiting(r.items) : {};
 }
-/** Bei offenem Messenger alle paar Sekunden: nur das Wartende; ist etwas davon weg, gleich nach dem Block sehen */
-export async function quick() {
-  if (polling || S.first || !S.book) return;
+/** Nur das Wartende; ist etwas davon weg, gleich nach dem Block sehen. -> true, wenn sich etwas geaendert hat */
+async function quick() {
+  if (polling || S.first || !S.book) return false;
   const w = await waits(S);
-  const n = w.n + (w.gone ? await poll().catch(() => 0) : 0);
-  if (n) X.arrived(n);
-  if (n || w.changed || w.gone) showList();
+  if (w.gone) await poll().catch(() => {});
+  return !!(w.gone || w.changed || w.fresh?.length);
 }
-/** Vom Takt der Seite: neue melden, Liste nachziehen */
-export async function tick() {
-  let n;
-  canWrite(); ownKey();
-  try { n = await poll(); } catch { return; }
-  if (n) X.arrived(n);
-  showList();
-  // Leute: nachziehen, was ein neuer Block bringt; nie, waehrend jemand tippt
+/** Vom Takt der Seite: Leute nachziehen, was ein neuer Block bringt; nie, waehrend jemand tippt */
+export function tick() {
   if ($('#pform') && (!F || pending.profile != null || pending.follow.size || S.cwait.size) && !X.P.L.contains(document.activeElement) && !X.P.R.contains(document.activeElement)) loadPeople();
 }
 
-export async function area() {
-  X.layout('msgs', ['Conversations', 'Chat', 'Contact'], panel || (talk() || makeGroup ? 'M' : 'L'));
-  const { P } = X;
-  let jump = panel === 'M';
-  panel = '';
-  P.L.innerHTML = `<div class="box"><h2>Conversations</h2>
-      <input id="cq" type="search" placeholder="Search" value="${esc(query)}" aria-label="Search conversations">
-      <div class="row tight"><button type="button" class="alt wide" id="newc">+ New conversation</button><button type="button" class="alt wide" id="newg" disabled>+ New group</button></div>
-      <div id="rest"></div>
-      <div id="convs"><p class="muted">Searching …</p></div></div>`;
-  P.M.innerHTML = `<div class="box chatbox"><h2 id="chath">Inbox</h2><div id="arclist" class="chat"><p class="muted">Looking for your messages …</p></div></div>
-    <div class="box composer" id="msgbox">
-      <div id="towrap"><label for="to">To</label><input id="to" autocapitalize="none" spellcheck="false" placeholder="@name or ${NAME} address"><p class="msg muted small" id="tom"></p></div>
-      <label for="tx" class="sr">Message</label><textarea id="tx" rows="3" maxlength="7000" placeholder="Write a message …"></textarea>
-      <div class="row"><button type="button" id="snd" disabled>Send</button><span class="muted small grow">Encrypted on the ${NAME} chain; only the recipient can read it. Small fee in ${UNIT}.</span></div>
-      <p class="wait small note hidden" id="needs"></p></div>`;
-  P.R.innerHTML = '<div id="peer"></div><div class="box" id="annbox"></div>';
-  $('#to').value = draft.to;
-  $('#to').oninput = () => { draft.to = $('#to').value; checkTo(); };
-  // je Gespraech ein eigener Entwurf: was fuer A geschrieben ist, geht nie an B (E10)
-  $('#tx').oninput = () => { const t = $('#tx'); if (t.value) talks.set(t.dataset.at || '', t.value); else talks.delete(t.dataset.at || ''); };
-  $('#tx').onkeydown = (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('#snd').click(); } };
-  $('#cq').oninput = () => { query = $('#cq').value; showList(); };
-  $('#newg').onclick = () => { conv = null; composeNew = false; makeGroup = true; showList(); X.showPanel('M'); $('#gn')?.focus(); };
-  $('#newc').onclick = () => { conv = null; makeGroup = false; composeNew = true; showList(); X.showPanel('M'); $('#to').value = draft.to = ''; $('#to').focus(); };
-  $('#snd').onclick = async () => { sending = true; $('#snd').disabled = true; try { await run($('#msgbox'), send); } finally { sending = false; canWrite(); } };
-  ownKey();
-  canWrite();
-  const list = $('#arclist'), draw = () => { showList(); checkTo(); if (jump) $('#tx').focus(); jump = false; };
-  if (!S.first) draw();   // sofort, was der Tab schon weiss; das Neue kommt still dazu (E19)
-  try { await poll(); } catch (e) { if (S.first && list.isConnected) put(list, `<p class="msg wait">${esc(e.message)}</p>`); return; }
-  if (list.isConnected) draw();
-}
-/** Schreiben kostet eine kleine Gebuehr: Knoepfe und Satz nach dem, was gerade da ist */
-function canWrite() {
-  const p = $('#needs'), t = why(`To write you need some ${UNIT} (Wallet → First steps).`);
-  if (!p || sending) return;
-  $('#snd').disabled = $('#newg').disabled = !!t;
-  p.textContent = t;
-  p.classList.toggle('hidden', !t);
-}
-
-// Rechts unten: der eigene Schluessel, einmal veroeffentlicht
-function ownKey() {
-  const el = $('#annbox'), a = arc();
-  if (!el || el.querySelector('.ask')) return;
-  const need = why(`You need some ${UNIT} for the fee first (Wallet → First steps).`), state = keyOn() ? 'on' : announced ? 'wait' : 'off';
-  if (!put(el, `<h2>Messenger</h2>${state === 'on' ? `<p class="msg ok">On – people write to ${a.tag ? `@${esc(a.tag)}` : 'your ARCADE address (claim an @name to be found by name)'}.</p>`
-    : state === 'wait' ? '<p class="msg wait">Your key is on its way – with the next block people can write to you.</p>'
-      : `${a.msgkey ? '<p class="msg wait">Another messenger key is published for your address. This page cannot read messages sealed to that one.</p>' : '<p class="muted">So that people can write to you, publish your messenger key on the chain once.</p>'}
-        <div class="row"><button type="button" id="ann" ${need ? 'disabled' : ''}>${a.msgkey ? 'Publish my key' : 'Turn on messenger'}</button></div>${need ? `<p class="wait small note">${esc(need)}</p>` : ''}`}`)) return;
-  if ($('#ann')) $('#ann').onclick = () => run(el, async (box) => {
-    // "arcm" 01 03 Schluessel 01 eigene Adresse: damit faengt der Eintrag an, dahinter steht das Profil
-    const start = `${DATA}${hexOf('arcm')}0103${mk().pubkey}01${C.bytesToHex((await key()).h160)}`;
-    const ok = (s) => s.startsWith('6a') && [4, 6, 8].includes(s.indexOf(start));
-    if (!await write(box, 'announce', { pubkey: mk().pubkey }, ok, 'Publish your messenger key?', [['Key', `${mk().pubkey.slice(0, 16)}…`]], 'Publish')) return;
-    announced = true;
-    X.toast('Sent – from the next block on, people can write to you.');
-    ownKey();
-  });
-}
-
 const NOT_FOUND = 'is not in the messenger: no such name, or it is not turned on there';
-function checkTo() {
-  const el = $('#tom'), v = $('#to')?.value.trim();
-  if (!el) return;
-  const k = v ? find(v) : null;
-  el.className = `msg ${!v ? 'muted' : k ? 'ok' : 'err'} small`;
-  el.textContent = !v || S.first ? '' : k ? `${k.tag ? `@${k.tag}` : k.address} found ✓` : `${v} ${NOT_FOUND}.`;
+/** Leute (und Gruppen) aus dem, was der Browser schon hat: Adressbuch, Gespraeche, alle mit Messenger */
+function seek(q) {
+  const out = new Map(), add = (p, sub, name) => { const peer = peerOf(p); if (!out.has(peer) && peer !== mk().pubkey) out.set(peer, { peer, address: p.address, name, full: p.tag ? `@${p.tag}` : '', sub }); };
+  const has = (...l) => l.some((t) => t && t.toLowerCase().includes(q));
+  for (const c of contactRows()) if (has(c.name, c.tag) && (c.address || c.tag)) { if (!known.has(c.address)) known.set(c.address, { address: c.address, tag: c.tag }); add(c, [c.tag && `@${c.tag}`, 'in your address book'].filter(Boolean).join(' · '), c.name); }
+  for (const p of new Set(rows().map((r) => r.peer))) {
+    if (isGroup(p)) { const g = S.book.find(p.slice(2)); if (g && has(g.name)) out.set(p, { peer: p, name: g.name, sub: 'group' }); continue; }
+    const x = person(p);
+    if (x && has(x.tag)) add(x, 'you have written before', label(p));
+  }
+  for (const k of S.keys.filter((x) => has(x.tag)).sort((a, b) => b.tag.startsWith(q) - a.tag.startsWith(q) || a.tag.localeCompare(b.tag))) add(k, 'in the Arcade network', `@${k.tag}`);
+  return [...out.values()];
+}
+/** Ein ganzer Name, den die Liste nicht kennt: gibt es die Person, laesst sich wenigstens ihre Karte zeigen */
+async function full(q) {
+  const k = find(q);
+  if (k) return { peer: k.pubkey };
+  let p = null;
+  try { p = await get('profile', { who: q }); } catch { /* niemand */ }
+  if (!p?.address) return { why: `${q} ${NOT_FOUND}.` };
+  known.set(p.address, { ...known.get(p.address), ...p });
+  return { peer: `p:${p.address}` };
 }
 
 const PARTS = 10;   // mehr Eintraege je Fassung sendet auch arcade-v1 nicht
-async function send(box) {
-  const body = $('#tx').value.trim(), to = $('#to').value.trim(), toKey = conv && !composeNew ? conv : null, at = talk();
-  // gesendet: dieser Entwurf ist fertig; wer inzwischen woanders schreibt, behaelt dort seinen Text
-  const done = () => { talks.delete(at); if ($('#tx')?.dataset.at === at) $('#tx').value = ''; };
-  if (!toKey && !to) return X.msg(box, 'To whom? Please enter an @name.');
-  if (!body) return X.msg(box, 'Please write a message.');
-  if (isGroup(toKey)) {
-    const ids = await groupSay(box, group(toKey.slice(2)), body);
-    if (ids) { done(); X.toast(ids.length > 1 ? 'Sent – arrives with the next block.' : 'Sent.'); }
-    return showList();
-  }
+const tooLong = () => new Error('The message is too long – please split it.');
+/** Eine Nachricht versiegeln: fuer den anderen und als eigene Kopie */
+function sealed(p, body) {
+  const me = mk(), self = p.pubkey === me.pubkey, theirs = M.sealTo(me, p.pubkey, M.plain(body)), copy = self ? [] : M.sealTo(me, me.pubkey, M.copyBody(body, p.pubkey, p.address));
+  if (theirs.length > PARTS || copy.length > PARTS) throw tooLong();
+  return { self, theirs, copy, list: [...theirs, ...copy] };
+}
+// Der eigene Schluessel: ohne ihn kann niemand antworten. Wer noch keinen hat, schaltet ihn mit seiner ersten Nachricht ein, in derselben Karte (E21)
+const off = () => !keyOn() && !announced;
+const TURNS_ON = { text: 'This also turns on your messenger, so that people can write back.' };
+/** "arcm" 01 03 Schluessel 01 eigene Adresse: damit faengt der Eintrag an, dahinter steht das Profil */
+const keyRecord = (k) => { const start = `${DATA}${hexOf('arcm')}0103${mk().pubkey}01${C.bytesToHex(k.h160)}`; return (s) => s.startsWith('6a') && [4, 6, 8].includes(s.indexOf(start)); };
+let dues = null;   // {rate, fee}: was das Einschalten zu diesem Satz kostet
+async function dueFor(rate) {
+  if (dues?.rate !== rate) { const k = await key(), o = await post('announce', { pubkey: mk().pubkey, rate }); dues = { rate, fee: sign(o, k, keyRecord(k), rate).fee }; }
+  return dues.fee;
+}
+async function turnOn(box, k, rate) {
+  X.msg(box, 'Turning on your messenger …', 'wait');
+  const o = await post('announce', { pubkey: mk().pubkey, rate });
+  await sendTx(box, { offer: o.offer, hex: sign(o, k, keyRecord(k), rate).hex });
+  announced = true;
+}
+async function quote(peer, body, rate) {
+  const list = isGroup(peer) ? S.book.say(group(peer.slice(2)), body).payloads : sealed(person(peer) || {}, body).list;
+  const q = await post('quote', { payloads: list, rate });
+  return { fee: q.fee + (off() ? await dueFor(rate) : 0), about: list.length > 1 || off() };
+}
+/** -> true, wenn es hinausging. Gefragt wird, wenn talk.js es will, der Text nicht in einen Eintrag passt oder der Messenger mit angeht */
+async function send(box, peer, body, { fee, ask }) {
+  if (isGroup(peer)) return !!await groupSay(box, group(peer.slice(2)), body, { fee, ask });
   X.msg(box, 'Encrypting …', 'wait');
   await poll();   // den neuesten Schluessel nehmen
-  const p = toKey ? person(toKey) : find(to);
-  if (!p) return X.msg(box, toKey ? 'This sender has not published a key – an answer is not possible.' : `${to} ${NOT_FOUND}.`);
-  const me = mk(), self = p.pubkey === me.pubkey, who = self ? 'yourself' : p.tag ? `@${p.tag}` : p.address;
-  const theirs = M.sealTo(me, p.pubkey, M.plain(body)), copy = self ? [] : M.sealTo(me, me.pubkey, M.copyBody(body, p.pubkey, p.address));
-  if (theirs.length > PARTS || copy.length > PARTS) return X.msg(box, 'The message is too long – please split it.');
-  const list = [...theirs, ...copy], k = await key(), fee = await K.feeFor(NET, {});
-  for (let ok = 'again'; ok === 'again';) {
-    const q = await post('quote', { payloads: list, rate: fee.rate });
+  const p = person(peer);
+  if (!p) throw new Error('This sender has not published a messenger key, so there is no way to answer.');
+  const { self, theirs, copy, list } = sealed(p, body), name = self ? 'yourself' : p.tag ? `@${p.tag}` : p.address, k = await key(), turn = !self && off();
+  for (let ok = ask || turn || theirs.length > 1 || copy.length > 1 ? 'again' : true; ok === 'again';) {
+    const q = await post('quote', { payloads: list, rate: fee.rate }), also = turn ? await dueFor(fee.rate) : 0;
     X.msg(box, '', 'muted');
-    ok = await K.askFee(fee, (f) => X.confirmCard(box, `Send message to ${who}?`, [['Chain', `${NAME} (testnet)`], ['Length', `${[...body].length} characters`],
-      ['Transactions', self ? String(list.length) : `${list.length} (${theirs.length} for ${who}, ${copy.length} as your own copy)`], ['Fee', `about ${pep(q.fee)} ${UNIT}`]], 'Send', { chain: NET, fee: f }));
-    if (!ok) return X.msg(box, 'Cancelled. Nothing was sent.', 'muted');
+    ok = await K.askFee(fee, (x) => X.confirmCard(box, `Send message to ${name}?`, [['Chain', `${NAME} (testnet)`], ['Length', `${[...body].length} characters`], ['Fee', `about ${pep(q.fee + also)} ${UNIT}`]], 'Send',
+      { chain: NET, fee: x, more: turn ? TURNS_ON : null, details: [['Transactions', self ? String(list.length) : `${list.length + (turn ? 1 : 0)} (${theirs.length} for ${name}, ${copy.length} as your own copy${turn ? ', 1 for the messenger' : ''})`]] }));
+    if (!ok) { X.msg(box, 'Cancelled. Nothing was sent.', 'muted'); return false; }
   }
   const ids = [], end = K.begin('Sending a message …');
   try {
+    if (turn) await turnOn(box, k, fee.rate);
     for (const payload of list) {
-      X.msg(box, `Sending ${ids.length + 1} of ${list.length} …`, 'wait');
+      X.msg(box, list.length > 2 ? `Sending ${ids.length + 1} of ${list.length} …` : 'Sending …', 'wait');
       ids.push(await piece(box, payload, k, fee.rate));
     }
   } catch (e) {
-    if (ids.length < theirs.length) throw new Error(ids.length ? `Only ${ids.length} of ${list.length} transactions went out, so ${who} cannot read the message. ${e.message}` : e.message);
-    X.toast(`Sent to ${who}, but your own copy did not go out completely (${e.message}): only this tab shows the message.`, 'err');
+    if (ids.length < theirs.length) throw new Error(ids.length ? `Only ${ids.length} of ${list.length} transactions went out, so ${name} cannot read the message. ${e.message}` : e.message);
+    X.toast(`Sent to ${name}, but your own copy did not go out completely (${e.message}): only this tab shows the message.`, 'err');
   } finally { end(); }
   // v1 fuehrt Gesendetes unter der ersten Transaktion der eigenen Kopie
-  S.sent.push({ id: (self ? ids[0] : ids[theirs.length]) || ids[0], peer: p.pubkey, text: body });
-  done();
-  X.msg(box, '', 'muted');
-  X.toast(`Sent to ${who}${theirs.length > 1 ? ' – arrives with the next block' : ''}.`);   // eine lange liest der andere erst aus den Bloecken
-  draft.to = '';
-  if (at === '+' && talk() === '+') { composeNew = false; conv = p.pubkey; if ($('#to')) $('#to').value = ''; }
-  showList();
+  S.sent.push({ id: (self ? ids[0] : ids[theirs.length]) || ids[0], peer: p.pubkey, at: p.address, text: body, t: Math.floor(Date.now() / 1000) });
+  return true;
 }
 
-function showList() {
-  const el = $('#arclist');
-  if (!el) return;
-  const rows = all(), by = new Map(), gs = S.book?.groups() || [];
-  if (isGroup(conv) && !gs.some((g) => `g:${g.root}` === conv)) conv = null;   // ausgetreten
-  for (const g of gs) by.set(`g:${g.root}`, { n: 0, last: null, unseen: S.unseen.has(`g:${g.root}`) ? 1 : 0 });
-  for (const r of rows) { const c = by.get(r.peer) || { n: 0, last: r, unseen: 0, from: r.from }; c.last ||= r; c.n++; if (S.unseen.has(r.id)) c.unseen++; by.set(r.peer, c); }
-  if (conv && !composeNew) { for (const r of rows) if (r.peer === conv) S.unseen.delete(r.id); S.unseen.delete(conv); }   // angesehen
-  const q = query.trim().toLowerCase(), names = new Map([...by].map(([p, c]) => [p, label(p, c.from)])), cv = $('#convs');
-  const list = [...by].filter(([p, c]) => !q || names.get(p).toLowerCase().includes(q) || (c.last?.text || '').toLowerCase().includes(q));
-  if (put(cv, by.size
-    ? `<div class="list convs" data-keys><button type="button" class="li conv ${conv || composeNew ? '' : 'on'}" data-k="" data-w=""><span><b>Inbox</b><span class="muted small">all messages</span></span><span class="tag">${rows.length}</span></button>${list.map(([p, c]) => `<button type="button" class="li conv ${conv === p && !composeNew ? 'on' : ''} ${c.unseen && conv !== p ? 'new' : ''}" data-k="${esc(p)}" data-w="${esc(p)}"><span><b>${esc(names.get(p))}</b><span class="muted small">${esc(c.last ? c.last.text.slice(0, 40) : 'group, nothing written yet')}</span></span><span class="tag">${c.unseen && conv !== p ? `${c.unseen} new` : c.n}</span></button>`).join('')}</div>
-      ${list.length ? '' : '<p class="muted small">No conversation matches the search.</p>'}`
-    : '<div class="empty"><p class="muted">No conversations yet.</p><p class="muted small">Write to someone – with “+ New conversation”.</p></div>')) cv.querySelectorAll('.conv').forEach((b) => { b.onclick = () => { conv = b.dataset.w || null; composeNew = makeGroup = false; showList(); X.showPanel('M'); if (conv) $('#tx')?.focus(); }; });
-  const chat = !!conv && !composeNew;
-  $('#chath').textContent = makeGroup ? 'New group' : composeNew ? 'New conversation' : chat ? names.get(conv) || label(conv) : 'Inbox';
-  $('#towrap').classList.toggle('hidden', chat);
-  $('#msgbox').classList.toggle('hidden', makeGroup);
-  restBox();
-  const tx = $('#tx'), at = talk(), other = tx.dataset.at !== at;
-  if (other) { tx.dataset.at = at; tx.value = talks.get(at) || ''; }
-  if (makeGroup) { el.classList.remove('thread'); if (!$('#gform')) groupForm(el); peer(false); return; }
-  // ein neues Gespraech beginnt unten; wer weiter oben liest, bleibt dort (LW3)
-  const { M: pane } = X.P, down = other || pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
-  const show = chat ? rows.filter((r) => r.peer === conv).reverse() : composeNew ? [] : rows;
-  el.classList.toggle('thread', chat);
-  if (composeNew) put(el, '<p class="muted">To whom? Enter an @name below and start writing.</p>');
-  else if (!show.length) put(el, '<div class="empty"><p>No messages yet.</p><p class="muted">Write to someone – with “+ New conversation”. When someone writes to you, it shows up here.</p></div>');
-  else if (put(el, show.map((r) => `<div class="m ${r.in ? 'in' : 'out'}">${chat ? (isGroup(conv) && r.in ? `<div class="mh"><b>${esc(label(r.who, r.from))}</b></div>` : '') : `<div class="mh"><b>${isGroup(r.peer) ? `${r.in ? `${esc(label(r.who, r.from))} in` : 'to the group'} ` : r.in ? 'from ' : 'to '}${esc(names.get(r.peer))}</b></div>`}
-      <div class="mt">${r.kind && r.kind !== 'line' ? `<i>${esc(r.text)}</i>` : esc(r.text)}${r.file ? `<p class="muted">[Attachment: ${esc(r.file.name)} – cannot be opened here yet]</p>` : ''}</div>
-      <div class="mw">${esc(r.when)}${chat ? '' : ` · <button type="button" class="link op" data-w="${esc(r.peer)}">${r.in && !isGroup(r.peer) ? 'Reply' : 'Open'}</button>`}</div></div>`).join(''))) {
-    el.querySelectorAll('.op').forEach((b) => { b.onclick = () => { conv = b.dataset.w; showList(); $('#tx')?.focus(); }; });
-  }
-  if (chat && down) requestAnimationFrame(() => { pane.scrollTop = pane.scrollHeight; });
-  peer(chat);
-  X.stats([['Conversations', String(by.size), ''], ['Unread', String([...by.values()].reduce((n, c) => n + c.unseen, 0)), ''], ['Messenger', keyOn() ? 'on' : announced ? 'soon' : 'off', '']]);
+/** Rechts unten: der eigene Schluessel, einmal veroeffentlicht. `small`: ein Gespraech ist offen, dann nur, solange etwas fehlt */
+function own(el, small = false) {
+  const a = arc(), state = keyOn() ? 'on' : announced ? 'wait' : 'off', need = why(`You need some ${UNIT} for the fee first (Wallet → First steps).`);
+  el.classList.toggle('hidden', small && state === 'on');
+  if (el.querySelector('.ask')) return;
+  if (!put(el, `<h2>Messenger</h2>${state === 'on' ? `<p class="msg ok">On – people write to ${a.tag ? `@${esc(a.tag)}` : 'your ARCADE address (claim an @name to be found by name)'}.</p>`
+    : state === 'wait' ? '<p class="msg wait">Your key is on its way – with the next block people can write to you.</p>'
+      : `${a.msgkey ? '<p class="msg wait">Another messenger key is published for your address. This page cannot read messages sealed to that one.</p>' : '<p class="muted">Nobody can write to you yet. It turns on with your first message, or here.</p>'}
+        <div class="row"><button type="button" class="alt" id="ann" ${need ? 'disabled' : ''}>${a.msgkey ? 'Publish my key' : 'Turn on messenger'}</button></div>${need ? `<p class="wait small note">${K.way(need)}</p>` : ''}`}`)) return;
+  if ($('#ann')) $('#ann').onclick = () => run(el, async (box) => {
+    if (!await write(box, 'announce', { pubkey: mk().pubkey }, keyRecord(await key()), 'Turn on your messenger?', [['What happens', 'your messenger key is written to the chain once, so people can write to you']], 'Turn on')) return;
+    announced = true;
+    X.toast('Sent – from the next block on, people can write to you.');
+    own(el, small);
+  });
 }
 
-// Rechts oben: das Gegenueber
-function peer(chat) {
-  const el = $('#peer');
-  if (chat && isGroup(conv)) return groupPanel(el, S.book.find(conv.slice(2)));
-  el.dataset.g = '';
-  if (!chat) { put(el, '<div class="box"><h2>Contact</h2><p class="muted">Pick a conversation – this shows who you are writing with.</p></div>'); return; }
-  const last = all().find((r) => r.peer === conv), p = person(conv, last?.from), self = conv === mk().pubkey;
-  if (put(el, `<div class="box"><h2>Contact</h2><p class="name small-name">${esc(label(conv, last?.from))}</p>
-    <div class="kv">${p ? `<b>Address</b><span class="mono small brk">${esc(p.address)}</span>` : ''}<b>Key</b><span class="mono small brk">${esc(conv.slice(0, 16))}…</span>
-    <b>Messenger</b><span>${p ? '<span class="tag ok">on</span>' : '<span class="muted small">no key published – you cannot answer</span>'}</span></div>
-    ${p && !self ? `<div class="row"><button type="button" class="alt" id="paypeer">Send ${UNIT} to ${esc(label(conv, last?.from))}</button></div>` : ''}</div>`) && $('#paypeer')) $('#paypeer').onclick = () => X.pay(p.tag ? `@${p.tag}` : p.address);
-}
+export const messenger = { id: 'a', chain: NET, unit: UNIT, hint: 'To write to someone, type their @name above.', poll, quick, ready: () => !S.first, rows, label, short, who, find: seek, full, quote, send, own,
+  rooms: () => groups().map((g) => ({ peer: `g:${g.root}`, name: g.name, by: g.by, own: g.by.key === mk().pubkey })),
+  name: (q) => (/^@[a-z0-9_]{2,24}$/i.test(q) ? q.toLowerCase() : /^[1-9A-HJ-NP-Za-km-z]{26,40}$/.test(q) && /\d/.test(q) ? q : ''),
+  why: () => why(`To write you need some ${UNIT} for the fee (Wallet → First steps).`), knows: (address) => !!contactOf(address, S.keys.find((k) => k.address === address)?.tag),
+  state: () => (keyOn() ? 'on' : announced ? 'soon' : 'off'), group: (el, peer) => groupPanel(el, S.book.find(peer.slice(2))), make: (el) => groupForm(el), pick: (peer) => invitee(peer), rest: () => restBox() };
 
 // ------------------------------------------------------------------ Viele Eintraege hintereinander
 // Die Chain nimmt nur 25 unbestaetigte Transaktionen eines Absenders hintereinander. Mehr geht in Schueben hinaus, der naechste
@@ -489,23 +429,25 @@ async function push(box, task, ids) {
   X.msg(box, '', 'muted');
   return ids;
 }
-/** Karte mit den Gesamtkosten, dann senden. -> txids oder null (abgebrochen) */
-async function transmit(box, task, title, lines, yes) {
+/** Karte mit den Gesamtkosten, dann senden. -> txids oder null (abgebrochen). `ask` false: eine kurze Zeile in eine Gruppe, in der man schon schrieb (E11) */
+async function transmit(box, task, title, lines, yes, { fee = {}, ask = true } = {}) {
   if (S.rest) throw new Error('Something from before has not gone out completely yet – please send the rest first (Messages).');
   X.msg(box, 'Encrypting …', 'wait');
-  await key();
-  const n = task.payloads.length, parts = batches(task.payloads), blocks = parts.length, fee = await K.feeFor(NET, {});
-  let cost;
-  for (let ok = 'again'; ok === 'again';) {
+  const k = await key(), n = task.payloads.length, parts = batches(task.payloads), blocks = parts.length, turn = off();
+  await K.feeFor(NET, fee);
+  let cost = 0;
+  for (let ok = ask || turn || n > 1 ? 'again' : true; ok === 'again';) {
     let have = 0;
-    cost = 0;
+    cost = turn ? await dueFor(fee.rate) : 0;
     for (const b of parts) { const q = await post('quote', { payloads: b, rate: fee.rate }); cost += q.fee; have = q.have; }
     if (have < cost) throw new Error(`Not enough ${UNIT}: about ${pep(cost)} needed, ${pep(have)} there. Nothing was sent.`);
     X.msg(box, '', 'muted');
-    ok = await K.askFee(fee, (f) => X.confirmCard(box, title, [['Chain', `${NAME} (testnet)`], ...lines, ['Transactions', blocks > 1 ? `${n}, over about ${blocks} blocks` : String(n)], ['Fee', `about ${pep(cost)} ${UNIT}`]], yes, { chain: NET, fee: f }));
+    ok = await K.askFee(fee, (f) => X.confirmCard(box, title, [['Chain', `${NAME} (testnet)`], ...lines, ...(blocks > 1 ? [['How', `${n} transactions, over about ${blocks} blocks`]] : []), ['Fee', `about ${pep(cost)} ${UNIT}`]], yes,
+      { chain: NET, fee: f, more: turn ? TURNS_ON : null, details: [['Transactions', String(n + (turn ? 1 : 0))]] }));
     if (!ok) { X.msg(box, 'Cancelled. Nothing was sent.', 'muted'); return null; }
   }
   task.rate = fee.rate;
+  if (turn) await turnOn(box, k, fee.rate);
   const ids = await push(box, task, []);
   return Object.assign(ids, { fee: cost });
 }
@@ -514,7 +456,7 @@ function restBox() {
   if (!el || el.querySelector('.msg.wait')) return;
   const left = r ? r.task.payloads.length - r.ids.length : 0;
   if (!put(el, r ? `<p class="note wait small">${left} transaction${left === 1 ? '' : 's'} for “${esc(r.task.g.name)}” did not go out.</p><div class="row tight"><button type="button" class="sm" id="restgo">Send the rest</button><button type="button" class="link" id="restno">Forget it</button></div>` : '') || !r) return;
-  $('#restgo').onclick = () => run(el, async (box) => { await push(box, r.task, r.ids); el._html = null; restBox(); X.toast('Everything is out now.'); showList(); });
+  $('#restgo').onclick = () => run(el, async (box) => { await push(box, r.task, r.ids); el._html = null; restBox(); X.toast('Everything is out now.'); T.draw(); });
   $('#restno').onclick = () => { S.rest = null; restBox(); };
 }
 
@@ -552,10 +494,8 @@ function members(list) {
 }
 const split = (t) => t.split(/[\s,;]+/).filter(Boolean);
 const people_ = (l) => l.map((m) => (m.tag ? `@${m.tag}` : m.address)).join(', ');
-/** Wer Zeilen dieser Gruppe lesen will, braucht seinen eigenen Schluessel auf der Chain: sonst kann ihn niemand einladen */
 export async function groupCreate(box, name, who, about = '') {
   const list = members(who), task = S.book.create(name, list, about, arc().tag);
-  if (!keyOn() && !announced) throw new Error('Please turn on the messenger first (Messages), so that others can answer you.');
   return await transmit(box, task, `Create the group “${task.g.name}”?`, [['Members', list.length ? `${people_(list)} and you` : 'only you for now']], 'Create') ? S.book.find(task.g.id) : null;
 }
 export async function groupAdd(box, g, who) {
@@ -570,51 +510,63 @@ export async function groupRemove(box, g, keys) {
   return await transmit(box, S.book.remove(g, keys), `Remove ${people_(gone)} from “${g.name}”?`, [['What happens', 'everyone left gets a new group key; what was written so far stays readable for those removed']], 'Remove') ? S.book.find(g.root) : null;
 }
 export const groupLeave = (box, g) => transmit(box, S.book.leave(g), `Leave “${g.name}”?`, [['Visible', 'the members see that you left']], 'Leave');
-export const groupSay = (box, g, t) => {
+export const groupSay = (box, g, t, how) => {
   const task = S.book.say(g, t);
-  if (task.payloads.length > PARTS) throw new Error('The message is too long – please split it.');
-  return transmit(box, task, `Send to “${g.name}”?`, [['Text', t.length > 200 ? `${t.slice(0, 200)}…` : t], ['Members', String(g.members.length - g.left.size)]], 'Send');
+  if (task.payloads.length > PARTS) throw tooLong();
+  return transmit(box, task, `Send to “${g.name}”?`, [['Text', t.length > 200 ? `${t.slice(0, 200)}…` : t], ['Members', String(g.members.length - g.left.size)]], 'Send', how);
 };
 
+/** Eine neue Gruppe: ein Feld, der Name. Leute aus Adressbuch und Gespraechen tippt man an, alle anderen findet das Suchfeld links */
 function groupForm(el) {
   el._html = null;
-  el.innerHTML = `<div id="gform"><p class="muted">A group has its own key: only its members can read what is written in it. They all need an @name and the messenger turned on.</p>
-    <label for="gn">Name of the group</label><input id="gn" maxlength="60">
-    <label for="gw">Members</label><input id="gw" autocapitalize="none" spellcheck="false" placeholder="@name, @name …"><p class="msg muted small" id="gwm"></p>
-    ${S.contacts.length ? `<div class="row tight" id="gpick">${contactRows().filter((c) => c.tag && find(`@${c.tag}`)).slice(0, 20).map((c) => `<button type="button" class="alt sm" data-t="@${esc(c.tag)}">+ ${esc(c.name)}</button>`).join('')}</div>` : ''}
-    <label for="gd">Description (optional)</label><textarea id="gd" rows="2" maxlength="500"></textarea>
+  el.innerHTML = `<div id="gform"><label for="gn">Name of the group</label><input id="gn" maxlength="60">
+    <h3>People</h3><div class="chips" id="gpick"></div><p class="muted small">Someone else? <button type="button" class="link" id="gfind">Search for them</button> and tap their name.</p>
+    <details><summary>More</summary><label for="gd">Description</label><textarea id="gd" rows="2" maxlength="500"></textarea></details>
+    <p class="muted small">Only the members can read what is written here. You can add people later, too.</p>
     <div class="row"><button type="button" id="gmk">Create group</button><button type="button" class="alt" id="gno">Cancel</button></div></div>`;
-  const check = () => {
-    const l = split($('#gw').value), bad = l.filter((w) => !find(w)), m = $('#gwm');
-    m.className = `msg ${bad.length ? 'err' : l.length ? 'ok' : 'muted'} small`;
-    m.textContent = bad.length ? `${bad.join(', ')} ${bad.length > 1 ? 'are' : 'is'} not in the messenger` : l.length ? `${l.length} found ✓` : 'You can add people later, too.';
-  };
-  check();
-  $('#gw').oninput = check;
-  el.querySelectorAll('#gpick button').forEach((b) => { b.onclick = () => { const l = split($('#gw').value); if (!l.includes(b.dataset.t)) l.push(b.dataset.t); $('#gw').value = l.join(', '); check(); }; });
-  $('#gno').onclick = () => { makeGroup = false; showList(); };
+  picks();
+  $('#gfind').onclick = () => { X.showPanel('L'); $('#cq').focus(); };
+  $('#gn').onkeydown = (e) => { if (e.key === 'Enter') $('#gmk').click(); };
+  $('#gno').onclick = () => { crew.clear(); T.made(''); };
   $('#gmk').onclick = () => run(el.closest('.box'), async (box) => {
-    const g = await groupCreate(box, $('#gn').value, split($('#gw').value), $('#gd').value);
+    if (!$('#gn').value.trim()) { $('#gn').focus(); throw new Error('Please give the group a name.'); }
+    const g = await groupCreate(box, $('#gn').value, [...crew.keys()].map((p) => person(p)?.address), $('#gd').value);
     if (!g) return;
-    makeGroup = false; conv = `g:${g.root}`;
+    crew.clear();
     X.toast(`“${g.name}” is on its way – the others see it with the next block.`);
-    showList();
+    T.made(`g:${g.root}`);
   });
+}
+/** Wer zur Wahl steht: erst die, mit denen man zuletzt schrieb, dann das Adressbuch, dazu die eben gesuchten */
+function picks() {
+  const el = $('#gpick'), all = new Map(crew);
+  if (!el) return;
+  for (const r of rows()) if (!isGroup(r.peer) && r.peer !== mk().pubkey && person(r.peer)?.tag && !T.hidden(person(r.peer).address)) all.set(r.peer, short(r.peer));
+  for (const c of contactRows()) { const k = c.address && S.keys.find((x) => x.address === c.address); if (k && k.pubkey !== mk().pubkey && !T.hidden(k.address)) all.set(k.pubkey, c.name); }
+  if (put(el, [...all].slice(0, 40).map(([p, n]) => `<button type="button" class="${crew.has(p) ? 'on' : ''}" aria-pressed="${crew.has(p)}" data-p="${esc(p)}">${crew.has(p) ? '✓ ' : ''}${esc(n)}</button>`).join('') || '<span class="muted small">Nobody yet. Search for people first.</span>'))
+    el.querySelectorAll('button').forEach((b) => { b.onclick = () => { if (crew.has(b.dataset.p)) crew.delete(b.dataset.p); else crew.set(b.dataset.p, short(b.dataset.p)); picks(); }; });
+}
+/** Ein Treffer des Suchfelds, waehrend das Formular offen ist */
+function invitee(peer) {
+  if (!person(peer)) { X.toast(`${label(peer)} has not turned on the messenger yet, so they cannot be in a group.`, 'wait'); return; }
+  crew.set(peer, short(peer)); picks();
 }
 /** Rechts: Mitglieder und was man mit der Gruppe tun kann */
 function groupPanel(el, g) {
   const boss = isAdmin(g), list = g.members.filter((m) => !g.left.has(m.address)), can = rich();
   const sum = JSON.stringify([g.id, list, g.v1, boss, can, S.keys.length, S.contacts.length]);
   // nichts Neues, oder hier hat jemand etwas angefangen: stehen lassen
-  if (el.dataset.g === sum || el.querySelector('.ask') || (el.dataset.g && el.dataset.root === g.root && K.typedIn(el))) return;
+  if ((el.dataset.g === sum && $('#gbox')) || el.querySelector('.ask') || (el.dataset.g && el.dataset.root === g.root && $('#gbox') && K.typedIn(el))) return;
   el.dataset.g = sum; el.dataset.root = g.root; el._html = null;
   el.innerHTML = `<div class="box" id="gbox"><h2>Group <span class="hx">${list.length}</span></h2><p class="name small-name">${esc(g.name)}</p>${g.v1.description ? `<p class="pbio">${esc(g.v1.description)}</p>` : ''}
-    <div class="list">${list.map((m) => `<div class="li"><span>${esc(m.key === mk().pubkey ? `${arc().tag ? `@${arc().tag}` : 'You'}` : label(m.key, m.address))}${m.key === mk().pubkey ? ' <span class="tag">you</span>' : ''}${G.isAdmin(g, m.key) ? ' <span class="tag ok">admin</span>' : ''}</span>${boss && m.key !== mk().pubkey ? `<button type="button" class="link grm" data-k="${m.key}" ${can ? '' : 'disabled'}>Remove</button>` : ''}</div>`).join('')}</div>
+    <div class="list">${list.map((m) => `<div class="li"><span>${m.key === mk().pubkey ? esc(arc().tag ? `@${arc().tag}` : 'You') : `<button type="button" class="link gwho" data-k="${m.key}" data-at="${esc(m.address)}">${esc(label(m.key, m.address))}</button>`}${m.key === mk().pubkey ? ' <span class="tag">you</span>' : ''}${G.isAdmin(g, m.key) ? ' <span class="tag ok">admin</span>' : ''}</span>${boss && m.key !== mk().pubkey ? `<button type="button" class="link grm" data-k="${m.key}" ${can ? '' : 'disabled'}>Remove</button>` : ''}</div>`).join('')}</div>
     <label for="gadd">Add people</label><div class="inrow"><input id="gadd" autocapitalize="none" spellcheck="false" placeholder="@name"><button type="button" class="alt sm" id="gago" ${can ? '' : 'disabled'}>Add</button></div>
     ${boss ? `<details><summary>Description</summary><textarea id="gdesc" rows="3" maxlength="500" aria-label="Description">${esc(g.v1.description)}</textarea><div class="row"><button type="button" class="alt sm" id="gds" ${can ? '' : 'disabled'}>Save description</button></div></details>` : ''}
-    <div class="row"><button type="button" class="alt" id="gout" ${can ? '' : 'disabled'}>Leave group</button></div></div>`;
+    <div class="row"><button type="button" class="alt" id="gout" ${can ? '' : 'disabled'}>Leave group</button><button type="button" class="alt" id="ghide">Hide</button></div></div>`;
   K.remember(el);
-  const box = $('#gbox'), redo = () => { el.dataset.g = ''; showList(); };
+  const box = $('#gbox'), redo = () => { el.dataset.g = ''; T.draw(); };
+  el.querySelectorAll('.gwho').forEach((b) => { b.onclick = () => X.person(who(b.dataset.k, b.dataset.at)); });
+  $('#ghide').onclick = () => { T.hide(`g:${g.root}`, g.name); X.toast(`“${g.name}” is hidden. “Hidden people” brings it back.`); };
   el.querySelectorAll('.grm').forEach((b) => { b.onclick = () => run(box, async () => { if (await groupRemove(box, g, [b.dataset.k])) { X.toast('Removed – everyone left gets the new key with the next block.'); redo(); } }); });
   $('#gago').onclick = () => run(box, async () => { await poll(); if (await groupAdd(box, S.book.find(g.root), split($('#gadd').value))) { X.toast('Invited – they see the group with the next block.'); redo(); } });
   $('#gadd').onkeydown = (e) => { if (e.key === 'Enter') $('#gago').click(); };
@@ -622,7 +574,7 @@ function groupPanel(el, g) {
     const description = $('#gdesc').value.trim();
     if (await transmit(box, S.book.update(g, { description }), `Change the description of “${g.name}”?`, [['Description', description || 'none']], 'Save')) { X.toast('Saved – the others see it with the next block.'); redo(); }
   });
-  $('#gout').onclick = () => run(box, async () => { if (await groupLeave(box, g)) { conv = null; X.toast(`You left “${g.name}”.`); redo(); } });
+  $('#gout').onclick = () => run(box, async () => { if (await groupLeave(box, g)) { X.toast(`You left “${g.name}”.`); redo(); } });
 }
 
 // ------------------------------------------------------------------ Adressbuch (A:// Eintraege 4 und 5 auf ARCADE, wie arcade-v1)
@@ -674,7 +626,7 @@ export const payTo = (chain, to) => get('payto', { chain, to: to.trim() });
 // Alles davon ist oeffentlich und steht auf der Chain. Entwuerfe und Gesuchtes bleiben in diesem Tab.
 let F = null;        // {me: Profil, follows: {following, followers}}
 let form = null;     // was gerade bearbeitet wird: {name, bio, url, picture}
-let seen = '';       // wen die rechte Seite zeigt (Adresse), leer: das eigene Profil
+let seen = null;     // wen die rechte Seite zeigt, wie personOf sie nennt; null: man selbst
 const pics = new Map();
 const pending = { follow: new Map(), profile: null };   // was auf den naechsten Block wartet; profile: die Fassung davor
 
@@ -694,64 +646,75 @@ export function pictureRecord(bytes, type) {
   const len = new Uint8Array(8); new DataView(len.buffer).setBigUint64(0, BigInt(bytes.length), true);
   return record(`${hexOf('ablb')}${C.bytesToHex(root)}${C.bytesToHex(len)}0000${hexOf(type)}`);
 }
-const typeOf = (b) => (b[0] === 0x89 && b[1] === 0x50 ? 'image/png' : b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg'
-  : b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45 ? 'image/webp' : b[0] === 0x47 && b[1] === 0x49 ? 'image/gif' : '');
-// die Seite erlaubt Bilder nur von sich selbst und als data: (CSP), nicht als blob:
-const dataUrl = (b, t) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(new Blob([b], { type: t })); });
 /** Bild eines Profils aus der Chain, sonst der Anfangsbuchstabe. Gezeigt wird nur, was wirklich ein Bild ist */
-function face(p, big) {
+export function face(p, big) {
   const id = p?.profile?.p || '', name = (p?.profile?.n || p?.tag || '?').replace(/^@/, '');
-  return `<span class="face${big ? ' big' : ''}" ${/^[0-9a-f]{64}$/.test(id) ? `data-pic="${id}"` : ''} aria-hidden="true">${esc([...name][0]?.toUpperCase() || '?')}</span>`;
+  return `<span class="face${big ? ' big' : ''}" ${/^([0-9a-f]{64}|new\d+)$/.test(id) ? `data-pic="${id}"` : ''} aria-hidden="true">${esc([...name][0]?.toUpperCase() || '?')}</span>`;
 }
-function faces(root) {
+export function faces(root) {
   root.querySelectorAll('.face[data-pic]').forEach(async (el) => {
     const id = el.dataset.pic;
     if (!pics.has(id)) {
       pics.set(id, fetch(`/r/git/blob/${id}`).then(async (r) => {
         if (!r.ok) throw new Error('no picture');
-        const b = new Uint8Array(await r.arrayBuffer()), t = typeOf(b);
+        const b = new Uint8Array(await r.arrayBuffer()), t = K.picType(b);
         if (!t || b.length > 2000000) throw new Error('no picture');
-        return dataUrl(b, t);
+        return K.dataUrl(b, t);
       }));
       pics.get(id).catch(() => pics.delete(id));
     }
     try { const src = await pics.get(id), img = new Image(); img.src = src; img.alt = ''; await img.decode(); el.replaceChildren(img); } catch { /* Buchstabe bleibt */ }
   });
 }
-const nameOf = (p) => p?.profile?.n || (p?.tag ? `@${p.tag}` : `${String(p?.address || '').slice(0, 12)}…`);
-const link = (u) => (/^https:\/\/[^\s"'<>]+$/.test(u || '') ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer nofollow">${esc(u)}</a>` : esc(u || ''));
-const fresh2 = (v) => ({ name: v?.n || '', bio: v?.b || '', url: v?.u || '', picture: v?.p || '' });
+export const nameOf = (p) => p?.profile?.n || (p?.tag ? `@${p.tag}` : `${String(p?.address || '').slice(0, 12)}…`);
+export const link = (u) => (/^https:\/\/[^\s"'<>]+$/.test(u || '') ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer nofollow">${esc(u)}</a>` : esc(u || ''));
+const fresh2 = (v) => ({ name: v?.n || '', bio: v?.b || '', url: v?.u || '', picture: v?.p || '', pic: null });
 
 export async function people() {
-  X.layout('people', ['My profile', 'People', 'Card'], 'M');
+  X.layout('people', ['My profile', 'People', 'Person'], seen ? 'R' : 'M');
   const { P } = X;
   P.L.innerHTML = '<div class="box" id="pform"><h2>My profile</h2><p class="muted">Loading …</p></div>';
   P.M.innerHTML = `<div class="box"><h2>Find people <span class="hx">${NAME}</span></h2><input id="pq" type="search" maxlength="60" autocapitalize="none" spellcheck="false" placeholder="Name or @name" aria-label="Search people"><div id="phits"></div></div>
     <div class="box" id="pbook"><h2>Address book</h2><p class="muted">Loading …</p></div><div class="box" id="pfol"><h2>Following</h2><p class="muted">Loading …</p></div><div class="box" id="pfan"><h2>Followers</h2><p class="muted">Loading …</p></div>`;
-  P.R.innerHTML = '<div class="box" id="pcard"><h2>Card</h2><p class="muted">Loading …</p></div><div class="box hidden" id="cbook"></div>';
+  P.R.innerHTML = '<div id="pcard"></div>';
   let t = null;
   $('#pq').oninput = () => { clearTimeout(t); t = setTimeout(hits, 350); };
   if (F) drawPeople();   // sofort der letzte Stand, das Neue kommt still dazu (E19)
   await loadPeople();
 }
-async function loadPeople() {
-  let f;
-  try { const [mine, follows] = await Promise.all([get('profile'), get('follows'), poll()]); f = { me: mine, follows }; } catch (e) {
-    if (!F && $('#pform')) put($('#pform'), `<h2>My profile</h2><p class="msg wait">${esc(e.message)}</p>`);
-    return;
-  }
-  // ein @name, den heute niemand haelt, hat keine Adresse: dann steht er selbst fuer den Eintrag
-  f.follows.following.forEach((p) => { p.address ||= `@${p.tag}`; });
-  F = f;
+/** Das eigene Profil und wem man folgt. Ein @name, den heute niemand haelt, hat keine Adresse: dann steht er selbst fuer den Eintrag */
+let asking = null;
+const loadMe = () => (asking ??= (async () => {
+  const s = S, [me, follows] = await Promise.all([get('profile'), get('follows')]);
+  if (s !== S) return;
+  follows.following.forEach((p) => { p.address ||= `@${p.tag}`; });
+  F = { me, follows };
   // was der Block inzwischen zeigt, ist nicht mehr unterwegs
   for (const [k, on] of pending.follow) if (F.follows.following.some((p) => p.address === k) === on) pending.follow.delete(k);
   if (pending.profile != null && F.me.versions > pending.profile) pending.profile = null;
+})().finally(() => { asking = null; }));
+async function loadPeople() {
+  try { await Promise.all([loadMe(), poll()]); } catch (e) {
+    if (!F && $('#pform')) put($('#pform'), `<h2>My profile</h2><p class="msg wait">${esc(e.message)}</p>`);
+    return;
+  }
   drawPeople();
+}
+const asked = new Map();   // Adresse -> wann zuletzt nach ihrem Profil gefragt wurde
+/** Fuer die Karte einer Person: ihr Profil, ob man ihr folgt. Was fehlt oder aelter als eine Minute ist, kommt nach, dann `then()` */
+export function about(p, then) {
+  const self = p.address === arc().address, s = S;
+  if (!F) loadMe().then(() => { if (s === S && F) then(); }, () => {});
+  if (!self && Date.now() - (asked.get(p.address) || 0) > 60e3) {
+    asked.set(p.address, Date.now());
+    get('profile', { who: p.address }).then((r) => { if (s !== S) return; known.set(p.address, { ...known.get(p.address), ...r }); then(); }, () => {});
+  }
+  return { ...(self ? F?.me : known.get(p.address)), follows: F && !self ? following(p.address) : null, wait: pending.follow.has(p.address) };
 }
 function drawPeople() {
   if (!$('#pform')) return;
   if (!inUse($('#pform'))) drawForm();
-  drawBook(); drawLists(); showCard(seen);
+  drawBook(); drawLists(); drawCard();
   X.stats([['Following', String(F.follows.following.length), ''], ['Followers', String(F.follows.followers.length), ''], ['Profile', F.me.height != null ? 'published' : 'none', '']]);
 }
 
@@ -762,16 +725,16 @@ function drawForm() {
   const head = F.me.height != null ? `<span class="hx">version ${F.me.versions}</span>` : '';
   if (!put(el, `<h2>My profile ${head}</h2>
     <div class="facerow">${face({ profile: { n: form.name, p: form.picture }, tag: arc().tag }, true)}<span><button type="button" class="alt sm" id="ppic" ${can ? '' : 'disabled'}>Choose picture</button>${form.picture ? ' <button type="button" class="link" id="pnop">Remove</button>' : ''}
-      <input type="file" id="pfile" accept="image/png,image/jpeg,image/webp" class="hidden"><span class="muted small"><br>Cut to a square and made small; kept on the chain for good.</span></span></div>
+      <input type="file" id="pfile" accept="image/png,image/jpeg,image/webp" class="hidden"><span class="muted small"><br>Cut to a square and made small. It goes out with your profile and stays on the chain for good.</span></span></div>
     <label for="pn">Display name</label><input id="pn" maxlength="64" value="${esc(form.name)}" placeholder="How people see you">
     <label for="pb">About</label><textarea id="pb" rows="4" maxlength="400" placeholder="A few words about you">${esc(form.bio)}</textarea>
     <label for="pu">Link</label><input id="pu" maxlength="200" inputmode="url" autocapitalize="none" spellcheck="false" value="${esc(form.url)}" placeholder="https://…">
     <div class="row"><button type="button" id="ppub" ${can ? '' : 'disabled'}>${F.me.height != null ? 'Publish changes' : 'Publish profile'}</button></div>
     ${pending.profile != null ? '<p class="wait small note">Your profile is on its way – it shows with the next block.</p>' : ''}
-    <p class="muted small">Public on the ${NAME} chain: everyone in the Arcade network can read it, and older versions stay readable.${can ? '' : ` ${esc(why(`Publishing needs some ${UNIT} for the fee (Wallet → First steps).`))}`}</p>`)) return;
+    <p class="muted small">Public on the ${NAME} chain: everyone in the Arcade network can read it, and older versions stay readable.${can ? '' : ` ${K.way(why(`Publishing needs some ${UNIT} for the fee (Wallet → First steps).`))}`}</p>`)) return;
   for (const [i, k] of [['pn', 'name'], ['pb', 'bio'], ['pu', 'url']]) $(`#${i}`).oninput = () => { form[k] = $(`#${i}`).value; };
   $('#ppic').onclick = () => $('#pfile').click();
-  if ($('#pnop')) $('#pnop').onclick = () => { form.picture = ''; drawForm(); };
+  if ($('#pnop')) $('#pnop').onclick = () => { form.picture = ''; form.pic = null; drawForm(); };
   $('#pfile').onchange = () => { const f = $('#pfile').files[0]; if (f) run(el, (box) => newPicture(box, f)); };
   $('#ppub').onclick = () => run(el, publish);
   faces(el);
@@ -789,27 +752,54 @@ async function newPicture(box, file) {
     if (bytes.length <= 30000) break;
   }
   if (bytes.length > 60000) throw new Error('This picture stays too large even when made small. Please take another.');
-  const want = pictureRecord(bytes, typeOf(bytes)), b64 = btoa(Array.from(bytes, (x) => String.fromCharCode(x)).join(''));
+  const type = K.picType(bytes), id = `new${++chosen}`;
   // 0.01 tARC je angefangenem kB kostet das Bild selbst, dazu die Netzgebuehr des Eintrags
-  const got = await write(box, 'picture', { b64 }, (s) => s === want, 'Put this picture on the chain?', [['Size', `${(bytes.length / 1000).toFixed(1)} kB`], ['Kept', 'for good, public']], 'Publish picture',
-    { send: 'picture', extra: Math.ceil(bytes.length / 1000) * 1000000 });
-  if (!got) return;
-  pics.set(got.blob, Promise.resolve(`data:${typeOf(bytes)};base64,${b64}`));
-  form.picture = got.blob;
+  form.pic = { id, record: pictureRecord(bytes, type), b64: btoa(Array.from(bytes, (x) => String.fromCharCode(x)).join('')), url: await K.dataUrl(bytes, type), size: bytes.length, extra: Math.ceil(bytes.length / 1000) * 1000000 };
+  form.picture = id;
+  pics.set(id, Promise.resolve(form.pic.url));
+  X.msg(box, '', 'muted');
   drawForm();
-  X.toast('Picture sent. Now publish your profile so that it shows.');
 }
+let chosen = 0;   // so oft wurde ein Bild gewaehlt
+/** Bild und Profil mit einer Karte und der ganzen Gebuehr (E25). Das Bild geht zuerst hinaus; danach wird das Profil noch einmal gebaut, denn es kann
+ *  dieselbe Coin brauchen */
 async function publish(box) {
-  const v = { name: form.name.trim(), bio: form.bio.trim(), url: form.url.trim(), picture: form.picture };
+  const v = { name: form.name.trim(), bio: form.bio.trim(), url: form.url.trim(), picture: form.picture }, pic = form.pic?.id === form.picture ? form.pic : null;
   if (!v.name && !v.bio && !v.url && !v.picture) return X.msg(box, 'Please fill in something first.');
   if (v.url && !/^https:\/\/\S+$/.test(v.url)) return X.msg(box, 'The link must start with https://');
+  if (pic) v.picture = '0'.repeat(64);   // so lang wird der Eintrag
   // A:// Version 1, Art 1: JSON mit den Feldern in dieser Reihenfolge
-  const o = {};
-  if (v.bio) o.b = v.bio; if (v.name) o.n = v.name; if (v.picture) o.p = v.picture; if (v.url) o.u = v.url;
-  const body = JSON.stringify(o);
-  if (utf8(body).length > 900) return X.msg(box, 'That is too long for one entry on the chain – please shorten the text.');
-  const want = record(`${DATA}${hexOf('A://')}11${hexOf(body)}`);
-  if (!await write(box, 'profile', v, (s) => s === want, 'Publish your profile?', [['Name', v.name || '–'], ['About', v.bio.length > 80 ? `${v.bio.slice(0, 80)}…` : v.bio || '–'], ['Link', v.url || '–'], ['Picture', v.picture ? 'yes' : 'none']], 'Publish')) return;
+  const body = () => { const o = {}; if (v.bio) o.b = v.bio; if (v.name) o.n = v.name; if (v.picture) o.p = v.picture; if (v.url) o.u = v.url; return JSON.stringify(o); };
+  if (utf8(body()).length > 900) return X.msg(box, 'That is too long for one entry on the chain – please shorten the text.');
+  const k = await key(), fee = await K.feeFor(NET, {});
+  const profile = async () => { const o = await post('profile', { ...v, rate: fee.rate }), want = record(`${DATA}${hexOf('A://')}11${hexOf(body())}`); return { offer: o.offer, ...sign(o, k, (s) => s === want, fee.rate) }; };
+  let p = null, s = null;
+  for (let ok = 'again'; ok === 'again';) {
+    X.msg(box, 'Building the transaction …', 'wait');
+    p = null;
+    if (pic) {
+      const o = await post('picture', { b64: pic.b64, rate: fee.rate });
+      v.picture = o.blob;
+      if (!o.there) p = { offer: o.offer, ...sign(o, k, (x) => x === pic.record, fee.rate, pic.extra) };
+    }
+    s = await profile();
+    X.msg(box, '', 'muted');
+    ok = await K.askFee(fee, (f) => X.confirmCard(box, 'Publish your profile?', [['Chain', `${NAME} (testnet)`], ['Name', v.name || '–'], ['About', v.bio.length > 80 ? `${v.bio.slice(0, 80)}…` : v.bio || '–'], ['Link', v.url || '–'],
+      ['Picture', pic ? `new, ${K.bytes(pic.size)}, kept for good` : v.picture ? 'yes' : 'none'], ['Fee', `${p ? 'about ' : ''}${pep(s.fee + (p?.fee || 0))} ${UNIT}`]], 'Publish',
+    { chain: NET, fee: f, details: p ? [['Transactions', `2 (the picture ${pep(p.fee)} ${UNIT}, the profile ${pep(s.fee)} ${UNIT})`]] : [] }));
+    if (!ok) { X.msg(box, 'Cancelled. Nothing was sent.', 'muted'); return; }
+  }
+  if (p) {
+    X.msg(box, 'Sending the picture …', 'wait');
+    await sendTx(box, { b64: pic.b64, offer: p.offer, hex: p.hex }, 'picture');
+  }
+  if (pic) { pics.set(v.picture, Promise.resolve(pic.url)); form.picture = v.picture; form.pic = null; }
+  try {
+    if (p) s = await profile();
+    X.msg(box, 'Sending …', 'wait');
+    await sendTx(box, { offer: s.offer, hex: s.hex });
+  } catch (e) { throw p ? new Error(`Your picture is on its way, but the profile did not go out: ${dot(e.message)} Please publish it again, the picture is not paid twice.`) : e; }
+  X.msg(box, '', 'muted');
   pending.profile = F.me.versions || 0;
   drawForm();
   X.toast('Sent – your profile shows with the next block.');
@@ -825,7 +815,7 @@ const known = new Map();   // zuletzt gezeigte Leute, Adresse -> Eintrag
 function fill(el, title, list, none) {
   list.forEach((p) => known.set(p.address, { ...known.get(p.address), ...p }));
   if (!el || el.querySelector('.ask') || !put(el, `${title}${list.length ? `<div class="list">${list.map(row).join('')}</div>` : `<p class="muted">${none}</p>`}`)) return;
-  el.querySelectorAll('.pwho').forEach((b) => { b.onclick = () => { showCard(b.dataset.a); X.showPanel('R'); }; });
+  el.querySelectorAll('.pwho').forEach((b) => { b.onclick = () => showCard(personOf(known.get(b.dataset.a))); });
   el.querySelectorAll('.pfb').forEach((b) => { b.onclick = () => run(el.closest('.box'), (box) => follow(box, known.get(b.dataset.a))); });
   faces(el);
 }
@@ -833,28 +823,7 @@ function drawBook() {
   const el = $('#pbook'), l = contactRows();
   if (!el || !put(el, `<h2>Address book <span class="hx">${l.length}</span></h2>${l.length ? `<div class="list">${l.map((c) => `<div class="li prow">${face({ profile: { n: c.name } })}<button type="button" class="link pwho" data-a="${esc(c.address || `@${c.tag}`)}"><b>${esc(c.name)}</b><span class="muted small">${[c.tag && `@${esc(c.tag)}`, c.note && esc(c.note.length > 60 ? `${c.note.slice(0, 60)}…` : c.note)].filter(Boolean).join(' · ') || esc(c.address)}</span></button>${c.wait ? '<span class="tag wait">next block</span>' : ''}</div>`).join('')}</div>`
     : '<p class="muted">Empty. Open someone’s card and add them. Your address book is encrypted on the chain – only you can read it.</p>'}`)) return;
-  el.querySelectorAll('.pwho').forEach((b) => { b.onclick = () => { showCard(b.dataset.a); X.showPanel('R'); }; });
-}
-/** Auf der Karte: im Adressbuch oder nicht, aendern, entfernen */
-function bookPart(p, edit = false) {
-  const el = $('#cbook'), c = contactOf(p.address, p.tag), can = rich();
-  if (!el) return;
-  if (edit) {
-    el.innerHTML = `<h2>${c ? 'Change contact' : 'Add to address book'}</h2><label for="cbn">Name</label><input id="cbn" maxlength="60" value="${esc(c?.name || nameOf(p))}"><label for="cbt">Note</label><textarea id="cbt" rows="2" maxlength="400" placeholder="Only you can read this">${esc(c?.note || '')}</textarea>
-      <div class="row"><button type="button" id="cbs">Save</button><button type="button" class="alt" id="cbx">Cancel</button></div>`;
-    $('#cbx').onclick = () => bookPart(p);
-    $('#cbs').onclick = () => run(el, async (box) => {
-      if (!await contactSave(box, { id: c?.id, raw: c?.raw, name: $('#cbn').value, note: $('#cbt').value, tag: p.tag, address: p.address })) return;
-      X.toast('Saved – final with the next block.'); drawBook(); bookPart(p);
-    });
-    $('#cbn').focus();
-    return;
-  }
-  el.innerHTML = c ? `<h2>In your address book${c.wait ? ' <span class="tag wait">next block</span>' : ''}</h2><p><b>${esc(c.name)}</b></p>${c.note ? `<p class="pbio">${esc(c.note)}</p>` : ''}
-      <div class="row"><button type="button" class="alt sm" id="cbe" ${can && !c.wait ? '' : 'disabled'}>Change</button><button type="button" class="alt sm" id="cbd" ${can && !c.wait ? '' : 'disabled'}>Remove</button></div>`
-    : `<div class="row"><button type="button" class="alt" id="cbe" ${can ? '' : 'disabled'}>Add to address book</button></div>`;
-  $('#cbe').onclick = () => bookPart(p, true);
-  if ($('#cbd')) $('#cbd').onclick = () => run(el, async (box) => { if (await contactDrop(box, c)) { X.toast('Removed – final with the next block.'); drawBook(); bookPart(p); } });
+  el.querySelectorAll('.pwho').forEach((b) => { b.onclick = () => { const c = l.find((x) => (x.address || `@${x.tag}`) === b.dataset.a); if (c) showCard(personOf(c)); }; });
 }
 function drawLists() {
   const { following: a, followers: b } = F.follows;
@@ -871,7 +840,7 @@ async function hits() {
   try { r = (await get('search', { q })).results || []; } catch (e) { if ($('#pq')?.value.trim() === q) put(el, `<p class="msg wait small">${esc(e.message)}</p>`); return; }
   if ($('#pq')?.value.trim() === q) { found = r; drawHits(q); }
 }
-async function follow(box, p) {
+export async function follow(box, p) {
   const on = !following(p.address), was = F.follows.following.find((x) => x.address === p.address);
   // gefolgt wird dem @namen; abbestellt wird, was der Eintrag damals nannte
   const tag = String((on ? p.tag : was?.follow_key || p.tag) || '').replace(/^@/, '');
@@ -881,53 +850,33 @@ async function follow(box, p) {
   if (!await write(box, 'follow', { tag, on }, (s) => s === want, `${on ? 'Follow' : 'Unfollow'} ${nameOf(p)}?`, [['Who', p.tag ? `@${p.tag}` : p.address], ['Visible', 'public, everyone can see it']], on ? 'Follow' : 'Unfollow')) return;
   pending.follow.set(p.address, on);
   X.toast(`${on ? 'Following' : 'Unfollowed'} ${nameOf(p)} – counts with the next block.`);
-  drawLists(); showCard(seen);
+  if (!$('#pform')) return;
+  drawLists(); drawCard();
   if ($('#pq')?.value.trim() && found.length) drawHits('');
 }
-async function showCard(a) {
-  const el = $('#pcard');
-  if (!el) return;
-  const other = seen !== (a || '');
-  if (other) $('#cbook')?.replaceChildren();
-  seen = a || '';
-  let p = F.me;
-  if (seen && seen !== arc().address) {
-    // wer angetippt wurde, steht sofort da; Zahlen und Text folgen
-    const k = known.get(seen), blank = other || !el._html;
-    if (blank) put(el, `<h2>Card</h2>${k ? `<div class="facerow">${face(k, true)}<span><b class="name small-name">${esc(nameOf(k))}</b><br><span class="muted">${k.tag ? `@${esc(k.tag)}` : 'no @name'}</span></span></div>` : ''}<p class="muted">Loading …</p>`);
-    try { p = await get('profile', { who: seen }); } catch (e) { if (seen === a && el.isConnected && blank) put(el, `<h2>Card</h2><p class="msg wait">${esc(e.message)}</p>`); return; }
-    if (seen !== a || !el.isConnected) return;
-    known.set(p.address, { ...known.get(p.address), ...p });
-  }
-  const v = p.profile || {}, self = p.address === arc().address;
-  $('#cbook').classList.toggle('hidden', self);
-  // wer hier gerade etwas eintraegt oder gefragt wird, behaelt es
-  if (!self && !$('#cbn') && !inUse($('#cbook'))) bookPart(p);
-  if (el.querySelector('.ask') || !put(el, `<h2>${self ? 'How others see you' : 'Card'}</h2><div class="facerow">${face(p, true)}<span><b class="name small-name">${esc(nameOf(p))}</b><br><span class="muted">${p.tag ? `@${esc(p.tag)}` : 'no @name'}</span></span></div>
-    ${v.b ? `<p class="pbio">${esc(v.b)}</p>` : p.height == null ? '<p class="muted">No profile published yet.</p>' : ''}${v.u ? `<p class="brk">${link(v.u)}</p>` : ''}
-    <div class="kv"><b>Followers</b><span>${p.followers ?? 0}</span><b>Following</b><span>${p.following ?? 0}</span><b>Address</b><span class="mono small brk">${esc(p.address)}</span>${p.height != null ? `<b>Published</b><span>block ${p.height.toLocaleString('en-US')}</span>` : ''}</div>
-    ${self ? '' : `<div class="row">${row(p).includes('pfb') ? `<button type="button" id="cfol" ${rich() && (following(p.address) || p.tag) ? '' : 'disabled'}>${following(p.address) ? 'Unfollow' : 'Follow'}</button>` : ''}<button type="button" class="alt" id="cmsg">Message</button><button type="button" class="alt" id="cpay">Send ${UNIT}</button></div>`}`)) return;
-  faces(el);
-  if ($('#cfol')) $('#cfol').onclick = () => run(el, (box) => follow(box, p));
-  const to = p.tag ? `@${p.tag}` : p.address;
-  if ($('#cmsg')) $('#cmsg').onclick = () => writeTo(p, to);
-  if ($('#cpay')) $('#cpay').onclick = () => X.pay(to);
+/** Rechts: die Karte dieser Person (person.js), ohne eine die eigene */
+export function showCard(p) {
+  seen = p?.self ? null : p;
+  if (!$('#pform')) { location.hash = 'people'; return; }
+  drawCard(); X.showPanel('R');
+}
+function drawCard() {
+  const el = $('#pcard'), a = arc();
+  if (!el || el.querySelector('.ask')) return;
+  X.card(el, seen ? (seen.address ? personOf(seen) : seen) : { address: a.address, tag: a.tag || '', name: a.tag ? `@${a.tag}` : '', label: 'You', key: keyOn() ? mk().pubkey : '', self: true, no: '' }, 'people');
 }
 /** Von aussen (Activity, Senden): das Gespraech mit diesem @name oder dieser Adresse oeffnen; `said` steht schon im Schreibfeld */
 export function talkTo(to, said = '') {
   const k = find(to);
   if (!k) return false;
-  writeTo(k, k.tag ? `@${k.tag}` : k.address);
-  if (said) talks.set(talk(), said);
+  T.open(k.pubkey, said);
   return true;
 }
-/** Dieser Person schreiben: das Gespraech mit ihr, wenn es schon eines gibt, sonst ein neues; auch am Handy gleich im Chat (E20) */
-function writeTo(p, to) {
-  const k = S.keys.find((x) => x.address === p.address) || (p.tag && S.keys.find((x) => x.tag === p.tag));
-  makeGroup = false;
-  composeNew = !(k && all().some((r) => r.peer === k.pubkey));
-  conv = composeNew ? null : k.pubkey;
-  if (composeNew) draft.to = to;
-  panel = 'M';
-  location.hash = 'msgs';
+/** Ein Link auf eine Person (/#who/…): ihre Karte im Bereich Leute. -> '' oder warum nicht */
+export async function openLink(name) {
+  let p = find(name);
+  if (!p) { try { p = await get('profile', { who: name }); } catch (e) { return e.status === 404 ? `Nobody has the name ${name}.` : e.message; } }
+  if (!p?.address) return `Nobody has the name ${name}.`;
+  showCard(personOf(p));
+  return '';
 }

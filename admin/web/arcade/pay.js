@@ -7,12 +7,12 @@
 //                           nichts hinaus. Einmal im Hintergrund, wenn Empfaenger und Betrag dastehen; "Next" nimmt genau diese
 //   fragen   form()         das Formular: "Send" rechts, "Move to MWEB" und "Move out" am Guthaben (dort steht der Empfaenger fest)
 // Was hinausgeht, steht vorher in der Activity (activity.js).
-import * as K from './kit.js?v=4';
+import * as K from './kit.js?v=5';
 import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=17';
 import * as OT from './ordtx.js?v=3';
-import * as MW from './mweb.js?v=15';
-import * as H from './activity.js?v=3';
+import * as MW from './mweb.js?v=16';
+import * as H from './activity.js?v=4';
 import { parseAddress } from './mwebtx.js?v=3';
 
 // Helfer aus app.js: {api, esc, pep, putHtml, msg, toast, busy, unlock, loadParams, dustFor, mb, splitName, typeName,
@@ -40,7 +40,7 @@ export function setTo(c, v) { if (X.splitName(v)) { someone = v; draft(c).to = '
 /** Ein anderer Account ist offen (`n`): an sich selbst zahlt niemand, und "All" meinte die Coins des vorigen */
 export function switched(n) { for (const d of Object.values(drafts)) { if (d.to && X.nameOf(d.to) === `Account ${n + 1}`) d.to = ''; if (d.all) Object.assign(d, { all: false, amount: '' }); } }
 /** Das Wallet ist zu: nichts davon bleibt */
-export function forget() { [drafts, moves].forEach((o) => Object.keys(o).forEach((c) => { delete o[c]; })); someone = ''; moving = ''; asked.clear(); forms.clear(); }
+export function forget() { [drafts, moves, gifts].forEach((o) => Object.keys(o).forEach((c) => { delete o[c]; })); someone = ''; moving = ''; asked.clear(); forms.clear(); }
 
 // ------------------------------------------------------------------ Lesen
 const SCHEMES = { bitcoin: ['btc', 'btctest'], litecoin: ['ltc', 'ltctest'], dogecoin: ['doge'], digibyte: ['dgb'], pepecoin: ['main', 'test'], kotia: [HOME], arcade: [ARC] };
@@ -306,10 +306,10 @@ export function toField(el, o) {
   if (o.type) X.accounts(chain, o.type, (l) => { if (!here()) return; mine = l; chips(); if (target?.fine && !target.name) check(0); });
   return { input, target: () => target, found, check, typed, missing(why) { if (!input.value.trim()) tell({ why, bad: true }); input.focus(); } };
 }
-/** `k`: Vorsilbe der Felder; `d`: der Entwurf; `box`: wo die Karte erscheint; `fixed`: der Empfaenger steht fest ({address, mweb, label});
- *  `done(gesendet)`: danach */
+/** `k`: Vorsilbe der Felder; `d`: der Entwurf; `box`: wo die Karte erscheint; `fixed`: der Empfaenger steht fest ({address, mweb, label}: man selbst, nach
+ *  MWEB oder zurueck; mit `person` jemand, dessen Karte offen ist, wie `find` ihn nennt); `done(gesendet)`: danach */
 function form(el, { k, chain, type, d, box, fixed = null, done }) {
-  const who = X.pot(), u = unit(chain), at = `${who?.n || 0} ${type}`, q = (s) => el.querySelector(`#${k}${s}`);
+  const who = X.pot(), u = unit(chain), at = `${who?.n || 0} ${type}`, q = (s) => el.querySelector(`#${k}${s}`), move = !!fixed && !fixed.person;
   const several = W.typesOf(info(chain) || {}).length > 1, on = several || type === 'mweb' ? ` on ${X.typeName(type)}` : '';
   if (d.all && d.allAt !== at) d.all = false;   // "All" meint die Coins dieser Adresse, nicht die der naechsten
   el.innerHTML = `${fixed ? '' : `<div id="${k}tof"></div>`}
@@ -321,7 +321,7 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
   const am = q('am'), allB = q('all'), next = q('send');
   let timer = null, job = null;   // die eben gebaute Zahlung: {key, at, run}
   let to = null;                  // das Feld fuer den Empfaenger; steht er fest, keins
-  const target = () => to?.target() || null;
+  const target = () => (fixed?.person ? fixed : to?.target() || null);
   let bad = '', badAt = '', fee = null;   // was am Betrag nicht stimmt, und bei welchem Guthaben
   const have = () => { const r = room(chain, type); return `${r.own} ${r.more}`; };
   const self = {}, here = () => el.isConnected && forms.get(el) === self;
@@ -390,8 +390,8 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
     const t = target(), all = p.all ? 'all: ' : '', from = p.used?.length ? p.used : [], names = from.map((x) => `${X.typeName(x.kind)} ${amt(x.sats)} ${u}`);
     const whom = fixed ? fixed.label : t.name || X.nameOf(p.to) || short(p.to);
     const late = room(chain, type).waits, stay = [p.all && late > 0n ? `${amt(late)} ${u} that wait for the ${K.nextBlock(chain)}` : '', p.left ? `${p.left} small coins (too many for one transaction)` : '', p.heldCoins ? `${amt(p.held)} ${u} in ${p.heldCoins} coin${p.heldCoins === 1 ? '' : 's'} with ${p.heldWhat || 'an inscription'}` : '', p.unchecked ? `${p.unchecked} coin${p.unchecked === 1 ? '' : 's'} not checked for inscriptions yet` : ''].filter(Boolean).join(', ');
-    return K.card(box, fixed ? `Move ${all}${amt(p.amount)} ${u} ${fixed.mweb ? 'to MWEB' : 'out of MWEB'}?` : `Send ${all}${amt(p.amount)} ${u} to ${whom}?`,
-      [['To', fixed ? fixed.label : t.name ? `${t.name} (name on ${t.on})` : p.to], ['Amount', `${amt(p.amount)} ${u}`], ['Fee', `${amt(p.fee)} ${u}`], ['Total', `${amt(p.total)} ${u}`], ['Chain', called(chain)],
+    return K.card(box, move ? `Move ${all}${amt(p.amount)} ${u} ${fixed.mweb ? 'to MWEB' : 'out of MWEB'}?` : `Send ${all}${amt(p.amount)} ${u} to ${whom}?`,
+      [['To', move ? fixed.label : t.name ? `${t.name} (name on ${t.on})` : p.to], ['Amount', `${amt(p.amount)} ${u}`], ['Fee', `${amt(p.fee)} ${u}`], ['Total', `${amt(p.total)} ${u}`], ['Chain', called(chain)],
         ...(X.many() ? [['From', `Account ${who.n + 1}`]] : []), ...(p.pegout ? [['Can be spent', `after ${K.blocks(6, chain)}`]] : []), ...(p.all && stay ? [['Stays here', stay]] : [])],
       'Sign and send', { chain, fee: { rate: p.rate, level },
         warn: [t?.warn || '', from.length > 1 ? `This takes coins from ${from.length === 2 ? 'two' : from.length} of your addresses (${names.join(', ')}). Everyone can then see that they belong together.`
@@ -415,6 +415,10 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
     say('', 'muted'); X.setBusy(true); X.busy(next, true);
     try {
       if (!await X.unlock(box)) return;
+      if (fixed?.name) {   // der Name kann inzwischen woandershin fuehren
+        const now = await lookup(chain, fixed.name);
+        if (now.address !== fixed.address) throw new Error(now.address ? `${fixed.name} leads to another address now. Please open the card again.` : now.error || `${fixed.name} cannot be read right now.`);
+      }
       if (!fixed) {
         if (target()?.name) to.check(0);   // der Name kann inzwischen woandershin fuehren (hoechstens eine Minute alt)
         if (!(await to.found())?.address) return to.missing('Who gets the coins? Enter a name or an address.');
@@ -433,9 +437,9 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
         if (!ok) { say('Cancelled.', 'muted'); return; }
         if (ok.rate) { o.rate = ok.rate; if (here()) K.put(q('fee'), String(ok.rate)); continue; }
         job = null; sending = true;
-        const whom = target()?.name || X.nameOf(p.to) || short(p.to), log = await entry(p), r = await p.send(say, log);
+        const whom = target()?.name || fixed?.label || X.nameOf(p.to) || short(p.to), log = await entry(p), r = await p.send(say, log);
         say('', 'muted');
-        X.toast(`${r.found ? 'It went out' : fixed ? 'Moving' : 'Sent'}: ${amt(p.amount)} ${u} ${fixed ? (fixed.mweb ? 'to MWEB' : 'out of MWEB') : `to ${whom}`}. ${K.arrival(p.rate, fee.level())}`);
+        X.toast(`${r.found ? 'It went out' : move ? 'Moving' : 'Sent'}: ${amt(p.amount)} ${u} ${move ? (fixed.mweb ? 'to MWEB' : 'out of MWEB') : `to ${whom}`}. ${K.arrival(p.rate, fee.level())}`);
         Object.assign(d, { to: '', amount: '', all: false, fee: '' });
         if (!fixed) someone = '';
         X.sent();
@@ -464,6 +468,17 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
   else to = toField(q('tof'), { k, chain, type, value: draftTo(chain), hint: `${chain === ARC || (tagged(chain) && X.isArc()) ? '@name' : 'name.tld'} or address`, here, seek: (r) => find(chain, type, r),
     typed: (v) => setTo(chain, v), changed: soon, linked: (v) => { d.all = false; d.amount = v; showAmount(); }, picked: () => { if (!am.value) am.focus(); },
     next: () => (am.value || d.all ? pay() : am.focus()), go: (x) => X.go({ ...x, amount: d.all ? '' : am.value.trim() }) });
+}
+const gifts = {};    // "Kette Person" -> Entwurf
+/** Geld an jemanden, dessen Karte offen ist (Paket 7, E9). `to`: @name, name.tld oder Adresse, aufgeloest wie im Feld "To"; `owner`: die Adresse, die
+ *  auf der Karte steht, wo es dieselbe sein muss */
+export async function personForm(el, { chain, to, owner = '', label, box, done }) {
+  const types = W.typesOf(info(chain) || {}), type = types.includes('native') ? 'native' : types[0] || 'legacy', r = await find(chain, type, read(to, [chain]));
+  if (!r.address) throw new Error(r.why || r.say || 'This person cannot be paid on this chain.');
+  if (owner && r.address !== owner) throw new Error(`${to} belongs to someone else now.`);
+  if (!el.isConnected) return;
+  const k = `${chain} ${to}`;
+  form(el, { k: 'p', chain, type, d: (gifts[k] ??= { amount: '', all: false, fee: '' }), box, fixed: { ...r, person: true, label }, done: (sent) => { if (sent) delete gifts[k]; done(sent); } });
 }
 /** Rechts unter "Send"; neu gezeichnet wird nur, wenn es um eine andere Adresse geht */
 export function sendForm(el, again = false) {

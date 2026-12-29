@@ -8,16 +8,20 @@
 //   Maker: label "maker:<x>:<n>:<y>:<m>:<dmin>:<exp>" (alles steht im Angebot auf der Kette -> wiederherstellbar)
 //   Taker: label "taker:<offer txid>";  Secret S = HMAC-SHA256(Taker-Schluessel, offer txid), H = sha256(S)
 // Der Taker sperrt zuerst und haelt deshalb das Secret. Texte der Seite auf Englisch (Nutzer 2026-12-08).
+// Seit 2026-12-29 (Paket 7): das Fenster oeffnet mit den Angeboten, was fehlt, steht mit seinem Knopf darueber; anbieten braucht drei Felder, annehmen
+// eine Karte; bei jedem laufenden Swap steht, was als Naechstes geschieht und bis wann. Echte Coins gibt es nur gegen echte (swaps.rs trading).
 // Seit 2026-12-26 (Website-Plan, Paket 2): vor dem Sperren wird alles geprueft, auch das KOT fuer die Annahme; eine Karte nennt beide
 // Gebuehren (vorbelegt mit dem Vorschlag fuer den naechsten Block, aenderbar). Der letzte Stand bleibt stehen, bis der neue da ist.
 import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=17';
-import * as K from './kit.js?v=4';
-import * as PT from './parts.js?v=1';
+import * as K from './kit.js?v=5';
+import * as PT from './parts.js?v=2';
 
-let X = null;          // Hilfen aus app.js (setup)
+// Hilfen aus app.js (setup); fuer den Tausch besonders: mine() (mb_owner des Kontos), loadMine(), name() (der eigene Name), names() (einen holen), link(Kasten)
+// ("Link now"), linking() (es wartet auf seinen Block), freeCoins() (Faucet -> "0.1 KOT"), typeName
+let X = null;
 let ov = null;         // letzte Antwort von /api/swaps
-let maskTab = 'how';
+let maskTab = 'offers';
 const ACC = 'kot';
 const SEQ = 0xfffffffe;
 
@@ -26,8 +30,8 @@ export function setup(ctx) { X = ctx; }
 export function forget() {
   mask?.remove();
   document.removeEventListener('keydown', escClose);
-  ov = null; seedCache = null; pushChecked = false; maskTab = 'how'; mask = null; secEl = null; posted = null;
-  told.clear(); onWay.clear();
+  ov = null; seedCache = null; pushChecked = false; maskTab = 'offers'; mask = null; secEl = goEl = null; posted = coming = null; lead = taking = here = '';
+  told.clear(); said.clear(); onWay.clear(); unfolded.clear(); drafts.clear();
 }
 
 // ------------------------------------------------------------------ Bytes, Hashes
@@ -129,7 +133,7 @@ const takerKey = (id) => swapKey(`taker:${id}`);
 const secretOf = (k, id) => hmac(k.priv, unhex(id));
 
 // ------------------------------------------------------------------ Betraege, Zeiten
-const coins = (sats) => (Number(sats || 0) / 1e8).toLocaleString('en-US', { maximumFractionDigits: 8 });
+const coins = (sats) => K.fmt((Number(sats || 0) / 1e8).toFixed(8));
 function dur(secs) {
   secs = Math.max(0, Math.round(Number(secs) || 0));
   const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600), m = Math.floor((secs % 3600) / 60);
@@ -210,11 +214,11 @@ const slow = (fee) => (fee.level && fee.rate < fee.level.start ? SLOW : '');
  *  daraus das Skript selbst. -> {r, hex, fee, vout} */
 async function buildLock(body, net, rate, scriptFor, value) {
   if (X.other()) await X.loadWallets();   // ein anderer Account ist offen: die Guthaben von Account 1 holt dann niemand sonst
-  const from = net === ACC ? null : payFrom(net, value);
-  const sign = (r) => { if (from) return W.signMeasured(r.tx, from.key, r.kind); const h = C.signTx(r.tx, X.acct()); return { hex: h, vsize: h.length / 2 }; };
+  const home = net === ACC, from = home ? X.acct() : payFrom(net, value);   // auf Kotia liegt das Geld auf der Adresse des Kontos selbst
+  const sign = (r) => { if (!home) return W.signMeasured(r.tx, from.key, r.kind); const h = C.signTx(r.tx, from); return { hex: h, vsize: h.length / 2 }; };
   let fee = 0, r, signed;
   for (let k = 0; k < 5; k++) {
-    r = await X.api('/api/swaps/lock', { ...body, ...(from ? { from: from.address } : {}), fee });
+    r = await X.api('/api/swaps/lock', { ...body, from: from.address, fee });
     signed = sign(r);
     const want = Math.ceil(signed.vsize * rate) + 1;
     if (fee >= want) break;
@@ -242,7 +246,7 @@ function mbCmd(c) {
   if (c.op === 26) return { cmd: 'swapCancel', offer: c.offer };
   throw new Error('unexpected swap command');
 }
-const sendMb = (box, r, what, lines = [], warn = '', text = '') => X.mbSend(box, mbCmd(r.cmd), { what, lines, warn, log: text ? { text } : null });
+const sendMb = (box, r, what, lines = [], warn = '', text = '', fee = {}) => X.mbSend(box, mbCmd(r.cmd), { what, lines, warn, fee, log: text ? { text } : null });
 
 // eine Ausgabe der Sperre vorab (bzw. beim Abholen sofort) signieren
 async function presign(s, kind, key) {
@@ -281,7 +285,7 @@ async function subscribe(ask) {
   if (!ov?.vapid) throw new Error('The box has no push key yet.');
   if (ask && Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted') throw new Error('Notifications were not allowed – a swap needs them.');
   if (Notification.permission !== 'granted') return false;
-  const reg = await navigator.serviceWorker.register('/sw.js?v=1', { scope: '/' });
+  const reg = await navigator.serviceWorker.register('/sw.js?v=2', { scope: '/' });
   await navigator.serviceWorker.ready;
   let sub = await reg.pushManager.getSubscription();
   const key = b64u(ov.vapid);
@@ -301,13 +305,17 @@ async function renewPush() {
   try { if (await subscribe(false) && want == null) K.marks.set('push', 'on', 1); } catch { /* egal */ }
 }
 const APPLE = () => /iPhone|iPad/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+/** Warum sich Meldungen hier nicht einschalten lassen; '' wenn doch */
+function pushWhy() {
+  if (!pushable()) return APPLE() ? 'On an iPhone or iPad notifications need the page as an app: Share → Add to Home Screen. Open it from there, sign in, then turn them on here.' : 'This browser cannot receive notifications.';
+  return Notification.permission === 'denied' ? 'Your browser blocks notifications from this page. Allow them in the browser’s settings for this site, then come back.' : '';
+}
 /** Fuer den Bereich Account: {on: hier an} | {can: laesst sich einschalten, why} | {why: warum nicht} | {off: hier gibt es keine Swaps} */
 export async function pushState() {
   if (!ov) await load();
   await renewing;
   if (!ov.enabled) return { off: true };
-  if (!pushable()) return { why: APPLE() ? 'On an iPhone or iPad this needs the page as an app: Share → Add to Home Screen. Open it from there, sign in, then turn them on here.' : 'This browser cannot receive notifications.' };
-  if (Notification.permission === 'denied') return { why: 'Your browser blocks notifications from this page. Allow them in the browser’s settings for this site, then come back.' };
+  if (pushWhy()) return { why: pushWhy() };
   if (ov.push && K.marks.get('push', 'on') === 1 && Notification.permission === 'granted') return { on: true };
   return { can: true, why: ov.push ? 'On in another browser of yours. You can turn them on here as well.' : '' };
 }
@@ -327,40 +335,34 @@ export const via = (address) => (address && (ov?.mine || []).some((s) => [s.lock
 export async function load() {
   const who = X.acct(), r = await X.api('/api/swaps');
   if (who !== X.acct()) return ov;   // inzwischen abgemeldet
+  const ran = new Set((ov?.mine || []).filter(shown).map((s) => s.id));
   ov = { ...r, mine: r.mine || [] };
+  // eben lief er noch: dann sagt die Seite, was daraus wurde, statt dass er nur verschwindet
+  for (const s of ov.mine) if (ran.has(s.id) && !shown(s)) { const [what, more] = fate(s); X.toast(`${what}: ${sum(s.give)} for ${sum(s.get)}${more ? `, ${more}` : ''}.`, what === 'Swap finished' ? 'ok' : 'err'); }
   renewing = renewPush();
   return ov;
 }
 
 // ------------------------------------------------------------------ Laufende Swaps: im Wallet und oben im Tausch-Fenster
-const STEP = {
-  1: 'Offer open',
-  2: 'Taker locked – waiting for the maker to lock',
-  3: 'Both locked – the taker collects',
-  4: 'Secret revealed – the maker collects',
-  5: 'Finished',
-};
-const NEXT = {
-  lock: ['Lock my side now', 'lock'],
-  redeem: ['Collect my coins', 'redeem'],
-  presign: ['Sign the safety transactions', 'presign'],
-  take: ['Finish taking the offer', 'finish'],
-  wait_b: ['Waiting for confirmations of the taker’s lock …'],
-  wait_a: ['Waiting for confirmations of the maker’s lock …'],
-  too_late: ['Too late for this step – the coins go back to their owners after the time lock.'],
-  unsure: ['It is not sure yet whether your lock went out. This arcade keeps looking; please do not lock again.'],
-};
 /** Der naechste Schritt. Gesperrt, aber noch nicht angenommen: genau ein Knopf, auch wenn die Rueckzahlung noch zu unterschreiben ist (E13) */
 const nextOf = (s) => (s.role === 'taker' && s.state === 'open' && s.exp_secs > 0 && s.next === 'presign' ? 'take' : s.next);
 const shown = (s) => s.active || ['lock', 'redeem', 'presign', 'take'].includes(s.next);
 const told = new Map();    // Swap -> [Satz, Art]: was aus dem letzten Schritt wurde
+const said = new Map();    // Angebot -> [Satz, Art]: warum es sich gerade nicht annehmen liess
 const onWay = new Map();   // Angebot -> {text, at}: ein Kotia-Befehl dazu ist gesendet und wartet auf seinen Block
+const unfolded = new Set();   // Swaps, deren "Details" offen sind
 let posted = null;         // {text, at}: ein neues Angebot ist gesendet
+let coming = null;         // {text, at}: KOT vom Faucet sind unterwegs
 const waits = (w) => (w && Date.now() - w.at < 30 * 60e3 ? w.text : '');
 const now = (text) => ({ text, at: Date.now() });
-const legs = (give, get) => [['You give', `${give.amount} ${give.unit} (${give.name})`], ['You get', `${get.amount} ${get.unit} (${get.name})`]];
+const secs = () => Date.now() / 1000;
+const sum = (leg) => `${K.fmt(leg.amount)} ${leg.unit}`;
+const hours = (h) => `${h} hour${Number(h) === 1 ? '' : 's'}`;
+const legs = (give, get) => [['You give', sum(give)], ['You get', `${sum(get)}, minus ${coins(chainOf(get.chain).fee)} to collect it`]];
+/** Kann man hier gerade mit dieser Kette tauschen? Der Betreiber schaltet das (swaps.rs trading) */
+const trades = (net) => chainOf(net).trade === true;
 
-let secEl = null, mask = null, failed = false;   // failed: die letzte Nachfrage ging nicht durch, der Takt fragt noch einmal
+let secEl = null, goEl = null, here = '', mask = null, failed = false;   // here: die Kette, die im Wallet offen ist; failed: die letzte Nachfrage ging nicht durch, der Takt fragt noch einmal
 setInterval(() => {
   if (!X?.busy || document.hidden || X.busy()) return;
   if (mask?.isConnected || (secEl?.isConnected && (failed || (ov?.mine || []).some(shown)))) fresh();
@@ -386,23 +388,24 @@ async function fresh() {
   if (mask?.isConnected) drawMask(err);
 }
 
-/** Im Wallet: der Knopf und, solange etwas laeuft, die Swaps mit ihrem naechsten Schritt */
-export function accountSection(el) {
+/** Im Wallet: beim Guthaben der Knopf (nur auf Ketten, die hier tauschen, E17) und auf jeder Kette die laufenden Swaps mit ihrem naechsten Schritt */
+export function accountSection(el, go, chain) {
   if (!el) return;
-  secEl = el;
+  secEl = el; goEl = go; here = chain;
   if (ov) drawSection();
   return fresh();
 }
 function drawSection(err = null) {
   if (!ov) return;
-  if (!ov.enabled) { put(secEl, ''); return; }
-  if (put(secEl, `<div class="swapsec"><button type="button" class="alt" id="swapopen">Atomic swap</button>${X.other() ? `<p class="muted small">${FIRST}</p>` : ''}${ov.mine.filter(shown).map(card).join('')}</div>`)) {
-    secEl.querySelector('#swapopen').onclick = () => openMask();
-    wire(secEl);
-  }
-  stale(secEl, ov.mine.some(shown) ? err : null);   // ohne laufenden Swap steht hier nichts, was alt sein koennte
+  const can = ov.enabled && trades(here), live = ov.enabled ? ov.mine.filter(shown) : [];
+  if (goEl?.isConnected && put(goEl, can ? '<button type="button" class="alt">Swap</button>' : '') && can) goEl.querySelector('button').onclick = () => openMask('offers');
+  if (put(secEl, live.length ? `<div class="swapsec">${live.map(card).join('')}</div>` : '')) wire(secEl);
+  stale(secEl, live.length ? err : null);   // ohne laufenden Swap steht hier nichts, was alt sein koennte
 }
-const wire = (el) => el.querySelectorAll('[data-act]').forEach((b) => { b.onclick = () => act(b, b.dataset.id, b.dataset.act); });
+function wire(el) {
+  el.querySelectorAll('[data-act]').forEach((b) => { b.onclick = () => act(b, b.dataset.id, b.dataset.act); });
+  el.querySelectorAll('[data-fold]').forEach((d) => { d.ontoggle = () => { if (d.open) unfolded.add(d.dataset.fold); else unfolded.delete(d.dataset.fold); }; });
+}
 
 function lockRow(label, l) {
   if (!l) return '';
@@ -411,22 +414,50 @@ function lockRow(label, l) {
   return `<div class="kv small"><b>${X.esc(label)}</b><span>${X.esc(l.name)}</span>
     <b>Swap address</b><span class="mono brk">${X.esc(l.address)}</span>
     <b>Sealed</b><span>${l.unsure ? '' : sealed ? 'yes · ' : 'no · '}${X.esc(st)}</span>
-    <b>Amount</b><span>${X.esc(l.amount)} ${X.esc(l.unit)}</span>
+    <b>Amount</b><span>${X.esc(sum(l))}</span>
     <b>Confirmations</b><span>${l.confs ?? 0} of ${l.need_confs}</span>
-    ${sealed ? `<b>Time left</b><span>${dur(l.secs_left)} (block ${l.t})</span>` : ''}</div>`;
+    ${sealed ? `<b>Locked until</b><span>block ${l.t}, about ${X.esc(K.clock(l.until))}</span>` : ''}</div>`;
 }
+const QUIET = 'You get a notification. Nothing to do until then.';
+/** Was als Naechstes geschieht und bis wann (E14) -> [Satz, leiser Satz darunter, [Knopf, Schritt]] */
+function story(s) {
+  const Who = s.with || 'The other side', next = nextOf(s), { a, b } = s.locks, t = secs(), get = sum(s.get), give = sum(s.give);
+  const back = (l) => `Your ${give} come back by themselves, at about ${K.clock(l.until)}.`;
+  if (next === 'unsure') return ['It is not sure yet whether your lock went out.', 'This arcade keeps looking; please do not lock again.'];
+  if (next === 'presign') return ['Your coins are locked, only the safety transactions are missing.', 'With them this arcade brings your coins home at the right time, whatever happens.', ['Sign the safety transactions', 'presign']];
+  if (s.role === 'taker') {
+    if (s.d == null) {   // gesperrt, aber die Annahme steht noch in keinem Block
+      if (next === 'take') return waits(onWay.get(s.id)) ? [waits(onWay.get(s.id)), QUIET] : ['Your coins are locked, but the offer is not taken yet.', '', ['Finish taking the offer', 'finish']];
+      return ['The offer ended before it was taken.', b ? back(b) : ''];
+    }
+    if (!a) return s.lock_by > t ? [`${Who} locks the ${s.get.unit}, by ${K.clock(s.lock_by)} at the latest.`, QUIET] : [`${Who} did not lock in time.`, b ? back(b) : ''];
+    if (s.secret_known) return [`Your ${get} are on their way to you.`, ''];
+    if (next === 'redeem') return [`Your ${get} are ready. Collect them by ${K.clock(s.collect_by)}.`, '', [`Collect ${get}`, 'redeem']];
+    // gleich nach dem Senden hat die Box die Sperre noch nicht gesehen ("pending"): dann wartet man, vorbei ist nichts
+    if (next === 'wait_a' || (a.state === 'pending' && s.collect_by > t)) return [`${Who} has locked. Your ${get} are ready at about ${K.clock(t + a.wait_secs)}, then you collect them by ${K.clock(s.collect_by)}.`, QUIET];
+    return ['The time to collect is over.', b ? back(b) : ''];
+  }
+  if (s.d == null) return ['Someone is taking your offer. It counts with the next Kotia block.', QUIET];
+  if (!a) {
+    if (next === 'lock') return [`${Who} has locked. Lock your ${give} by ${K.clock(s.lock_by)}.`, 'After that the swap is off, and nothing left your wallet.', [`Lock ${give}`, 'lock']];
+    if (next === 'wait_b' || (b?.state === 'pending' && s.lock_by > t)) return [`${Who} has taken your offer. Their coins are safe at about ${K.clock(t + (b?.wait_secs || 0))}, then it is your turn until ${K.clock(s.lock_by)}.`, QUIET];
+    return ['The time to lock is over. The swap is off, and nothing left your wallet.', ''];
+  }
+  if (s.secret_known) return [`Your ${get} are on their way: this arcade collects them for you.`, ''];
+  if (s.collect_by > t) return [`${Who} collects first, by ${K.clock(s.collect_by)} at the latest. Right after that this arcade collects your ${get}.`, 'You get a notification. Nothing to do for you.'];
+  return [`${Who} did not collect in time.`, back(a)];
+}
+/** 1 Angebot, 2 der Annehmende sperrt, 3 der Anbietende sperrt, 4 der eine holt ab, 5 der andere: das, was gerade laeuft */
+const stepOf = (s) => (s.d == null ? 2 : Math.min(5, s.step + 1));
 function card(s) {
-  const mine = s.role === 'maker' ? 'a' : 'b', theirs = mine === 'a' ? 'b' : 'a', id = X.esc(s.id), t = told.get(s.id);
-  const next = nextOf(s), nx = NEXT[next], way = next === 'take' && waits(onWay.get(s.id));
-  // gesperrt, aber das Angebot wurde zurueckgezogen oder lief ab, bevor die Annahme im Block stand
-  const lost = s.role === 'taker' && s.d == null && s.active && !s.next;
-  const line = way || (nx ? !nx[1] && nx[0] : lost && 'The offer ended before it was taken. Your coins come back by themselves after the time lock.');
+  const mine = s.role === 'maker' ? 'a' : 'b', theirs = mine === 'a' ? 'b' : 'a', id = X.esc(s.id), t = told.get(s.id), [line, more, button] = story(s);
   return `<div class="swapcard" data-swap="${id}">
-    <p class="small"><b>Swap with ${X.esc(s.with)}</b> · you give ${X.esc(s.give.amount)} ${X.esc(s.give.unit)}, you get ${X.esc(s.get.amount)} ${X.esc(s.get.unit)}</p>
-    <p class="muted small">Step ${s.step} of 5: ${X.esc(STEP[s.step] || '')}</p>
-    ${lockRow('Your lock', s.locks[mine])}${lockRow('Their lock', s.locks[theirs])}
-    ${line ? `<p class="muted small">${X.esc(line)}</p>` : nx ? `<div class="row"><button type="button" data-id="${id}" data-act="${nx[1]}">${X.esc(nx[0])}</button></div>` : ''}
-    ${t ? `<p class="msg ${t[1]}">${X.esc(t[0])}</p>` : ''}</div>`;
+    <p><b>${X.esc(sum(s.give))} for ${X.esc(sum(s.get))}</b></p>
+    <p class="small">Step ${stepOf(s)} of 5 · ${X.esc(line)}</p>
+    ${more ? `<p class="muted small">${X.esc(more)}</p>` : ''}
+    ${button ? `<div class="row"><button type="button" data-id="${id}" data-act="${button[1]}">${X.esc(button[0])}</button></div>` : ''}
+    ${t ? `<p class="msg ${t[1]}">${X.esc(t[0])}</p>` : ''}
+    <details class="small" data-fold="${id}"${unfolded.has(s.id) ? ' open' : ''}><summary>Details</summary>${lockRow('Your lock', s.locks[mine])}${lockRow('Their lock', s.locks[theirs])}</details></div>`;
 }
 
 /** Ein Schritt eines laufenden Swaps. Jeder liefert den Satz, der danach in der Karte steht, oder null (abgebrochen) */
@@ -458,6 +489,8 @@ async function presignAll(box, s) {
   return 'Safety transactions signed – the box sends them at the right time.';
 }
 
+/** Wann eine Sperre bei Block `t` von `net` endet (Hoehe jetzt `h`), als Uhrzeit */
+const backAt = (net, t, h) => K.clock(secs() + (t - h) * chainOf(net).spacing);
 async function lockA(box, s) {
   const k = makerKey(s);
   if (hex(k.pub) !== s.pub_maker) throw new Error('This swap key does not come from your words.');
@@ -475,9 +508,10 @@ async function lockA(box, s) {
     };
     built = await buildLock({ offer: s.id, side: 'a' }, net, fee.rate, scriptFor, s.n);
     X.msg(box, '', 'muted');
-    ok = await K.askFee(fee, (f) => X.confirmCard(box, `Lock ${coins(s.n)} ${chainOf(net).unit} for ${s.with}?`, [...legs(s.give, s.get),
-      ['Swap address', built.r.lock.address], ['Refund from block', `${built.r.lock.t} (about ${dur(tA(d) * 1.25)})`],
-      ['Fee', `${coins(built.fee)} ${chainOf(net).unit}`], ...realRow(net, s.y)], 'Lock', { chain: net, warn: warnings(net, s.y, fee), fee: f }));
+    const t = Number(built.r.lock.t);
+    ok = await K.askFee(fee, (f) => X.confirmCard(box, `Lock ${sum(s.give)} for ${s.with}?`, [...legs(s.give, s.get),
+      ['Fee', `${coins(built.fee)} ${chainOf(net).unit}`], ['If it fails', `your ${sum(s.give)} are back by about ${backAt(net, t, hx)}`], ...realRow(net, s.y)], 'Lock',
+    { chain: net, warn: warnings(net, s.y, fee), fee: f, details: [['Swap address', built.r.lock.address], ['Refund from block', String(t)], ['Chains', `${chainOf(net).name}, ${chainOf(s.y).name}`]] }));
     if (!ok) return null;
   }
   const end = K.begin('Locking your side of a swap …');
@@ -490,7 +524,7 @@ async function lockA(box, s) {
       if (s2) await presignAll(box, s2);
     } catch (err) { throw new Error(`Your lock is out, but its safety transactions are not signed yet. ${err.message}`); }
   } finally { end(); }
-  return 'Locked. The taker collects with the secret, then the box completes your side by itself.';
+  return 'Locked. The other side collects first, then this arcade collects your coins by itself.';
 }
 
 async function redeem(box, s) {
@@ -500,13 +534,13 @@ async function redeem(box, s) {
   const end = K.begin('Collecting the coins of a swap …');
   try {
     const r = await presign(s, 'redeem_b', k);
-    return `Collected (${String(r.txid).slice(0, 12)}…). The secret is public now, so the maker’s side completes by itself.`;
+    return `Collected (${String(r.txid).slice(0, 12)}…). The other side completes by itself now.`;
   } catch (err) {
     throw err.unsure ? new Error('The connection broke while collecting. If the button is still there in a minute, press it again: it is the same payment and cannot go out twice.') : err;
   } finally { end(); }
 }
 
-const TAKEN = 'The acceptance is sent. It counts with the next Kotia block, then the maker gets a notification.';
+const TAKEN = 'The offer is taken with the next Kotia block. Then it is the other side’s turn to lock.';
 /** Gesperrt ist schon, die Annahme auf Kotia fehlt noch: der Vorgang brach dazwischen ab */
 async function finish(box, s) {
   const k = takerKey(s.id);
@@ -519,7 +553,9 @@ async function finish(box, s) {
 }
 
 // ------------------------------------------------------------------ Tausch-Fenster (ueber der ganzen Seite)
-const TABS = [['how', 'How it works'], ['offers', 'Offers'], ['new', 'New offer']];
+// Es oeffnet mit den Angeboten; die Erklaerung steht in zwei Saetzen darueber und ganz hinter "How it works" (Paket 7)
+const TABS = [['offers', 'Offers'], ['new', 'New offer'], ['past', 'History']];
+let lead = '';   // zu diesem Swap fuehrt ein Link oder eine Meldung (show), sobald die Daten da sind
 export function openMask(tab) {
   if (tab) maskTab = tab;
   if (!mask) {
@@ -529,15 +565,42 @@ export function openMask(tab) {
     mask.innerHTML = `<div class="swapwin"><div class="swaphead"><h2>Atomic swap</h2>
         <button type="button" class="x" id="swapx" aria-label="Close">✕</button></div>
       <div class="swapbody" id="swapmine"></div>
+      <p class="muted small">You give coins of one chain and get coins of another, directly from the other person. Either both get theirs, or both get their own back.</p>
+      <p class="small"><button type="button" class="link" id="swaphow" aria-expanded="false" aria-controls="swapexp">How it works</button></p>
+      <div class="swapbody hidden" id="swapexp"></div>
+      <p class="msg wait small hidden" id="swapone">${FIRST}</p>
       <div class="tabs" id="swaptabs">${TABS.map(([k, t]) => `<button type="button" data-t="${k}">${t}</button>`).join('')}</div>
       <div class="swapbody box" id="swapbody">${TABS.map(([k]) => `<div data-tab="${k}"><p class="muted">Loading …</p></div>`).join('')}</div></div>`;
     mask.querySelector('#swapx').onclick = closeMask;
     mask.querySelectorAll('#swaptabs button').forEach((b) => { b.onclick = () => { maskTab = b.dataset.t; showTab(); fresh(); }; });
+    const how = mask.querySelector('#swaphow'), exp = mask.querySelector('#swapexp');
+    how.onclick = () => { const on = exp.classList.contains('hidden'); exp.classList.toggle('hidden', !on); how.setAttribute('aria-expanded', String(on)); how.textContent = on ? 'Hide' : 'How it works'; if (on && ov) put(exp, howText()); };
   }
   if (!mask.isConnected) { document.body.append(mask); document.addEventListener('keydown', escClose); }
+  mask.querySelector('#swapone').classList.toggle('hidden', !X.other());
   showTab();
   drawMask();
-  fresh();
+  if (!X.mine()) X.loadMine().then(() => { if (mask?.isConnected && !X.busy()) drawMask(); }, () => {});
+  if (X.other()) X.loadWallets().then(() => { if (mask?.isConnected && !X.busy()) drawMask(); }, () => {});
+  return fresh();
+}
+/** Genau diesen Swap zeigen: aus einer Meldung oder einem Link (E4). Eine laufende Rueckfrage bleibt, wie sie ist */
+export async function show(id) {
+  await openMask();   // mit frischen Daten: ein eben erst angenommenes Angebot kennt der letzte Stand noch nicht
+  lead = id;
+  toLead();
+}
+function toLead() {
+  if (!lead || !ov || !mask?.isConnected) return;
+  const id = lead, s = ov.mine.find((x) => x.id === id), open = (ov.offers || []).some((o) => o.id === id);
+  if (!s && !open) { if (!failed) { lead = ''; X.toast('This swap belongs to another wallet.', 'err'); } return; }
+  lead = '';
+  if (!s || !shown(s)) { maskTab = open ? 'offers' : 'past'; showTab(); }
+  const el = mask.querySelector(`[data-swap="${CSS.escape(id)}"]`);
+  if (!el) return;
+  el.scrollIntoView({ block: 'nearest' });
+  el.classList.add('led');
+  setTimeout(() => el.classList.remove('led'), 2500);
 }
 /** Jeder Reiter bleibt gezeichnet und wird nur aus- und eingeblendet: was im Formular steht, bleibt (C16) */
 function showTab() {
@@ -552,24 +615,26 @@ function closeMask() {
   if (secEl?.isConnected) fresh();
 }
 function drawMask(err = null) {
-  const tab = (k) => mask.querySelector(`[data-tab="${k}"]`), mine = mask.querySelector('#swapmine');
+  const tab = (k) => mask.querySelector(`[data-tab="${k}"]`), mine = mask.querySelector('#swapmine'), exp = mask.querySelector('#swapexp');
   const all = (html) => { for (const [k] of TABS) put(tab(k), html); };
   if (!ov) { if (err) all(`<p class="msg err">${X.esc(err.message)}</p>`); return; }
   if (!ov.enabled) { put(mine, ''); all('<p class="muted">Atomic swaps are switched off on this arcade.</p>'); return; }
   const live = ov.mine.filter(shown);
   if (put(mine, live.length ? `<h3>My swaps</h3>${live.map(card).join('')}` : '')) wire(mine);
   stale(mine, err);
-  put(tab('how'), howText());
+  if (!exp.classList.contains('hidden')) put(exp, howText());
   drawOffers(tab('offers'));
   drawNew(tab('new'));
+  drawPast(tab('past'));
+  toLead();
 }
 
 function howText() {
-  const lim = ov.limits || {};
-  const ch = (ov.chains || []).map((c) => `${X.esc(c.name)} (${X.esc(c.unit)}, ${c.confs} confirmations${c.real ? ', <b>real coins</b>' : ''}${c.borrowed ? ', borrowed node' : ''})`).join(', ');
-  const lent = (ov.chains || []).filter((c) => c.borrowed).map((c) => X.esc(c.name)).join(', ');
+  const lim = ov.limits || {}, on = (ov.chains || []).filter((c) => c.trade), real = on.some((c) => c.real);
+  const ch = on.map((c) => `${X.esc(c.name)} (${X.esc(c.unit)}, ${c.confs} confirmations${c.real ? ', <b>real coins</b>' : ''}${c.borrowed ? ', borrowed node' : ''})`).join(', ');
+  const lent = on.filter((c) => c.borrowed).map((c) => X.esc(c.name)).join(', ');
   return `<h3>What this is</h3>
-  <p>An atomic swap trades coins of one chain for coins of another chain directly between two people – <b>without anyone in the middle holding the coins</b>. Either both sides get their coins, or both get their own back. Chains on this arcade: ${ch}. Coins of test networks are not real money; the others are – start with small amounts.</p>
+  <p>An atomic swap trades coins of one chain for coins of another chain directly between two people – <b>without anyone in the middle holding the coins</b>. Either both sides get their coins, or both get their own back.${ch ? ` Chains on this arcade: ${ch}.` : ''} ${real ? 'Coins of test networks are not real money; the others are – start with small amounts.' : 'These are coins of test networks, not real money.'}</p>
   <h3>The idea: a lock with a secret and a clock</h3>
   <p>Each side puts its coins on a <b>swap address</b> (an HTLC – hash time locked contract). The coins there can leave in exactly two ways:</p>
   <ul><li><b>Collect:</b> the other side takes them, but only by showing a <b>secret S</b> whose fingerprint H = SHA-256(S) is written into the lock.</li>
@@ -592,38 +657,83 @@ function howText() {
   ${lent ? `<h3>Borrowed chains</h3>
   <p>This arcade runs no node of its own for ${lent}: the blocks come from other arcades. The box does not take their word for it – it checks the work, the difficulty, the order and the age of every block itself and finds the locks in them. If nobody delivers fresh blocks, no new lock is possible on that chain, and collections and refunds have to wait until an arcade that shares it is reachable again.</p>` : ''}
   <h3>Reachable</h3>
-  <p>Only offers of makers that are reachable show up: notifications are on and their arcade has seen them within the last ${Math.round((lim.reach_secs || 10800) / 3600)} hours. Notifications carry no amounts, addresses or names.</p>
+  <p>Only offers of makers that are reachable show up: notifications are on and their arcade has seen them within the last ${reach()} hours. Notifications carry no amounts, addresses or names.</p>
   <h3>Costs</h3>
   <p>No fee for the arcade. You pay the normal network fees: the lock on your chain, the offer/acceptance on Kotia (KOT), and the fee of the collection or refund, which is taken from the coins you receive.</p>`;
 }
-
+const reach = () => Math.round((ov.limits?.reach_secs || 10800) / 3600);
 const FIRST = 'Swaps run through Account 1: its coins are used, and what you get arrives there.';
-function drawPush(el) {
-  const who = X.other() ? `<p class="msg wait small">${FIRST}</p>` : '';
-  if (!put(el, ov.push ? `${who}<p class="msg ok small">Notifications are on for this wallet.</p>`
-    : `${who}<p class="msg muted small">Notifications are off. A swap needs them – you must be reachable.</p>
-    <div class="row"><button type="button">Turn on notifications</button></div>`) || ov.push) return;
-  const b = el.querySelector('button');
-  b.onclick = async () => {
-    b.disabled = true;
-    try { await setPush(true); X.toast('Notifications are on.'); await fresh(); } catch (err) { X.msg(el, err.message); b.disabled = false; }
-  };
+
+// ------------------------------------------------------------------ Was vorher da sein muss (E15)
+const confirmedOn = (net) => (X.wallets()?.wallets || []).find((x) => x.chain === net)?.addresses?.find((a) => a.type === 'legacy')?.confirmed ?? null;
+/** Die Adresse auf `net`, die der eigene Name oeffentlich nennt ("Link now"); '' keine, null: noch nicht gelesen */
+const linkedOn = (net) => { const own = X.mine(); return own ? (own.wallets?.proofs || []).find((x) => x[0] === net)?.[1] || '' : null; };
+/** -> [{ok, text, button, go}]. `give`: die Kette, von der man anbieten will: dort muessen andere sehen, dass die Coins einem gehoeren */
+function needs(give = '') {
+  const name = X.name(), KU = chainOf(ACC).unit, kot = confirmedOn(ACC), l = [];
+  l.push(name ? { ok: true, text: `Your name: ${name}` } : { text: 'You have no name yet. The other side sees it.', button: 'Choose a name', go: 'name' });
+  const enough = kot === null || kot >= 500 * (K.lastLevel(ACC)?.start || 1);   // so gross wird ein Angebot oder eine Annahme hoechstens
+  l.push(enough ? { ok: true, text: `${KU} for the small fees` } : waits(coming) ? { text: waits(coming) } : { text: `You need a little ${KU} for the fees`, button: `Get ${KU}`, go: 'kot' });
+  const why = ov.push ? '' : pushWhy();
+  l.push(ov.push ? { ok: true, text: 'Notifications are on' } : why ? { text: why } : { text: 'Notifications are off. They tell you when it is your turn.', button: 'Turn on', go: 'push' });
+  if (give && give !== ACC && linkedOn(give) !== null) {
+    const u = chainOf(give).unit;
+    l.push(linkedOn(give) ? { ok: true, text: `Your ${u} address is linked to ${name}` } : X.linking() ? { text: `Your ${u} address is linked to ${name} with the next block` }
+      : { text: `Your ${u} address is not linked to your name yet. Linked, others can see that the coins are yours.`, ...(name ? { button: 'Link now', go: 'link' } : {}) });
+  }
+  return l;
+}
+const MISSING = 'Something is still missing for a swap: see the list at the top.';
+/** Was fehlt, mit seinem Knopf; ist alles da, ist die Liste weg */
+function drawNeeds(el, give = '') {
+  const l = needs(give);
+  if (!put(el, l.every((x) => x.ok) ? '' : `<h3>${ov.mine.length ? 'Before you can swap' : 'Before your first swap'}</h3><div class="needs">${l.map((x) => `<div class="need${x.ok ? ' ok' : ''}"><span>${x.ok ? '✓ ' : ''}${X.esc(x.text)}</span>${x.button ? `<button type="button" class="sm" data-go="${x.go}">${X.esc(x.button)}</button>` : ''}</div>`).join('')}</div>`)) return;
+  el.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => fix(b, el); });
+}
+async function fix(btn, el) {
+  const what = btn.dataset.go;
+  if (what === 'name') { closeMask(); return X.names(); }
+  X.setBusy(true); btn.disabled = true;
+  try {
+    if (what === 'kot') coming = now(`${await X.freeCoins()} are on their way. They count with the next block.`);
+    if (what === 'push') { await setPush(true); X.toast('Notifications are on.'); }
+    if (what === 'link') await X.link(el);
+  } catch (err) { X.msg(el, what === 'kot' ? `${err.message} Any ${chainOf(ACC).unit} sent to your ${chainOf(ACC).name} address will do.` : err.message); } finally { X.setBusy(false); btn.disabled = false; }
+  if (!el.querySelector('.msg.err')) fresh();
 }
 
+// ------------------------------------------------------------------ Angebote
+const alike = (x, y) => !!chainOf(x).real === !!chainOf(y).real;
+let taking = '';   // dieses Angebot nimmt man gerade an: solange bleibt die Liste stehen
 function drawOffers(el) {
-  if (!el.querySelector('[data-list]')) { el._html = null; el.innerHTML = '<div data-push></div><h3>Offers of reachable makers</h3><div data-list></div>'; }
-  drawPush(el.querySelector('[data-push]'));
-  const box = el.querySelector('[data-list]'), list = ov.offers || [];
-  if (box.querySelector('.takecard:not(:empty)')) return;   // hier nimmt gerade jemand eines an
+  if (!el.querySelector('[data-list]')) { el._html = null; el.innerHTML = '<div data-needs></div><div data-list></div>'; }
+  if (taking) return;
+  drawNeeds(el.querySelector('[data-needs]'));
+  const box = el.querySelector('[data-list]'), list = ov.offers || [], t = secs();
   if (ov.open_offer) posted = null;
-  const btn = (o) => (waits(onWay.get(o.id)) ? `<span class="muted small">${X.esc(waits(onWay.get(o.id)))}</span>` : o.mine ? `<button type="button" class="alt sm" data-w="${X.esc(o.id)}">Withdraw</button>` : `<button type="button" class="sm" data-k="${X.esc(o.id)}">Take</button>`);
-  // dieselbe Zeile wie an den Boersen von MoonBrix und Omnilayer (LW18): je Paar das guenstigste Stueck zuerst
-  const l = list.map((o) => ({ o, pair: `${o.give.chain} ${o.get.chain}`, price: o.get.value, amount: o.give.value })), pairs = l.map((x) => x.pair);
-  l.sort((x, y) => pairs.indexOf(x.pair) - pairs.indexOf(y.pair) || PT.cheapest(x, y));
-  const row = ({ o, price, amount }) => `<div>${PT.offer({ key: null, what: `${K.fmt(o.give.amount)} ${o.give.unit}`, name: [o.maker || 'unnamed', o.online && 'online now', `min. ${o.dmin} h`].filter(Boolean).join(' · '), each: PT.each(price, amount, 8, o.get.unit), total: `${K.fmt(o.get.amount)} ${o.get.unit}`, time: `valid ${dur(o.exp_secs)}`, button: btn(o) })}<div class="takecard" id="tk-${X.esc(o.id)}"></div></div>`;
-  if (!put(box, `${waits(posted) ? `<p class="msg ok">${X.esc(posted.text)}</p>` : ''}${l.length ? `<div class="plist">${l.map(row).join('')}</div>` : '<p class="muted">No offers right now. Post one under “New offer”.</p>'}`)) return;
-  box.querySelectorAll('[data-k]').forEach((b) => { b.onclick = () => takeCard(box.querySelector(`#tk-${CSS.escape(b.dataset.k)}`), list.find((o) => o.id === b.dataset.k)); });
+  const wait = (o) => waits(onWay.get(o.id));
+  const btn = (o) => (wait(o) ? `<span class="muted small">${X.esc(wait(o))}</span>` : o.mine ? `<button type="button" class="alt sm" data-w="${X.esc(o.id)}">Withdraw</button>` : `<button type="button" class="sm" data-k="${X.esc(o.id)}">Take</button>`);
+  // dieselbe Zeile wie an den Boersen von MoonBrix und Omnilayer (LW18)
+  const row = (o) => {
+    const note = said.get(o.id), who = o.mine ? '' : [o.maker || 'unnamed', o.online ? 'online now' : `seen ${K.clock(t - o.seen_secs)}`].join(' · ');
+    return `<div data-swap="${X.esc(o.id)}">${PT.offer({ key: null, what: sum(o.give), name: who, each: PT.each(o.get.value, o.give.value, 8, o.get.unit), total: sum(o.get), time: o.mine || o.exp_secs > 3 * 3600 ? '' : `ends in ${dur(o.exp_secs)}`, button: btn(o) })}<div class="takecard" id="tk-${X.esc(o.id)}">${note ? `<p class="msg ${note[1]}">${X.esc(note[0])}</p>` : ''}</div></div>`;
+  };
+  const own = (o) => `<h3>Your offer</h3><div class="plist">${row(o)}</div>${wait(o) ? '' : `<p class="muted small">${trades(o.give.chain) && trades(o.get.chain) ? `Others see it while this page is open, and until ${K.clock(t + (ov.limits.reach_secs || 10800))} after that.` : 'Others do not see it right now: one of the two coins is not open for swaps on this arcade.'} It ends ${K.clock(t + o.exp_secs)}.</p>`}`;
+  // je Paar das guenstigste Stueck zuerst; oben, was zur offenen Coin passt; echte gegen Test-Coins ganz unten, mit Warnung (Entscheidung 3)
+  const groups = new Map();
+  for (const o of list.filter((x) => !x.mine)) { const k = `${o.give.chain} ${o.get.chain}`; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(o); }
+  const rank = ([o]) => (alike(o.give.chain, o.get.chain) ? 0 : 10) + (o.get.chain === here ? 0 : o.give.chain === here ? 1 : 2);
+  const html = [...groups.values()].sort((a, b) => rank(a) - rank(b)).map((l) => {
+    const [o] = l, warn = alike(o.give.chain, o.get.chain) ? '' : warnings(o.get.chain, o.give.chain) || `${o.give.unit} are real coins, ${o.get.unit} are test coins without value.`;
+    l.sort((a, b) => PT.cheapest({ price: a.get.value, amount: a.give.value }, { price: b.get.value, amount: b.give.value }));
+    return `<h3 class="asis">${X.esc(o.give.unit)} for ${X.esc(o.get.unit)}</h3>${warn ? `<p class="msg err small">${X.esc(warn)}</p>` : ''}<div class="plist">${l.map(row).join('')}</div>`;
+  }).join('');
+  const none = html ? '' : `<p class="muted">No offers ${list.length ? 'of others ' : ''}right now.${ov.open_offer || waits(posted) ? '' : ' <button type="button" class="link" data-make>Make one</button>'}</p>`;
+  if (!put(box, `${waits(posted) ? `<p class="msg ok">${X.esc(posted.text)}</p>` : ''}${list.filter((o) => o.mine).map(own).join('')}${html}${none}`)) return;
+  box.querySelectorAll('[data-k]').forEach((b) => { b.onclick = () => takeNow(b, box.querySelector(`#tk-${CSS.escape(b.dataset.k)}`), list.find((o) => o.id === b.dataset.k)); });
   box.querySelectorAll('[data-w]').forEach((b) => { b.onclick = () => cancel(b, b.dataset.w); });
+  const make = box.querySelector('[data-make]');
+  if (make) make.onclick = () => { maskTab = 'new'; showTab(); };
 }
 async function cancel(btn, id) {
   const body = mask.querySelector('#swapbody');
@@ -638,55 +748,49 @@ async function cancel(btn, id) {
   } catch (err) { X.msg(body, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; fresh(); }
 }
 
-function takeCard(el, o) {
-  const lim = ov.limits;
-  const opts = [];
-  for (let h = o.dmin; h <= lim.dmax; h++) opts.push(`<option value="${h}">${h} h</option>`);
-  const gx = chainOf(o.give.chain), gy = chainOf(o.get.chain);
-  const show = () => {
-    const d = Number(el.querySelector('#tkd').value);
-    el.querySelector('#tkinfo').innerHTML = `You lock <b>${X.esc(o.get.amount)} ${X.esc(o.get.unit)}</b> on ${X.esc(gy.name)} for about ${dur(tB(d) * 1.25)} at most.
-      You receive <b>${X.esc(o.give.amount)} ${X.esc(o.give.unit)}</b> minus ${coins(gx.fee)} ${X.esc(gx.unit)} collection fee.
-      The maker has 2 hours to lock their side, then about ${dur(tA(d) * 1.25)} for you to collect.
-      You pay two network fees: for your lock on ${X.esc(gy.name)} and a small one in KOT for the acceptance on Kotia. Both are shown before you confirm.`;
-  };
-  el.innerHTML = `<label for="tkd">Time d (hours, at least the maker’s ${o.dmin})</label><select id="tkd">${opts.join('')}</select>
-    <p class="small" id="tkinfo"></p><div class="row"><button type="button" id="tkgo">Accept and lock</button><button type="button" class="alt" id="tkno">Cancel</button></div>`;
-  el.querySelector('#tkd').onchange = show; show();
-  el.querySelector('#tkno').onclick = () => { el.innerHTML = ''; fresh(); };
-  el.querySelector('#tkgo').onclick = async () => {
-    const btn = el.querySelector('#tkgo');
-    X.setBusy(true); btn.disabled = true;
-    try {
-      if (await take(el, o, Number(el.querySelector('#tkd').value))) { el.innerHTML = ''; mask.scrollTop = 0; }
-    } catch (err) { X.msg(el, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; fresh(); }
-  };
+/** "Take": fehlt noch etwas, steht es oben in der Liste; sonst kommt gleich die eine Karte */
+async function takeNow(btn, el, o) {
+  said.delete(o.id);
+  if (needs().some((x) => !x.ok)) { X.msg(el, MISSING); mask.scrollTop = 0; mask.querySelector('[data-tab="offers"] .needs')?.classList.add('led'); return; }
+  X.setBusy(true); btn.disabled = true; taking = o.id;
+  let done = false;
+  try { done = await take(el, o); if (!done) said.set(o.id, ['Cancelled. Nothing was locked.', 'muted']); } catch (err) { said.set(o.id, [err.message, 'err']); X.toast(err.message, 'err'); } finally {
+    X.setBusy(false); btn.disabled = false; taking = '';
+    await fresh();
+    if (done && mask?.isConnected) mask.scrollTop = 0;   // weiter geht es oben unter "My swaps"
+  }
 }
-
-const confirmedOn = (net) => (X.wallets()?.wallets || []).find((x) => x.chain === net)?.addresses?.find((a) => a.type === 'legacy')?.confirmed ?? null;
+/** In der Karte: aus der Zeit wird eine Auswahl; eine andere baut die Karte neu */
+function pickHours(row, d, o, done) {
+  const s = document.createElement('select');
+  s.setAttribute('aria-label', 'Hours to swap');
+  for (let h = o.dmin; h <= ov.limits.dmax; h++) { const x = document.createElement('option'); x.value = h; x.textContent = `${hours(h)}${h === o.dmin ? ' (shortest)' : ''}`; x.selected = h === d; s.append(x); }
+  s.onchange = () => done(Number(s.value));
+  row.replaceChildren(s);
+  s.focus();
+}
 /** Ein Angebot annehmen -> true, sobald die eigene Sperre draussen ist: dann geht es unter "My swaps" weiter, auch nach einem Abbruch */
-async function take(el, o, d) {
-  if (!ov.push) throw new Error('Turn on notifications first: a swap needs you to be reachable.');
+async function take(el, o) {
   if (!await X.unlock(el)) return false;
   const net = o.get.chain, value = o.get.value, k = takerKey(o.id), H = C.sha256(secretOf(k, o.id));
   // 1. ist der Maker erreichbar? (stille Benachrichtigung, Antwort des Service Workers)
-  X.msg(el, 'Asking the maker’s browser …', 'wait');
+  X.msg(el, `Asking ${o.maker || 'the other side'} …`, 'wait');
   const p = await X.api('/api/swaps/probe', { offer: o.id });
   let there = p.online;
   for (let i = 0; i < 15 && !there; i++) {
     await new Promise((r) => setTimeout(r, 2000));
     there = (await X.api(`/api/swaps/probe?id=${encodeURIComponent(p.id)}`)).acked;
   }
-  if (!there) throw new Error('The maker did not answer within 30 seconds – they are not reachable right now. Nothing was locked.');
+  if (!there) throw new Error(`${o.maker || 'The other side'} did not answer within 30 seconds – they are not reachable right now. Nothing was locked.`);
   // 2. alles pruefen, bevor etwas gesperrt wird (E13): Sperre und Annahme sind gebaut, eine Karte nennt beide Gebuehren
   const same = net === ACC, fee = await lockFee(net), kot = same ? fee : await K.feeFor(ACC, {}), KU = chainOf(ACC).unit;
-  let built, c;
+  let built, c, d = o.dmin;   // die kuerzeste Zeit ist gesetzt
   for (let ok = 'again'; ok === 'again';) {
     X.msg(el, 'Building your lock …', 'wait');
     await load();   // frische Hoehen: Pepecoin hat jede Minute einen Block
-    const hy = heightOf(net);
+    const hy = heightOf(net), h = d;
     const scriptFor = (t) => {
-      if (notAgreed(net, t, hy, tB(d))) throw new Error('The time lock the box proposes is not the agreed one – nothing signed.');
+      if (notAgreed(net, t, hy, tB(h))) throw new Error('The time lock the box proposes is not the agreed one – nothing signed.');
       return htlcScript(H, unhex(o.pub), k.pub, t);   // A holt mit S ab, B bekommt nach T_B zurueck
     };
     built = await buildLock({ offer: o.id, side: 'b', d, pub: k.pubHex, h: hex(H) }, net, fee.rate, scriptFor, value);
@@ -697,12 +801,17 @@ async function take(el, o, d) {
     const have = same ? confirmedOn(ACC) : null, need = value + built.fee + acc.fee;
     if (have !== null && have < need) throw new Error(`Not enough ${KU}: the lock and the acceptance need ${coins(need)} together, you have ${coins(have)}. Nothing was locked.`);
     X.msg(el, '', 'muted');
-    const lines = [...legs(o.get, o.give), ['Swap address', built.r.lock.address], ['Refund from block', `${t} (about ${dur(tB(d) * 1.25)})`], ['Time d', `${d} h`],
-      ...(same ? [['Fee', `${coins(built.fee + acc.fee)} ${KU} for the lock and the acceptance`]] : [['Fee', `${coins(built.fee)} ${chainOf(net).unit} for the lock`], ['Acceptance fee', `${coins(acc.fee)} ${KU}`]]),
-      ...realRow(net, o.give.chain)];
-    ok = await K.askFee(fee, (f) => X.confirmCard(el, `Lock ${coins(value)} ${chainOf(net).unit} and take the offer?`, lines, 'Lock and take',
-      { chain: K.isReal(net) ? net : ACC, warn: warnings(net, o.give.chain, fee), fee: f, ...(same ? {} : { second: { key: 'Acceptance fee', rate: kot.rate, level: kot.level } }) }), kot);
-    if (!ok) { X.msg(el, 'Cancelled. Nothing was locked.', 'muted'); return false; }
+    const time = d === o.dmin ? 'Shortest time' : 'Time';
+    const lines = [...legs(o.get, o.give), ['With', o.maker || 'unnamed'],
+      ...(same ? [['Fee', `${coins(built.fee + acc.fee)} ${KU} for the lock and the acceptance`]] : [['Fee', `${coins(built.fee)} ${chainOf(net).unit}`], ['Fee on Kotia', `${coins(acc.fee)} ${KU}`]]),
+      ['If it fails', `your ${sum(o.get)} are back by about ${backAt(net, t, hy)}`], [time, hours(d)], ...realRow(net, o.give.chain)];
+    ok = await K.askFee(fee, async (f) => {
+      const r = await X.confirmCard(el, `Swap ${sum(o.get)} for ${sum(o.give)}?`, lines, 'Swap', { chain: K.isReal(net) ? net : ACC, warn: warnings(net, o.give.chain, fee), fee: f, pick: { key: time, open: (row, done) => pickHours(row, h, o, done) },
+        details: [['Swap address', built.r.lock.address], ['Refund from block', String(t)], ['Chains', `${chainOf(net).name}, ${chainOf(o.give.chain).name}`]], ...(same ? {} : { second: { key: 'Fee on Kotia', rate: kot.rate, level: kot.level } }) });
+      if (r?.pick) d = r.pick;
+      return r;
+    }, kot);
+    if (!ok) return false;
   }
   // 3. sperren, Rueckzahlung vorab unterschreiben, Annahme auf Kotia: ein Vorgang ohne weitere Frage
   const end = K.begin('Taking a swap offer …');
@@ -721,48 +830,114 @@ async function take(el, o, d) {
     if (Object.keys(c).some((x) => String(r.cmd[x]).toLowerCase() !== String(c[x]).toLowerCase())) throw new Error('The box names another lock than the one you sent – nothing written.');
     await X.mbSend(el, mbCmd(c), { ask: false, fee: kot, log: { text: 'Take a swap offer' } });
     onWay.set(o.id, now(TAKEN));
-    told.set(o.id, ['Locked and taken. The maker has up to 2 hours to lock – you get a notification. Your refund is signed in case they do not.', 'ok']);
-    X.toast('Locked and taken. The maker has up to 2 hours to lock their side.');
+    X.toast('Locked and taken. You get a notification when it is your turn.');
   } catch (err) {
     if (!out) throw err;
-    told.set(o.id, [`Your coins are locked, but the offer is not taken yet. ${err.message} Press “Finish taking the offer”.`, 'err']);
+    told.set(o.id, [`${err.message} Press “Finish taking the offer”.`, 'err']);
     X.toast('Your coins are locked, but the offer is not taken yet. See “My swaps”.', 'err');
   } finally { end(); }
   return true;
 }
 
-/** Das Formular wird einmal gebaut und bleibt; nur was darueber steht, zieht mit */
+// ------------------------------------------------------------------ Selbst anbieten: drei Felder (Paket 7)
+const drafts = new Map();   // Kette, die man gibt -> {n, m, y, open, time, fee}: halb Ausgefuelltes bleibt in diesem Tab liegen
+/** Was man gibt: die Coin, die im Wallet offen ist; tauscht sie nicht (das Fenster ging aus einem laufenden Swap auf), die erste, von der man etwas hat */
+function giveNow() {
+  if (trades(here)) return here;
+  const l = (ov.chains || []).filter((c) => c.trade).map((c) => c.chain);
+  return l.find((c) => funds(c)?.sats > 0) || l[0] || '';
+}
+/** Was man auf `net` anbieten kann: die Box sieht nur die Coins auf der Adresse, die zum Namen gehoert (Kotia: das Konto)
+ *  -> {sats, type, more: anderswo liegt mehr} oder null */
+function funds(net) {
+  const w = (X.wallets()?.wallets || []).find((x) => x.chain === net), at = net === ACC ? '' : linkedOn(net), type = segwit(net) ? 'native' : 'legacy';
+  const l = (w?.addresses || []).filter((a) => a.confirmed != null), a = l.find((x) => (at ? x.address === at : x.type === type));
+  return a ? { sats: Number(a.confirmed), type: a.type, more: l.some((x) => x !== a && Number(x.confirmed) > Number(a.confirmed)) } : null;
+}
+/** Das Formular wird je Coin einmal gebaut und bleibt; nur was darueber und darunter steht, zieht mit */
 function drawNew(el) {
-  const ch = ov.chains || [], key = JSON.stringify([ch.map((c) => [c.chain, c.name, c.unit, c.real]), ov.limits]);
+  const give = giveNow(), U = (c) => chainOf(c).unit, to = (ov.chains || []).filter((c) => c.trade && c.chain !== give && alike(c.chain, give));
+  if (!give || !to.length) { el._key = ''; put(el, '<p class="muted">Nothing can be swapped on this arcade right now.</p>'); return; }
+  const key = JSON.stringify([give, to.map((c) => c.chain), ov.limits]);
   if (el._key !== key || !el.querySelector('.swapform')) {
-    const was = [...el.querySelectorAll('input, select')].map((f) => [f.id, f.value]);
-    const sel = (id, def) => `<select id="${id}">${ch.map((c) => `<option value="${X.esc(c.chain)}"${c.chain === def ? ' selected' : ''}>${X.esc(c.name)} (${X.esc(c.unit)}${c.real ? ', real coins' : ''})</option>`).join('')}</select>`;
     el._key = key; el._html = null;
-    el.innerHTML = `<div data-push></div><p class="muted" data-have></p><div class="swapform">
-      <label for="nwn">You give</label><div class="row2">${sel('nwx', ACC)}<div><input id="nwn" inputmode="decimal" autocomplete="off" placeholder="amount"></div></div>
-      <label for="nwm">You get</label><div class="row2">${sel('nwy', 'ltctest')}<div><input id="nwm" inputmode="decimal" autocomplete="off" placeholder="amount"></div></div>
-      <label for="nwd">Minimum time d<sub>min</sub> (hours, ${ov.limits.dmin}–${ov.limits.dmax})</label><input id="nwd" inputmode="numeric" value="6">
-      <label for="nwv">Offer valid for (hours, at most 168)</label><input id="nwv" inputmode="numeric" value="24">
-      <p class="muted small">The taker picks a time d ≥ d<sub>min</sub>: your coins are locked up to about d hours plus 25 %, the taker’s about 2·d + 2 hours. Writing the offer costs a small KOT fee on Kotia, so does withdrawing it.</p>
+    if (!drafts.has(give)) drafts.set(give, { n: '', m: '', y: '', open: '24', time: '6', fee: '' });
+    const d = drafts.get(give);
+    if (!to.some((c) => c.chain === d.y)) d.y = to[0].chain;
+    el.innerHTML = `<div data-needs></div><div data-have></div><div class="swapform">
+      <label for="nwn">You give (${X.esc(U(give))})</label><div class="inrow"><input id="nwn" inputmode="decimal" autocomplete="off" placeholder="e.g. 0.5"><button type="button" class="alt sm" id="nwall">All</button></div>
+      <p class="muted small" id="nwof"></p>
+      <label for="nwm">You get</label><div class="inrow"><input id="nwm" inputmode="decimal" autocomplete="off" placeholder="e.g. 0.5">${to.length > 1 ? `<select id="nwy" aria-label="The coin you get">${to.map((c) => `<option value="${X.esc(c.chain)}"${c.chain === d.y ? ' selected' : ''}>${X.esc(c.unit)}</option>`).join('')}</select>` : `<span class="unitbox">${X.esc(to[0].unit)}</span>`}</div>
+      <p class="muted small" id="nweach"></p>
+      <p class="small"><span id="nwtimes"></span> · <button type="button" class="link" id="nwch" aria-expanded="false" aria-controls="nwtime">change</button></p>
+      <div class="hidden" id="nwtime"><div class="row2"><div><label for="nwv">Open for (hours, at most 168)</label><input id="nwv" inputmode="numeric" autocomplete="off"></div>
+        <div><label for="nwd">Time to swap (hours, ${ov.limits.dmin}–${ov.limits.dmax})</label><input id="nwd" inputmode="numeric" autocomplete="off"></div></div>
+        <p class="muted small" id="nwlong"></p></div>
+      <p class="muted small">Others see it while this page is open and for ${hours(reach())} after that.</p>
+      <div data-fee></div>
       <div class="row"><button type="button" id="nwgo">Post offer</button></div></div>`;
-    K.remember(el);
-    for (const [id, v] of was) { const f = el.querySelector(`#${id}`); if (f && (f.tagName !== 'SELECT' || [...f.options].some((o) => o.value === v))) f.value = v; }
-    for (const [i, s] of [['#nwn', '#nwx'], ['#nwm', '#nwy']]) {
-      const input = el.querySelector(i), pick = el.querySelector(s);
-      K.numLine(input, () => chainOf(pick.value).unit);
-      pick.onchange = () => { if (input.value) K.put(input, input.value); };
-    }
-    const btn = el.querySelector('#nwgo'), body = mask.querySelector('#swapbody');
-    btn.onclick = async () => {
-      X.setBusy(true); btn.disabled = true;
-      try { await postOffer(body, el); } catch (err) { X.msg(body, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; fresh(); }
+    const q = (s) => el.querySelector(s), n = q('#nwn'), m = q('#nwm'), y = q('#nwy'), body = mask.querySelector('#swapbody');
+    let timer = 0;
+    /** Was der Eintrag kostet: er wird dafuer wirklich gebaut */
+    const soon = () => {
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        const at = JSON.stringify(d);
+        try {
+          const v = wanted(give, d);
+          if (!el.isConnected || X.busy()) return;
+          const r = await X.mbSend(el, mbCmd({ op: 24, x: chainOf(give).id, n: v.n, y: chainOf(d.y).id, m: v.m, dmin: v.dmin, key: v.key.pubHex, exp: v.exp }), { dry: true, fee: { rate: fee.rate(), own: true } });
+          if (r && at === JSON.stringify(d)) fee.quote(`${coins(r.fee)} ${U(ACC)}`);
+        } catch { fee.quote(''); }
+      }, 700);
     };
+    const fee = K.feeLine(q('[data-fee]'), { id: 'nwfee', chain: ACC, value: d.fee, changed: (v) => { d.fee = v; soon(); } });
+    const paint = () => {
+      let each = '', a = 0n;
+      try { a = K.sats(n.value); const b = K.sats(m.value); if (a > 0n && b > 0n) each = `${PT.each(b, a, 8, U(d.y))} for each ${U(give)}`; } catch { /* noch keine Zahl */ }
+      const f = funds(give), of = q('#nwof'), over = f && a > BigInt(f.sats), text = !f ? '' : `${over ? 'More than you have there:' : 'of'} ${coins(f.sats)} ${U(give)}${f.more ? ` on your ${X.typeName(f.type)} address, the one linked to your name` : ''}`;
+      if (of.textContent !== text) of.textContent = text;
+      of.classList.toggle('bad', !!over); of.classList.toggle('muted', !over);
+      q('#nweach').textContent = each;
+      q('#nwtimes').textContent = `Open for ${hours(d.open || '?')}, at least ${hours(d.time || '?')} to swap`;
+      q('#nwlong').textContent = d.time > 0 ? `If something goes wrong, your coins come back after about ${dur(tA(Number(d.time)) * 1.25)}.` : '';
+    };
+    for (const [i, k] of [[n, 'n'], [m, 'm'], [q('#nwv'), 'open'], [q('#nwd'), 'time']]) {
+      i.value = d[k];
+      if (k === 'n' || k === 'm') K.numLine(i, '', { quiet: true });
+      i.addEventListener('input', () => { d[k] = i.value.trim(); paint(); soon(); });
+    }
+    if (y) y.onchange = () => { d.y = y.value; if (m.value) K.put(m, m.value); paint(); soon(); };
+    // "All": ein wenig bleibt fuer die Gebuehren der Sperre und des Abholens, sonst liesse sich spaeter nicht sperren
+    q('#nwall').onclick = () => { const f = funds(give), r = Math.max(K.lastLevel(give)?.start || 1, chainOf(give).rate || 0), v = f ? f.sats - chainOf(give).fee - Math.ceil(400 * r) : 0; if (v > 0) { K.put(n, (v / 1e8).toFixed(8).replace(/\.?0+$/, '')); n.dispatchEvent(new Event('input')); } };
+    q('#nwch').onclick = () => { const on = q('#nwtime').classList.contains('hidden'); q('#nwtime').classList.toggle('hidden', !on); q('#nwch').textContent = on ? 'close' : 'change'; q('#nwch').setAttribute('aria-expanded', String(on)); };
+    el._paint = paint;
+    const btn = q('#nwgo');
+    btn.onclick = async () => {
+      if (needs(give).some((x) => !x.ok)) { X.msg(body, MISSING); mask.scrollTop = 0; return; }
+      X.setBusy(true); btn.disabled = true;
+      try { await postOffer(body, give, d, fee); } catch (err) { X.msg(body, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; fresh(); }
+    };
+    if (d.n && d.m) soon();
   }
-  drawPush(el.querySelector('[data-push]'));
+  el._paint();
   if (ov.open_offer) posted = null;
-  const have = waits(posted) || (ov.open_offer ? 'You already have an open offer (one at a time for now). Withdraw it under “Offers” to post a new one.' : ''), line = el.querySelector('[data-have]');
-  line.textContent = have; line.classList.toggle('hidden', !have);
+  const o = (ov.offers || []).find((x) => x.mine), have = waits(posted) || (ov.open_offer ? `You already have an open offer${o ? `: ${sum(o.give)} for ${sum(o.get)}` : ''}. One at a time for now.` : '');
+  drawNeeds(el.querySelector('[data-needs]'), have ? '' : give);
+  const hv = el.querySelector('[data-have]');
+  if (put(hv, have ? `<p class="muted">${X.esc(have)}</p>${o && !waits(onWay.get(o.id)) ? '<div class="row"><button type="button" class="alt sm">Withdraw it</button></div>' : ''}` : '') && hv.querySelector('button')) hv.querySelector('button').onclick = (e) => cancel(e.target, o.id);
   el.querySelector('.swapform').classList.toggle('hidden', !!have);
+}
+/** Der Entwurf als Angebot, geprueft -> {n, m, dmin, hours, valid, exp, key}; sonst ein Fehler mit Satz */
+function wanted(give, d) {
+  const n = Number(K.sats(d.n, 'Please enter both amounts.')), m = Number(K.sats(d.m, 'Please enter both amounts.')), dmin = Number(d.time), open = Number(d.open);
+  if (!n || !m) throw new Error('Both amounts must be above 0.');
+  if (!(dmin >= ov.limits.dmin && dmin <= ov.limits.dmax && Number.isInteger(dmin))) throw new Error(`The time to swap must be a whole number of hours from ${ov.limits.dmin} to ${ov.limits.dmax}.`);
+  if (!(open >= 1 && open <= 168 && Number.isInteger(open))) throw new Error('An offer can be open for 1 to 168 whole hours.');
+  // so viele Kotia-Bloecke, wie es im Takt der letzten 100 sind; laenger als valid_blocks_max gilt kein Angebot (MoonBrix)
+  const valid = Math.min(Math.ceil((open * 3600) / chainOf(ACC).spacing), ov.limits.valid_blocks_max || Infinity), exp = Number(ov.kot_height) + valid;
+  const x = chainOf(give).id, y = chainOf(d.y).id;
+  return { n, m, dmin, open, valid, exp, key: swapKey(makerLabel(give, n, d.y, m, dmin, exp)), x, y };
 }
 
 // Was die Karte ueber echte und Test-Coins sagt (give: was ICH gebe). Rot wird sie von selbst, wenn echtes Geld fliesst (kit.js card)
@@ -773,31 +948,37 @@ function realRow(give, get) {
 const warnings = (give, get, fee = null) => [
   chainOf(give).real && !chainOf(get).real ? `You give REAL coins (${chainOf(give).unit}) and get test coins without value (${chainOf(get).unit}).` : '', fee ? slow(fee) : ''].filter(Boolean).join(' ');
 
-async function postOffer(body, el) {
-  const q = (s) => el.querySelector(s), x = q('#nwx').value, y = q('#nwy').value;
-  if (x === y) throw new Error('Pick two different chains.');
-  const n = Number(K.sats(q('#nwn'), 'Please enter both amounts.')), m = Number(K.sats(q('#nwm'), 'Please enter both amounts.'));
-  const dmin = Number(q('#nwd').value), hours = Number(q('#nwv').value);
-  if (!n || !m) throw new Error('Both amounts must be above 0.');
-  if (!(dmin >= ov.limits.dmin && dmin <= ov.limits.dmax && Number.isInteger(dmin))) throw new Error(`The minimum time must be a whole number of hours from ${ov.limits.dmin} to ${ov.limits.dmax}.`);
-  if (!(hours >= 1 && hours <= 168 && Number.isInteger(hours))) throw new Error('Validity: 1 to 168 whole hours.');
-  if (!ov.push) throw new Error('Turn on notifications first: a swap needs you to be reachable.');
+async function postOffer(body, give, d, line) {
   if (!await X.unlock(body)) return;
-  // so viele Kotia-Bloecke, wie es im Takt der letzten 100 sind; laenger als valid_blocks_max gilt kein Angebot (MoonBrix)
-  const pace = chainOf(ACC).spacing;
-  const valid = Math.min(Math.ceil((hours * 3600) / pace), ov.limits.valid_blocks_max || Infinity);
-  const exp = Number(ov.kot_height) + valid;
-  const k = swapKey(makerLabel(x, n, y, m, dmin, exp));
+  const v = wanted(give, d), fee = { rate: line.rate(), level: line.level(), own: !!line.own() }, gu = chainOf(give).unit, yu = chainOf(d.y).unit;
   X.msg(body, 'Building the offer …', 'wait');
-  const r = await X.api('/api/swaps/offer', { give: { chain: x, amount: K.read(q('#nwn')) }, get: { chain: y, amount: K.read(q('#nwm')) }, dmin, valid_hours: hours, exp, pub: k.pubHex });
+  const r = await X.api('/api/swaps/offer', { give: { chain: give, amount: K.read(d.n) }, get: { chain: d.y, amount: K.read(d.m) }, dmin: v.dmin, valid_hours: v.open, exp: v.exp, pub: v.key.pubHex });
   X.msg(body, '', 'muted');
-  const okc = await sendMb(body, r, 'Post this swap offer on Kotia?', [
-    ['You give', `${coins(n)} ${chainOf(x).unit} (${chainOf(x).name})`], ['You get', `${coins(m)} ${chainOf(y).unit} (${chainOf(y).name})`],
-    ['Minimum time', `${dmin} h`], ['Valid', `about ${dur(valid * pace)} (until Kotia block ${exp})`], ...realRow(x, y)], warnings(x, y), `Swap offer: ${coins(n)} ${chainOf(x).unit} for ${coins(m)} ${chainOf(y).unit}`);
-  if (!okc) return;
-  posted = now(`Your offer (${coins(n)} ${chainOf(x).unit} for ${coins(m)} ${chainOf(y).unit}) is on its way. It shows up with the next Kotia block. Keep notifications on.`);
+  const ok = await sendMb(body, r, 'Post this swap offer?', [['You give', `${coins(v.n)} ${gu}`], ['You get', `${coins(v.m)} ${yu}`], ['Price', `${PT.each(v.m, v.n, 8, yu)} for each ${gu}`],
+    ['Open until', `about ${K.clock(secs() + v.valid * chainOf(ACC).spacing)}`], ['Time to swap', `at least ${hours(v.dmin)}`], ...realRow(give, d.y)], warnings(give, d.y), `Swap offer: ${coins(v.n)} ${gu} for ${coins(v.m)} ${yu}`, fee);
+  if (!ok) return;
+  posted = now(`Your offer (${coins(v.n)} ${gu} for ${coins(v.m)} ${yu}) is on its way. It shows up with the next Kotia block. Keep notifications on.`);
   X.toast('Offer posted. It shows up with the next Kotia block.');
-  K.clear(el);
+  drafts.delete(give);
+  mask.querySelector('[data-tab="new"]')._key = '';   // beim naechsten Mal leer
   maskTab = 'offers';
   showTab();
+}
+
+// ------------------------------------------------------------------ Was beendet ist
+const past = (s) => !shown(s) && !(s.state === 'open' && s.exp_secs > 0);
+/** Was aus einem beendeten Swap wurde -> [Satz, was mit dem eigenen Geld ist] */
+function fate(s) {
+  const [own, other] = s.role === 'maker' ? [s.locks.a, s.locks.b] : [s.locks.b, s.locks.a], safe = 'nothing left your wallet';
+  if (own?.state === 'spent' && other?.state === 'refunded') return ['Only half done', `your ${sum(s.give)} were collected, theirs went back to them`];
+  if (own?.state === 'refunded') return ['Did not go through', `your ${sum(s.give)} came back`];
+  if (s.state === 'cancelled') return ['Withdrawn', safe];
+  if (s.state === 'open') return ['Not taken', safe];
+  if (s.done && !s.refunded) return ['Swap finished', ''];
+  return ['Did not go through', own ? '' : safe];
+}
+function drawPast(el) {
+  const when = (s) => s.ended || s.began || s.at || 0, l = ov.mine.filter(past).sort((a, b) => when(b) - when(a)), few = l.slice(0, 50);
+  put(el, l.length ? `<div class="past">${few.map((s) => { const [what, more] = fate(s); return `<div class="pastrow" data-swap="${X.esc(s.id)}"><b>${what}</b><small class="muted">${X.esc([`${sum(s.give)} for ${sum(s.get)}`, when(s) ? K.clock(when(s)) : '', more].filter(Boolean).join(' · '))}</small></div>`; }).join('')}</div>${l.length > few.length ? `<p class="muted small">The last ${few.length} of ${l.length}.</p>` : ''}`
+    : '<p class="muted">Nothing here yet. Your finished swaps show up here, and offers that ended.</p>');
 }

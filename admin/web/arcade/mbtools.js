@@ -7,13 +7,13 @@
 //
 // Accounts (Paket 4): Namen, TLDs, Dateien, Apps und neue Token gehoeren dem Wallet und liegen auf Account 1. Token und NFTs halten,
 // verschicken und handeln kann jeder Account fuer sich.
-import * as K from './mbtoken.js?v=6';
-import * as MF from './mbfiles.js?v=1';
-import * as U from './upload.js?v=23';
-import * as KIT from './kit.js?v=4';
-import * as MB from './moonbrix.js?v=8';
-import * as ST from './steps.js?v=1';
-import * as PT from './parts.js?v=1';
+import * as K from './mbtoken.js?v=7';
+import * as MF from './mbfiles.js?v=2';
+import * as U from './upload.js?v=24';
+import * as KIT from './kit.js?v=5';
+import * as MB from './moonbrix.js?v=9';
+import * as ST from './steps.js?v=2';
+import * as PT from './parts.js?v=2';
 
 // Helfer aus app.js: {api, esc, pep, msg, toast, confirmCard, unlock, loadParams, chainParams, chain, acct, pot, mb, panel, setBusy, named, dustFor, checkDust, feeFields,
 // readFees, priceLines, fate, flying, going}

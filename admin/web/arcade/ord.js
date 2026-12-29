@@ -10,11 +10,11 @@
 import * as W from './wallet.js?v=17';
 import * as T from './ordtx.js?v=3';
 import * as M from './blockmap.js?v=1';
-import * as MB from './moonbrix.js?v=8';
-import * as KIT from './kit.js?v=4';
+import * as MB from './moonbrix.js?v=9';
+import * as KIT from './kit.js?v=5';
 import * as S from './ordsign.js?v=1';
-import * as ST from './steps.js?v=1';
-import * as PT from './parts.js?v=1';
+import * as ST from './steps.js?v=2';
+import * as PT from './parts.js?v=2';
 
 // Helfer aus app.js: {api, esc, msg, toast, note, unlock, loadParams, chainParams, chain, acct, pot, all, panel, txLink, openAccount, fate, flying, going}
 let X = null, revealTimer = null;

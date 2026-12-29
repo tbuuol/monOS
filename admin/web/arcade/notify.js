@@ -7,7 +7,7 @@
 // erst den Stand und aendert nur ihren Eintrag (PCD6, 2026-12-26) – vorher loeschten sie sich gegenseitig die Meldungen, und
 // darin liegt auch der zweite Schritt einer Rune.
 // Dazu Hinweise nur dieses Tabs (live): was gerade laeuft, eine neue Version. Nie gespeichert, auch gesperrt zu sehen.
-import { safe } from './kit.js?v=4';
+import { safe } from './kit.js?v=5';
 
 const MAX = 40;
 const FRESH = 10 * 60e3; // so lange steht eine einfache Meldung in der Kopfzeile, danach nur noch in der Liste (B28)
@@ -73,12 +73,13 @@ function trim(m) {
   while (m.size > MAX && plain.length > 1) m.delete(plain.pop().id);
 }
 
-/** Eine Meldung: {id?, kind: err|wait|ok|info, text, type?, data?}. Gleicher Fehlertext: nur Zaehler + Zeit neu */
+/** Eine Meldung: {id?, kind: err|wait|ok|info, text, type?, data?, t?}. Gleicher Fehlertext: nur Zaehler + Zeit neu. `t`: von wann sie ist, wenn
+ *  nicht von jetzt (Nachrichten, die kamen, als die Seite zu war) */
 export function add(item) {
   if (!ready()) return null;
   const now = Date.now(), old = item.id ? get(item.id) : (!item.type && list().find((x) => !x.type && x.text === item.text && x.kind === item.kind)) || null;
   const id = old?.id || item.id || `n${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-  const i = old ? { ...old, ...item, id, t: now, n: (old.n || 1) + (item.id ? 0 : 1) } : { n: 1, ...item, id, t: now };
+  const i = old ? { ...old, ...item, id, t: item.t || now, n: (old.n || 1) + (item.id ? 0 : 1) } : { n: 1, ...item, id, t: item.t || now };
   seen.add(id);
   kept.change((m) => { m.set(id, i); trim(m); });
   render(); ping();

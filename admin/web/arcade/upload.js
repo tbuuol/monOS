@@ -2,12 +2,12 @@
 // Die Spielseite, dazu wer will Titelbild und Icon, werden eingeschrieben (Befehl 13), dahinter steht die App selbst (Befehl 27) auf einer eigenen IP
 // derselben Kette: eine Karte, meist ein Block (steps.js; grosse Dateien: bigfile.js). Die App gehoert der IP; gleicher Name auf derselben IP =
 // neue Version, die alte verschwindet. Name und Beschreibung stehen meist schon in der Datei.
-import * as MB from './moonbrix.js?v=8';
-import * as K from './kit.js?v=4';
-import * as ST from './steps.js?v=1';
-import * as BF from './bigfile.js?v=1';
-import * as PT from './parts.js?v=1';
-import * as MF from './mbfiles.js?v=1';
+import * as MB from './moonbrix.js?v=9';
+import * as K from './kit.js?v=5';
+import * as ST from './steps.js?v=2';
+import * as BF from './bigfile.js?v=2';
+import * as PT from './parts.js?v=2';
+import * as MF from './mbfiles.js?v=2';
 
 let X = null;   // Helfer aus app.js: {esc, acct, unlock, loadParams, names(Kette): dort einen Namen holen}
 export function setup(ctx) { X = ctx; }

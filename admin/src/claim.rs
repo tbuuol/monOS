@@ -473,7 +473,7 @@ fn plan(app: &App, w: &Who, b: &Value) -> Out {
     let o = Open { account: w.account.into(), address: w.address.into(), net: w.net, page: w.page.into(), pool, lot: n, code: l.code, key, sigs, tx, offer, replay, what, at: now() };
     with(|m| {
         if m.len() >= MAX_OPEN {
-            return Err((503, "too many requests on this arcade, try again later".into()));
+            return Err((503, "This arcade is very busy right now. Please try again in a few minutes.".into()));
         }
         m.insert(id, o);
         Ok(out)

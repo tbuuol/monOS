@@ -6,9 +6,9 @@
 import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=17';
 import * as T from './ordtx.js?v=3';
-import * as MB from './moonbrix.js?v=8';
-import * as K from './kit.js?v=4';
-import * as ST from './steps.js?v=1';
+import * as MB from './moonbrix.js?v=9';
+import * as K from './kit.js?v=5';
+import * as ST from './steps.js?v=2';
 
 let X = null;
 export function setup(x) { X = x; ST.setBig(big, rough); }

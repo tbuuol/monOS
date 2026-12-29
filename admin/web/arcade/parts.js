@@ -4,10 +4,10 @@
 // angeklickt, steht dort "New …". Halb Ausgefuelltes bleibt je Stelle liegen (Entwurf, nur in diesem Tab). Jedes Formular hat denselben Fuss:
 // eine Gebuehrenzeile mit der Summe des ganzen Vorhabens, einen Knopf und eine Karte (steps.js).
 import * as T from './ordtx.js?v=3';
-import * as MB from './moonbrix.js?v=8';
-import * as K from './kit.js?v=4';
-import * as PY from './pay.js?v=4';
-import * as ST from './steps.js?v=1';
+import * as MB from './moonbrix.js?v=9';
+import * as K from './kit.js?v=5';
+import * as PY from './pay.js?v=5';
+import * as ST from './steps.js?v=2';
 
 // Helfer aus app.js: {api, esc, msg, toast, panel, unlock, loadParams, chainParams, acct, mb, splitName, p2pkhScript, txLink, nameOf(Adresse) -> "Account 2"}
 let X = null;

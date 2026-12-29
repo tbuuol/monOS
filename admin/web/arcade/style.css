@@ -370,7 +370,6 @@ button.li.conv { width:100%; text-align:left; color:var(--text); background:none
 button.li.conv > span:first-child { display:flex; flex-direction:column; }
 button.li.conv:hover { background:rgba(var(--pri-rgb), .06); filter:none; }
 button.li.conv.on { background:rgba(var(--pri-rgb), .1); border-left-color:var(--pri); }
-#list { display:flex; flex-direction:column; gap:8px; }
 .m { border-left:2px solid var(--pri); padding:8px 10px; background:rgba(var(--pri-rgb), .05); }
 .m.out { border-left-color:var(--acc); background:rgba(var(--acc-rgb), .05); }
 .mh { display:flex; justify-content:space-between; gap:8px; font:.8rem var(--mono); color:var(--muted); } .mh b { color:var(--pri); font-weight:400; }
@@ -456,7 +455,6 @@ a:focus-visible, input:focus-visible, textarea:focus-visible, .card:focus-visibl
 .sr { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
 button.wide, a.btn.wide { flex:1; text-align:center; }
 button.sm { padding:.45em .9em; font-size:.72rem; }
-.grow { flex:1; min-width:12em; align-self:center; }
 
 /* A4: Statuslaempchen in der Kopfleiste */
 .lamp { display:flex; align-items:center; gap:.5em; white-space:nowrap; font:.74rem var(--mono); letter-spacing:.1em; text-transform:uppercase; color:var(--muted); }
@@ -522,7 +520,6 @@ button.sm { padding:.45em .9em; font-size:.72rem; }
 .composer::before { content:""; position:absolute; left:0; right:0; bottom:100%; height:22px; pointer-events:none;
   background:linear-gradient(180deg, transparent, var(--bg0)); }
 .composer textarea { min-height:4.2em; }
-.composer #towrap label:first-child { margin-top:0; }
 button.li.conv.new { border-left-color:var(--acc); }
 button.li.conv.new b { color:var(--acc); }
 button.li.conv.new .tag { color:var(--acc); border-color:var(--acc); }
@@ -1056,3 +1053,46 @@ body[data-view="wallet"] .stats .v { font-size:1.02rem; line-height:1.45; letter
   :is(#mbpane, #ordpane, #tokens, #mbtact, #ordact, #tokact) .xa { font-size:max(12px, 1.05rem); }
 }
 :is(#mbpane, #ordpane, #tokens) .chips small { margin-left:.15em; opacity:.7; }
+
+/* Paket 7 (Website-Plan): Nachrichten, Leute, Apps, Tausch */
+.sect { margin:.9em 0 .2em; } .inv { margin:.6em 0 0; padding:9px 12px; background:rgba(var(--pri-rgb), .08); border-left:2px solid var(--acc); }
+.sendrow { display:flex; align-items:center; flex-wrap:wrap; gap:4px 14px; margin-top:8px; } .sendrow > button { flex:none; min-width:7em; } .sendrow > div { flex:1 1 13em; min-width:0; } .sendrow .feeline { margin:0; }
+.mnew { display:flex; align-items:center; gap:10px; color:var(--acc); font:var(--head-weight) max(12px, .72rem)/1.4 var(--head); letter-spacing:.14em; text-transform:uppercase; }
+.mnew::before, .mnew::after { content:""; flex:1; height:1px; background:currentColor; opacity:.5; }
+.m.mnews { border-left-color:var(--acc); background:rgba(var(--acc-rgb), .08); } .mnews .mh b { color:var(--acc); }
+.chat.thread .m.mact { align-self:center; padding:2px 12px; border:0; background:none; text-align:center; color:var(--muted); }
+.mh .who { padding:0; font:inherit; text-transform:none; letter-spacing:0; text-decoration:none; } .mh .who:hover b { text-decoration:underline; }
+.mpic { display:block; max-width:100%; max-height:22rem; margin-top:6px; } .mfile { margin:.3em 0 0; white-space:normal; }
+.toast.talk { align-items:center; border-left-color:var(--pri); } .toast.talk .sm { flex:none; }
+.tkgo { flex:1; min-width:0; padding:0; text-align:left; color:inherit; background:none; box-shadow:none; clip-path:none; font:inherit; text-transform:none; letter-spacing:0; overflow-wrap:anywhere; }
+.tkgo:hover { filter:none; } .tkgo:hover b { text-decoration:underline; }
+/* wohin ein Link, ein Treffer oder ein Hinweis fuehrt: kurz umrandet */
+.found, .led { outline:2px solid var(--acc); outline-offset:3px; }
+/* die Karte einer Person, ueberall dieselbe */
+.pdo:empty { display:none; } .pdo { margin-top:1em; padding-top:.2em; border-top:1px solid var(--edge-soft); } .pdo h3 { margin:.8em 0 .5em; } .pchains { margin:.2em 0 .6em; } .pchains button { text-transform:none; }
+.swapbody h3.asis { text-transform:none; letter-spacing:.04em; }
+.deeds a.btn { padding:.6em .5em; font-size:.76rem; letter-spacing:.1em; text-align:center; } .deeds .quiet { opacity:.75; }
+.gwho { padding:0; text-align:left; } .li .gwho { font-size:inherit; }
+#gpick button { font:500 .92rem var(--body); letter-spacing:0; text-transform:none; } .askm { margin:.7em 0 0; }
+.playas { margin:.8em 0 .2em; } .playas b { color:var(--text); }
+/* Tausch */
+#swapgo:empty { display:none; } #swapgo { margin:12px 0 4px; } #swapgo button { width:100%; }
+.swapcard > p { margin:.25em 0; } .swapcard > details { margin-top:8px; } .swapcard summary { cursor:pointer; color:var(--muted); }
+.needs { margin:0 0 14px; } .need { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 0; border-bottom:1px solid var(--edge-soft); } .need > span { min-width:0; } .need > button { flex:none; }
+.unitbox { display:grid; place-items:center; align-self:stretch; padding:0 .9em; background:var(--field); border:1px solid var(--edge-soft); font-family:var(--mono); }
+.swapform p { margin:.35em 0 .6em; } .swapform label { margin-top:.6em; } #nwof.bad { color:var(--warn); }
+.pastrow { display:flex; flex-direction:column; gap:.1em; padding:9px 0; border-bottom:1px solid var(--edge-soft); }
+@media (max-width:700px), (orientation:portrait) {
+  #swapgo button { min-height:50px; font-size:.95rem; } .need { flex-wrap:wrap; } .need > span { flex:1 1 12em; } .li .gwho { margin-top:0; margin-bottom:0; }
+}
+/* keine Schrift unter 12 px, wie in Paket 6: im Querformat geht die Grundschrift bis 11 px hinunter */
+:is([data-view="msgs"] .scroll, [data-view="people"] .scroll, #swapmask) :is(.chips button:not(.link), label, .hx, .kv b, button.sm, .tag, .mw, .mh, .badge, #swaptabs button) { font-size:max(12px, .72rem); }
+button.li.conv > .tag { white-space:nowrap; flex:none; }
+:is([data-view="msgs"] .scroll, [data-view="people"] .scroll, #swapmask) :is(.mw, .mh) { font-size:max(12px, .8rem); }
+@media (min-width:701px) and (orientation:landscape) {
+  :is([data-view="msgs"], [data-view="people"]) .scroll, #swapmask, .toast.talk { font-size:max(12px, 1rem); }
+  :is([data-view="msgs"] .scroll, [data-view="people"] .scroll, #swapmask) :is(h2, button:not(.link, .conv, .sm, .who, #gpick *), .btn) { font-size:max(12px, .76rem); }
+  #swapmask h3 { font-size:max(12px, .95rem); } :is([data-view="msgs"] .scroll, [data-view="people"] .scroll, #swapmask) .askt { font-size:max(12px, 1.05rem); }
+  :is([data-view="msgs"] .scroll, [data-view="people"] .scroll, #swapmask, .toast.talk, .playas) :is(.small, .muted, button.link:not(.who), summary, small, .feeline, .numline) { font-size:max(12px, .88rem); }
+  :is([data-view="msgs"] .scroll, [data-view="people"] .scroll, #swapmask) :is(input, textarea, select, .kv, .msg, #gpick button) { font-size:max(12px, .92rem); }
+}

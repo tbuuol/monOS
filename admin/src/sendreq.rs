@@ -361,7 +361,7 @@ fn put(app: &App, mut a: Ask) -> (u16, Value) {
             return (429, json!({"error": format!("{MAX_WAITING} requests are already waiting")}));
         }
         if s.rows.len() >= MAX_ROWS {
-            return (503, json!({"error": "too many requests on this arcade, try again later"}));
+            return (503, json!({"error": "This arcade is very busy right now. Please try again in a few minutes."}));
         }
         a.id = new_id();
         let v = told(&a, None);
