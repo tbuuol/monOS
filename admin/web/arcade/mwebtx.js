@@ -8,8 +8,8 @@
 // Range-Proofs, Schnorr-Signaturen und Pedersen kommen aus secp256k1-zkp selbst (mweb.wasm, mwebzkp.js). Die
 // Schluessel bleiben in diesem Browser.
 import * as Z from './mwebzkp.js?v=1';
-import * as M from './mwebcore.js?v=4';
-import * as C from './crypto.js?v=17';
+import * as M from './mwebcore.js?v=5';
+import * as C from './crypto.js?v=18';
 
 const { big, b32, G, N, mul, ser, point, mod, le64, u64le, u32le } = M._t;
 const cat = (...x) => C.concatBytes(...x);

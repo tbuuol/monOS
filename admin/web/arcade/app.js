@@ -6,35 +6,35 @@
 // die Seite scrollt nie, nur die Panels. v10 (Plan /state/log/user-ui-plan-v10-2026-11-30.md, 2026-12-01): je Bereich
 // das Wichtigste in die Mitte; eigene Bestaetigungs-Karte, Meldungen oben rechts, Werteleiste ueberall, Statuslaempchen,
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
-import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=17';
-import * as O from './omni.js?v=26';
-import * as S from './swap.js?v=12';
-import * as D from './ord.js?v=24';
-import * as U from './upload.js?v=24';
-import * as MT from './mbtools.js?v=29';
+import * as C from './crypto.js?v=18';
+import * as W from './wallet.js?v=18';
+import * as O from './omni.js?v=27';
+import * as S from './swap.js?v=13';
+import * as D from './ord.js?v=25';
+import * as U from './upload.js?v=25';
+import * as MT from './mbtools.js?v=30';
 import { qrSvg } from './qr.js?v=1';
-import * as MB from './moonbrix.js?v=9';
-import * as N from './notify.js?v=8';
-import * as MBL from './mbltc.js?v=27';
-import * as MW from './mweb.js?v=16';
-import * as OT from './ordtx.js?v=3';
+import * as MB from './moonbrix.js?v=10';
+import * as N from './notify.js?v=9';
+import * as MBL from './mbltc.js?v=28';
+import * as MW from './mweb.js?v=17';
+import * as OT from './ordtx.js?v=4';
 import * as RI from './rings.js?v=2';
-import * as OA from './oldaddr.js?v=8';
-import * as MG from './merge.js?v=7';
-import * as K from './kit.js?v=5';
-import * as V from './vault.js?v=1';
-import * as SI from './signin.js?v=1';
-import * as AC from './accounts.js?v=4';
-import * as H from './activity.js?v=4';
-import * as PY from './pay.js?v=5';
-import * as ST from './steps.js?v=2';
-import * as BF from './bigfile.js?v=2';
-import * as PT from './parts.js?v=2';
-import * as BUY from './buy.js?v=2';
-import * as T from './talk.js?v=1';
-import * as MM from './mbmsg.js?v=1';
-import * as PS from './person.js?v=1';
+import * as OA from './oldaddr.js?v=9';
+import * as MG from './merge.js?v=8';
+import * as K from './kit.js?v=6';
+import * as V from './vault.js?v=2';
+import * as SI from './signin.js?v=2';
+import * as AC from './accounts.js?v=5';
+import * as H from './activity.js?v=5';
+import * as PY from './pay.js?v=6';
+import * as ST from './steps.js?v=3';
+import * as BF from './bigfile.js?v=3';
+import * as PT from './parts.js?v=3';
+import * as BUY from './buy.js?v=3';
+import * as T from './talk.js?v=2';
+import * as MM from './mbmsg.js?v=2';
+import * as PS from './person.js?v=2';
 // die Fassung dieser Seite, wie sie in index.html steht: daran merkt ein offener Tab, dass es eine neuere gibt (LW7)
 const VERSION = Number(new URL(import.meta.url).searchParams.get('v') || 0);
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home). Gefragt wird beim Laden, gebraucht erst beim
@@ -78,7 +78,8 @@ const store = {   // nur kleine Merker dieses Browsers (zuletzt geoeffnete Apps)
 // Die anderen Tabs und App-Fenster dieses Browsers (BroadcastChannel, nie ueber das Netz):
 //   {q:'sealed', id, tab?}  bittet um den versiegelten Block. Sicherheits-Fix 2026-12-21 (A-W03, Nutzer: Rueckfrage): er geht erst
 //                           nach "Allow" in diesem Tab hinaus. Sofort geht nur "asking" zurueck, damit der andere warten kann
-//   {q:'here', id}          ist ein Tab angemeldet? -> {a:'here', id}
+//   {q:'here', id}          ist ein Tab angemeldet? -> {a:'here', id, tab: welcher, locked: er hat die Woerter, nur das Passwort fehlt noch}
+//   {q:'see', id, tab, to}  ein Explorer: genau dieser Tab soll zeigen, worauf der Link `to` fuehrt -> {a:'see', id, busy: dort wartet eine Rueckfrage}
 //   {q:'running', id}       laeuft in einem Tab gerade etwas? -> {a:'running', id, text}
 //   {q:'out', acct, ids, ct} diese Wallets wurden abgemeldet oder entfernt: jeder Tab vergisst seine Kopie (PAE1)
 //   {q:'in', acct}          dieses Wallet ist jetzt angemeldet: Tabs mit denselben Woertern gehen mit, App-Fenster halten an
@@ -90,6 +91,7 @@ const others = (() => {
   let bc = null, asking = null;   // die offene Rueckfrage: {id, fromTab, timer} (nur eine zugleich)
   try { bc = new BroadcastChannel('arcade-seal'); } catch { /* ohne Kanal fragt das App-Fenster nach den 12 Woertern */ }
   const waits = new Map();        // Nummer -> Funktion, die eine Antwort bekommt
+  const TAB = Math.random().toString(36).slice(2);   // dieser Tab unter mehreren offenen
   function askHere(id, fromTab) {
     // wer fragt, hat inzwischen neu geladen und fragt noch einmal: dieselbe Karte, die Antwort geht an die neue Frage
     if (asking && asking.fromTab === fromTab) { asking.id = id; bc.postMessage({ a: 'asking', id }); return; }
@@ -124,8 +126,20 @@ const others = (() => {
     if (d.q === 'out') { leftElsewhere(d).catch(() => {}); return; }
     if (d.q === 'vault') { hearing = hearing.then(() => vaultNews(d.n)).catch(() => {}); return; }
     if (d.q === 'in') { follow(String(d.acct)); return; }
-    if (typeof d.id !== 'string' || !acct || !V.tab()) return;
-    if (d.q === 'here') bc.postMessage({ a: 'here', id: d.id.slice(0, 40) });
+    if (typeof d.id !== 'string') return;
+    if (!acct && $('#pw[autocomplete="current-password"]')) {   // gesperrt (lockPane; wer sich gerade anmeldet, wird nicht gestoert): antwortet erst, wenn es kein offener Tab tat. Wonach gefragt wird, steht dann ueber dem Passwort und kommt nach dem Entsperren
+      if (d.q === 'here') setTimeout(() => bc.postMessage({ a: 'here', id: d.id.slice(0, 40), tab: TAB, locked: true }), 150);
+      const l = d.q === 'see' && d.tab === TAB && linkOf(String(d.to));
+      if (l) { bc.postMessage({ a: 'see', id: d.id.slice(0, 40) }); followLink(l); }
+      return;
+    }
+    if (!acct || !V.tab()) return;
+    if (d.q === 'here') bc.postMessage({ a: 'here', id: d.id.slice(0, 40), tab: TAB });
+    // "Open in my wallet" in einem Explorer (LW6): von mehreren offenen Tabs springt nur der gefragte, und keiner, solange dort eine Rueckfrage offen ist
+    if (d.q === 'see' && d.tab === TAB) {
+      const l = linkOf(String(d.to)), wait = busyNow || !!document.querySelector('.ask');
+      if (l) { bc.postMessage({ a: 'see', id: d.id.slice(0, 40), busy: wait }); if (!wait) followLink(l); }
+    }
     if (d.q === 'running' && K.running()) bc.postMessage({ a: 'running', id: d.id.slice(0, 40), text: K.runningText() });
     if (d.q === 'sealed') askHere(d.id.slice(0, 40), !!d.tab);
     if (d.q === 'proof' && opens.has(d.n)) {
@@ -140,12 +154,12 @@ const others = (() => {
     const id = Math.random().toString(36).slice(2) + Date.now().toString(36);
     const end = (v) => { clearTimeout(t); waits.delete(id); ok(v); };
     let t = setTimeout(() => end(null), ms);
-    waits.set(id, (d) => { const v = f(d); if (v === 'wait') { clearTimeout(t); t = setTimeout(() => end(null), 120000); } else end(v); });
+    waits.set(id, (d) => { const v = f(d); if (v === undefined) return; if (v === 'wait') { clearTimeout(t); t = setTimeout(() => end(null), 120000); } else end(v); });
     bc.postMessage({ ...q, id });
   });
   return {
     /** Ist in diesem Browser schon ein Tab angemeldet? */
-    here: () => ask({ q: 'here' }, 500, () => true),
+    here: () => ask({ q: 'here' }, 500, (d) => (d.locked ? undefined : true)),
     /** Den versiegelten Block des anderen Tabs holen (dort "Allow") -> Block, 'denied' oder null */
     seal: () => ask({ q: 'sealed', tab: true }, 1500, (d) => (d.a === 'asking' ? 'wait' : d.a === 'sealed' ? d.blob : d.a === 'timeout' ? null : 'denied')),
     /** Laeuft in einem anderen Tab gerade etwas? -> was, oder null */
@@ -249,9 +263,34 @@ const myName = () => (!me ? '' : (isArc() ? me.arc?.tag && `@${me.arc.tag}` : me
 const shortOf = (a) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : '');
 let layer = store.get('arcade-layer', 'kotia') === 'arcade' ? 'arcade' : 'kotia';
 const isArc = () => layer === 'arcade';
-// Ein Link auf eine Person (…/#who/…, person.js) oder auf einen Tausch (…/#swap/…, aus einer Meldung) wartet, bis das Wallet offen ist. Der auf
-// eine Person bringt seine Ebene mit: @namen gibt es nur auf ARCADE
-const linkOf = (h) => { const who = PS.fromLink(h), swap = /^#swap\/([\w:.-]{1,100})$/.exec(h || '')?.[1]; return who ? { who } : swap ? { swap } : null; };
+// Auf welchen Ketten es welchen Reiter gibt
+const TABS_ON = { tokens: ['ltc', 'ltctest', 'btctest'], ord: ['ltc', 'ltctest', 'btctest'], mb: [ACC, 'ltctest', 'ltc', 'btctest', 'btc'] };
+// "Open in my wallet" in den Explorern (LW6, omni-explorer/common.js): …/#see/<Kette>/<was>/<Kennung>. Der Link waehlt nur aus; gekauft, gemintet und
+// gesendet wird erst mit der gewohnten Bestaetigung. Je Art: ihr Reiter, die Form der Kennung (Teil fuer Teil), wie es heisst, und wie es aufgeht
+const TXID = /^[0-9a-f]{64}$/, TICKER = /^[A-Z0-9]{3,5}$/, UINT = /^\d{1,15}$/, noFilter = (s) => { s.tab = ''; };
+const SEES = {
+  'omni-tok': { on: 'tokens', is: [UINT], say: (k) => `the token #${k}`, go: (k) => O.choose('tok', k) },
+  'omni-nft': { on: 'tokens', is: [UINT, UINT], least: 1, say: (k, n) => (n ? `the NFT #${n} of #${k}` : `the collection #${k}`), go: (k, n) => O.choose('tok', k, (s) => { if (n) s.nft = { id: Number(k), n: Number(n) }; }) },
+  'omni-dex': { on: 'tokens', is: [TXID], say: () => 'this offer', go: (k) => O.choose('dex', k, noFilter) },
+  'ord-insc': { on: 'ord', is: [/^[0-9a-f]{64}i\d{1,6}$/], say: () => 'this inscription', go: (k) => D.choose('insc', k) },
+  'ord-rune': { on: 'ord', is: [/^[A-Z]{1,30}(•[A-Z]{1,30})*$/], say: (k) => `the rune ${k}`, go: (k) => D.choose('runes', k) },
+  'ord-tok': { on: 'ord', is: [/^[^\p{Cc}\p{Cs}]{1,60}$/u], say: (k) => `the token ${k}`, go: (k) => D.choose('tok', k) },
+  'mb-tok': { on: 'mb', is: [TICKER], say: (k) => `the token ${k}`, go: (k) => MT.choose('tok', k) },
+  'mb-nft': { on: 'mb', is: [TICKER, UINT], say: (k, n) => `the NFT ${k} ${n}`, go: (k, n) => MT.choose('nft', `${k} ${Number(n)}`, noFilter) },
+  'mb-dex': { on: 'mb', is: [TXID], say: () => 'this offer', go: (k) => MT.choose('dex', k, noFilter) },
+  'mb-name': { on: 'mb', is: [/^\d{1,3}(\.\d{1,3}){3}\.[a-z0-9-]{1,32}$/], say: (k) => `the name ${k}`, go: (k) => { const i = k.lastIndexOf('.'); MT.choose('names', `${k.slice(i + 1)} ${k.slice(0, i)}`); } },
+  'mb-file': { on: 'mb', is: [TXID], say: () => 'this file', go: (k) => MT.choose('files', k, (s) => { s.tab = s.dir = ''; }) },
+};
+function seeOf(h) {
+  const [, chain, what, rest] = /^#see\/([a-z]{2,8})\/([a-z]{2,4}-[a-z]{2,4})\/([^\s]{1,300})$/.exec(h || '') || [], x = Object.hasOwn(SEES, what || '') ? SEES[what] : null;
+  if (!x || !TABS_ON[x.on].includes(chain)) return null;
+  let key;
+  try { key = rest.split('/').map(decodeURIComponent); } catch { return null; }
+  return key.length <= x.is.length && key.length >= (x.least || x.is.length) && key.every((k, i) => x.is[i].test(k)) ? { chain, what, key } : null;
+}
+// Ein Link auf eine Person (…/#who/…, person.js), auf einen Tausch (…/#swap/…, aus einer Meldung) oder auf etwas aus einem Explorer wartet, bis das
+// Wallet offen ist. Der auf eine Person bringt seine Ebene mit: @namen gibt es nur auf ARCADE
+const linkOf = (h) => { const who = PS.fromLink(h), swap = /^#swap\/([\w:.-]{1,100})$/.exec(h || '')?.[1], see = seeOf(h); return who ? { who } : swap ? { swap } : see ? { see } : null; };
 const layerFor = (x) => (!x?.who ? layer : x.who.includes('.') ? 'kotia' : 'arcade');
 let askedFor = linkOf(location.hash);
 layer = layerFor(askedFor);
@@ -275,9 +314,9 @@ function layerWire(fresh = false) {
   show();
 }
 /** Was die Arcade-Ebene braucht: ihre Datei und den Stand auf der ARCADE-Chain (me.arc) */
-const arcFile = () => import('./arc.js?v=14');
+const arcFile = () => import('./arc.js?v=15');
 async function loadArc(m) {
-  if (!isArc()) return m;
+  if (!isArc()) { N.live('arc-late', null); return m; }   // was arc.js load() dort gemeldet hat, sagt in der Kotia-Ebene niemandem etwas
   if (!A) {
     const a = await arcFile();
     a.setup({ api, esc, pep, msg, toast, note: N, confirmCard, copy, loadParams, layout, showPanel, stats, P, me: () => me, acct: () => acct, account1: () => !pot?.n,
@@ -367,7 +406,9 @@ function msg(el, text, cls = 'err') {
   if (text === SWITCHED) return;
   // die Maske des Vorgangs ist nicht mehr da, oder gleich nicht mehr: ein anderer Tab hat das Wallet gewechselt (dann bleibt es im Meldungsfeld des alten)
   if (text && (cls === 'err' && following || !el.isConnected && !['wait', 'ok'].includes(cls) && (K.running() || text.startsWith(SWITCHED)))) toast(text, cls === 'err' ? 'err' : 'ok');
-  const m = el.querySelector(':scope > .msg') || el.appendChild(document.createElement('p')); m.className = `msg ${cls}`; m.textContent = text;
+  const m = el.querySelector(':scope > .msg') || el.appendChild(document.createElement('p')); m.className = `msg ${cls}`;
+  if (cls === 'err') m.setAttribute('role', 'alert'); else m.removeAttribute('role');   // ein Fehler wird auch vorgelesen (F21)
+  m.textContent = text;
 }
 function busy(btn, on) { if (btn) btn.disabled = on; }
 
@@ -412,7 +453,7 @@ function askPassword(box, why) {
   return new Promise((resolve) => {
     const d = document.createElement('div');
     d.className = 'ask pwask';
-    d.innerHTML = `<label>${esc(why)}</label><input type="password" autocomplete="current-password">
+    d.innerHTML = `<label for="askpw">${esc(why)}</label><input type="password" id="askpw" autocomplete="current-password" enterkeyhint="done">
       <div class="row"><button type="button">OK</button><button type="button" class="alt">Cancel</button></div>`;
     box.querySelector('h2') ? box.querySelector('h2').after(d) : box.prepend(d);
     const i = d.querySelector('input');
@@ -462,8 +503,10 @@ function layout(active, names, first = 'M') {
 // Bereiche als Dropdown im Kopf (User 2026-12-08: Platz): der Knopf zeigt den aktuellen Bereich (und neue Nachrichten),
 // das Menue haengt am body (der Kopf ist ein Glas-Panel mit clip-path, das schnitte es ab) und schliesst bei Klick
 // daneben, Escape oder Auswahl
-// Die Explorer (User 2026-12-24) sind eigene, oeffentliche Seiten: neuer Tab, denn Neuladen sperrt das Konto
-const EXPLORERS = [['/omni-explorer/', 'Omni Explorer'], ['/ord-explorer/', 'Ordinals Explorer'], ['/moonbrix-explorer/', 'MoonBrix Explorer']];
+// Die Explorer (User 2026-12-24) sind eigene, oeffentliche Seiten: neuer Tab, denn Neuladen sperrt das Konto. Sie gehen auf der Kette auf, die im
+// Wallet gewaehlt ist (F13); wo es sie dort nicht gibt, auf ihrer ersten
+const EXPLORERS = [['/omni-explorer/', 'Omni Explorer', 'tokens', 'ltc'], ['/ord-explorer/', 'Ordinals Explorer', 'ord', 'ltc'], ['/moonbrix-explorer/', 'MoonBrix Explorer', 'mb', ACC]];
+const explorerOn = (base, tab, first) => (curChain === first || !TABS_ON[tab].includes(curChain) ? base : `${base}${{ ltctest: 'tltc', btctest: 'tbtc' }[curChain] || curChain}/`);
 function navMenu(active) {
   const items = me ? areas() : [['apps', 'Apps'], ['in', hasSeal ? 'Unlock' : 'Sign in']];
   const cur = items.find(([k]) => k === active) || items[0];
@@ -480,13 +523,13 @@ function navMenu(active) {
     m.className = 'navmenu';
     m.setAttribute('role', 'menu');
     m.innerHTML = items.map(([k, t]) => `<button type="button" role="menuitem" data-a="${k}" class="${k === active ? 'on' : ''}">${esc(t)}${badge(k)}</button>`).join('')
-      + EXPLORERS.map(([u, t], i) => `<a role="menuitem" href="${u}" target="_blank" rel="noopener"${i ? '' : ' class="first"'}>${esc(t)}<span aria-hidden="true">↗</span></a>`).join('')
+      + EXPLORERS.map(([u, t, tab, first], i) => `<a role="menuitem" href="${explorerOn(u, tab, first)}" target="_blank" rel="noopener"${i ? '' : ' class="first"'}>${esc(t)}<span aria-hidden="true">↗</span></a>`).join('')
       // am Handy steckt der Stil-Schalter im Menue (der im Kopf ist dort ausgeblendet); theme.js bleibt der Schalter
       + `<div class="navtheme" role="group" aria-label="Theme"><span>Style</span>${[...document.querySelectorAll('.top .switch button')]
         .map((b) => `<button type="button" data-t="${esc(b.dataset.t)}" aria-pressed="${b.getAttribute('aria-pressed')}">${esc(b.textContent)}</button>`).join('')}</div>`;
     document.body.append(m);
     const r = btn.getBoundingClientRect();
-    m.style.top = `${Math.round(r.bottom + 4)}px`;
+    m.style.top = `${Math.round(r.bottom + 4)}px`; m.style.maxHeight = `${Math.round(innerHeight - r.bottom - 10)}px`;
     m.style.minWidth = `${Math.round(r.width)}px`;
     m.style.left = `${Math.round(Math.max(8, Math.min(r.left, innerWidth - m.offsetWidth - 8)))}px`;
     btn.setAttribute('aria-expanded', 'true');
@@ -513,9 +556,11 @@ function navMenu(active) {
 /** Die Box konnte die Coins dieses Kontos gerade nicht lesen: sie nennt dann keinen Betrag (null), nie 0 */
 const silent = (m) => !!m && (m.confirmed === null || m.confirmed === undefined);
 let hasSeal = false;   // liegt in diesem Browser ein versiegeltes Konto? (boot, Anmelden, Abmelden)
+/** Welcher Knopf einer Reihe gerade gilt: als Farbe und fuer Vorleser */
+const press = (box, is) => box?.querySelectorAll('button').forEach((b) => { const on = is(b); b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); });
 function showPanel(k) {
   document.body.dataset.panel = k;
-  $('#ptabs').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.p === k));
+  press($('#ptabs'), (b) => b.dataset.p === k);
 }
 // Kopfleiste rechts: wer. Dahinter liegen alle Accounts und Wallets, Ebene, Sperren und Abmelden (accounts.js, Paket 4)
 function head() {
@@ -536,7 +581,7 @@ function ticker() {
     if (l) it.push(`Last payment <b>${esc(l.text)}</b> · ${esc(l.state)}`);
     // ein Knoten, der nicht antwortet, ist kein leeres Konto (K2, G8). Im Wallet steht das Guthaben schon gross da
     if (document.body.dataset.view === 'wallet') { /* nichts */ } else if (pot?.n) { const w = wallets?.wallets?.find((x) => x.chain === (isArc() ? ARC : ACC)); it.push(w?.total != null ? `Balance <b>${pep(w.total)}</b> ${layerUnit()}${w.total_unconfirmed ? ` · pending <b>${pep(w.total_unconfirmed)}</b>` : ''}` : 'Balance <b>loading …</b>'); }
-    else if (isArc()) { if (me.arc?.address) it.push(me.arc.error ? 'Balance <b>–</b> (the ARCADE node is not answering right now)' : `Balance <b>${pep(me.arc.confirmed)}</b> tARC${me.arc.unconfirmed ? ` · pending <b>${pep(me.arc.unconfirmed)}</b>` : ''}`); }
+    else if (isArc()) { if (me.arc?.address) it.push(me.arc.error ? `Balance <b>–</b> (the ARCADE node is ${me.arc.late == null ? 'not answering right now' : 'still starting'})` : `Balance <b>${pep(me.arc.confirmed)}</b> tARC${me.arc.unconfirmed ? ` · pending <b>${pep(me.arc.unconfirmed)}</b>` : ''}`); }
     else it.push(silent(me) ? `Balance <b>–</b> (${esc(HN)} is not answering right now)` : accOpen() ? `Balance <b>${pep(me.confirmed)}</b> ${HU}${me.unconfirmed ? ` · pending <b>${pep(me.unconfirmed)}</b>` : ''}` : acct ? 'Balance <b>loading …</b>' : 'Wallet <b>locked</b> – unlock it in the wallet');
     it.push(unread ? `Messages <b>${unread}</b> new` : 'Messages: nothing new');
   } else {
@@ -572,7 +617,7 @@ window.addEventListener('hashchange', () => {
 // Werteleiste unten in der Mitte (A3), fuer jeden Bereich: [Titel, Wert, Einheit]
 function stats(list) {
   const el = $('#MS');
-  el.innerHTML = list.map(([k, v, u], i) => `<div><span class="k">${esc(k)}</span><span class="v" id="st${i}">${esc(v)}${u ? ` <small>${esc(u)}</small>` : ''}</span></div>`).join('');
+  el.innerHTML = list.map(([k, v, u], i) => `<div><span class="k">${esc(k)}</span><span class="v${String(v).length > 9 ? ' long' : ''}" id="st${i}">${esc(v)}${u ? ` <small>${esc(u)}</small>` : ''}</span></div>`).join('');
   el.classList.remove('hidden');
 }
 function stat(i, v) { const e = $(`#st${i}`); if (e) e.textContent = v; }
@@ -769,6 +814,14 @@ async function signUp(w, pw, keep, box) {
 }
 
 // Gesperrt (nach dem Neuladen, oder "gemerkt" auf diesem Geraet): das Passwort oeffnet die Woerter wieder
+/** Gesperrt fragt sonst niemand die Box, und die Lampe bliebe fuer immer bei "checking …" (A27): gefragt wird beim Zeigen, beim
+ *  Zurueckkommen und, solange sie fehlt, alle 10 s */
+let lockT = 0;
+function boxThere() {
+  clearTimeout(lockT);
+  if (acct || document.hidden || !$('#pw')) return;
+  (HOME ? api('/api/home') : needHome()).then(() => { if (!acct) lamp('ok', 'ready'); }, () => { if (!acct) lockT = setTimeout(boxThere, 10000); });
+}
 function lockPane(blob, why = '') {
   stopTimers();
   hasSeal = true;
@@ -781,6 +834,7 @@ function lockPane(blob, why = '') {
   const many = V.idsOf(blob).length;
   P.R.innerHTML = `<div class="box"><h2>Forgot the password?</h2><p class="muted">Sign in with your 12 words again and set a new one.${many > 1 ? ` This browser holds ${many} wallets: afterwards add the others again with their 12 words.` : ''}</p></div>`;
   layerWire();
+  boxThere();
   $('#other').onclick = () => start();   // geloescht wird hier nichts (A1)
   if (why) msg($('#go').closest('.box'), why, 'muted');
   const go = async () => {
@@ -1053,7 +1107,7 @@ function openArea(ask = true) {
 // weiterlaeuft, wenn einmal nichts gefragt wurde, und sofort, wenn jemand in den Tab zurueckkommt oder wieder online ist.
 // Nichts gefragt wird, solange der Tab nicht zu sehen ist, eine Rueckfrage offen steht oder gerade gesendet wird
 let freshTimer = null, pulse = null, backAt = 0;
-function stopTimers() { clearInterval(timer); clearInterval(quickTimer); clearInterval(freshTimer); }
+function stopTimers() { clearInterval(timer); clearInterval(quickTimer); clearInterval(freshTimer); clearTimeout(lockT); }
 const resting = () => document.hidden || busyNow || !!document.querySelector('.app .ask');
 function freshen() {
   if (!me || !acct || resting()) return;
@@ -1070,6 +1124,7 @@ function freshen() {
 const mbOpen = () => !!$('#mbpane') && tabNow() === 'mb';
 function comeBack() {
   K.watchVersion(VERSION);   // gibt es eine neuere Seite? (LW7; auch gesperrt)
+  boxThere();
   if (document.hidden || !me || !acct || !pulse || Date.now() - backAt < 1000) return;
   backAt = Date.now();
   pulse(); freshen();
@@ -1127,13 +1182,13 @@ const heldLine = (a, unit) => `${a.held_coins ? `<p class="muted small">+${pep(a
 
 // Reiter der Muenzliste auf den Testnetzen mit Ord/Omni (Nutzer 2026-12-11): "Coins | Omnilayer | Ordinals".
 // Omnilayer = omni.js (tLTC, tBTC und seit 2026-12-24 Litecoin main), Ordinals = ord.js. Die Box rechts folgt dem Reiter: Send / Omni actions / Ord actions.
-const hasTokens = () => ['ltc', 'ltctest', 'btctest'].includes(curChain);
+const hasTokens = () => TABS_ON.tokens.includes(curChain);
 // Ordinals: auf denselben Ketten (Litecoin main seit 2026-12-20)
-const hasOrd = () => hasTokens();
+const hasOrd = () => TABS_ON.ord.includes(curChain);
 // MoonBrix-Reiter: Kotia (2026-12-19), Litecoin Testnet4 + Litecoin (Nutzer 2026-12-20: fuer alle, folgt der Wallet-Kette),
 // in beiden Ebenen (Nutzer 2026-12-24: fehlte in der Arcade-Ebene)
 // Bitcoin und tBTC seit der Aktivierung dort auch fuer alle (Nutzer 2026-12-26)
-const hasMb = () => [ACC, 'ltctest', 'ltc', 'btctest', 'btc'].includes(curChain);
+const hasMb = () => TABS_ON.mb.includes(curChain);
 const hasTabs = () => hasTokens() || hasOrd() || hasMb();
 let coinTab = store.get('arcade-ltctest-tab', 'coins');
 if (!['coins', 'tokens', 'ord', 'mb'].includes(coinTab)) coinTab = 'coins';
@@ -1149,7 +1204,7 @@ MW.setup({ api, esc, acct: () => pot, top: () => AC.top(), found: (chain, n) => 
  *  Coins; in den anderen Reitern steht dort das Angeklickte (parts.js head) */
 function showTab() {
   const t = tabNow(), coins = t === 'coins', on = (sel, yes) => $(sel)?.classList.toggle('hidden', !yes);
-  $('#ct')?.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.t === t));
+  press($('#ct'), (b) => b.dataset.t === t);
   on('#coinspane', coins); on('#tokens', t === 'tokens'); on('#ordpane', t === 'ord'); on('#mbpane', t === 'mb');
   on('#sendh', coins); on('#sendform', coins); on('#tokact', t === 'tokens'); on('#ordact', t === 'ord'); on('#mbtact', t === 'mb');
   on('#quick', coins); on('#movebox', coins);
@@ -1366,7 +1421,7 @@ function drawTypes() {
   const types = typesHere(), list = cw()?.addresses || [];
   el.classList.toggle('hidden', types.length < 2 || tabNow() !== 'coins');
   const sum = (t) => { const a = list.find((x) => x.type === t), v = t === 'mweb' ? MW.balance(curChain) : a?.confirmed != null ? spendable(a) : null; return v == null ? '' : ` <small>· ${brief(v)}</small>`; };
-  const html = CHIPS.filter(([t]) => types.includes(t)).map(([t, name]) => `<button type="button" data-t="${t}" class="${t === curType() ? 'on' : ''}">${name}${sum(t)}</button>`).join('');
+  const html = CHIPS.filter(([t]) => types.includes(t)).map(([t, name]) => `<button type="button" data-t="${t}" class="${t === curType() ? 'on' : ''}" aria-pressed="${t === curType()}">${name}${sum(t)}</button>`).join('');
   if (el._html === html) return;
   const at = el.contains(document.activeElement) ? document.activeElement.dataset.t : null;
   putHtml(el, html);
@@ -1571,7 +1626,7 @@ function holdField(sel) {
 /** Ein Feld fuer einen Namen auf .lwq: beim Tippen steht in `out`, ob er noch frei ist */
 function nameField(inp, out) {
   let t = null;
-  const say = (text, cls) => { out.className = `msg ${cls} small`; out.textContent = text; };
+  const say = (text, cls) => { out.className = `msg ${cls} small`; out.setAttribute('aria-live', 'polite'); out.textContent = text; };
   inp.oninput = () => {
     clearTimeout(t);
     const v = inp.value.trim().toLowerCase();
@@ -1799,6 +1854,7 @@ function drawCoinsMw() {
     coinRows(`${MW.coinsHtml(chain, curUnit())}<p class="muted small">${esc(s.status)}</p><p class="muted small">The box gives everyone the same whole MWEB index; your scan key finds your coins here. Neither scan nor spend key leaves this browser.</p>
       <div class="row"><button type="button" class="alt sm" id="mwresync" ${MW.busyNow(chain) ? 'disabled' : ''} title="Delete the saved MWEB state in this browser and scan the whole index again">Resync</button></div>`);
     $('#mwresync').onclick = () => { MW.resync(chain); };
+    if ($('#mwrecv')) $('#mwrecv').onclick = () => $('#qrecv')?.click();
   } });
 }
 
@@ -1870,7 +1926,7 @@ async function whoIs(chain, address) {
 // Formular aus. Ist noch niemand angemeldet, wartet er hier
 let askedPay = PY.fromLink(location.hash);
 const UNITS = { kot: 'KOT', ltctest: 'tLTC', btctest: 'tBTC', ltc: 'LTC', btc: 'BTC', test: 'tPEP', arctest: 'tARC', doge: 'DOGE', main: 'PEP', dgb: 'DGB' };
-const askedHtml = () => (askedFor ? `<p class="msg wait small brk">${askedFor.who ? `You opened a link to <b>${esc(askedFor.who)}</b>. Open your wallet to see their card.` : 'Open your wallet to see this swap.'}</p>` : !askedPay ? '' : `<p class="msg wait small brk">You were asked to pay ${esc([askedPay.amount, UNITS[askedPay.chain] || 'coins'].filter(Boolean).join(' '))} to <b>${esc(PY.short(askedPay.to))}</b>. Open your wallet and it is filled in. Nothing is sent before you confirm it.</p>`);
+const askedHtml = () => (askedFor ? `<p class="msg wait small brk">${askedFor.who ? `You opened a link to <b>${esc(askedFor.who)}</b>. Open your wallet to see their card.` : askedFor.see ? `Open your wallet to see <b>${esc(SEES[askedFor.see.what].say(...askedFor.see.key))}</b> on ${esc(UNITS[askedFor.see.chain])} there. Nothing is bought or sent before you confirm it.` : 'Open your wallet to see this swap.'}</p>` : !askedPay ? '' : `<p class="msg wait small brk">You were asked to pay ${esc([askedPay.amount, UNITS[askedPay.chain] || 'coins'].filter(Boolean).join(' '))} to <b>${esc(PY.short(askedPay.to))}</b>. Open your wallet and it is filled in. Nothing is sent before you confirm it.</p>`);
 /** Das Wallet ist offen: die Bitte ausfuellen -> false, wenn es die Kette hier nicht gibt */
 function payAsked() {
   const p = askedPay;
@@ -1883,12 +1939,22 @@ function payAsked() {
 
 /** Das Wallet ist offen: wohin der Link fuehrt */
 function linkAsked() {
-  const { who, swap } = askedFor;
+  const { who, swap, see } = askedFor;
   askedFor = null;
-  try { window.history.replaceState(null, '', swap ? '#wallet' : isArc() ? '#people' : '#msgs'); } catch { /* egal */ }
+  try { window.history.replaceState(null, '', swap || see ? '#wallet' : isArc() ? '#people' : '#msgs'); } catch { /* egal */ }
+  if (see) { seeThing(see); return true; }
   openArea(false);
-  if (swap) S.show(swap); else (isArc() ? A.openLink(who) : MM.openLink(who, T.openCard)).then((no) => { if (no) toast(no, 'err'); });
+  if (swap) S.show(swap); else (isArc() ? A.openLink(who) : MM.openLink(who, T.openCard, (x) => seeThing({ chain: ACC, what: 'mb-name', key: [`${x.ip}.${x.tld}`] }))).then((no) => { if (no) toast(no, 'err'); });
   return true;
+}
+/** Dieses Ding im Wallet zeigen: seine Kette, sein Reiter, und rechts steht es mit seinen Knoepfen */
+function seeThing({ chain, what, key }) {
+  S.close();
+  try { if (location.hash !== '#wallet') window.history.replaceState(null, '', '#wallet'); } catch { /* egal */ }
+  if (chainParams && !chainInfo(chain)) { toast('This arcade does not have that chain right now.', 'err'); openArea(false); return; }
+  SEES[what].go(...key);
+  showWallet(chain, () => setTab(SEES[what].on));
+  showPanel('R');
 }
 // Eine Meldung des Geraets wurde angeklickt: der Service Worker holt diesen Tab nach vorn und sagt, wohin (sw.js); neu geladen wird nichts
 navigator.serviceWorker?.addEventListener('message', (e) => { const l = e.data?.arcade === 'open' && linkOf(e.data.hash); if (l) followLink(l); });
@@ -1969,7 +2035,7 @@ async function appsArea() {
   const search = (who) => {
     appFilter = who === 'this box' ? 'box' : 'all'; appQuery = who === 'this box' ? '' : who.replace(/^@|…$/g, '');
     $('#aq').value = appQuery;
-    $('#af').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x.dataset.f === appFilter));
+    press($('#af'), (x) => x.dataset.f === appFilter);
     draw();
   };
   const draw = () => {
@@ -1984,7 +2050,7 @@ async function appsArea() {
         <p class="desc">${esc(String(a.about || '').slice(0, 220)) || '<span class="muted">No description.</span>'}</p></div></button>`).join('')}</div>`;
     $('#applist').querySelectorAll('.appcard').forEach((c) => {
       const a = apps.find((x) => appKey(x) === c.dataset.k);
-      c.onclick = () => { pub(false); info(a); if (matchMedia('(max-width:700px), (orientation:portrait)').matches) showPanel('R'); };
+      c.onclick = () => { pub(false); info(a); if (matchMedia('(max-width:700px), (orientation:portrait), (max-height:500px)').matches) showPanel('R'); };
       c.ondblclick = () => $('#openapp')?.click();   // der erste Klick hat die App schon gewaehlt
       c.onkeydown = (e) => { if (e.key === 'Enter' && e.shiftKey) { e.preventDefault(); c.ondblclick(); } };
     });
@@ -2041,10 +2107,8 @@ async function appsArea() {
     $('#applist').querySelectorAll('.appcard').forEach((c) => c.classList.toggle('on', c.dataset.k === appKey(a)));
   };
   $('#aq').oninput = () => { appQuery = $('#aq').value; draw(); };
-  $('#af').querySelectorAll('button').forEach((b) => {
-    b.classList.toggle('on', b.dataset.f === appFilter);
-    b.onclick = () => { appFilter = b.dataset.f; $('#af').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); draw(); };
-  });
+  const marked = () => press($('#af'), (x) => x.dataset.f === appFilter);
+  marked(); $('#af').querySelectorAll('button').forEach((b) => { b.onclick = () => { appFilter = b.dataset.f; marked(); draw(); }; });
   const all = () => { around(); draw(); drawRecent(); if (apps.length) info(apps.find((a) => appSel && isApp(a, appSel)) || apps[0]); };
   all();
   // sofort das Gemerkte, danach still nachfragen: was der Betreiber eben eingeschaltet hat, erscheint ohne Neuladen (E19)
@@ -2584,7 +2648,7 @@ ST.setup({ ...panes, accountRow, mbBuild, sent: moneyWent });
 BF.setup({ api, confirmCard, accountRow });
 PT.setup({ ...panes, mb, splitName, p2pkhScript });
 BUY.setup({ ...panes, verdict: H.verdict, news: (proto) => { if (proto === 'mb') MT.bought(); else O.bought(); } });
-MT.setup({ ...panes, pep, mb, named: namedNow, dustFor, checkDust, feeFields, readFees, priceLines, fate: H.fate, flying: H.flying, going: H.going });
+MT.setup({ ...panes, pep, mb, named: namedNow, dustFor, checkDust, feeFields, readFees, priceLines, fate: H.fate, flying: H.flying, going: H.going, pay: sendTo });
 U.setup({ esc, unlock, loadParams, acct: () => acct, names: openNames });
 O.setup({ ...panes, cw, fate: H.fate, flying: H.flying, going: H.going,
   // die Tokens liegen auf der anderen Adresse: links und bei "Receive" steht dann diese

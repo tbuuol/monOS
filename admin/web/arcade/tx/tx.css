@@ -13,4 +13,5 @@ main > .panel { padding:clamp(16px, 2vw, 26px); }
 .sides .li { align-items:flex-start; } .sides .mono { overflow-wrap:anywhere; }
 .askd .mono { overflow-wrap:anywhere; }
 @media (max-width:480px) { .txtop b { display:none; } }   /* was es ist, steht gross darunter */
-@media (max-width:700px), (orientation:portrait) { .sides { grid-template-columns:minmax(0, 1fr); } .txback, .txtop .switch button { min-height:40px; display:flex; align-items:center; } }
+@media (max-width:700px), (orientation:portrait) { .sides { grid-template-columns:minmax(0, 1fr); } }
+@media (max-width:700px), (orientation:portrait), (max-height:500px) { .txback, .txtop .switch button { min-height:40px; display:flex; align-items:center; } }

@@ -1,6 +1,6 @@
 // Die Masken der Anmeldung (Paket 4, Nutzer 2026-12-27): 12 Woerter eintippen, 12 neue bekommen und das Passwort waehlen. Dieselben
 // stehen auf der Startseite und bei "+ Add wallet". Nichts davon wird gemerkt; mit der naechsten Maske sind die Woerter weg.
-import * as C from './crypto.js?v=17';
+import * as C from './crypto.js?v=18';
 
 let X = null;   // esc, msg
 export function setup(x) { X = x; }

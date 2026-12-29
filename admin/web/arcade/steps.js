@@ -8,12 +8,12 @@
 // Reisst es mittendrin ab, steht da, was schon draussen ist, und "Finish" macht den Rest; von selbst geht nichts noch einmal hinaus. Was erst
 // nach dem naechsten Block gehen kann, merkt sich die Seite verschluesselt in den Meldungen (notify.js, Typ "steps") und macht dort allein
 // weiter, auch nach dem Neuladen: Kette, Nummern, Betraege; nie eine Datei, nie eine fertig unterschriebene Zahlung an andere.
-import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=17';
-import * as T from './ordtx.js?v=3';
-import * as S from './ordsign.js?v=1';
-import * as MB from './moonbrix.js?v=9';
-import * as K from './kit.js?v=5';
+import * as C from './crypto.js?v=18';
+import * as W from './wallet.js?v=18';
+import * as T from './ordtx.js?v=4';
+import * as S from './ordsign.js?v=2';
+import * as MB from './moonbrix.js?v=10';
+import * as K from './kit.js?v=6';
 
 // Helfer aus app.js: {api, esc, msg, toast, note (notify.js), confirmCard, unlock, acct() -> Account 1 des offenen Wallets, all() -> seine
 // Accounts, accountRow(Account) -> Zeile der Karte, chainParams, mbBuild(Nutzlast, o) -> ein Befehl auf Kotia, sent(Kette)}

@@ -12,7 +12,7 @@
 //   asks    "mb txid", "omni txid": hier urteilt nach dem Block noch das Protokoll. ok: alles galt; no: warum es etwas ablehnte (D3)
 //   to, addr  was der Nutzer eingab, und die Adresse, an die es ging; bei eingehendem Geld steht in addr der Absender
 //   mine    die eigene Adresse, auf der eingehendes Geld liegt
-import * as K from './kit.js?v=5';
+import * as K from './kit.js?v=6';
 
 // Helfer aus app.js: {api, esc, pep, putHtml, note (notify.js), pot, chain, unit, txLink, ours(Kette) -> Map eigene Adresse -> Account,
 // whoIs(Kette, Adresse) -> Name, tag(ARCADE-Adresse) -> Name, pay({chain, to, amount, mweb}), message(Name), talks(Name): kann man ihm schreiben,

@@ -7,7 +7,7 @@
 // erst den Stand und aendert nur ihren Eintrag (PCD6, 2026-12-26) – vorher loeschten sie sich gegenseitig die Meldungen, und
 // darin liegt auch der zweite Schritt einer Rune.
 // Dazu Hinweise nur dieses Tabs (live): was gerade laeuft, eine neue Version. Nie gespeichert, auch gesperrt zu sehen.
-import { safe } from './kit.js?v=5';
+import { safe } from './kit.js?v=6';
 
 const MAX = 40;
 const FRESH = 10 * 60e3; // so lange steht eine einfache Meldung in der Kopfzeile, danach nur noch in der Liste (B28)

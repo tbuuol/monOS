@@ -2,9 +2,9 @@
 // fuer die Arcade-Seite: Formen aus den echten Positionen der Tafeln; dieselben Vielecke schneiden die Tafeln zu (clip-path)
 // und werden als Linien darueber gezeichnet (Schraegen hell). Fugen 4 px. Kopf mit Schultern ueber der Mitte und Zacken in
 // die Kappen der Seiten, Seiten mit grosser Schraege innen unten, Mitte (Kammer) mit Kanten parallel dazu, Fuss mit Zacken.
-// Ansicht "apps": zwei Spalten (Mitte | rechts Details ueber Zuletzt) wie Stufe C des Monitors. Handy/Hochformat: aus.
+// Ansicht "apps": zwei Spalten (Mitte | rechts Details ueber Zuletzt) wie Stufe C des Monitors. Handy (auch quer, bis 500 px Hoehe)/Hochformat: aus.
 (() => {
-  const mq = matchMedia('(min-width:701px) and (orientation:landscape)');
+  const mq = matchMedia('(min-width:701px) and (orientation:landscape) and (min-height:501px)');   // dieselbe Bedingung wie in style.css
   const app = document.querySelector('.app'), NS = 'http://www.w3.org/2000/svg';
   const under = document.createElementNS(NS, 'svg'), over = document.createElementNS(NS, 'svg');
   under.setAttribute('class', 'frame-under'); over.setAttribute('class', 'frame-over');

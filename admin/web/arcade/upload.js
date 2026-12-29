@@ -2,12 +2,12 @@
 // Die Spielseite, dazu wer will Titelbild und Icon, werden eingeschrieben (Befehl 13), dahinter steht die App selbst (Befehl 27) auf einer eigenen IP
 // derselben Kette: eine Karte, meist ein Block (steps.js; grosse Dateien: bigfile.js). Die App gehoert der IP; gleicher Name auf derselben IP =
 // neue Version, die alte verschwindet. Name und Beschreibung stehen meist schon in der Datei.
-import * as MB from './moonbrix.js?v=9';
-import * as K from './kit.js?v=5';
-import * as ST from './steps.js?v=2';
-import * as BF from './bigfile.js?v=2';
-import * as PT from './parts.js?v=2';
-import * as MF from './mbfiles.js?v=2';
+import * as MB from './moonbrix.js?v=10';
+import * as K from './kit.js?v=6';
+import * as ST from './steps.js?v=3';
+import * as BF from './bigfile.js?v=3';
+import * as PT from './parts.js?v=3';
+import * as MF from './mbfiles.js?v=3';
 
 let X = null;   // Helfer aus app.js: {esc, acct, unlock, loadParams, names(Kette): dort einen Namen holen}
 export function setup(ctx) { X = ctx; }
@@ -110,7 +110,7 @@ export function draw(el, pick, { back = null, sent = null } = {}) {
       if (ips.length) { box.innerHTML = '<div></div>'; form(box.firstChild, { net, ips, s: PT.spot(`apps ${net} ${me}`), sent: () => { show(); sent?.(net); } }); return; }
       box.innerHTML = PT.empty(`An app lives on one of your names, and you have none on ${ST.nameOf(net)} yet.`, 'Get a name', 'name');
       PT.does(box, { name: () => X.names(net) });
-    } catch (err) { if (!off()) box.innerHTML = `<p class="msg err">${e(K.say(err.message))}</p>`; }
+    } catch (err) { if (!off()) box.innerHTML = `<p class="msg err" role="alert">${e(K.say(err.message))}</p>`; }
   };
   sel.onchange = show;
   if (back) at(el, '#upback').onclick = back;

@@ -6,7 +6,7 @@
 //   Scannen       Keychain.cpp ScanOutput: View-Tag, Unteradresse, Betrag/Nonce entmaskieren, Commitment, Ke pruefen
 //   Commitment    secp256k1-zkp blind_switch + pedersen_commit (Generatoren H und J aus dem Code)
 // Scan- und Spend-Key verlassen den Browser nie; die Box liefert jedem denselben ganzen Index.
-import * as C from './crypto.js?v=17';
+import * as C from './crypto.js?v=18';
 
 const P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
 const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;

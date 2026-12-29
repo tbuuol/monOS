@@ -9,7 +9,7 @@
 //   gemerkt   IndexedDB, nur nach "Remember on this device"
 // Nie im Browser-Speicher: die Woerter offen, Schluessel, Adressen. Zu welchen Wallets ein Block gehoert, steht als Hash dabei
 // (`id`, bei mehreren `ids`): so gilt "Sign out" in allen Tabs genau fuer diese, und eine Anmeldung ersetzt keinen Block ungefragt.
-import * as C from './crypto.js?v=17';
+import * as C from './crypto.js?v=18';
 
 const SEAL = 'arcade-sealed', JOIN = ' | ', ROUNDS = 600000, KDF = 'PBKDF2-SHA512';
 const enc = new TextEncoder(), dec = new TextDecoder(), hex = C.bytesToHex, bin = C.hexToBytes;

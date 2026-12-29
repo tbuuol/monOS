@@ -7,13 +7,13 @@
 //                           nichts hinaus. Einmal im Hintergrund, wenn Empfaenger und Betrag dastehen; "Next" nimmt genau diese
 //   fragen   form()         das Formular: "Send" rechts, "Move to MWEB" und "Move out" am Guthaben (dort steht der Empfaenger fest)
 // Was hinausgeht, steht vorher in der Activity (activity.js).
-import * as K from './kit.js?v=5';
-import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=17';
-import * as OT from './ordtx.js?v=3';
-import * as MW from './mweb.js?v=16';
-import * as H from './activity.js?v=4';
-import { parseAddress } from './mwebtx.js?v=3';
+import * as K from './kit.js?v=6';
+import * as C from './crypto.js?v=18';
+import * as W from './wallet.js?v=18';
+import * as OT from './ordtx.js?v=4';
+import * as MW from './mweb.js?v=17';
+import * as H from './activity.js?v=5';
+import { parseAddress } from './mwebtx.js?v=4';
 
 // Helfer aus app.js: {api, esc, pep, putHtml, msg, toast, busy, unlock, loadParams, dustFor, mb, splitName, typeName,
 // pot, chain, type, chains() -> /api/chainparams, row(Kette) -> ihre Zeile aus /api/wallets, addrs(Kette) -> {legacy, nested, native},
@@ -521,7 +521,7 @@ export function request(el, { chain, address, name = '', qr }) {
   const to = () => { K.sats(am, 'Please enter an amount.'); return link(chain, name || address, value()); };
   K.numLine(am, unit(chain), { quiet: true });
   am.oninput = () => { const v = value(); qr(v ? uri(chain, address, v) : address); };
-  const say = (err) => { const p = el.querySelector('.askd > .msg') || el.querySelector('.askd').appendChild(document.createElement('p')); p.className = 'msg err small'; p.textContent = err.message; };
+  const say = (err) => { const p = el.querySelector('.askd > .msg') || el.querySelector('.askd').appendChild(document.createElement('p')); p.className = 'msg err small'; p.setAttribute('role', 'alert'); p.textContent = err.message; };
   el.querySelector('#rqcopy').onclick = (ev) => { try { X.copy(to(), ev.target); } catch (err) { say(err); } };
   const share = el.querySelector('#rqshare');
   if (share) share.onclick = () => { try { navigator.share({ title: `Payment request: ${value()} ${unit(chain)}`, url: to() }).catch(() => {}); } catch (err) { say(err); } };

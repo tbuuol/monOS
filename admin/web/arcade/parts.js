@@ -3,11 +3,11 @@
 // In der Mitte steht, was man hat, als Kacheln oder Zeilen; rechts das Angeklickte mit seinen Knoepfen, alles schon ausgefuellt. Ist nichts
 // angeklickt, steht dort "New …". Halb Ausgefuelltes bleibt je Stelle liegen (Entwurf, nur in diesem Tab). Jedes Formular hat denselben Fuss:
 // eine Gebuehrenzeile mit der Summe des ganzen Vorhabens, einen Knopf und eine Karte (steps.js).
-import * as T from './ordtx.js?v=3';
-import * as MB from './moonbrix.js?v=9';
-import * as K from './kit.js?v=5';
-import * as PY from './pay.js?v=5';
-import * as ST from './steps.js?v=2';
+import * as T from './ordtx.js?v=4';
+import * as MB from './moonbrix.js?v=10';
+import * as K from './kit.js?v=6';
+import * as PY from './pay.js?v=6';
+import * as ST from './steps.js?v=3';
 
 // Helfer aus app.js: {api, esc, msg, toast, panel, unlock, loadParams, chainParams, acct, mb, splitName, p2pkhScript, txLink, nameOf(Adresse) -> "Account 2"}
 let X = null;
@@ -36,7 +36,7 @@ export function frame(o) {
   const panes = new Map();    // key -> {v, a, h: der Stand, aus dem es stammt (0: noch nie, -1: veraltet), go: etwas darin auswaehlen, again: nach dem ersten Laden gleich noch einmal}
   const counts = new Map();   // who -> {Kennung: wie viel dort liegt}, aus dem, was ohnehin gelesen wurde (LW16)
   const touch = matchMedia('(pointer: coarse)');
-  let sub = o.subs[0][0], cur = null, asking = false, queued = false, flows = 0, newsT = 0, againT = 0;
+  let sub = o.subs[0][0], cur = null, asking = false, queued = false, flows = 0, newsT = 0, againT = 0, todo = null;   // todo {k, sel, change}: das soll beim naechsten Zeichnen ausgewaehlt sein
   const text = (k, t) => { const n = counts.get(o.who())?.[k]; return `${t}${n ? ` <small>${K.fmt(n)}</small>` : ''}`; };
   /** Darf der offene Unterreiter gerade neu gezeichnet werden? Nicht, solange dort etwas laeuft oder gefragt wird, und am Handy nicht, solange die Tastatur offen ist */
   const free = (c) => {
@@ -77,9 +77,12 @@ export function frame(o) {
       if (!X.acct()) { view.innerHTML = '<p class="muted">Unlock the page first: your address here comes from your keys.</p>'; return; }
       const k = o.who();   // entsperrt, nur die Kettenparameter fehlen noch: laden und dann zeichnen
       view.innerHTML = '<p class="muted">Loading …</p>';
-      X.loadParams().then(() => { if (view.isConnected && !cur && o.who() === k && o.ready()) draw(view, act); }, (err) => { if (view.isConnected && !cur) view.innerHTML = `<p class="msg err">${e(K.say(err.message))}</p>`; });
+      X.loadParams().then(() => { if (view.isConnected && !cur && o.who() === k && o.ready()) draw(view, act); }, (err) => { if (view.isConnected && !cur) view.innerHTML = `<p class="msg err" role="alert">${e(K.say(err.message))}</p>`; });
       return;
     }
+    const want = todo;
+    todo = null;
+    if (want) { const s = o.spot(want.k); s.sel = s.asked = want.sel; s.act = ''; want.change?.(s); sub = want.k; }
     view.innerHTML = `<div class="chips" id="${o.id}">${o.subs.map(([k, t]) => `<button type="button" data-s="${k}" class="${k === sub ? 'on' : ''}" aria-pressed="${k === sub}">${text(k, t)}</button>`).join('')}</div>${o.note?.(sub) || ''}`;
     view.querySelectorAll('[data-s]').forEach((b) => { b.onclick = () => { sub = b.dataset.s; draw(view, act); }; });
     const fn = o.fn()[sub], key = o.key(sub), was = panes.get(key)?.h ? panes.get(key) : null, p = was || { v: document.createElement('div'), a: document.createElement('div'), h: 0, go: null };
@@ -88,11 +91,19 @@ export function frame(o) {
     cur = { view, act, p, fn };
     view.append(p.v);
     act.replaceChildren(p.a);
-    if (was) { tick(); return; }
+    if (was) {
+      // schon einmal gezeichnet: gleich auswaehlen. Was dort noch nicht steht, kann seither dazugekommen sein: erst nachsehen (lost)
+      const s = want && o.spot(sub);
+      if (s) { s.late = true; s.miss = false; p.go?.(want.sel); s.late = false; }
+      const anew = !!(s?.miss || want?.change);   // auch ein anderer Filter oder Ordner ist erst nach dem Neuzeichnen zu sehen
+      if (anew) p.h = -1;
+      tick(anew);
+      return;
+    }
     p.v.innerHTML = '<p class="muted">Loading …</p>'; p.a.innerHTML = '';
     const h = o.stand().then((x) => x || -1, () => -1);
     // antwortet die Box nicht, steht das da, und der Takt versucht es wieder
-    fn(p.v, p.a, false).then((pick) => { p.go = pick; return h; }, (err) => { p.v.innerHTML = `<p class="msg err">${e(K.say(err.message))}</p>`; p.a.innerHTML = ''; return -1; })
+    fn(p.v, p.a, false).then((pick) => { p.go = pick; return h; }, (err) => { p.v.innerHTML = `<p class="msg err" role="alert">${e(K.say(err.message))}</p>`; p.a.innerHTML = ''; return -1; })
       .then((x) => { K.remember(p.v); K.remember(p.a); p.h = x; if (p.again) { p.again = false; if (cur?.p === p) tick(true); } });
   }
   /** Diese Unterreiter haben etwas Neues: der offene gleich, die anderen, sobald man sie ansieht */
@@ -116,16 +127,20 @@ export function frame(o) {
     /** Einen Unterreiter oeffnen und dort etwas auswaehlen ('': "New …"); `change` stellt vorher etwas ein */
     go(k, sel = '', change = null) {
       if (!cur) return;
-      const s = o.spot(k), p = panes.get(o.key(k));
-      s.sel = sel; s.act = '';
-      change?.(s);
-      sub = k;
+      todo = { k, sel, change };
       draw(cur.view, cur.act);
-      if (p?.h) p.go?.(sel);
       X.panel('R');
     },
-    /** Von aussen: beim naechsten Zeichnen steht dieser Unterreiter offen */
-    choose(k) { sub = k; } };
+    /** Von aussen: beim naechsten Zeichnen steht dieser Unterreiter offen, mit `sel` auch dieses Ding darin */
+    choose(k, sel = null, change = null) { sub = k; todo = sel === null ? null : { k, sel, change }; } };
+}
+/** Genau dieses Ding war verlangt (go, choose: ein Knopf oder ein Link aus dem Explorer), aber hier ist nichts zu zeigen: dann steht das da und nicht
+ *  "New …". -> false: niemand hat danach gefragt */
+export function lost(a, s, k, title, text) {
+  if (s.asked !== k) return false;
+  s.miss = true;
+  a.innerHTML = `${head(title)}<p class="${s.late ? 'muted' : 'msg wait'}">${s.late ? 'Loading …' : e(text)}</p>`;
+  return true;
 }
 
 /** Mitte und rechts verbinden. Jedes `[data-pick]` in `v` waehlt sein Ding aus; `show(Kennung, Daten)` zeichnet es in `a` (false: das gibt es
@@ -142,7 +157,7 @@ export async function picks(v, a, s, show, load = null) {
       const m = at(a, 'p'), mine = () => here(k) && m.isConnected;
       const wait = (l, n) => l.then((x) => { got.set(k, x); if (mine()) draw(); }, (err) => {
         if (!mine()) return;
-        m.className = 'msg err'; m.textContent = K.say(err.message);
+        m.className = 'msg err'; m.setAttribute('role', 'alert'); m.textContent = K.say(err.message);
         if (n < 8 && K.later(err)) setTimeout(() => { if (mine()) wait(load(k), n + 1); }, 2000 * n);
       });
       wait(late, 1);
@@ -205,7 +220,7 @@ export const onChip = (el, f) => {
 };
 
 /** Die Knoepfe eines Dings: der gewaehlte ist gefuellt, darunter steht sein Formular; gibt es nur eines, steht es gleich da. Ist das Gewaehlte eben
- *  erledigt und deshalb nicht mehr dabei, schiebt sich kein anderes Formular an seine Stelle. `list`: [{k, t, draw(el)} oder {k, t, run()}: tut es gleich].
+ *  erledigt und deshalb nicht mehr dabei, schiebt sich kein anderes Formular an seine Stelle. `list`: [{k, t, draw(el)} oder {k, t, run()}: tut es gleich; `main`: der wichtigste, solange kein Formular offen ist].
  *  `calm`: ein Formular steht erst da, wenn man seinen Knopf anklickt (Seltenes, das man nicht zuruecknehmen kann) */
 export function deeds(el, s, list, calm = false) {
   const l = list.filter(Boolean), forms = l.filter((x) => x.draw), now = () => (s.act ? forms.find((x) => x.k === s.act) : calm ? null : forms[0]);
@@ -213,7 +228,7 @@ export function deeds(el, s, list, calm = false) {
   const body = at(el, '.deed'), show = () => {
     const cur = now();
     if (cur) s.act = cur.k;
-    el.querySelectorAll('[data-deed]').forEach((b) => { const on = b.dataset.deed === cur?.k; b.classList.toggle('alt', !on); b.setAttribute('aria-pressed', String(on)); });
+    el.querySelectorAll('[data-deed]').forEach((b) => { const on = b.dataset.deed === cur?.k; b.classList.toggle('alt', !on && !(!cur && l.find((y) => y.k === b.dataset.deed).main)); b.setAttribute('aria-pressed', String(on)); });
     body.replaceChildren();
     cur?.draw(body);
     K.remember(body);
@@ -237,7 +252,7 @@ export function fold(el, s, key, load, ready = null) {
       if (folds.size > 300) folds.clear();
       folds.set(key, t);
       if (t !== had && box.isConnected && !at(box, '.ask')) put(t);
-    } catch (err) { if (had == null) box.innerHTML = `<p class="msg err">${e(K.say(err.message))}</p>`; }
+    } catch (err) { if (had == null) box.innerHTML = `<p class="msg err" role="alert">${e(K.say(err.message))}</p>`; }
   };
   det.ontoggle = () => { s.open = det.open; if (det.open && !box.firstChild) show(); };
   if (s.open) show();
