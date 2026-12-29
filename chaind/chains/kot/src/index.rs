@@ -496,7 +496,7 @@ fn check_coins(rules: &arcade_chain::params::ChainParams, b: &Block, height: u32
     consensus::check(rules, b, height, &spent, None, mtp).map_err(broke)?;
     crate::kotia::no_more_than_the_reward(b, spent.iter().flatten().map(|s| s.value as u128).sum(), height)?;
     // a transaction's signatures cover its time, which `check` does not hand to the verifier
-    let flags = crate::kotia::script_flags(b.header.time);
+    let flags = crate::kotia::script_flags(b.header.time, height);
     for (tx, sp) in b.txs.iter().zip(&spent).skip(1) {
         consensus::tx_scripts(rules, tx, sp, height, flags).map_err(broke)?;
     }
@@ -678,7 +678,7 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn p2pkh(b: u8) -> Vec<u8> {
@@ -816,7 +816,7 @@ mod tests {
 
     // ---- whole blocks, checked as the index run checks each one above Live ----
 
-    use crate::kotia::{no_more_than_the_reward, rules, LAST_POW_BLOCK, SCRYPT_REACTIVATION_TIME};
+    use crate::kotia::{no_more_than_the_reward, rules, LAST_POW_BLOCK, PARAMS, SCRYPT_REACTIVATION_TIME};
     use crate::wallet::p2pk;
     use arcade_chain::hash::{merkle_root, sha256d};
     use arcade_chain::params::KOTIA_MAIN;
@@ -912,8 +912,8 @@ mod tests {
         fn staked(&self, time: u32, txs: &[Tx], over: u64) -> Block {
             let (sk, pk) = key();
             let bits = PosState::genesis().expected_bits(true);
-            let b = crate::stake::build(&KOTIA_MAIN, 0x2000_0000, Hash256([7; 32]), H, time, bits, &self.kernel.txid, 0, KERNEL, &p2pk(&pk), Some((&sk, &pk)), txs, over).unwrap();
-            Block::parse_with(&b.raw, &KOTIA_MAIN.format).unwrap()
+            let b = crate::stake::build(&PARAMS, 0x2000_0000, Hash256([7; 32]), H, time, bits, &self.kernel.txid, 0, KERNEL, &p2pk(&pk), Some((&sk, &pk)), txs, over).unwrap();
+            Block::parse_with(&b.raw, &PARAMS.format).unwrap()
         }
 
         /// The same staked block with coinstake output 1 = `script` (0 KOT) and the coin behind it, the block signed anew.
@@ -933,7 +933,7 @@ mod tests {
             let sig = if signed { sign(&key().0, &KOTIA_MAIN.block_id(&header)) } else { vec![] };
             raw.push(sig.len() as u8);
             raw.extend(sig);
-            Block::parse_with(&raw, &KOTIA_MAIN.format).unwrap()
+            Block::parse_with(&raw, &PARAMS.format).unwrap()
         }
 
         /// A proof-of-work block after Scrypt is back whose coinbase pays `pays`, with `txs`.
@@ -950,7 +950,7 @@ mod tests {
         fn put(&self, b: &Block) -> Result<(), String> {
             let mut w = self.idx.env.write_txn().unwrap();
             let before = b.header.time - 600;
-            index_block(&self.idx, &mut w, &KOTIA_MAIN, &rules(), b, H, &mut PosState::genesis(), true, &|_| Some(before))
+            index_block(&self.idx, &mut w, &PARAMS, &rules(), b, H, &mut PosState::genesis(), true, &|_| Some(before))
         }
 
         /// Only the rules that need the coins (a proof-of-work block's work left out).
@@ -1053,6 +1053,175 @@ mod tests {
         take(&good).unwrap();
     }
 
+    // ---- the new kinds of addresses (Kotia Core 28) in whole blocks ----
+
+    use crate::switch::tests::with_start;
+    use crate::v28;
+    use arcade_chain::hash::hash160;
+    use arcade_chain::{TxIn, TxOut};
+
+    /// A payment of the coins `coins` of `money` (output and script each, 10 KOT) to one address, 1 KOT of fee; not signed.
+    fn unsigned(w: &World, coins: &[(u32, Vec<u8>)]) -> v28::Spend {
+        let input = |vout: u32| TxIn { prevout: arcade_chain::OutPoint { txid: w.money.txid, vout }, script_sig: vec![], sequence: u32::MAX, witness: vec![] };
+        v28::Spend {
+            tx: Tx {
+                version: 2,
+                time: Some(T - 5),
+                inputs: coins.iter().map(|c| input(c.0)).collect(),
+                outputs: vec![TxOut { value: (10 * coins.len() as u64 - 1) * KOT, script_pubkey: p2pkh(3) }],
+                lock_time: 0,
+                txid: Hash256::ZERO,
+                raw: vec![],
+                hogex: false,
+            },
+            coins: coins.iter().map(|c| (10 * KOT, c.1.clone())).collect(),
+        }
+    }
+
+    /// A world with a coin of each new kind, 10 KOT each: `money`:1 on a `Q...` address, 2 on `qkot1z...`, 3 on `kot1q...`,
+    /// 4 on `kot1p...`. With the payment of the first one, and the one of the three that need SegWit.
+    fn new_kinds(name: &str) -> (World, v28::Spend, v28::Spend) {
+        let key = v28::Key::new(1);
+        let ((sk, pk), (tap_sk, tap_pk)) = (v28::ecdsa_key(), v28::schnorr_key());
+        let scripts = [
+            key.q_script(),
+            v28::pay_to(v28::leaf_hash(&key.script(), 0xc0)),
+            [&[0, 20][..], &hash160(&pk)].concat(),
+            [&[0x51, 32][..], &tap_pk].concat(),
+        ];
+        let w = world(name, &scripts.clone().map(|s| (10 * KOT, s)));
+        let [q, p2mr, v0, v1] = scripts;
+        let mut old = unsigned(&w, &[(1, q.clone())]);
+        old.tx.inputs[0].script_sig = key.q_input(&old.plain_hash(0, &q));
+        let mut new = unsigned(&w, &[(2, p2mr), (3, v0), (4, v1)]);
+        new.tx.inputs[0].witness = vec![new.p2mr_sign(0, &key, &key.script(), &v28::Options::default()), key.script(), vec![0xc1]];
+        new.tx.inputs[1].witness = vec![v28::ecdsa_sign(&sk, &new.v0_hash(1, &crate::wallet::p2pkh(&pk), true)), pk];
+        new.tx.inputs[2].witness = vec![v28::schnorr_sign(&tap_sk, &new.v1_hash(2, None, "KotiaTapSighash"))];
+        (w, old, new)
+    }
+
+    /// The block commits to its witnesses: with SegWit on it goes in with exactly these, before that with none.
+    #[test]
+    fn a_staked_block_with_witnesses() {
+        let (w, q, s) = new_kinds("witness");
+        let pays = [q.read(), s.read()];
+        let b = with_start(H, || w.staked(T, &pays, 2 * KOT));
+        assert!(b.witness_commitment().is_some() && !b.txs[2].has_witness() && b.txs[3].has_witness());
+        // the same block with other transactions, signed as well
+        let with = |txs: &[Tx]| w.block(b.header.version, T, b.header.bits, 0, txs, true);
+        assert_eq!(with(&b.txs).id, b.id);
+        // one witness another one, all of them gone, the coinbase's own gone: the id is the same
+        let mut other = s.clone();
+        other.tx.inputs[2].witness[0][5] ^= 1;
+        let swapped = |i: usize, t: Tx| {
+            let mut txs = b.txs.clone();
+            txs[i] = t;
+            let copy = with(&txs);
+            assert_eq!(copy.id, b.id);
+            copy
+        };
+        let bare = |t: &Tx| Tx::parse_with(&t.raw_without_witness(), &PARAMS.format).unwrap();
+        with_start(H, || {
+            w.put(&b).unwrap();
+            w.put(&with(&b.txs)).unwrap();
+            for copy in [swapped(3, other.read()), swapped(3, bare(&b.txs[3]))] {
+                refused(w.put(&copy), "does not match the block's witness commitment");
+            }
+            refused(w.put(&swapped(0, bare(&b.txs[0]))), "bad-witness-nonce-size");
+            // a wrong signature that the block does commit to
+            refused(w.put(&w.staked(T, &[other.read()], KOT)), "input 2: script check failed");
+        });
+        // a block that commits to nothing: as long as it has no witness it is fine (kotsign makes such ones)
+        let (without, with_witness) = with_start(H + 1, || (w.staked(T, &pays[..1], KOT), w.staked(T, &pays, 2 * KOT)));
+        assert!(without.witness_commitment().is_none() && with_witness.witness_commitment().is_none());
+        with_start(H, || {
+            w.put(&without).unwrap();
+            refused(w.put(&with_witness), "witness data in a block without a witness commitment");
+        });
+        // before SegWit is on: no witness, whether the block commits to it or not
+        with_start(H + 1, || {
+            w.put(&without).unwrap();
+            for b in [&with_witness, &b] {
+                refused(w.put(b), "before SegWit is on (unexpected-witness)");
+            }
+        });
+    }
+
+    /// Up to the start whoever comes may take a coin that only a witness guards; from then on its owner alone.
+    #[test]
+    fn coins_that_need_a_witness_are_guarded_from_the_start_on() {
+        let (w, _, s) = new_kinds("guard");
+        let mut anyone = s.clone();
+        anyone.tx.inputs.iter_mut().for_each(|i| i.witness.clear());
+        let anyone = anyone.read();
+        with_start(H + 1, || w.put(&w.staked(T, &[anyone.clone()], KOT)).unwrap());
+        with_start(H, || refused(w.put(&w.staked(T, &[anyone.clone()], KOT)), "script check failed"));
+    }
+
+    /// The rule of the `Q...` addresses holds in every block, whatever the stakers decide on.
+    #[test]
+    fn a_coin_of_a_q_address_moves_with_its_signature_alone() {
+        let (w, q, _) = new_kinds("q");
+        let mut other = q.clone();
+        other.tx.outputs[0].value -= 1; // not what was signed
+        let mut none = q.clone();
+        none.tx.inputs[0].script_sig.clear();
+        let mut key = q.clone();
+        key.tx.inputs[0].script_sig = v28::Key::new(2).q_input(&q.plain_hash(0, &q.coins[0].1)); // somebody else's
+        for start in [H, H + 1, u32::MAX] {
+            with_start(start, || {
+                w.put(&w.staked(T, &[q.read()], KOT)).unwrap();
+                refused(w.put(&w.staked(T, &[other.read()], KOT + 1)), "input 0: script check failed");
+                refused(w.put(&w.staked(T, &[none.read()], KOT)), "input 0: script check failed");
+                refused(w.put(&w.staked(T, &[key.read()], KOT)), "input 0: script check failed");
+            });
+        }
+    }
+
+    /// The node's own pool, with the rule of Kotia's nodes: a `Q...` coin at once, SegWit when it is on.
+    #[test]
+    fn the_mempool_takes_the_new_kinds_when_they_are_guarded() {
+        let (w, q, s) = new_kinds("newpool");
+        let mut t = w.idx.env.write_txn().unwrap();
+        w.idx.set_indexed(&mut t, H - 1).unwrap();
+        t.commit().unwrap();
+        let pool = || {
+            let mut mp = chaind_core::mempool::Mempool::new("t", Arc::new(chaind_core::ram::Pool::new(64 << 20)), 10_000);
+            mp.set_rule(crate::pool::rule);
+            mp
+        };
+        let take = |raw: &[u8]| pool().accept(&PARAMS, raw, &Coins(w.idx.clone())).map(|_| ());
+        // a payment of an old coin to this script
+        let to = |script: Vec<u8>| spend(&key().0, 1, T - 5, &w.money, 0, u32::MAX, &[(49 * KOT, script)]).raw;
+        let mut broken = q.clone();
+        broken.tx.inputs[0].script_sig[10] ^= 1;
+        let mut longer = q.clone();
+        longer.tx.inputs[0].script_sig.insert(0, 0x51);
+        for start in [H + 1, H] {
+            with_start(start, || {
+                take(&q.read().raw).unwrap();
+                take(&to(q.coins[0].1.clone())).unwrap();
+                refused(take(&broken.read().raw), "mandatory-script-verify-flag-failed");
+                refused(take(&longer.read().raw), "bad-txns-nonstandard-inputs");
+            });
+        }
+        with_start(H + 1, || {
+            refused(take(&s.read().raw), "no-witness-yet");
+            s.coins.iter().for_each(|c| refused(take(&to(c.1.clone())), "until SegWit is on"));
+        });
+        with_start(H, || {
+            s.coins.iter().for_each(|c| take(&to(c.1.clone())).unwrap());
+            refused(take(&to([&[0x53, 32][..], &[7; 32]].concat())), "anyone could spend it");
+            // both at once: what they count in a block is 400 for the Q coin, 1 for the P2WPKH input, 4 for each output
+            let mut mp = pool();
+            let ids = [&q, &s].map(|s| mp.accept(&PARAMS, &s.read().raw, &Coins(w.idx.clone())).unwrap());
+            assert_eq!(ids.map(|id| mp.txs[&id].cost), [404, 5]);
+            // a witness weighs a quarter
+            let t = s.read();
+            assert_eq!(mp.txs[&t.txid].vsize, (3 * t.encode_legacy().len() as u64 + t.raw.len() as u64).div_ceil(4));
+        });
+    }
+
     #[test]
     fn a_block_may_spend_a_young_reward() {
         // Kotia's nodes do not ask a block for the 20 confirmations (only the pool and a stake's kernel wait)
@@ -1120,6 +1289,11 @@ mod tests {
 
     fn mined_with_payment(w: &World, nonce: u32) -> Block {
         w.mined(100 * KOT + 1_000, &[w.pay(T - 5, 50 * KOT - 1_000)], nonce)
+    }
+
+    /// Its header: one that has its proof of work, for the rules of the headers.
+    pub(crate) fn mined_header() -> Header {
+        mined_with_payment(&world("header", &[]), NONCE).header
     }
 
     #[test]

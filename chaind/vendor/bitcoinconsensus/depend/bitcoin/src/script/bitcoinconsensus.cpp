@@ -67,8 +67,13 @@ inline int set_error(bitcoinconsensus_error* ret, bitcoinconsensus_error serror)
 /** Check that all specified flags are part of the libconsensus interface. */
 static bool verify_flags(unsigned int flags)
 {
-    // ARCADE PATCH: also LOW_S (1 << 3) and Kotia's DERKEY (1 << 29)
-    return (flags & ~(bitcoinconsensus_SCRIPT_FLAGS_VERIFY_ALL | (1U << 3) | (1U << 29))) == 0;
+    // ARCADE PATCH: also LOW_S (1 << 3) and Kotia's DERKEY (1 << 29), CHECKPQ (1 << 27) and P2MR (1 << 28). The last two
+    // need the function that checks an ML-DSA-44 signature, and P2MR is a part of SegWit that shares the data of Taproot.
+    constexpr unsigned int pq{ARCADE_VERIFY_CHECKPQ | ARCADE_VERIFY_P2MR};
+    constexpr unsigned int p2mr_needs{bitcoinconsensus_SCRIPT_FLAGS_VERIFY_P2SH | bitcoinconsensus_SCRIPT_FLAGS_VERIFY_WITNESS | bitcoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT};
+    if ((flags & pq) && !ArcadeHasMLDSA44()) return false;
+    if ((flags & ARCADE_VERIFY_P2MR) && (flags & p2mr_needs) != p2mr_needs) return false;
+    return (flags & ~(bitcoinconsensus_SCRIPT_FLAGS_VERIFY_ALL | (1U << 3) | (1U << 29) | pq)) == 0;
 }
 
 static int verify_script(const unsigned char *scriptPubKey, unsigned int scriptPubKeyLen, CAmount amount,

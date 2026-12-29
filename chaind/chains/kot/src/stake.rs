@@ -7,6 +7,9 @@
 //! after the block's (bad-tx-time), none older than a coin it spends (bad-txns-time-earlier-than-input), up to
 //! MAX_TX_BYTES; their fees go to the coinstake (CreateCoinStake: nReward = nFees + subsidy). Before such a block
 //! leaves, the index checks it as it checks every block (Index::try_block, never written).
+//! Its version says yes to SegWit as long as the staked blocks decide on it (`switch.rs`). Once SegWit is on, a block built
+//! here commits to its witnesses, and may carry transactions that have some. One that kotsign builds does neither: kotsign
+//! is part of the box's system and knows nothing of witnesses before a new one comes with a system update.
 //!
 //! Modes (the chain's conf `stake=`, default off):
 //! - off:   no staker.
@@ -24,6 +27,7 @@
 //! the staker starts, `self_test` stakes a throwaway key's coins and checks the result; if it fails nothing is sent.
 
 use crate::index::{Index, OutPoint};
+use crate::switch;
 use crate::wallet::{p2pk, p2pkh, Wallet};
 use arcade_chain::encode::write_varint;
 use arcade_chain::hash::{merkle_root, sha256d};
@@ -49,6 +53,8 @@ const FRESH: Duration = Duration::from_secs(42);
 
 /// At most this many bytes of mempool transactions in a staked block (Kotia's limit is 1 MB; room for the rest)
 const MAX_TX_BYTES: usize = 500_000;
+/// and so much signature-operation cost (a block's limit is 80,000; each coin of a Q address spent in it counts 400)
+const MAX_TX_COST: u64 = 79_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -135,12 +141,20 @@ fn script_num(n: u32) -> Vec<u8> {
     v
 }
 
-pub fn coinbase(height: u32, time: u32) -> Vec<u8> {
+/// The coinbase of a staked block: one empty output, and a script that begins with the height. With `commitment`, what the
+/// block commits to its witnesses with, that is the last push of the script (the empty output has no room for it), and the
+/// coinbase has a witness itself, 32 zero bytes (Kotia Core 28 GenerateCoinbaseCommitment). Returns the bytes without
+/// that witness, which its id is the hash of, and with it.
+pub fn coinbase(height: u32, time: u32, commitment: Option<&Hash256>) -> (Vec<u8>, Vec<u8>) {
     let mut ss = Vec::new();
     let n = script_num(height);
     ss.push(n.len() as u8);
     ss.extend_from_slice(&n);
     ss.push(0x00);
+    if let Some(c) = commitment {
+        ss.extend([0x24, 0xaa, 0x21, 0xa9, 0xed]);
+        ss.extend(c.0);
+    }
     let mut o = Vec::new();
     o.extend(1i32.to_le_bytes());
     o.extend(time.to_le_bytes());
@@ -152,8 +166,14 @@ pub fn coinbase(height: u32, time: u32) -> Vec<u8> {
     o.push(1);
     o.extend(0u64.to_le_bytes());
     o.push(0);
+    if commitment.is_none() {
+        o.extend(0u32.to_le_bytes());
+        return (o.clone(), o);
+    }
+    // the marker behind the time, the witness before the lock time
+    let full = [&o[..8], &[0, 1], &o[8..], &[1, 32], &[0; 32], &0u32.to_le_bytes()].concat();
     o.extend(0u32.to_le_bytes());
-    o
+    (o, full)
 }
 
 /// Kotia Core's split (wallet.cpp CreateCoinStake, GetStakeSplitThreshold = 2 x 500 KOT): when what comes back (the
@@ -209,7 +229,6 @@ pub fn build(p: &ChainParams, version: i32, prev: Hash256, height: u32, time: u3
     }
     let out_script = p2pk(&pubkey);
     let out_values = stake_outputs(value + STAKE_SUBSIDY + fees);
-    let cb = coinbase(height, time);
     let blank = coinstake(txid, vout, &[], &out_script, &out_values, time);
     let mut script_sig = Vec::new();
     if let Some((sk, pk)) = key {
@@ -229,7 +248,14 @@ pub fn build(p: &ChainParams, version: i32, prev: Hash256, height: u32, time: u3
         }
     }
     let cs = coinstake(txid, vout, &script_sig, &out_script, &out_values, time);
-    let ids: Vec<Hash256> = [sha256d(&cb), sha256d(&cs)].into_iter().chain(txs.iter().map(|t| t.txid)).collect();
+    // once SegWit is on a block commits to its witnesses, also when it has none (as Kotia Core does; the coinbase itself
+    // counts as zero there, a transaction without a witness as its id). Not in kotsign: its format has no SegWit
+    let commitment = (p.format.segwit && switch::on(height)).then(|| {
+        let ids: Vec<Hash256> = [Hash256::ZERO, sha256d(&cs)].into_iter().chain(txs.iter().map(|t| sha256d(&t.raw))).collect();
+        sha256d(&[merkle_root(&ids).0, [0; 32]].concat())
+    });
+    let (cb_plain, cb) = coinbase(height, time, commitment.as_ref());
+    let ids: Vec<Hash256> = [sha256d(&cb_plain), sha256d(&cs)].into_iter().chain(txs.iter().map(|t| t.txid)).collect();
     let header = Header { version, prev, merkle_root: merkle_root(&ids), time, bits, nonce: 0 };
     let mut raw = header.encode().to_vec();
     write_varint(&mut raw, 2 + txs.len() as u64);
@@ -310,7 +336,7 @@ pub fn verify(p: &'static ChainParams, raw: &[u8], prev: Hash256, height: u32, t
         return Err("the coin is not this key's".into());
     }
     let sp = [chaind_core::consensus::Spent { value, script: coin_script, height: 1, coinbase: false, pegout: false }];
-    chaind_core::consensus::tx_scripts(p, cs, &sp, height, crate::kotia::script_flags(time)).map_err(|e| format!("coinstake script: {}", e.why))?;
+    chaind_core::consensus::tx_scripts(p, cs, &sp, height, crate::kotia::script_flags(time, height)).map_err(|e| format!("coinstake script: {}", e.why))?;
     if modifier.is_some_and(|m| !check_kernel(m, bits, coin_time, txid, vout, value, time)) {
         return Err("kernel does not hit".into());
     }
@@ -414,11 +440,12 @@ impl Staker {
         chaind_core::log::log(&self.view.chain, &format!("stake: {s}"));
     }
 
-    /// The whole transaction `txid` from its block at `height` (for kotsign, which reads the coin from it itself).
+    /// The whole transaction `txid` from its block at `height` (for kotsign, which reads the coin from it itself; without
+    /// its witness, which kotsign cannot read and the id does not cover).
     fn coin_tx(&self, txid: &Hash256, height: u32) -> Option<Vec<u8>> {
         let raw = self.view.block(height)?;
         let b = Block::parse_with(&raw, &self.view.params.format).ok()?;
-        b.txs.into_iter().find(|t| t.txid == *txid).map(|t| t.raw)
+        b.txs.iter().find(|t| t.txid == *txid).map(|t| t.raw_without_witness().into_owned())
     }
 
     /// The scripts staked: the wallet's, and in dry mode those of the watch file too.
@@ -432,15 +459,16 @@ impl Staker {
 
     /// The mempool's transactions for a block at `time`, as Kotia Core takes them: in the order they came (a parent
     /// before its child), without one whose time is after the block's (bad-tx-time) or before a coin it spends
-    /// (bad-txns-time-earlier-than-input), nor a child of one left out; up to MAX_TX_BYTES. With their fees.
-    fn pick(&self, time: u32) -> (Vec<Tx>, u64) {
+    /// (bad-txns-time-earlier-than-input), nor a child of one left out; up to MAX_TX_BYTES and MAX_TX_COST. With their fees.
+    /// `witness`: those with a witness too.
+    fn pick(&self, time: u32, witness: bool) -> (Vec<Tx>, u64) {
         let mp = self.view.mempool.lock().unwrap();
-        let (mut out, mut fees, mut bytes) = (Vec::new(), 0u64, 0usize);
+        let (mut out, mut fees, mut bytes, mut cost) = (Vec::new(), 0u64, 0usize, 0u64);
         let mut taken: HashMap<Hash256, u32> = HashMap::new();
         for id in &mp.order {
             let Some(t) = mp.txs.get(id) else { continue };
             let Some(tt) = t.tx.time else { continue };
-            if tt > time || bytes + t.tx.raw.len() > MAX_TX_BYTES {
+            if tt > time || bytes + t.tx.raw.len() > MAX_TX_BYTES || cost + t.cost > MAX_TX_COST || (t.tx.has_witness() && !witness) {
                 continue;
             }
             let inputs_ok = t.tx.inputs.iter().all(|i| {
@@ -452,6 +480,7 @@ impl Staker {
             }
             taken.insert(*id, tt);
             bytes += t.tx.raw.len();
+            cost += t.cost;
             fees += t.fee;
             out.push(t.tx.clone());
         }
@@ -642,10 +671,11 @@ impl Staker {
                 let can_sign = local.is_some() || remote.is_some();
                 // kotsign gets the coin's whole transaction: it reads value and script from it itself
                 let coin_tx = remote.and_then(|_| self.coin_tx(&txid, c.height));
-                // a staked block never carries the Scrypt PoW bit, also on top of a proof-of-work block (bad-proof-type)
-                let version = tiph.version & !crate::kotia::SCRYPT_POW_VERSION_BIT;
+                // our own vote on SegWit, and never the bit of a mined block (bad-proof-type). Until 2026-12-29 the
+                // version of the block before was taken over: a vote nobody here had cast
+                let version = switch::version();
                 // the mempool's transactions (only when we can sign: a dry/unkeyed hit is built bare to compare)
-                let (txs, fees) = if can_sign { self.pick(slot) } else { (Vec::new(), 0) };
+                let (txs, fees) = if can_sign { self.pick(slot, remote.is_none() && switch::on(height)) } else { (Vec::new(), 0) };
                 let make = |txs: &[Tx], fees: u64| -> Result<Built, String> {
                     match remote {
                         Some(cl) => {
@@ -805,6 +835,63 @@ mod tests {
         let late = [some_tx(time + 1, 3)];
         let b2 = build(p, 0x2000_0000, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, &txid, 3, v, &script, Some((&sk, &pk)), &late, 0).unwrap();
         assert!(verify(p, &b2.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v, &script, 0, &pk, &late, 0).is_err());
+    }
+
+    /// Once SegWit is on a block of ours commits to the witnesses it carries: the node's own checks take it, and no copy
+    /// with a witness missing or changed. The form is Kotia Core's (src/test/kotia_tests.cpp).
+    #[test]
+    fn a_block_commits_to_its_witnesses_once_segwit_is_on() {
+        let p = &crate::kotia::PARAMS;
+        let sk = SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+        let time = 1_800_000_000 & !STAKE_TIMESTAMP_MASK;
+        let (script, v, height) = (p2pk(&pk), 123_456_789u64, 1_600_000);
+        let coin = sha256d(&script);
+        let plain = some_tx(time - 100, 1);
+        // the same with a witness: the marker behind the time, the items before the lock time
+        let end = plain.raw.len() - 4;
+        let with = |item: u8| Tx::parse_with(&[&plain.raw[..8], &[0, 1], &plain.raw[8..end], &[1, 2, item, 8], &plain.raw[end..]].concat(), &p.format).unwrap();
+        assert!(with(7).has_witness() && with(7).txid == plain.txid);
+        let made = |txs: &[Tx]| build(p, 0x2000_0000, Hash256::ZERO, height, time, 0x1d00ffff, &coin, 3, v, &script, Some((&sk, &pk)), txs, 0).unwrap();
+        let ok = |raw: &[u8], txs: &[Tx]| verify(p, raw, Hash256::ZERO, height, time, 0x1d00ffff, None, &coin, 3, v, &script, 0, &pk, txs, 0);
+        let push = |b: &Block| b.txs[0].inputs[0].script_sig[4..].to_vec();
+        switch::tests::with_start(height + 1, || {
+            // the block before the start: as ever, and no witness gets in
+            let b = made(&[plain.clone()]);
+            let blk = Block::parse_with(&b.raw, &p.format).unwrap();
+            assert_eq!((push(&blk), blk.txs[0].has_witness(), blk.witness_commitment()), (vec![0], false, None));
+            ok(&b.raw, &[plain.clone()]).unwrap();
+            assert!(ok(&made(&[with(7)]).raw, &[with(7)]).unwrap_err().contains("unexpected-witness"));
+        });
+        switch::tests::with_start(height, || {
+            for txs in [vec![], vec![plain.clone()], vec![with(7)]] {
+                let b = made(&txs);
+                let blk = Block::parse_with(&b.raw, &p.format).unwrap();
+                let c = blk.witness_commitment().unwrap().to_vec();
+                assert_eq!(push(&blk), [&[0, 0x24, 0xaa, 0x21, 0xa9, 0xed][..], &c].concat());
+                assert_eq!((blk.txs[0].inputs[0].witness.clone(), blk.txs[0].outputs.len(), b.coinbase.clone()), (vec![vec![0; 32]], 1, blk.txs[0].raw.clone()));
+                assert_eq!(blk.commitment_for(&[0; 32]).0[..], c);
+                ok(&b.raw, &txs).unwrap();
+            }
+            // the same block with another witness, or without them all: the id is the same, the copy is not whole
+            let b = made(&[with(7)]);
+            let changed = |from: &Tx, to: &[u8]| {
+                let at = b.raw.windows(from.raw.len()).position(|w| w == from.raw).unwrap();
+                [&b.raw[..at], to, &b.raw[at + from.raw.len()..]].concat()
+            };
+            let other = changed(&with(7), &with(9).raw);
+            assert_eq!(p.block_id(&Header::parse(other[..80].try_into().unwrap())), p.block_id(&b.header));
+            assert!(ok(&other, &[with(9)]).is_err());
+            assert!(ok(&changed(&with(7), &plain.raw), &[plain.clone()]).is_err());
+            assert!(ok(&Block::parse_with(&b.raw, &p.format).unwrap().encode_without_witness(), &[plain.clone()]).is_err());
+            // kotsign's parameters: a block without a commitment, which may not carry a witness, is as right as before
+            let b = build(&KOTIA_MAIN, 0x2000_0000, Hash256::ZERO, height, time, 0x1d00ffff, &coin, 3, v, &script, Some((&sk, &pk)), &[plain.clone()], 0).unwrap();
+            assert!(Block::parse_with(&b.raw, &p.format).unwrap().witness_commitment().is_none());
+            ok(&b.raw, &[plain.clone()]).unwrap();
+        });
+        // the self test of the staker's start goes through both
+        self_test(p).unwrap();
+        switch::tests::with_start(1, || self_test(p).unwrap());
     }
 
     #[test]

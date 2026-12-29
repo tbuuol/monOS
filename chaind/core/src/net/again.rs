@@ -118,7 +118,7 @@ impl Net {
     fn ask_once(&self, chain: &Chain, c: &Arc<Conn>, id: Hash256) -> Option<Vec<u8>> {
         *self.again.asked.lock().unwrap() = Some((id, c.id, None));
         let end = Instant::now() + WAIT;
-        let sent = c.post(&Arc::new(encode_message(self.magic, "getdata", &inv_payload(chain.params.format.block_inv(), &[id]))));
+        let sent = c.post(&Arc::new(encode_message(self.magic, "getdata", &inv_payload(chain.params.format.of_peer(c.services()).block_inv(), &[id]))));
         let mut a = self.again.asked.lock().unwrap();
         while sent && a.as_ref().is_some_and(|x| x.2.is_none()) && Instant::now() < end && !c.is_closed() && !self.stopping() {
             a = self.again.came.wait_timeout(a, Duration::from_millis(200)).unwrap().0;

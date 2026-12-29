@@ -271,7 +271,7 @@ pub fn call(view: &ChainView, idx: &Index, w: &Wallet, m: &str, p: &[Value]) -> 
         "listunspent" => listunspent(view, idx, w, p),
         "listtransactions" => listtransactions(view, idx, w, p),
         "validateaddress" => Ok(validateaddress(view.params, w, p)),
-        "createrawtransaction" => createrawtransaction(view.params, p),
+        "createrawtransaction" => createrawtransaction(view.params, view.stored() + 1, p),
         // the keys are kotsign's (security review B-04): chaind signs nothing
         "signrawtransaction" => Err((-4, "chaind signs nothing: the Kotia keys live in kotsign, which signs only staked blocks and faucet payments".to_string())),
         _ => return None,
@@ -356,7 +356,8 @@ fn push_data(s: &mut Vec<u8>, d: &[u8]) {
 
 /// As Kotia Core: version 1, the time now, the inputs unsigned (sequence max, or max-1 with a lock time), the
 /// outputs in the order given (an address with its amount; "data" as an OP_RETURN of the hex).
-fn createrawtransaction(params: &ChainParams, p: &[Value]) -> R {
+/// `height`: the block it could go into.
+fn createrawtransaction(params: &ChainParams, height: u32, p: &[Value]) -> R {
     let ins = p.first().and_then(|v| v.as_array()).ok_or((-8, "Invalid parameter, inputs must be an array".to_string()))?;
     let outs = p.get(1).and_then(|v| v.as_object()).ok_or((-8, "Invalid parameter, outputs must be an object".to_string()))?;
     let lock_time = p.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -379,6 +380,9 @@ fn createrawtransaction(params: &ChainParams, p: &[Value]) -> R {
             continue;
         }
         let script = chaind_core::addr::script_of(params, k).ok_or((-5, format!("Invalid Kotia address: {k}")))?;
+        if crate::pool::unguarded(&script, height) {
+            return Err((-5, format!("SegWit is not in use yet: anyone could take coins sent to {k}")));
+        }
         if !seen.insert(k.clone()) {
             return Err((-8, format!("Invalid parameter, duplicated address: {k}")));
         }
@@ -585,7 +589,7 @@ mod tests {
         assert_eq!(t.outputs[0].value, 4_999_000_000);
         assert_eq!(t.outputs[1].script_pubkey, vec![0x6a, 2, 0xab, 0xcd]);
         let sp = [chaind_core::consensus::Spent { value: 5_000_000_000, script: &mine, height: 10, coinbase: true, pegout: false }];
-        chaind_core::consensus::tx_scripts(p, &t, &sp, 10_000, crate::kotia::script_flags(t.time.unwrap())).unwrap();
+        chaind_core::consensus::tx_scripts(p, &t, &sp, 10_000, crate::kotia::script_flags(t.time.unwrap(), 10_000)).unwrap();
         // a coin that is not the wallet's is not signed; the public wallet signs nothing
         let mut t2 = t.clone();
         assert!(w.sign_legacy(&mut t2, &[p2pkh(&[2u8; 33])]).is_err());

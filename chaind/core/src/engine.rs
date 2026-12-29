@@ -86,7 +86,13 @@ impl Engine {
         let blocks_dir = conf.get("blocks_dir").map(PathBuf::from).unwrap_or_else(|| dir.clone());
         let progress = Arc::new(Progress::default());
         let chain = Chain::open(&e.name, params, &blocks_dir, &conf, self.pool.clone(), self.slot.clone(), progress.clone())?;
+        if let Some(rules) = module.header_rules(&e.name) {
+            chain.set_header_rules(rules);
+        }
         let mut mempool = Mempool::new(&e.name, self.pool.clone(), min_fee);
+        if let Some(rule) = module.pool_rule(&e.name) {
+            mempool.set_rule(rule);
+        }
         let mempool_file = dir.join("mempool.dat");
         match mempool.load(params, &mempool_file) {
             Ok(0) => {}

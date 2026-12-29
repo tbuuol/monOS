@@ -626,7 +626,7 @@ mod tests {
     fn a_waiting_transaction_says_both_its_sizes() {
         let raw = [&[2u8, 0, 0, 0, 1][..], &[7; 32], &[0; 4], &[0], &[0xff; 4], &[1], &5u64.to_le_bytes(), &[1, 0x51], &[0; 4]].concat();
         let tx = arcade_chain::Tx::parse(&raw).unwrap();
-        let v = entry_json(&crate::mempool::MemTx { tx, fee: 141, vsize: 40, time: 9, mweb: None, memory: 0 });
+        let v = entry_json(&crate::mempool::MemTx { tx, fee: 141, vsize: 40, cost: 0, time: 9, mweb: None, memory: 0 });
         assert_eq!((v["size"].as_u64(), v["vsize"].as_u64(), v["time"].as_u64()), (Some(raw.len() as u64), Some(40), Some(9)));
         assert_eq!(v["fees"]["base"], v["fee"]);
     }

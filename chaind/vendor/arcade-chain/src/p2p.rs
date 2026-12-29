@@ -395,7 +395,7 @@ impl Peer {
     /// As `get_blocks`, but every block that arrives goes into `out` at once: when the connection breaks half-way (a peer
     /// evicting us), what came before is not lost and only the rest has to be asked for again.
     pub fn get_blocks_into(&mut self, hashes: &[Hash256], out: &mut Vec<Vec<u8>>) -> Result<()> {
-        self.send("getdata", &getdata_payload(self.format.block_inv(), hashes))?;
+        self.send("getdata", &getdata_payload(self.format.of_peer(self.version.services).block_inv(), hashes))?;
         let want = out.len() + hashes.len();
         // A whole-request limit: a peer that keeps talking (pings, inv, addr) but never sends
         // the blocks would otherwise keep this waiting forever (the read timeout never fires).
@@ -462,7 +462,7 @@ impl Peer {
 
     /// Inventory type for asking a transaction exactly as relayed (witness included).
     pub fn tx_inv(&self) -> u32 {
-        if self.format.segwit { MSG_TX | crate::format::MSG_WITNESS_FLAG } else { MSG_TX }
+        if self.format.of_peer(self.version.services).segwit { MSG_TX | crate::format::MSG_WITNESS_FLAG } else { MSG_TX }
     }
 
     pub fn send_tx(&mut self, raw: &[u8]) -> Result<()> {
@@ -534,6 +534,18 @@ mod tests {
         assert_eq!(v.start_height, 7);
     }
 
+    /// Kotia's nodes from before SegWit are not asked for witnesses; on every other chain the request stays as it was.
+    #[test]
+    fn witnesses_are_asked_only_from_kotia_nodes_that_have_them() {
+        use crate::format::{Format, MSG_WITNESS_FLAG, NODE_WITNESS};
+        let kot = Format { segwit: true, ..Format::POS_TIMED };
+        assert_eq!(kot.of_peer(1).block_inv(), MSG_BLOCK);
+        assert_eq!(kot.of_peer(1 | NODE_WITNESS).block_inv(), MSG_BLOCK | MSG_WITNESS_FLAG);
+        for f in [Format::BITCOIN, Format::LITECOIN, Format::AUXPOW, Format::POS_TIMED] {
+            assert_eq!((f.of_peer(0), f.of_peer(NODE_WITNESS)), (f, f));
+        }
+    }
+
     #[test]
     fn a_serving_connection_announces_its_services_and_answers_the_peers_requests() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -569,7 +581,7 @@ mod tests {
     #[test]
     fn kotia_litecoin_and_bitcoin_name_their_core_version() {
         use crate::params::{BITCOIN_MAIN, BITCOIN_TEST4, KOTIA_MAIN, LITECOIN_MAIN, LITECOIN_TEST};
-        assert_eq!(KOTIA_MAIN.user_agent(), "/arcade:1.0.0(Kotia:1.1.0 compatible)/");
+        assert_eq!(KOTIA_MAIN.user_agent(), "/arcade:1.0.0(Kotia:28.4.0 compatible)/");
         assert_eq!(LITECOIN_MAIN.user_agent(), "/arcade:1.0.0(LitecoinCore:0.21.5 compatible)/");
         assert_eq!(LITECOIN_TEST.user_agent(), "/arcade:1.0.0(LitecoinCore:0.21.5 compatible)/");
         assert_eq!(BITCOIN_MAIN.user_agent(), "/arcade:1.0.0(Satoshi:28.0.0 compatible)/");

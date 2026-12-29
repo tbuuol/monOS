@@ -84,6 +84,16 @@ pub const SCRIPT_WITNESS: u32 = 1 << 11;
 /// Taproot (the check needs every coin the transaction spends).
 pub const SCRIPT_TAPROOT: u32 = 1 << 17;
 
+/// The addresses of Kotia whose keys are made for ML-DSA-44 (Kotia Core 28, doc/kotia-rules.md). Only the node that checks
+/// their signatures knows them (chaind's Kotia module); the chain's parameters here leave them out.
+#[derive(Clone, Copy, Debug)]
+pub struct PqAddresses {
+    /// the Base58 version byte of `<20 bytes> OP_NOP4` outputs (Kotia: `Q...`)
+    pub version: u8,
+    /// the first part of the addresses of witness version 2, which is not that of the versions before it (`qkot1z...`)
+    pub hrp: &'static str,
+}
+
 /// The rest of what Core checks when it connects a block, for chains where it is known exactly
 /// (step 3): every input's script against the coin it spends, with the flags in force at that
 /// height; the coinbase starting with the height (BIP34); the lowest block version (bad-version);
@@ -188,6 +198,8 @@ pub struct ChainParams {
     /// Scripts and the rest of Core's block rules ([`BlockRules`]).
     pub block_rules: Option<BlockRules>,
     pub bech32_hrp: Option<&'static str>,
+    /// Kotia's addresses with an ML-DSA-44 key ([`PqAddresses`]).
+    pub pq_addresses: Option<PqAddresses>,
     pub p2pkh_version: u8,
     pub p2sh_version: u8,
     pub wif_version: u8,
@@ -923,6 +935,7 @@ pub static PEPECOIN_TEST: ChainParams = ChainParams {
     value_rules: Some(PEPECOIN_VALUE_RULES),
     block_rules: Some(PEPECOIN_BLOCK_RULES),
     bech32_hrp: None,
+    pq_addresses: None,
     p2pkh_version: 0x71,
     p2sh_version: 0xc4,
     wif_version: 0xf1,
@@ -972,6 +985,7 @@ pub static PEPECOIN_MAIN: ChainParams = ChainParams {
     value_rules: Some(PEPECOIN_VALUE_RULES),
     block_rules: Some(PEPECOIN_BLOCK_RULES),
     bech32_hrp: None,
+    pq_addresses: None,
     p2pkh_version: 56,
     p2sh_version: 22,
     wif_version: 0x9e,
@@ -1023,6 +1037,7 @@ pub static DIGIBYTE_MAIN: ChainParams = ChainParams {
     value_rules: Some(DIGIBYTE_VALUE_RULES),
     block_rules: Some(DIGIBYTE_BLOCK_RULES),
     bech32_hrp: Some("dgb"),
+    pq_addresses: None,
     p2pkh_version: 30,
     p2sh_version: 63,
     wif_version: 128,
@@ -1067,6 +1082,7 @@ pub static DIGIBYTE_TEST: ChainParams = ChainParams {
     value_rules: Some(DIGIBYTE_TEST_VALUE_RULES),
     block_rules: Some(DIGIBYTE_TEST_BLOCK_RULES),
     bech32_hrp: Some("dgbt"),
+    pq_addresses: None,
     p2pkh_version: 126,
     p2sh_version: 140,
     wif_version: 254,
@@ -1106,6 +1122,7 @@ pub static KOTIA_MAIN: ChainParams = ChainParams {
     value_rules: Some(KOTIA_VALUE_RULES),
     block_rules: Some(KOTIA_BLOCK_RULES),
     bech32_hrp: None,
+    pq_addresses: None,
     p2pkh_version: 46,
     p2sh_version: 45,
     wif_version: 173,
@@ -1156,6 +1173,7 @@ pub static FLOPCOIN_MAIN: ChainParams = ChainParams {
     value_rules: Some(FLOPCOIN_VALUE_RULES),
     block_rules: Some(FLOPCOIN_BLOCK_RULES),
     bech32_hrp: None,
+    pq_addresses: None,
     p2pkh_version: 35,
     p2sh_version: 22,
     wif_version: 158,
@@ -1191,6 +1209,7 @@ pub static LITECOIN_MAIN: ChainParams = ChainParams {
     value_rules: Some(LITECOIN_VALUE_RULES),
     block_rules: Some(LITECOIN_BLOCK_RULES),
     bech32_hrp: Some("ltc"),
+    pq_addresses: None,
     p2pkh_version: 48,
     p2sh_version: 50, // legacy 5 ("3...") also decodes
     wif_version: 176,
@@ -1227,6 +1246,7 @@ pub static LITECOIN_TEST: ChainParams = ChainParams {
     value_rules: Some(LITECOIN_VALUE_RULES),
     block_rules: Some(LITECOIN_TEST_BLOCK_RULES),
     bech32_hrp: Some("tltc"),
+    pq_addresses: None,
     p2pkh_version: 111,
     p2sh_version: 58, // legacy 196 ("2...") also decodes
     wif_version: 239,
@@ -1268,6 +1288,7 @@ pub static DOGECOIN_MAIN: ChainParams = ChainParams {
     value_rules: Some(DOGECOIN_VALUE_RULES),
     block_rules: Some(DOGECOIN_BLOCK_RULES),
     bech32_hrp: None,
+    pq_addresses: None,
     p2pkh_version: 30,
     p2sh_version: 22,
     wif_version: 158,
@@ -1310,6 +1331,7 @@ pub static BITCOIN_MAIN: ChainParams = ChainParams {
     value_rules: Some(BITCOIN_VALUE_RULES),
     block_rules: Some(BITCOIN_BLOCK_RULES),
     bech32_hrp: Some("bc"),
+    pq_addresses: None,
     p2pkh_version: 0,
     p2sh_version: 5,
     wif_version: 128,
@@ -1351,6 +1373,7 @@ pub static BITCOIN_TEST4: ChainParams = ChainParams {
     value_rules: Some(BITCOIN_VALUE_RULES),
     block_rules: Some(BITCOIN_TEST4_BLOCK_RULES),
     bech32_hrp: Some("tb"),
+    pq_addresses: None,
     p2pkh_version: 111,
     p2sh_version: 196,
     wif_version: 239,
@@ -1389,6 +1412,7 @@ pub static WOJAKCOIN_MAIN: ChainParams = ChainParams {
     value_rules: Some(WOJAKCOIN_VALUE_RULES),
     block_rules: Some(WOJAKCOIN_BLOCK_RULES),
     bech32_hrp: Some("wj"),
+    pq_addresses: None,
     p2pkh_version: 73,
     p2sh_version: 5,
     wif_version: 201,
@@ -1434,6 +1458,7 @@ pub static SHIBACOIN_MAIN: ChainParams = ChainParams {
     value_rules: Some(SHIBACOIN_VALUE_RULES),
     block_rules: Some(SHIBACOIN_BLOCK_RULES),
     bech32_hrp: None,
+    pq_addresses: None,
     p2pkh_version: 63,
     p2sh_version: 22,
     wif_version: 158,
@@ -1486,6 +1511,7 @@ pub static BELLSCOIN_MAIN: ChainParams = ChainParams {
     value_rules: Some(BELLSCOIN_VALUE_RULES),
     block_rules: Some(BELLSCOIN_BLOCK_RULES),
     bech32_hrp: Some("bel"),
+    pq_addresses: None,
     p2pkh_version: 25,
     p2sh_version: 30,
     wif_version: 153,
@@ -1540,6 +1566,7 @@ pub static LUCKYCOIN_MAIN: ChainParams = ChainParams {
     value_rules: Some(LUCKYCOIN_VALUE_RULES),
     block_rules: Some(LUCKYCOIN_BLOCK_RULES),
     bech32_hrp: None,
+    pq_addresses: None,
     p2pkh_version: 47,
     p2sh_version: 5,
     wif_version: 175,
@@ -1588,6 +1615,7 @@ pub static JUNKCOIN_MAIN: ChainParams = ChainParams {
     value_rules: Some(JUNKCOIN_VALUE_RULES),
     block_rules: Some(JUNKCOIN_BLOCK_RULES),
     bech32_hrp: Some("jc"),
+    pq_addresses: None,
     p2pkh_version: 16,
     p2sh_version: 5,
     wif_version: 144,
@@ -1640,6 +1668,7 @@ pub static PEPECOIN_REGTEST: ChainParams = ChainParams {
     value_rules: Some(PEPECOIN_REGTEST_VALUE_RULES),
     block_rules: Some(PEPECOIN_REGTEST_BLOCK_RULES),
     bech32_hrp: None,
+    pq_addresses: None,
     p2pkh_version: 111,
     p2sh_version: 196,
     wif_version: 239,
@@ -1696,6 +1725,7 @@ pub static LITECOIN_REGTEST: ChainParams = ChainParams {
         ..LITECOIN_BLOCK_RULES
     }),
     bech32_hrp: Some("rltc"),
+    pq_addresses: None,
     p2pkh_version: 111,
     p2sh_version: 58,
     wif_version: 239,
@@ -1754,6 +1784,7 @@ pub static BITCOIN_REGTEST: ChainParams = ChainParams {
         ..BITCOIN_BLOCK_RULES
     }),
     bech32_hrp: Some("bcrt"),
+    pq_addresses: None,
     p2pkh_version: 111,
     p2sh_version: 196,
     wif_version: 239,
@@ -1809,7 +1840,7 @@ impl ChainParams {
             // "JunkcoinCore:4." (it shares Litecoin's magic and keeps Litecoin nodes out); a BIP14 comment says it.
             "jkc" => "/arcade:1.0.0(JunkcoinCore:4.0.3 compatible)/",
             // die Core-Version, nach der die Kette gebaut ist (BIP14-Kommentar, Nutzer 2026-12-07)
-            "kot" => "/arcade:1.0.0(Kotia:1.1.0 compatible)/",
+            "kot" => "/arcade:1.0.0(Kotia:28.4.0 compatible)/",
             "ltc" | "ltctest" => "/arcade:1.0.0(LitecoinCore:0.21.5 compatible)/",
             "btc" | "btctest" => "/arcade:1.0.0(Satoshi:28.0.0 compatible)/",
             _ => "/arcade:1.0.0/",

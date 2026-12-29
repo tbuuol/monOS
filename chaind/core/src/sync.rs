@@ -8,7 +8,7 @@
 
 use crate::config::ChainConf;
 use crate::log::log;
-use crate::module::Progress;
+use crate::module::{HeaderRules, Progress, Refused};
 use crate::peers::{Lease, PeerBook};
 use crate::ram::Pool;
 use crate::slot::InitSlot;
@@ -17,6 +17,7 @@ use crate::slot::InitSlot;
 const NODE_MWEB: u64 = 1 << 24;
 
 use crate::store::ChainStore;
+use arcade_chain::format::NODE_WITNESS;
 use arcade_chain::p2p::{HeaderEntry, Peer};
 use arcade_chain::params::{check_auxpow_rules, check_context, rule_version, too_easy, ChainParams, PowCheck, MEDIAN_TIME_SPAN};
 use arcade_chain::pow::{meets_target, pow_hash, target_from_bits, try_pow_hash, PowAlgo, U256};
@@ -132,6 +133,10 @@ pub struct Chain {
     /// Security fix 2026-12-20 (B-01): ids of headers whose block was unusable or did not come, and until when such a
     /// header is not taken again (in memory only: after a restart the module finds a broken block again).
     rejected: Mutex<HashMap<Hash256, Instant>>,
+    /// The chain's own header rules, where its module has some (Kotia); they say what its headers count, too
+    own: std::sync::OnceLock<Arc<dyn HeaderRules>>,
+    /// when a header was last too early by our clock (logged at most once a minute)
+    early_logged: Mutex<Option<Instant>>,
 }
 
 /// The proof of work of a header (its own hash, or its AuxPoW parent's): the expensive part, done in parallel.
@@ -278,7 +283,16 @@ impl Chain {
             stall: Mutex::new(None),
             to_writer: Mutex::new(None),
             rejected: Mutex::new(HashMap::new()),
+            own: std::sync::OnceLock::new(),
+            early_logged: Mutex::new(None),
         }))
+    }
+
+    /// The chain's own header rules (`ChainModule::header_rules`), before the threads start.
+    pub fn set_header_rules(&self, rules: Arc<dyn HeaderRules>) {
+        let _g = self.hdr.lock().unwrap();
+        rules.changed(self.htip(), &|h| self.store.header(h));
+        let _ = self.own.set(rules);
     }
 
     fn log(&self, s: &str) {
@@ -645,6 +659,9 @@ impl Chain {
             }
         }
         *self.stall.lock().unwrap() = None;
+        if let Some(own) = self.own.get() {
+            own.changed(height - 1, &|h| st.header(h));
+        }
         self.progress.htip.store(height - 1, Ordering::SeqCst);
         self.reset_from(height);
         self.persist();
@@ -679,8 +696,21 @@ impl Chain {
     /// checks counts what the bits claim. Where pow_ok checks none (proof of stake: Kotia, `algo` = Some(None)), the
     /// header counts as a powLimit block at most (params.header_work, NotCheckable): otherwise one made-up header with
     /// tiny bits outweighed the whole chain. Chains with a checked proof of work count as before.
+    /// A chain with header rules of its own says it itself (Kotia: they check that the bits are the right ones first).
     fn work_of(&self, h: &Header) -> U256 {
+        if let Some(own) = self.own.get() {
+            return own.work(h);
+        }
         self.params.header_work(h.bits, if self.unverified_work(h) { PowCheck::NotCheckable } else { PowCheck::Verified })
+    }
+
+    /// A header whose time has not come: said once a minute at most, a clock that is wrong would say it all the time.
+    fn note_early(&self, height: u32, id: &Hash256, why: &str) {
+        let mut last = self.early_logged.lock().unwrap();
+        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+            *last = Some(Instant::now());
+            self.log(&format!("header {height} {}: {why}; taken when its time has come", id.to_hex()));
+        }
     }
 
     /// pow_ok checks no work for this header (asks `algo` the same way, at u32::MAX)
@@ -706,12 +736,23 @@ impl Chain {
             return Ok(htip);
         }
         let fork = fork + skip as u32;
+        // the chain's own rules, where its module has some
+        let own = self.own.get();
+        let mut own_run = None;
+        if let Some(own) = own {
+            // Kotia Core: "older-than-maxreorg-depth", counted from the blocks it has
+            if self.stored().saturating_sub(fork + 1) >= own.max_reorg() {
+                return Err(format!("a branch from height {fork} would take back {} blocks (older-than-maxreorg-depth)", self.stored() - fork));
+            }
+            own_run = Some(own.on_top_of(fork, &|h| st.header(h))?);
+        }
         // check the new headers against the chain under them FIRST, before anything changes: a branch that breaks a
         // rule half-way must not have taken our chain apart already
         let mut below = self.below(fork + 1);
         let mut parent = st.header(fork).ok_or("parent header missing")?.1;
         let mut good: Vec<(Hash256, Header)> = Vec::with_capacity(batch.len());
         let mut broken = None;
+        let mut early = false;
         // security fix 2026-12-20 (B-01): a header whose block the module found unusable is not taken again for a while,
         // and with it nothing that builds on it
         let rejected: HashSet<Hash256> = {
@@ -731,13 +772,27 @@ impl Chain {
                 broken = Some(format!("header {h} {}: {why}", id.to_hex()));
                 break;
             }
+            match own_run.as_mut().map_or(Ok(()), |r| r.next(id, &e.header)) {
+                Ok(()) => {}
+                Err(Refused::Broken(why)) => {
+                    broken = Some(format!("header {h} {}: {why}", id.to_hex()));
+                    break;
+                }
+                // what comes before it counts; the rest is asked for again soon
+                Err(Refused::Early(why)) => {
+                    early = true;
+                    self.note_early(h, id, &why);
+                    break;
+                }
+            }
             below.insert(0, e.header);
             below.truncate(MEDIAN_TIME_SPAN);
             parent = e.header;
             good.push((*id, e.header));
         }
+        drop(own_run);
         if good.is_empty() {
-            return Err(broken.unwrap_or_else(|| "no usable header".into()));
+            return if early { Ok(htip) } else { Err(broken.unwrap_or_else(|| "no usable header".into())) };
         }
         if fork < htip {
             // a competing branch: only its checked part counts, and only with more work than ours above the fork
@@ -786,6 +841,10 @@ impl Chain {
             // the OLD id, get that block, and the writer dropped it -> the height was never asked again (tLTC 5077552
             // and Kotia 1551450, 2026-12-02)
             self.reset_from(fork + 1);
+        }
+        // before the new blocks can come: what they are checked with depends on it
+        if let Some(own) = own {
+            own.changed(height, &|h| st.header(h));
         }
         self.progress.htip.store(height, Ordering::SeqCst);
         // the state (and with it the fsync of the files) at most every 10 s while headers stream in, not after every batch:
@@ -1060,6 +1119,15 @@ impl Chain {
                 }
             }
             let (p, used, lease) = peer.as_mut().unwrap();
+            // Kotia with SegWit: a node without it would send these blocks without their witnesses. It rests, and keeps its
+            // place in the book: it may be updated one day.
+            if task.last().is_some_and(|t| !self.has_witnesses(p.version.services, t.0)) {
+                lease.bad();
+                peer = None;
+                self.requeue(task);
+                start += 1;
+                continue;
+            }
             let ids: Vec<Hash256> = task.iter().map(|t| t.1).collect();
             let mut raws = Vec::with_capacity(ids.len());
             let got = p.get_blocks_into(&ids, &mut raws);
@@ -1303,9 +1371,22 @@ impl Chain {
         t
     }
 
-    /// Can a peer with these services give us this chain's blocks (with their MWEB data where the chain has MWEB)?
+    /// Can a peer with these services give us this chain's next blocks (with their MWEB data where the chain has MWEB,
+    /// with their witnesses once they have some)?
     pub(crate) fn serves_blocks(&self, services: u64) -> bool {
-        !self.params.format.mweb || services & NODE_MWEB != 0
+        (!self.params.format.mweb || services & NODE_MWEB != 0) && self.has_witnesses(services, self.htip() + 1)
+    }
+
+    /// Can a peer with these services give us the block at `height` with its witnesses? Only asked on a chain that says
+    /// from when on its blocks have them (`HeaderRules::witness_from`: Kotia).
+    pub(crate) fn has_witnesses(&self, services: u64, height: u32) -> bool {
+        services & NODE_WITNESS != 0 || self.own.get().is_none_or(|own| height < own.witness_from())
+    }
+
+    /// The day from which on the blocks have witnesses is known, and this peer has none: as one of the few peers we choose
+    /// ourselves it is no use any more (Kotia Core looks for others from the same moment on).
+    pub(crate) fn soon_useless(&self, services: u64) -> bool {
+        !self.has_witnesses(services, u32::MAX - 1)
     }
 
     /// The id of a raw block (its header's), if it has one
@@ -1373,9 +1454,10 @@ pub fn default_peers(params: &ChainParams) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::module::Stage;
+    use crate::module::{HeaderAt, HeaderRun, Stage};
+    use std::sync::atomic::AtomicU32;
 
     fn chain(dir: &std::path::Path, slot: Arc<InitSlot>) -> Arc<Chain> {
         // any chain's parameters will do: this is about the core's own rules
@@ -1802,6 +1884,192 @@ mod tests {
         c.progress.init_phase.store(1, Ordering::SeqCst);
         c.progress.phase_target.store(10, Ordering::SeqCst);
         assert!(c.in_blocks_phase());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- a chain with header rules of its own (Kotia: mined and staked blocks in one chain) ----
+
+    /// Such rules for the tests. The bytes of the merkle root (`salt`) say what a header is: HEAVY counts 100, any other 1;
+    /// BROKEN breaks a rule; the time of EARLY has not come.
+    pub(crate) struct Own {
+        /// every best chain the core told of: its height and the id there
+        told: Mutex<Vec<(u32, Hash256)>>,
+        pub(crate) witness_from: AtomicU32,
+    }
+    const HEAVY: u8 = 200;
+    const BROKEN: u8 = 201;
+    const EARLY: u8 = 202;
+
+    struct OwnRun;
+
+    impl HeaderRun for OwnRun {
+        fn next(&mut self, _: &Hash256, h: &Header) -> Result<(), Refused> {
+            match h.merkle_root.0[0] {
+                BROKEN => Err(Refused::Broken("breaks it".into())),
+                EARLY => Err(Refused::Early("too soon".into())),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl HeaderRules for Own {
+        fn on_top_of(&self, height: u32, at: HeaderAt) -> Result<Box<dyn HeaderRun + '_>, String> {
+            at(height).ok_or("nothing there")?;
+            Ok(Box::new(OwnRun))
+        }
+        fn work(&self, h: &Header) -> U256 {
+            U256([if h.merkle_root.0[0] == HEAVY { 100 } else { 1 }, 0, 0, 0])
+        }
+        fn max_reorg(&self) -> u32 {
+            4
+        }
+        fn changed(&self, tip: u32, at: HeaderAt) {
+            self.told.lock().unwrap().push((tip, at(tip).unwrap().0));
+        }
+        fn witness_from(&self) -> u32 {
+            self.witness_from.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Own {
+        pub(crate) fn new(witness_from: u32) -> Arc<Own> {
+            Arc::new(Own { told: Mutex::new(Vec::new()), witness_from: AtomicU32::new(witness_from) })
+        }
+        fn told_last(&self) -> (u32, Hash256) {
+            *self.told.lock().unwrap().last().unwrap()
+        }
+    }
+
+    fn own_chain(n: &str) -> (Arc<Chain>, Arc<Own>, std::path::PathBuf) {
+        let d = tmp(n);
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        let own = Own::new(u32::MAX);
+        c.set_header_rules(own.clone());
+        assert_eq!(own.told_last(), (0, c.params.genesis_hash()), "where it stands at the start");
+        (c, own, d)
+    }
+
+    /// Headers with these salts, one on the other, from the block at `from` of the best chain on.
+    fn salted(c: &Chain, from: u32, salts: &[u8]) -> Vec<(Hash256, HeaderEntry)> {
+        let mut parent = c.store.header(from).unwrap().1;
+        salts
+            .iter()
+            .map(|s| {
+                let (id, e) = mine(c, &parent, parent.time + 60, *s);
+                parent = e.header;
+                (id, e)
+            })
+            .collect()
+    }
+
+    /// The chain with the most work is the best one, not the one with the most blocks, as in Kotia Core: how much a block
+    /// counts depends on its kind.
+    #[test]
+    fn the_work_decides_and_not_the_number_of_blocks() {
+        let (c, own, d) = own_chain("own-work");
+        let a = salted(&c, 0, &[1, HEAVY]);
+        assert_eq!(c.apply_headers(clone_batch(&a)).unwrap(), 2);
+        assert_eq!(own.told_last(), (2, a[1].0));
+        // 99 light blocks in place of the heavy one: a much longer chain, and it changes nothing
+        let long = salted(&c, 1, &[2; 99]);
+        assert_eq!(c.apply_headers(clone_batch(&long)).unwrap(), 2);
+        assert_eq!((c.store.id_at(2), own.told_last()), (Some(a[1].0), (2, a[1].0)));
+        // as much work is not more either: ours was there first
+        let same = salted(&c, 1, &[2; 100]);
+        assert_eq!(c.apply_headers(clone_batch(&same)).unwrap(), 2);
+        // one more is more
+        let more = salted(&c, 1, &[2; 101]);
+        assert_eq!(c.apply_headers(clone_batch(&more)).unwrap(), 102);
+        // and two heavy ones replace all those 101: the chain gets shorter, its rules hear of it, its blocks are asked for
+        c.progress.live.store(true, Ordering::SeqCst);
+        c.progress.stored.store(3, Ordering::SeqCst);
+        let b = salted(&c, 1, &[HEAVY, HEAVY]);
+        assert_eq!(c.apply_headers(clone_batch(&b)).unwrap(), 3);
+        assert_eq!((c.htip(), c.stored(), own.told_last()), (3, 1, (3, b[1].0)));
+        assert_eq!(c.store.height_of(&more[100].0), None);
+        assert_eq!(c.next_task(16, Duration::from_millis(10)).unwrap(), vec![(2, b[0].0), (3, b[1].0)]);
+        // the long one again: no
+        assert_eq!(c.apply_headers(clone_batch(&more)).unwrap(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What comes before a header that breaks one of the chain's own rules, or comes too soon, is taken. Only the first is
+    /// somebody's fault.
+    #[test]
+    fn a_broken_or_an_early_header_ends_the_batch() {
+        let (c, own, d) = own_chain("own-rules");
+        let b = salted(&c, 0, &[1, 1, BROKEN, HEAVY]);
+        assert!(c.apply_headers(clone_batch(&b)).unwrap_err().contains("breaks it"));
+        assert_eq!((c.htip(), own.told_last()), (2, (2, b[1].0)));
+        assert!(c.apply_headers(clone_batch(&b[2..])).unwrap_err().contains("breaks it"));
+        let e = salted(&c, 2, &[1, EARLY, HEAVY]);
+        assert_eq!(c.apply_headers(clone_batch(&e)).unwrap(), 3);
+        assert_eq!((c.htip(), own.told_last()), (3, (3, e[0].0)));
+        let told = own.told.lock().unwrap().len();
+        assert_eq!(c.apply_headers(clone_batch(&e[1..])).unwrap(), 3);
+        // another branch: neither of them takes ours apart
+        for salts in [[2, BROKEN, HEAVY], [2, EARLY, HEAVY]] {
+            let _ = c.apply_headers(salted(&c, 1, &salts));
+        }
+        assert_eq!((c.htip(), c.store.id_at(2), own.told.lock().unwrap().len()), (3, Some(b[1].0), told));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Kotia Core's limit (here 4 instead of 500), counted from the last block we have: whatever a branch weighs
+    #[test]
+    fn a_header_too_far_below_the_end_is_not_taken() {
+        let (c, own, d) = own_chain("own-deep");
+        let a = salted(&c, 0, &[1; 10]);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(10, Ordering::SeqCst);
+        // block 6 of another branch lies 4 below block 10, block 7 only 3
+        let e = c.apply_headers(salted(&c, 5, &[HEAVY])).unwrap_err();
+        assert!(e.contains("older-than-maxreorg-depth"), "{e}");
+        assert_eq!((c.htip(), c.stored(), own.told_last()), (10, 10, (10, a[9].0)));
+        let b = salted(&c, 6, &[HEAVY]);
+        assert_eq!(c.apply_headers(clone_batch(&b)).unwrap(), 7);
+        assert_eq!((c.stored(), own.told_last()), (6, (7, b[0].0)));
+        // while the blocks are still coming only those that are there count
+        c.progress.stored.store(3, Ordering::SeqCst);
+        assert_eq!(c.apply_headers(salted(&c, 1, &[HEAVY, HEAVY])).unwrap(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A block that turns out to be broken takes its branch with it: the rules hear of that, too
+    #[test]
+    fn the_rules_hear_of_a_dropped_branch() {
+        let (c, own, d) = own_chain("own-drop");
+        let a = salted(&c, 0, &[1, 2, HEAVY, HEAVY]);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(3, Ordering::SeqCst);
+        c.progress.indexed.store(2, Ordering::SeqCst);
+        *c.progress.unusable.lock().unwrap() = Some((3, "bad kernel".into()));
+        c.heal();
+        assert_eq!((c.htip(), own.told_last()), (2, (2, a[1].0)));
+        // the light branch is the best one now
+        let b = salted(&c, 2, &[3]);
+        assert_eq!(c.apply_headers(clone_batch(&b)).unwrap(), 3);
+        assert_eq!(own.told_last(), (3, b[0].0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Kotia with SegWit: from the day it is on the blocks come only from nodes that have witnesses
+    #[test]
+    fn blocks_with_witnesses_come_from_nodes_that_have_them() {
+        let (c, own, d) = own_chain("own-witness");
+        let (old, new) = (1 | NODE_MWEB, 1 | NODE_MWEB | NODE_WITNESS);
+        let all = |c: &Chain, services| (c.serves_blocks(services), c.has_witnesses(services, 1), c.soon_useless(services));
+        // not decided: all are good
+        assert_eq!((all(&c, old), all(&c, new)), ((true, true, false), (true, true, false)));
+        // from block 3 on: the next one is block 1, so it still has something for us, but not for long
+        own.witness_from.store(3, Ordering::SeqCst);
+        assert_eq!((all(&c, old), all(&c, new)), ((true, true, true), (true, true, false)));
+        assert!(c.has_witnesses(old, 2) && !c.has_witnesses(old, 3) && c.has_witnesses(new, 3));
+        c.apply_headers(salted(&c, 0, &[1, 1])).unwrap();
+        assert!(!c.serves_blocks(old) && c.serves_blocks(new));
+        // a chain without such rules asks everybody, as ever
+        let r = chain(&d.join("r"), Arc::new(InitSlot::new()));
+        assert_eq!(all(&r, old), (true, true, false));
         let _ = std::fs::remove_dir_all(&d);
     }
 

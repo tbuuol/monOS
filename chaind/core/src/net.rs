@@ -32,7 +32,7 @@ use crate::module::Stage;
 use crate::peers::{Lease, PeerBook};
 use crate::sync::{Chain, Relayed};
 use arcade_chain::encode::write_varint;
-use arcade_chain::format::{MSG_MWEB_FLAG, MSG_WITNESS_FLAG};
+use arcade_chain::format::{MSG_MWEB_FLAG, MSG_WITNESS_FLAG, NODE_WITNESS};
 use arcade_chain::hash::sha256d;
 use arcade_chain::p2p::{encode_message, parse_addr, parse_version, PeerVersion, MSG_BLOCK, MSG_TX};
 use arcade_chain::Hash256;
@@ -499,7 +499,9 @@ impl Net {
         let id = params.block_id(&header);
         crate::sync::check_raw(params, id, raw)?;
         let m = Arc::new(encode_message(self.magic, "block", raw));
-        let n = self.conns().iter().filter(|p| p.post(&m)).count();
+        // (Kotia: a node from before SegWit gets it as it reads it)
+        let plain = crate::listen::without_witness(&params.format, raw).map(|raw| Arc::new(encode_message(self.magic, "block", &raw)));
+        let n = self.conns().iter().filter(|p| p.post(plain.as_ref().filter(|_| p.services() & NODE_WITNESS == 0).unwrap_or(&m))).count();
         self.log(&format!("block {} sent to {n} peers", id.to_hex()));
         Ok(n)
     }
@@ -620,6 +622,12 @@ impl Net {
             self.book.forget(lease.addr());
             chain.book().forget(lease.addr());
             return Err("this node itself (its own address): forgotten".into());
+        }
+        // Kotia: as soon as it is certain from when on its blocks have witnesses, our few places go to nodes that have them
+        // (Kotia Core: GetDesirableServiceFlags). It rests and stays in the book: it may be updated one day.
+        if chain.soon_useless(pv.services) {
+            lease.bad();
+            return Err(format!("no witnesses (services {:#x}): no place for it any more", pv.services));
         }
         // a chain with MWEB: a node without it cannot give us its new blocks (the downloaders leave it too, sync.rs), so it
         // gets none of our few places (Litecoin Core: HasAllDesirableServiceFlags). It may still connect to us.
@@ -833,7 +841,7 @@ impl Net {
                 }
                 if !want.is_empty() {
                     // with the witness on SegWit chains: without it a SegWit transaction fails the script check
-                    let mut kind = if chain.params.format.segwit { MSG_TX | MSG_WITNESS_FLAG } else { MSG_TX };
+                    let mut kind = if chain.params.format.of_peer(c.services()).segwit { MSG_TX | MSG_WITNESS_FLAG } else { MSG_TX };
                     // Litecoin: with the MWEB part from a peer that has it (GetFetchFlags), else a peg-in comes without it
                     if chain.params.format.mweb && c.services() & NODE_MWEB != 0 {
                         kind |= MSG_MWEB_FLAG;
@@ -981,7 +989,7 @@ impl Net {
         }
         let ids: Vec<Hash256> = t.iter().map(|x| x.1).collect();
         // a connection that broke here gives them back when its reader ends (read_loop)
-        c.send("getdata", &inv_payload(chain.params.format.block_inv(), &ids));
+        c.send("getdata", &inv_payload(chain.params.format.of_peer(c.services()).block_inv(), &ids));
     }
 
     /// Counted for the log: one line a minute at most
@@ -2198,6 +2206,85 @@ mod tests {
         // on a chain without MWEB every node can
         let k = Chain::open("k", &arcade_chain::params::KOTIA_MAIN, &d.join("k"), &ChainConf::parse(""), Arc::new(Pool::new(1 << 20)), Arc::new(InitSlot::new()), Arc::new(Progress::default())).unwrap();
         assert!(k.serves_blocks(5) && !c.serves_blocks(5));
+        relay_end(c, d, hs);
+    }
+
+    /// Kotia: as soon as it is certain from when on its blocks have witnesses, our few places go to nodes that have them.
+    /// The others rest and stay in the book: they may be updated.
+    #[test]
+    fn a_node_without_witnesses_gets_no_place_once_the_start_is_certain() {
+        let without = CORE_SERVICES & !NODE_WITNESS;
+        for (n, from) in [("witness-open", u32::MAX), ("witness-certain", 5_000)] {
+            let ((lo, old), (lg, good)) = (listener(), listener());
+            let (c, _mp, d) = chain(n, &format!("peers={old},{good}\noutbound=1\nblock_relay=0\n"));
+            c.set_header_rules(crate::sync::tests::Own::new(from));
+            assert!(c.serves_blocks(without), "it has the next blocks");
+            let hs = c.net.spawn();
+            let mut s = accept_within(&lo, Duration::from_secs(5)).expect("the first one in the book");
+            shake_as(&mut s, true, without);
+            let other = accept_within(&lg, Duration::from_secs(5));
+            assert_eq!(other.is_some(), from == 5_000);
+            let other = other.map(|mut s| {
+                shake(&mut s, true);
+                s
+            });
+            assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 0)));
+            assert_eq!(c.book().addrs().len(), 2);
+            relay_end(c, d, hs);
+            drop(other);
+        }
+    }
+
+    /// Kotia with SegWit: a node from before it is asked for a block without the witness flag, and gets ours as it reads
+    /// them. One that has witnesses is asked for them, and gets them.
+    #[test]
+    fn kotia_nodes_with_and_without_witnesses_side_by_side() {
+        use crate::listen::tests::{kotia_block, KOTIA};
+        let d = std::env::temp_dir().join(format!("chaind-net-kotia-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let progress = Arc::new(Progress::default());
+        let c = Chain::open("kotia", &KOTIA, &d, &ChainConf::parse("outbound=0\nblock_relay=0\n"), Arc::new(Pool::new(64 << 20)), Arc::new(InitSlot::new()), progress.clone()).unwrap();
+        progress.live.store(true, Ordering::SeqCst);
+        let (l, a) = listener();
+        drop(l);
+        let mut hs = crate::listen::start(c.clone(), &a, Vec::new()).unwrap();
+        hs.push(c.spawn_writer_only());
+        let send = |s: &mut TcpStream, cmd: &str, p: &[u8]| s.write_all(&encode_message(KOTIA.magic, cmd, p)).unwrap();
+        let next = |s: &mut TcpStream, cmd: &str| loop {
+            let (got, p) = read_msg(s, KOTIA.magic, MAX_BIG).unwrap();
+            if got == cmd {
+                return p;
+            }
+        };
+        let open = |services: u64| {
+            let mut s = TcpStream::connect(&a).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut v = arcade_chain::p2p::version_payload_with(&KOTIA, None, 0, true, services);
+            v[72..80].copy_from_slice(&(arcade_chain::p2p::node_nonce() ^ 0x55).to_le_bytes());
+            send(&mut s, "version", &v);
+            next(&mut s, "verack");
+            send(&mut s, "verack", &[]);
+            s
+        };
+        // (in a header of Kotia the number of transactions is followed by an empty signature)
+        let one = |h: &Header| [&headers_msg(std::slice::from_ref(h))[..], &[0]].concat();
+        let (mut old, mut new) = (open(1), open(1 | NODE_WITNESS));
+        assert!(until(Duration::from_secs(5), || c.net.counts().2 == 2));
+        let (id1, h1, _, plain1) = kotia_block(&genesis(&c));
+        send(&mut old, "headers", &one(&h1));
+        assert_eq!(crate::listen::parse_inv(&next(&mut old, "getdata")), vec![(MSG_BLOCK, id1)]);
+        send(&mut old, "block", &plain1);
+        assert!(until(Duration::from_secs(5), || c.stored() == 1));
+        let (id2, h2, whole2, _) = kotia_block(&h1);
+        send(&mut new, "headers", &one(&h2));
+        assert_eq!(crate::listen::parse_inv(&next(&mut new, "getdata")), vec![(MSG_BLOCK | MSG_WITNESS_FLAG, id2)]);
+        send(&mut new, "block", &whole2);
+        assert!(until(Duration::from_secs(5), || c.stored() == 2));
+        assert_eq!((c.store.block(1), c.store.block(2)), (Some(plain1), Some(whole2)));
+        // one made here
+        let (_, _, whole3, plain3) = kotia_block(&h2);
+        assert_eq!(c.net.send_block(&whole3).unwrap(), 2);
+        assert_eq!((next(&mut old, "block"), next(&mut new, "block")), (plain3, whole3));
         relay_end(c, d, hs);
     }
 

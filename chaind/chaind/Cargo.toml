@@ -6,6 +6,10 @@ description = "chaind: the one process. Wires the core to the chain modules comp
 license = "MIT"
 publish = false
 
+[features]
+# only for the test against Kotia Core on its regtest network, never in a node that runs (see chains/kot)
+regtest = ["chaind-kot/regtest"]
+
 [dependencies]
 chaind-core = { path = "../core" }
 chaind-ltc = { path = "../chains/ltc" }

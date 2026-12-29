@@ -115,6 +115,19 @@ std::string ScriptErrorString(const ScriptError serror)
             return "Using OP_CODESEPARATOR in non-witness script";
         case SCRIPT_ERR_SIG_FINDANDDELETE:
             return "Signature is found in scriptCode";
+        // ARCADE PATCH (chaind): P2MR (Kotia)
+        case SCRIPT_ERR_P2MR_CONTROL_BLOCK:
+            return "Invalid P2MR control block";
+        case SCRIPT_ERR_P2MR_ELEMENT_SIZE:
+            return "A stack element of more than 520 bytes can not be copied, hashed or tested";
+        case SCRIPT_ERR_MLDSA44_SIG_SIZE:
+            return "Invalid ML-DSA-44 signature size";
+        case SCRIPT_ERR_MLDSA44_PUBKEY:
+            return "ML-DSA-44 public key does not match its hash";
+        case SCRIPT_ERR_MLDSA44_SIG_HASHTYPE:
+            return "Invalid ML-DSA-44 signature hash type";
+        case SCRIPT_ERR_MLDSA44_SIG:
+            return "Invalid ML-DSA-44 signature";
         case SCRIPT_ERR_UNKNOWN_ERROR:
         case SCRIPT_ERR_ERROR_COUNT:
         default: break;

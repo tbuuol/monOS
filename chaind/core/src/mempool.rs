@@ -47,6 +47,10 @@ const FILE_HEAD: &[u8] = b"chaind-mempool-1\n";
 /// Core's DEFAULT_BYTES_PER_SIGOP (policy.h): weight per unit of signature-operation cost for the fee
 pub const BYTES_PER_SIGOP: u64 = 20;
 
+/// What a chain's own nodes ask of a transaction besides, given the coins it spends and the height it could be mined at
+/// (`ChainModule::pool_rule`): what it counts on top of [`sigop_cost`], or why it is not taken.
+pub type PoolRule = fn(&Tx, &[Coin], u32) -> Result<u64, String>;
+
 /// GetTransactionSigOpCost: legacy (every scriptSig and output, inexact) x 4, P2SH redeem scripts x 4, witness scripts
 pub fn sigop_cost(tx: &Tx, spent: &[Coin]) -> u64 {
     use arcade_chain::sigops;
@@ -138,6 +142,8 @@ pub struct MemTx {
     /// its size as the fee counts it, in vbytes (Core's vsize: the witness a quarter, signature operations); 0 for a pure
     /// MWEB transaction, which takes no room in the block's own part
     pub vsize: u64,
+    /// what its signature operations count in a block (GetTransactionSigOpCost)
+    pub cost: u64,
     pub time: u64,
     /// Litecoin: its MWEB part (a pure MWEB transaction, a peg-in)
     pub mweb: Option<MwInfo>,
@@ -223,6 +229,8 @@ pub struct Mempool {
     /// there is room again (Core's rolling minimum fee)
     floor: f64,
     pub min_fee_per_kb: u64,
+    /// the chain's own rule, where its module has one (Kotia)
+    rule: Option<PoolRule>,
     /// set aside, oldest first
     waiting: Vec<Waiting>,
     /// on their way back (a start, a reorg), in the order to check them; `late`: those that wait for the MWEB index
@@ -260,6 +268,7 @@ impl Mempool {
             max_usage: MAX_USAGE,
             floor: 0.0,
             min_fee_per_kb,
+            rule: None,
             waiting: Vec::new(),
             back: VecDeque::new(),
             late: Vec::new(),
@@ -278,6 +287,11 @@ impl Mempool {
     /// The transactions `f` wants, in the order they came
     pub fn txs_with(&self, f: &dyn Fn(&Tx) -> bool) -> Vec<Tx> {
         self.order.iter().filter_map(|id| self.txs.get(id)).filter(|t| f(&t.tx)).map(|t| t.tx.clone()).collect()
+    }
+
+    /// The chain's own rule for what waits here, before anything comes in
+    pub fn set_rule(&mut self, rule: PoolRule) {
+        self.rule = Some(rule);
     }
 
     /// MWEB transactions from now on, checked against these coins (the MWEB index)
@@ -662,6 +676,7 @@ impl Mempool {
             return Err("bad-txns-in-belowout".into());
         }
         let mut fee = (vin - vout) as u64;
+        let extra_cost = self.rule.map_or(Ok(0), |rule| rule(&tx, &spent, height))?;
         // Litecoin MWEB (Node::CheckTransaction, Policy::IsStandardTx/CheckWeight, CheckTxInputs, CheckTransactionMWEB)
         let mut mw_need = 0u64;
         let mut mw_extra = 0u64;
@@ -722,7 +737,8 @@ impl Mempool {
         // ... and with the signature operations as Core (GetVirtualTransactionSize, -bytespersigop 20): a transaction
         // counts at least sigop cost x 20 weight. A bare CHECKMULTISIG output counts 20 sigops (= 400 vbytes): an Omni
         // Class B transaction at the plain size was taken here but refused by the network (user 2026-12-16)
-        let vsize = weight.max(sigop_cost(&tx, &spent) * BYTES_PER_SIGOP).div_ceil(4);
+        let cost = sigop_cost(&tx, &spent) + extra_cost;
+        let vsize = weight.max(cost * BYTES_PER_SIGOP).div_ceil(4);
         let need = self.min_fee_per_kb * vsize / 1000 + mw_need;
         if fee < need {
             return Err(format!("min relay fee not met: {fee} < {need} (66: insufficient priority)"));
@@ -775,7 +791,7 @@ impl Mempool {
         self.bytes += raw.len() as u64;
         self.usage += memory;
         self.order.push(txid);
-        self.txs.insert(txid, MemTx { tx, fee, vsize, time, mweb: info, memory });
+        self.txs.insert(txid, MemTx { tx, fee, vsize, cost, time, mweb: info, memory });
         if self.usage > self.max_usage {
             self.trim();
             if !self.txs.contains_key(&txid) {
@@ -951,6 +967,25 @@ mod tests {
         assert_eq!(mp.txs[&id].vsize, 800, "and this size is what it says of itself");
     }
 
+    /// What a chain's own nodes ask besides (Kotia): the rule may refuse, and what it counts takes room as signature
+    /// operations do
+    #[test]
+    fn the_chains_own_rule_has_its_say() {
+        fn rule(t: &Tx, spent: &[Coin], height: u32) -> Result<u64, String> {
+            assert_eq!((spent.len(), spent[0].value, height), (1, 10_000_000, 201));
+            if t.outputs[0].value == 1_000 { Err("not here".into()) } else { Ok(400) }
+        }
+        let (_, coins, p) = setup();
+        let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), 1000);
+        mp.set_rule(rule);
+        let pay = |value| tx(&[(Hash256([1; 32]), 0)], &[(value, vec![0x51])]);
+        assert_eq!(mp.accept(p, &pay(1_000), &coins).unwrap_err(), "not here");
+        // 400 x 20 weight are 2,000 vbytes
+        assert_eq!(mp.accept(p, &pay(10_000_000 - 1_999), &coins).unwrap_err(), "min relay fee not met: 1999 < 2000 (66: insufficient priority)");
+        let id = mp.accept(p, &pay(10_000_000 - 2_000), &coins).unwrap();
+        assert_eq!((mp.txs[&id].vsize, mp.txs[&id].cost), (2_000, 400));
+    }
+
     /// Size is weight (Core MAX_STANDARD_TX_WEIGHT): a 150 kB witness (an inscription's reveal) is taken, the same
     /// bytes without witness are not
     #[test]
@@ -1090,7 +1125,7 @@ mod tests {
                     mp.order.push(on);
                     mp.bytes += len;
                     mp.usage += len;
-                    mp.txs.insert(on, MemTx { tx: t, fee: 1, vsize: len, time: now(), mweb: None, memory: len });
+                    mp.txs.insert(on, MemTx { tx: t, fee: 1, vsize: len, cost: 0, time: now(), mweb: None, memory: len });
                 }
                 how(&mut mp);
                 assert!(mp.txs.is_empty() && mp.order.is_empty() && mp.spent_by.is_empty());
@@ -1299,7 +1334,7 @@ mod tests {
             if i % 10 == 0 {
                 txs.push(t.clone());
             }
-            mp.txs.insert(t.txid, MemTx { tx: t, fee: 1, vsize: 60, time: now(), mweb: None, memory: 0 });
+            mp.txs.insert(t.txid, MemTx { tx: t, fee: 1, vsize: 60, cost: 0, time: now(), mweb: None, memory: 0 });
         }
         let t = Instant::now();
         mp.block_connected(&txs);

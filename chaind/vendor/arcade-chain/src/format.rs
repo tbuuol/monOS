@@ -79,8 +79,19 @@ impl Format {
 /// getdata inventory flags (BIP144; Litecoin LIP-0006).
 pub const MSG_WITNESS_FLAG: u32 = 1 << 30;
 pub const MSG_MWEB_FLAG: u32 = 1 << 29;
+/// Service bit of a node that serves blocks and transactions with their witnesses (BIP144).
+pub const NODE_WITNESS: u64 = 1 << 3;
 
 impl Format {
+    /// What a peer with these services can be asked for. Only Kotia (`tx_time`) makes a difference: its nodes from before
+    /// SegWit have no witnesses and are asked without the flag, as Kotia Core does. The other chains ask as ever.
+    pub fn of_peer(mut self, services: u64) -> Format {
+        if self.tx_time && services & NODE_WITNESS == 0 {
+            self.segwit = false;
+        }
+        self
+    }
+
     /// Inventory type to request full blocks exactly as mined.
     pub fn block_inv(&self) -> u32 {
         let mut t = 2; // MSG_BLOCK

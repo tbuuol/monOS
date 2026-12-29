@@ -228,6 +228,10 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
                 if witness_on {
                     cost += sigops::witness_sig_op_count(&inp.script_sig, s.script, &inp.witness, p2sh) as u64;
                 }
+                // Kotia: a signature of a Q address takes longer to check than an ECDSA one
+                if on & bitcoinconsensus::VERIFY_KOTIA_CHECKPQ != 0 && sigops::is_kotia_q(s.script) {
+                    cost += sigops::KOTIA_Q_COST;
+                }
             }
             if cost > 4 * br.max_sigops as u64 {
                 return Err(broke(&tx.txid, format!("signature-operation cost {cost}, over {} (bad-blk-sigops)", 4 * br.max_sigops as u64)));
@@ -312,10 +316,9 @@ pub fn tx_scripts(params: &ChainParams, tx: &Tx, sp: &[Spent], height: u32, flag
     let fail = |(i, e): (usize, bitcoinconsensus::Error)| Broken { tx: tx.txid, why: format!("input {i}: script check failed ({e:?}) (mandatory-script-verify-flag-failed)") };
     // PPCoin-style (Kotia): the verifier reads Bitcoin's layout; the time goes into the signature hash separately
     if let Some(time) = tx.time {
-        let mut plain = tx.clone();
-        plain.time = None;
-        let bytes = plain.encode_legacy();
-        return bitcoinconsensus::verify_tx(&utxos, &bytes, false, flags, None, Some(time)).map_err(fail);
+        // the bytes without the time behind the version: Bitcoin's own form, with the witness if there is one
+        let bytes = [&tx.raw[..4], &tx.raw[8..]].concat();
+        return bitcoinconsensus::verify_tx(&utxos, &bytes, flags & SCRIPT_TAPROOT != 0, flags, None, Some(time)).map_err(fail);
     }
     let Some(br) = params.block_rules else { return Ok(()) };
     let prefix = (br.sighash_prefix)(height);
@@ -328,9 +331,7 @@ pub fn tx_scripts(params: &ChainParams, tx: &Tx, sp: &[Spent], height: u32, flag
 pub fn tx_scripts_per_input(params: &ChainParams, tx: &Tx, sp: &[Spent], height: u32, flags: u32) -> Result<(), Broken> {
     // PPCoin-style (Kotia): the verifier reads Bitcoin's layout; the time goes into the signature hash separately
     if let Some(time) = tx.time {
-        let mut plain = tx.clone();
-        plain.time = None;
-        let bytes = plain.encode_legacy();
+        let bytes = [&tx.raw[..4], &tx.raw[8..]].concat();
         for (i, s) in sp.iter().enumerate() {
             if let Err(e) = bitcoinconsensus::verify_with_flags_and_tx_time(s.script, s.value, &bytes, i, flags, time) {
                 return Err(Broken { tx: tx.txid, why: format!("input {i}: script check failed ({e:?}) (mandatory-script-verify-flag-failed)") });

@@ -20,6 +20,7 @@
 use crate::log::log;
 use crate::sync::Chain;
 use arcade_chain::encode::write_varint;
+use arcade_chain::format::{MSG_WITNESS_FLAG, NODE_WITNESS};
 use arcade_chain::hash::sha256d;
 use arcade_chain::p2p::{encode_message, parse_version, MSG_BLOCK};
 use arcade_chain::Hash256;
@@ -42,8 +43,7 @@ const GETDATA_BYTES: usize = 32 << 20;
 const MAX_HEADERS: u32 = 2000;
 const MAX_INV: u32 = 500;
 const NODE_NETWORK: u64 = 1;
-/// BIP144 (witness data served) and Litecoin's MWEB bit (protocol.h)
-const NODE_WITNESS: u64 = 1 << 3;
+/// Litecoin's MWEB bit (protocol.h)
 const NODE_MWEB: u64 = 1 << 24;
 
 /// The services we offer an incoming peer: the chain (NODE_NETWORK) and, where the chain has them, its blocks with
@@ -316,6 +316,16 @@ fn without_mweb_unless_asked(fmt: &arcade_chain::format::Format, kind: u32, raw:
     }
 }
 
+/// A Kotia block for a node that does not ask for witnesses, one from before SegWit: without them, as Kotia Core sends it
+/// then. None: it has none, or it is a block of another chain (those go out as they are stored, as before).
+pub(crate) fn without_witness(fmt: &arcade_chain::format::Format, raw: &[u8]) -> Option<Vec<u8>> {
+    if !(fmt.tx_time && fmt.segwit) {
+        return None;
+    }
+    let b = arcade_chain::Block::parse_with(raw, fmt).ok()?;
+    b.txs.iter().any(|t| t.has_witness()).then(|| b.encode_without_witness())
+}
+
 fn on_chain(c: &Chain, id: &Hash256, tip: u32) -> Option<u32> {
     c.store.height_of(id).filter(|&h| h <= tip && c.store.id_at(h) == Some(*id))
 }
@@ -424,7 +434,7 @@ pub(crate) fn answer(c: &Chain, cmd: &str, p: &[u8], tip: u32) -> Result<Vec<(&'
             for _ in 0..n {
                 let kind = u32::from_le_bytes(r.take(4).ok_or("bad getdata")?.try_into().unwrap());
                 let h = r.hash().ok_or("bad getdata")?;
-                // blocks only (MSG_BLOCK; the witness flag bit ignored), and only those of our chain on disk
+                // blocks only (MSG_BLOCK), and only those of our chain on disk
                 if !seen.insert((kind, h)) {
                     continue;
                 }
@@ -432,8 +442,11 @@ pub(crate) fn answer(c: &Chain, cmd: &str, p: &[u8], tip: u32) -> Result<Vec<(&'
                     missing.push((kind, h));
                     continue;
                 }
-                let raw = (kind & 0xffff == MSG_BLOCK).then(|| on_chain(c, &h, tip)).flatten().and_then(|height| c.store.block(height));
-                match raw.map(|r| without_mweb_unless_asked(&c.params.format, kind, r)) {
+                let height = (kind & 0xffff == MSG_BLOCK).then(|| on_chain(c, &h, tip)).flatten();
+                let raw = height.and_then(|height| c.store.block(height)).map(|r| without_mweb_unless_asked(&c.params.format, kind, r));
+                // (a block below the start of SegWit has no witness: it need not be read for that)
+                let plain = kind & MSG_WITNESS_FLAG == 0 && height.is_some_and(|height| !c.has_witnesses(0, height));
+                match raw.map(|r| plain.then(|| without_witness(&c.params.format, &r)).flatten().unwrap_or(r)) {
                     Some(raw) => {
                         bytes += raw.len();
                         msgs.push(("block", raw));
@@ -512,15 +525,88 @@ fn keepalive(s: &TcpStream) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use arcade_chain::format::Format;
     use arcade_chain::p2p::MSG_TX;
+    use arcade_chain::params::{ChainParams, KOTIA_MAIN};
+    use arcade_chain::Header;
+
+    /// Kotia as its node has it: transactions may have witnesses
+    pub(crate) static KOTIA: ChainParams = ChainParams { format: Format { segwit: true, ..Format::POS_TIMED }, ..KOTIA_MAIN };
+
+    /// A mined Kotia block on this one, nothing in it but the coinbase, which commits to its witnesses. With its own
+    /// witness, and as a node from before SegWit reads it.
+    pub(crate) fn kotia_block(prev: &Header) -> (Hash256, Header, Vec<u8>, Vec<u8>) {
+        let time = prev.time + 64;
+        let coinbase = |witness: bool| {
+            let mut t = 1i32.to_le_bytes().to_vec();
+            t.extend(time.to_le_bytes());
+            if witness {
+                t.extend([0, 1]);
+            }
+            t.push(1);
+            t.extend([0; 32]);
+            t.extend(u32::MAX.to_le_bytes());
+            t.extend([2, 1, 7]);
+            t.extend(u32::MAX.to_le_bytes());
+            t.push(1);
+            t.extend(0u64.to_le_bytes());
+            t.extend([38, 0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed]);
+            t.extend(sha256d(&[0; 64]).0); // the coinbase counts as zero there, and its witness is zero as well
+            if witness {
+                t.extend([1, 32]);
+                t.extend([0; 32]);
+            }
+            t.extend(0u32.to_le_bytes());
+            t
+        };
+        let h = Header { version: 0x2000_0000, prev: KOTIA.block_id(prev), merkle_root: sha256d(&coinbase(false)), time, bits: KOTIA.pow_limit_bits, nonce: 0 };
+        // the last byte: no signature
+        let block = |witness| [&h.encode()[..], &[1], &coinbase(witness), &[0]].concat();
+        (KOTIA.block_id(&h), h, block(true), block(false))
+    }
+
+    #[test]
+    fn kotia_witnesses_only_when_asked() {
+        use crate::config::ChainConf;
+        use crate::module::Progress;
+        use crate::ram::Pool;
+        use crate::slot::InitSlot;
+        let (id, h, whole, plain) = kotia_block(&KOTIA.genesis_header().unwrap());
+        assert_eq!(whole.len(), plain.len() + 36);
+        let fmt = &KOTIA.format;
+        assert_eq!(without_witness(fmt, &whole).as_ref(), Some(&plain));
+        assert!(without_witness(fmt, &plain).is_none(), "it has none");
+        assert!(without_witness(fmt, &whole[..100]).is_none(), "nothing that can be read");
+        // the other chains, and Kotia without SegWit, never change what they send
+        let ltc = include_str!("../../vendor/arcade-chain/testdata/ltctest-2215584.hex").trim();
+        let ltc: Vec<u8> = (0..ltc.len()).step_by(2).map(|i| u8::from_str_radix(&ltc[i..i + 2], 16).unwrap()).collect();
+        assert!(without_witness(&Format::LITECOIN, &ltc).is_none() && without_witness(&KOTIA_MAIN.format, &plain).is_none());
+
+        let d = std::env::temp_dir().join(format!("chaind-listen-w-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let c = Chain::open("t", &KOTIA, &d, &ChainConf::default(), Arc::new(Pool::new(16 << 20)), Arc::new(InitSlot::new()), Arc::new(Progress::default())).unwrap();
+        c.store.put_header(1, &id, &h).unwrap();
+        c.store.index_id(&id, 1);
+        c.store.put_block(1, &whole).unwrap();
+        let ask = |kind: u32| answer(&c, "getdata", &[&[1][..], &kind.to_le_bytes(), &id.0].concat(), 1).unwrap();
+        // no rules that say from when on there are witnesses, or later than this block: as it is stored
+        assert_eq!(ask(MSG_BLOCK), [("block", whole.clone())]);
+        let own = crate::sync::tests::Own::new(2);
+        c.set_header_rules(own.clone());
+        assert_eq!(ask(MSG_BLOCK), [("block", whole.clone())]);
+        own.witness_from.store(1, Ordering::SeqCst);
+        assert_eq!(ask(MSG_BLOCK), [("block", plain)]);
+        assert_eq!(ask(MSG_BLOCK | MSG_WITNESS_FLAG), [("block", whole)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// tLTC 2,215,584 (first MWEB block): without the MWEB flag 1,209 bytes, with it the stored 3,315; a chain
     /// without MWEB and a block without MWEB data as stored.
     #[test]
     fn mweb_only_when_asked() {
-        use arcade_chain::format::{Format, MSG_MWEB_FLAG, MSG_WITNESS_FLAG};
+        use arcade_chain::format::MSG_MWEB_FLAG;
         let h = include_str!("../../vendor/arcade-chain/testdata/ltctest-2215584.hex").trim();
         let raw: Vec<u8> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect();
         let ltc = Format::LITECOIN;

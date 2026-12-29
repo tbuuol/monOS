@@ -2,7 +2,9 @@
 //!
 //! What is Kotia's own and not the core's: its parameters (`kotia::PARAMS`), its index run (the UTXO set
 //! grouped by address, the stake modifier of every block, and Kotia's rules: proof of work and proof of stake mixed
-//! from the start, only stake after block 1,000,000; `index.rs`, `kotia.rs`, taken over from chaind-old) and the RPC
+//! from the start, only stake after block 1,000,000, and since 2027 Scrypt again besides; `index.rs`, `kotia.rs`, taken
+//! over from chaind-old), what its headers say of their blocks (`headers.rs`), the start of SegWit, Taproot and the
+//! `qkot1z...` addresses (`switch.rs`), the signatures of the `Q...` addresses (`mldsa.rs`), all as in Kotia Core 28; the RPC
 //! methods that read that index (`getaddresscoins`), and the transaction index of the core (`getrawtransaction`, user
 //! 2026-12-11). The module never touches the network: it reads the raw blocks the
 //! core has put on disk, and it indexes only from stage Live on.
@@ -11,9 +13,16 @@
 //! (`wallet=<file>`). The staker (`stake.rs`, stage D) runs when the conf says `stake=dry|check|live` (default off),
 //! and getstakinginfo reports on it.
 
+mod headers;
 mod index;
 mod kotia;
+mod mldsa;
 mod owner;
+mod pool;
+mod switch;
+#[cfg(test)]
+mod v28;
+mod values;
 pub mod stake;
 pub mod faucet;
 pub mod signer;
@@ -49,7 +58,18 @@ impl ChainModule for Kot {
         self.params(chain).map(|_| 10_000)
     }
 
+    /// Mined and staked blocks in one chain: what a header has to look like, and what it counts (Kotia Core 28)
+    fn header_rules(&self, chain: &str) -> Option<Arc<dyn chaind_core::module::HeaderRules>> {
+        self.params(chain).map(|_| Arc::new(headers::Headers::default()) as _)
+    }
+
+    fn pool_rule(&self, chain: &str) -> Option<chaind_core::mempool::PoolRule> {
+        self.params(chain).map(|_| pool::rule as _)
+    }
+
     fn start(&self, _chain: &str, view: ChainView, conf: &ChainConf) -> Result<ModuleRun, String> {
+        // without it no block with a coin of a Q address could be judged
+        mldsa::ready()?;
         let idx = Arc::new(index::Index::open(&view.dir)?);
         let name = format!("{}-idx", view.chain);
         // the wallet: only with a key file; nothing of it is logged but counts
@@ -193,6 +213,8 @@ impl KotRpc {
 pub fn replay(store: &chaind_core::store::ChainStore, dir: &std::path::Path, to: u32, check_from: u32, mut report: impl FnMut(u32, &arcade_chain::Hash256, bool)) -> Result<Index, String> {
     let p = &kotia::PARAMS;
     let rules = kotia::rules();
+    mldsa::ready()?;
+    switch::changed(to, &|h| store.header(h));
     let idx = Index::open(dir)?;
     if idx.indexed() != 0 {
         return Err(format!("{}: not a fresh index", dir.display()));

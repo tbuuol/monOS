@@ -61,6 +61,10 @@ static constexpr int64_t VALIDATION_WEIGHT_PER_SIGOP_PASSED{50};
 // How much weight budget is added to the witness size (Tapscript only, see BIP 342).
 static constexpr int64_t VALIDATION_WEIGHT_OFFSET{50};
 
+// ARCADE PATCH (chaind): how much weight budget is added by a passed ML-DSA-44 signature (Kotia's P2MR, a part of its rule).
+// Its public key and signature have 3732 bytes, so they always pay for the check.
+static constexpr int64_t VALIDATION_WEIGHT_PER_MLDSA44_PASSED{2000};
+
 template <typename T>
 std::vector<unsigned char> ToByteVector(const T& in)
 {

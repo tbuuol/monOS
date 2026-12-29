@@ -202,23 +202,22 @@ impl Block {
         self.check_witness_commitment()
     }
 
-    /// Core's witness rules once SegWit is active (ContextualCheckBlock): a commitment, where the
-    /// coinbase has one, must match even in a block without witness data; without one, no
-    /// transaction may carry a witness.
-    pub fn check_witness_commitment(&self) -> Result<(), BlockError> {
-        let cb = &self.txs[0];
-        if !cb.outputs.iter().any(|o| o.script_pubkey.len() >= 38 && o.script_pubkey.starts_with(&WITNESS_COMMITMENT)) {
-            return if self.txs.iter().any(|t| t.has_witness()) { Err(BlockError::UnexpectedWitness) } else { Ok(()) };
+    /// The 32 bytes a block commits to its witnesses with, None when it has none (BIP141): in an output of the
+    /// coinbase, the last one that looks like it, as in Core's GetWitnessCommitmentIndex. A staked block of Kotia has
+    /// it in another place: its coinbase has exactly one output, an empty one, so there it is a push of 36 bytes at the
+    /// end of the coinbase script (Kotia Core 28 GetWitnessCommitment).
+    pub fn witness_commitment(&self) -> Option<&[u8]> {
+        let cb = self.txs.first()?;
+        if cb.time.is_some() && self.is_proof_of_stake() {
+            let script = &cb.inputs.first()?.script_sig;
+            return script[script.len().checked_sub(37)?..].strip_prefix(&WITNESS_COMMITMENT[1..]);
         }
-        // The last matching output counts, as in Core's GetWitnessCommitmentIndex.
-        let Some(commit) = cb.outputs.iter().rev().find(|o| o.script_pubkey.len() >= 38 && o.script_pubkey.starts_with(&WITNESS_COMMITMENT))
-        else {
-            return Err(BlockError::UnexpectedWitness);
-        };
-        let nonce = match cb.inputs[0].witness.as_slice() {
-            [n] if n.len() == 32 => n,
-            _ => return Err(BlockError::WitnessNonce),
-        };
+        let out = cb.outputs.iter().rev().find(|o| o.script_pubkey.len() >= 38 && o.script_pubkey.starts_with(&WITNESS_COMMITMENT))?;
+        Some(&out.script_pubkey[6..38])
+    }
+
+    /// What the block has to commit to its witnesses with, given the 32 bytes in the witness of its coinbase.
+    pub fn commitment_for(&self, nonce: &[u8]) -> Hash256 {
         let leaves: Vec<Hash256> = self
             .txs
             .iter()
@@ -227,7 +226,21 @@ impl Block {
             .collect();
         let mut buf = merkle_root(&leaves).0.to_vec();
         buf.extend_from_slice(nonce);
-        if sha256d(&buf).0[..] != commit.script_pubkey[6..38] {
+        sha256d(&buf)
+    }
+
+    /// Core's witness rules once SegWit is active (ContextualCheckBlock): a commitment, where the
+    /// block has one, must match even in a block without witness data; without one, no
+    /// transaction may carry a witness.
+    pub fn check_witness_commitment(&self) -> Result<(), BlockError> {
+        let Some(commit) = self.witness_commitment() else {
+            return if self.txs.iter().any(|t| t.has_witness()) { Err(BlockError::UnexpectedWitness) } else { Ok(()) };
+        };
+        let nonce = match self.txs[0].inputs.first().map(|i| i.witness.as_slice()) {
+            Some([n]) if n.len() == 32 => n,
+            _ => return Err(BlockError::WitnessNonce),
+        };
+        if self.commitment_for(nonce).0[..] != *commit {
             return Err(BlockError::WitnessMismatch);
         }
         Ok(())
@@ -281,8 +294,18 @@ impl Block {
         }
     }
 
+    /// The wire bytes for a peer that did not ask for witnesses (MSG_BLOCK), as Core sends them: every transaction
+    /// without its witness. Header, txids and merkle root are unchanged.
+    pub fn encode_without_witness(&self) -> Vec<u8> {
+        self.encode_txs(|t| t.raw_without_witness())
+    }
+
     /// Rebuild the exact wire bytes from parts (header, auxpow, txs, extra).
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_txs(|t| (&t.raw[..]).into())
+    }
+
+    fn encode_txs<'a>(&'a self, bytes: impl Fn(&'a Tx) -> std::borrow::Cow<'a, [u8]>) -> Vec<u8> {
         let mut o = Vec::new();
         o.extend_from_slice(&self.header.encode());
         if let Some(a) = &self.auxpow {
@@ -290,7 +313,7 @@ impl Block {
         }
         write_varint(&mut o, self.txs.len() as u64);
         for t in &self.txs {
-            o.extend_from_slice(&t.raw);
+            o.extend_from_slice(&bytes(t));
         }
         if let Some(sig) = &self.sig {
             write_varint(&mut o, sig.len() as u64);
@@ -475,6 +498,103 @@ mod tests {
         assert!(matches!(forged.check(), Err(BlockError::WitnessMismatch)));
         let bare = make(coinbase(None), real);
         assert!(matches!(bare.check(), Err(BlockError::UnexpectedWitness)));
+    }
+
+    /// Kotia Core 28's `witness_commitment_of_a_staked_block` with its block, 1,515,664: the coinbase of a staked block has
+    /// one output, an empty one, so the commitment is the end of its script.
+    #[test]
+    fn witness_commitment_of_a_staked_kotia_block() {
+        use crate::tx::TxOut;
+        const KOTIA: Format = Format { segwit: true, ..Format::POS_TIMED };
+        let raw = hex::decode(include_str!("../testdata/kotia-1515664.hex").trim()).unwrap();
+        let before = Block::parse_with(&raw, &KOTIA).unwrap();
+        before.check().unwrap();
+        assert!(before.is_proof_of_stake() && before.witness_commitment().is_none());
+        assert_eq!((before.encode(), before.encode_without_witness()), (raw.clone(), raw));
+
+        // a transaction with something changed, read back from its bytes
+        let changed = |t: &Tx, change: &dyn Fn(&mut Tx)| {
+            let mut t = t.clone();
+            change(&mut t);
+            let mut o = t.encode_legacy();
+            if t.has_witness() {
+                let lock_time = o.split_off(o.len() - 4);
+                o.splice(8..8, [0, 1]);
+                for i in &t.inputs {
+                    write_varint(&mut o, i.witness.len() as u64);
+                    for item in &i.witness {
+                        write_varint(&mut o, item.len() as u64);
+                        o.extend(item);
+                    }
+                }
+                o.extend(lock_time);
+            }
+            Tx::parse_with(&o, &KOTIA).unwrap()
+        };
+        // the block with these transactions, its merkle root the right one
+        let block = |txs: &[Tx]| {
+            let mut b = before.clone();
+            b.header.merkle_root = merkle_root(&txs.iter().map(|t| t.txid).collect::<Vec<_>>());
+            b.txs = txs.to_vec();
+            Block::parse_with(&b.encode(), &KOTIA).unwrap()
+        };
+        let (coinbase, coinstake) = (&before.txs[0], &before.txs[1]);
+        // the coinbase that commits to the witnesses of this coinstake (it counts as zero there itself)
+        let committed = |coinstake: &Tx| {
+            let commitment = block(&[coinbase.clone(), coinstake.clone()]).commitment_for(&[0; 32]);
+            let push = [&WITNESS_COMMITMENT[1..], &commitment.0].concat();
+            let cb = changed(coinbase, &|t| {
+                t.inputs[0].script_sig.extend(&push);
+                t.inputs[0].witness = vec![vec![0; 32]];
+            });
+            (block(&[cb, coinstake.clone()]), push)
+        };
+        let (good, push) = committed(coinstake);
+        good.check().unwrap();
+        assert_eq!((push.len(), good.witness_commitment()), (37, Some(&push[5..])));
+        assert_eq!(good.txs[0].outputs, coinbase.outputs);
+        assert!(good.txs[0].inputs[0].script_sig.len() <= 100);
+
+        // every witness counts, also that of the coinstake: the block's id is the same, it is another copy
+        let other = changed(coinstake, &|t| t.inputs[0].witness = vec![vec![1]]);
+        let b = block(&[good.txs[0].clone(), other.clone()]);
+        assert_eq!(b.id, good.id);
+        assert!(matches!(b.check(), Err(BlockError::WitnessMismatch)));
+        let (with_other, _) = committed(&other);
+        with_other.check().unwrap();
+        assert_ne!(with_other.witness_commitment(), good.witness_commitment());
+        // the coinbase's own witness: one item of 32 bytes
+        for w in [vec![], vec![vec![0; 31]], vec![vec![0; 32]; 2]] {
+            let cb = changed(&good.txs[0], &|t| t.inputs[0].witness = w.clone());
+            assert!(matches!(block(&[cb, coinstake.clone()]).check_witness_commitment(), Err(BlockError::WitnessNonce)));
+        }
+
+        // only the last 37 bytes of the script are looked at
+        let script = |s: &[u8]| block(&[changed(&good.txs[0], &|t| t.inputs[0].script_sig = s.to_vec()), coinstake.clone()]);
+        let whole = &good.txs[0].inputs[0].script_sig;
+        assert_eq!(script(&push).witness_commitment(), good.witness_commitment());
+        for s in [&push[1..], &[&whole[..], &[0]].concat(), &whole[..whole.len() - 1], &whole[whole.len() - 32..]] {
+            let b = script(s);
+            assert!(b.witness_commitment().is_none());
+            assert!(matches!(b.check(), Err(BlockError::UnexpectedWitness)));
+        }
+        // an output does not count in a staked block, and the script does not in a mined one
+        let out = TxOut { value: 0, script_pubkey: [&[0x6a], &push[..]].concat() };
+        let cb = changed(&good.txs[0], &|t| {
+            t.inputs[0].script_sig = push[1..].to_vec();
+            t.outputs.push(out.clone());
+        });
+        assert!(block(&[cb.clone(), coinstake.clone()]).witness_commitment().is_none());
+        assert_eq!(block(&[cb]).witness_commitment(), good.witness_commitment());
+        assert!(block(&[good.txs[0].clone()]).witness_commitment().is_none());
+
+        // for a node from before SegWit: the same block without them, which it reads as ever
+        let plain = with_other.encode_without_witness();
+        let b = Block::parse_with(&plain, &Format::POS_TIMED).unwrap();
+        let ids = |b: &Block| b.txs.iter().map(|t| t.txid).collect::<Vec<_>>();
+        assert_eq!((b.id, ids(&b), &b.sig, b.encode()), (with_other.id, ids(&with_other), &with_other.sig, plain.clone()));
+        // gone: 36 bytes of the coinbase, and of the coinstake the marker, an item of one byte and a count for each input
+        assert_eq!(with_other.encode().len() - plain.len(), 36 + 2 + 2 + coinstake.inputs.len());
     }
 
     /// CheckBlock / CheckTransaction rules, and the mutated-merkle check (CVE-2012-2459).

@@ -146,6 +146,22 @@ enum : uint32_t {
     SCRIPT_VERIFY_END_MARKER
 };
 
+// ARCADE PATCH (chaind, Kotia v28.4.0): two rules that only Kotia has, written after its own node (qKotia, doc/kotia-rules.md
+// and doc/p2mr.md there). Without these flags every script is checked as in Bitcoin Core.
+//
+// OP_NOP4 checks an ML-DSA-44 signature against the hash of its public key (Q addresses)
+static constexpr unsigned int ARCADE_VERIFY_CHECKPQ = (1U << 27);
+// Pay to the Merkle root of a tree of scripts, without a key path and with ML-DSA-44 keys (witness version 2)
+static constexpr unsigned int ARCADE_VERIFY_P2MR = (1U << 28);
+
+//! ARCADE PATCH (chaind): checks an ML-DSA-44 signature (2420 bytes) of 32 bytes with a public key (1312 bytes); 1 = valid
+typedef int (*arcade_mldsa44_fn)(const unsigned char* pubkey, const unsigned char* hash, const unsigned char* signature);
+//! Whether arcade_set_mldsa44 has set one
+bool ArcadeHasMLDSA44();
+
+static constexpr unsigned int MLDSA44_PUBLIC_KEY_SIZE = 1312;
+static constexpr unsigned int MLDSA44_SIGNATURE_SIZE = 2420;
+
 bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, unsigned int flags, ScriptError* serror);
 
 struct PrecomputedTransactionData
@@ -191,6 +207,7 @@ enum class SigVersion
     WITNESS_V0 = 1,  //!< Witness v0 (P2WPKH and P2WSH); see BIP 141
     TAPROOT = 2,     //!< Witness v1 with 32-byte program, not BIP16 P2SH-wrapped, key path spending; see BIP 341
     TAPSCRIPT = 3,   //!< Witness v1 with 32-byte program, not BIP16 P2SH-wrapped, script path spending, leaf version 0xc0; see BIP 342
+    P2MR = 4,        //!< ARCADE PATCH (chaind): Kotia's witness v2 with 32-byte program, not BIP16 P2SH-wrapped, leaf version 0xc0
 };
 
 struct ScriptExecutionData
@@ -225,6 +242,7 @@ struct ScriptExecutionData
 static constexpr size_t WITNESS_V0_SCRIPTHASH_SIZE = 32;
 static constexpr size_t WITNESS_V0_KEYHASH_SIZE = 20;
 static constexpr size_t WITNESS_V1_TAPROOT_SIZE = 32;
+static constexpr size_t WITNESS_V2_P2MR_SIZE = 32; // ARCADE PATCH (chaind)
 
 static constexpr uint8_t TAPROOT_LEAF_MASK = 0xfe;
 static constexpr uint8_t TAPROOT_LEAF_TAPSCRIPT = 0xc0;
@@ -233,9 +251,23 @@ static constexpr size_t TAPROOT_CONTROL_NODE_SIZE = 32;
 static constexpr size_t TAPROOT_CONTROL_MAX_NODE_COUNT = 128;
 static constexpr size_t TAPROOT_CONTROL_MAX_SIZE = TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT;
 
+// ARCADE PATCH (chaind): Kotia's P2MR
+//! A P2MR output has no internal key, so its control block is only the leaf version (with the lowest bit set) and the path.
+static constexpr size_t P2MR_CONTROL_BASE_SIZE = 1;
+static constexpr size_t P2MR_CONTROL_MAX_SIZE = P2MR_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT;
+//! In a P2MR script this byte and the SHA256 of an ML-DSA-44 public key stand for that key.
+static constexpr uint8_t P2MR_MLDSA44_KEY_PREFIX = 0x44;
+static constexpr size_t P2MR_MLDSA44_KEY_SIZE = 33;
+//! The signature of such a key is the public key and the signature, and a hash type if it does not sign everything.
+static constexpr size_t P2MR_MLDSA44_SIG_SIZE = MLDSA44_PUBLIC_KEY_SIZE + MLDSA44_SIGNATURE_SIZE;
+//! The biggest element that the stack of a P2MR script can start with
+static constexpr size_t MAX_P2MR_STACK_ELEMENT_SIZE = P2MR_MLDSA44_SIG_SIZE + 1;
+
 extern const HashWriter HASHER_TAPSIGHASH; //!< Hasher with tag "TapSighash" pre-fed to it.
 extern const HashWriter HASHER_TAPLEAF;    //!< Hasher with tag "TapLeaf" pre-fed to it.
 extern const HashWriter HASHER_TAPBRANCH;  //!< Hasher with tag "TapBranch" pre-fed to it.
+extern const HashWriter HASHER_KOTIA_TAPSIGHASH;  //!< ARCADE PATCH (chaind): Hasher with tag "KotiaTapSighash" pre-fed to it.
+extern const HashWriter HASHER_KOTIA_P2MRSIGHASH; //!< ARCADE PATCH (chaind): Hasher with tag "KotiaP2MRSighash" pre-fed to it.
 
 template <class T>
 uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache = nullptr);
@@ -249,6 +281,21 @@ public:
     }
 
     virtual bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const
+    {
+        return false;
+    }
+
+    /** ARCADE PATCH (chaind): check the ML-DSA-44 signature of a Q address of Kotia. It has no hash type, it always signs everything. */
+    virtual bool CheckPQSignature(const std::vector<unsigned char>& sig, const std::vector<unsigned char>& pubkey, const CScript& scriptCode, SigVersion sigversion) const
+    {
+        return false;
+    }
+
+    /** ARCADE PATCH (chaind): check the ML-DSA-44 signature of a P2MR script of Kotia.
+     *
+     * @param[in]  sig  Public key, signature and possibly a hash type
+     * @param[in]  key  The key in the script: P2MR_MLDSA44_KEY_PREFIX and the SHA256 of the public key */
+    virtual bool CheckMLDSA44Signature(Span<const unsigned char> sig, Span<const unsigned char> key, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const
     {
         return false;
     }
@@ -291,12 +338,15 @@ private:
 protected:
     virtual bool VerifyECDSASignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;
     virtual bool VerifySchnorrSignature(Span<const unsigned char> sig, const XOnlyPubKey& pubkey, const uint256& sighash) const;
+    virtual bool VerifyPQSignature(const std::vector<unsigned char>& sig, const std::vector<unsigned char>& pubkey, const uint256& sighash) const; // ARCADE PATCH (chaind)
 
 public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(nullptr) {}
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(&txdataIn) {}
     bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
     bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
+    bool CheckPQSignature(const std::vector<unsigned char>& sig, const std::vector<unsigned char>& pubkey, const CScript& scriptCode, SigVersion sigversion) const override; // ARCADE PATCH (chaind)
+    bool CheckMLDSA44Signature(Span<const unsigned char> sig, Span<const unsigned char> key, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override; // ARCADE PATCH (chaind)
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;
 };
@@ -322,6 +372,17 @@ public:
         return m_checker.CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror);
     }
 
+    // ARCADE PATCH (chaind)
+    bool CheckPQSignature(const std::vector<unsigned char>& sig, const std::vector<unsigned char>& pubkey, const CScript& scriptCode, SigVersion sigversion) const override
+    {
+        return m_checker.CheckPQSignature(sig, pubkey, scriptCode, sigversion);
+    }
+
+    bool CheckMLDSA44Signature(Span<const unsigned char> sig, Span<const unsigned char> key, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
+    {
+        return m_checker.CheckMLDSA44Signature(sig, key, execdata, serror);
+    }
+
     bool CheckLockTime(const CScriptNum& nLockTime) const override
     {
         return m_checker.CheckLockTime(nLockTime);
@@ -340,6 +401,9 @@ uint256 ComputeTapbranchHash(Span<const unsigned char> a, Span<const unsigned ch
 /** Compute the BIP341 taproot script tree Merkle root from control block and leaf hash.
  *  Requires control block to have valid length (33 + k*32, with k in {0,1,..,128}). */
 uint256 ComputeTaprootMerkleRoot(Span<const unsigned char> control, const uint256& tapleaf_hash);
+/** ARCADE PATCH (chaind): compute the Merkle root of a P2MR output of Kotia from control block and leaf hash.
+ *  Requires control block to have valid length (1 + k*32, with k in {0,1,..,128}). */
+uint256 ComputeP2MRMerkleRoot(Span<const unsigned char> control, const uint256& tapleaf_hash);
 
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* error = nullptr);
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* error = nullptr);

@@ -9,6 +9,7 @@ use crate::config::ChainConf;
 use crate::ram::Pool;
 use crate::store::ChainStore;
 use arcade_chain::params::ChainParams;
+use arcade_chain::pow::U256;
 use arcade_chain::{Hash256, Header};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -28,10 +29,53 @@ pub trait ChainModule: Send + Sync {
     /// no setting for it (user 2026-12-24).
     fn min_fee_per_kb(&self, chain: &str) -> Option<u64>;
 
+    /// What the module says of the chain's headers beyond the core's own rules (Kotia: mined and staked blocks in one
+    /// chain, and what each of them counts). None: the core's rules are all there is, and it reckons the work itself.
+    fn header_rules(&self, _chain: &str) -> Option<Arc<dyn HeaderRules>> {
+        None
+    }
+
+    /// What the chain's own nodes ask of a transaction that waits for a block, beyond the core's checks.
+    fn pool_rule(&self, _chain: &str) -> Option<crate::mempool::PoolRule> {
+        None
+    }
+
     /// Start the module's work for this chain. Returns at once with its threads (they end when `view.stopping()`; the
     /// core waits for them) and, if the module answers RPC methods of its own, the object that answers them.
     /// `view.dir` is the chain's directory (the module keeps its database below it).
     fn start(&self, chain: &str, view: ChainView, conf: &ChainConf) -> Result<ModuleRun, String>;
+}
+
+/// Reads a header of the best chain, with its id, by its height.
+pub type HeaderAt<'a> = &'a dyn Fn(u32) -> Option<(Hash256, Header)>;
+
+/// Why a header is not taken.
+#[derive(Debug)]
+pub enum Refused {
+    /// it breaks a rule: whoever sent it is wrong
+    Broken(String),
+    /// its time has not come by our clock: it may be taken in a moment, and nobody is to blame
+    Early(String),
+}
+
+/// A chain's own header rules. The core asks them after its own, while it holds the lock on the header chain.
+pub trait HeaderRules: Send + Sync {
+    /// The rules for headers one after the other on top of the block at `height` of the best chain.
+    fn on_top_of(&self, height: u32, at: HeaderAt) -> Result<Box<dyn HeaderRun + '_>, String>;
+    /// What a header adds to its chain: the branch with the most work is the best one.
+    fn work(&self, h: &Header) -> U256;
+    /// No header is taken that lies this many blocks or more below the end of the chain we have.
+    fn max_reorg(&self) -> u32;
+    /// The best chain is another one now, up to height `tip` (also once at the start).
+    fn changed(&self, tip: u32, at: HeaderAt);
+    /// From this height on the blocks have witnesses: they are asked only from peers that have them too.
+    /// u32::MAX: that is not known yet.
+    fn witness_from(&self) -> u32;
+}
+
+/// Headers of one branch, each on top of the one before.
+pub trait HeaderRun {
+    fn next(&mut self, id: &Hash256, h: &Header) -> Result<(), Refused>;
 }
 
 /// A module's running work for one chain.

@@ -36,6 +36,16 @@ pub const VERIFY_WITNESS: c_uint = 1 << 11;
 /// Enable TAPROOT (BIPs 341 & 342)
 pub const VERIFY_TAPROOT: c_uint = 1 << 17;
 
+/// ARCADE PATCH (chaind): signatures have a low S (BIP62 rule 5), a rule of Kotia.
+pub const VERIFY_LOW_S: c_uint = 1 << 3;
+/// ARCADE PATCH (chaind): Kotia's pubkey encoding rule, the pubkey half of Core's STRICTENC.
+pub const VERIFY_KOTIA_DERKEY: c_uint = 1 << 29;
+/// ARCADE PATCH (chaind, Kotia v28.4.0): OP_NOP4 checks the ML-DSA-44 signature of a Q address. Needs [`set_mldsa44`].
+pub const VERIFY_KOTIA_CHECKPQ: c_uint = 1 << 27;
+/// ARCADE PATCH (chaind, Kotia v28.4.0): witness version 2 with 32 bytes is P2MR, a tree of scripts that may have
+/// ML-DSA-44 keys. Needs [`set_mldsa44`], and P2SH, WITNESS and TAPROOT with it.
+pub const VERIFY_KOTIA_P2MR: c_uint = 1 << 28;
+
 pub const VERIFY_ALL_PRE_TAPROOT: c_uint = VERIFY_P2SH
     | VERIFY_DERSIG
     | VERIFY_NULLDUMMY
@@ -121,6 +131,15 @@ pub fn verify(
     verify_with_flags(spent_output, amount, spending_transaction, spent_outputs, input_index, flags)
 }
 
+/// ARCADE PATCH (chaind, Kotia v28.4.0): checks an ML-DSA-44 signature (FIPS 204, pure, empty context) and gives 1 if it
+/// is valid. Called with a public key of 1312 bytes, the 32 bytes that are signed and a signature of 2420 bytes.
+pub type Mldsa44Fn = unsafe extern "C" fn(pubkey: *const c_uchar, hash: *const c_uchar, signature: *const c_uchar) -> c_int;
+
+/// ARCADE PATCH (chaind, Kotia v28.4.0): hands in the check of ML-DSA-44 signatures, once, before the first script with
+/// [`VERIFY_KOTIA_CHECKPQ`] or [`VERIFY_KOTIA_P2MR`]. Without it both flags are refused (`ERR_INVALID_FLAGS`): the
+/// library for these signatures belongs to the Kotia module and to nobody else.
+pub fn set_mldsa44(f: Mldsa44Fn) { unsafe { ffi::arcade_set_mldsa44(f) } }
+
 /// ARCADE PATCH (arcade-v1): `verify_with_flags` for a chain whose signature hashes start with a
 /// 32-byte prefix (Luckycoin's CHAIN_ID from block 276,500), `None` for Bitcoin's own hashing.
 /// The prefix lives for this one call, on this thread.
@@ -143,7 +162,8 @@ pub fn verify_with_flags_and_sighash_prefix(
 }
 
 /// [`verify_with_flags_and_sighash_prefix`] for a PPCoin-style transaction (Kotia): `spending_transaction` in
-/// Bitcoin's layout (without its time), `tx_time` its time, hashed after the version into every signature.
+/// Bitcoin's layout (without its time), `tx_time` its time, hashed after the version into every signature. No Taproot
+/// here (it needs all spent outputs): [`verify_tx`] does that.
 /// Extra flags: LOW_S (1 << 3) and Kotia's DERKEY (1 << 29).
 pub fn verify_with_flags_and_tx_time(
     spent_output_script: &[u8],
@@ -163,7 +183,8 @@ pub fn verify_with_flags_and_tx_time(
 /// data precomputed once (Core's CheckInputScripts), not once per input. `spent[i]` is the coin input i spends;
 /// with `taproot_outputs` they are also the spent outputs Taproot needs. The result is that of
 /// [`verify_with_flags_and_sighash_prefix`] / [`verify_with_flags_and_tx_time`] for inputs 0.. in order, stopping
-/// at the first failure: `Err((input, error))`. `tx_time`: a PPCoin-style transaction's time (Kotia).
+/// at the first failure: `Err((input, error))`. `tx_time`: a PPCoin-style transaction's time (Kotia); with it the
+/// hashes of SegWit and Taproot are Kotia's too (the time behind the version, tags of their own).
 pub fn verify_tx(
     spent: &[Utxo],
     spending_transaction: &[u8],
@@ -280,6 +301,9 @@ pub mod ffi {
 
         /// ARCADE PATCH (chaind): set (set != 0) or clear this thread's transaction time (Kotia).
         pub fn arcade_set_tx_time(set: c_int, t: u32);
+
+        /// ARCADE PATCH (chaind): the check of ML-DSA-44 signatures (Kotia), for all threads.
+        pub fn arcade_set_mldsa44(f: Mldsa44Fn);
 
         /// Returns `libbitcoinconsensus` version.
         /// ARCADE PATCH (chaind): every input of one transaction in one call (see `verify_tx`).

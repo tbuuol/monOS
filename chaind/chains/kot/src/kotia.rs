@@ -9,20 +9,19 @@
 //! EVERY block, also the history under the height at which the chain went Live; `check` is the rules, done from Live
 //! on (as the scripts: the history's proof is trusted, as with assume-valid).
 
+use crate::switch;
+use crate::values::{HRP, NETWORK, POS_LIMIT_BITS, Q_VERSION, RETARGET};
 use arcade_chain::kotia_pos::{self, check_kernel, next_modifier, STAKE_TIMESTAMP_MASK};
-use arcade_chain::params::{BlockRules, ChainParams, ValueRules, KOTIA_BLOCK_RULES, KOTIA_MAIN, KOTIA_VALUE_RULES, SCRIPT_P2SH};
-use arcade_chain::pow::bits_from_target;
-use arcade_chain::{Block, Hash256};
+use arcade_chain::params::{BlockRules, ChainParams, PqAddresses, ValueRules, KOTIA_BLOCK_RULES, KOTIA_VALUE_RULES, SCRIPT_P2SH, SCRIPT_TAPROOT, SCRIPT_WITNESS};
+use arcade_chain::{Block, Format, Hash256};
+use bitcoinconsensus::{VERIFY_KOTIA_CHECKPQ, VERIFY_KOTIA_P2MR};
 use k256::ecdsa::signature::hazmat::PrehashVerifier;
 use k256::ecdsa::{Signature, VerifyingKey};
 
 /// nProtocolV2Time / nProtocolV3Time of Kotia mainnet
 pub const V2_TIME: u32 = 1_635_954_625;
 pub const V3_TIME: u32 = 1_635_954_626;
-pub const LAST_POW_BLOCK: u32 = 1_000_000;
-/// Kotia 1.1.0 (powpos2027): Scrypt proof of work is back above LAST_POW_BLOCK once the median time past of the
-/// parent reaches this (nScryptReactivationTime, 2027-01-01 00:01:00 UTC); proof of work and stake then mix again.
-pub const SCRYPT_REACTIVATION_TIME: u32 = 1_798_761_660;
+pub use crate::values::{LAST_POW_BLOCK, SCRYPT_REACTIVATION_TIME, STAKE_MIN_DEPTH};
 /// From the reactivation a proof-of-work block carries this version bit and a staked one does not
 /// (SCRYPT_POW_VERSION_BIT, bad-proof-type).
 pub const SCRYPT_POW_VERSION_BIT: i32 = 1 << 27;
@@ -33,36 +32,58 @@ pub fn scrypt_reactivated(height: u32, prev_mtp: u32) -> bool {
 }
 /// FutureDrift: a coinbase may be at most 15 s younger than its block
 const FUTURE_DRIFT: u32 = 15;
-/// a staked coin must be this deep
-pub const STAKE_MIN_DEPTH: u32 = 20;
 
-/// Script flags of a Kotia block (ConnectBlock): P2SH, DERSIG, Kotia's DERKEY, LOW_S, and from protocol v3
-/// CHECKLOCKTIMEVERIFY and NULLDUMMY. Kotia's DERKEY is bit 10, the bit of CHECKSEQUENCEVERIFY: both hold in every
-/// block (the opcode only; BIP68's relative lock times are not on). Our verifier has DERKEY as bit 29.
-pub fn script_flags(block_time: u32) -> u32 {
-    let mut f = 1 | (1 << 2) | (1 << 3) | (1 << 10) | (1 << 29);
+/// Script flags of a Kotia block (Kotia Core 28 GetBlockScriptFlags): P2SH, DERSIG, Kotia's DERKEY, LOW_S and the rule of
+/// the Q addresses, and from protocol v3 CHECKLOCKTIMEVERIFY and NULLDUMMY. Kotia's DERKEY is bit 10, the bit of
+/// CHECKSEQUENCEVERIFY: both hold in every block (the opcode only; BIP68's relative lock times are not on). Our verifier
+/// has DERKEY as bit 29. From the height the stakers decide on (`switch.rs`) SegWit, Taproot and `qkot1z...`.
+pub fn script_flags(block_time: u32, height: u32) -> u32 {
+    // whoever runs scripts with these flags needs the check of the Q signatures; without it the verifier refuses them all
+    let _ = crate::mldsa::ready();
+    let mut f = 1 | (1 << 2) | (1 << 3) | (1 << 10) | (1 << 29) | VERIFY_KOTIA_CHECKPQ;
     if block_time >= V3_TIME {
         f |= (1 << 9) | (1 << 4);
+    }
+    if switch::on(height) {
+        f |= SCRIPT_WITNESS | SCRIPT_TAPROOT | VERIFY_KOTIA_P2MR;
     }
     f
 }
 
 /// The parameters the node runs Kotia with: those of the library, and what it leaves to whoever can verify signatures. A
-/// block is stored only with its own signature, and the mempool runs the scripts, with today's flags.
+/// block is stored only with its own signature, and the mempool runs the scripts, with today's flags. Blocks and
+/// transactions may have witnesses here, and the new addresses are known. The library's own `KOTIA_MAIN` knows nothing of
+/// both: MoonBrix and the wallet of the box, which offer what they find there, stay as they are.
 pub static PARAMS: ChainParams = ChainParams {
-    block_rules: Some(BlockRules { block_check: Some(block_signature), script_flags: |_| script_flags(V3_TIME), scripts: true, ..KOTIA_BLOCK_RULES }),
-    ..KOTIA_MAIN
+    format: Format { segwit: true, ..Format::POS_TIMED },
+    bech32_hrp: Some(HRP.0),
+    pq_addresses: Some(PqAddresses { version: Q_VERSION, hrp: HRP.1 }),
+    block_rules: Some(BlockRules { block_check: Some(block_check), script_flags: |h| script_flags(V3_TIME, h), scripts: true, ..KOTIA_BLOCK_RULES }),
+    ..NETWORK
 };
 
 /// The coin and block rules Kotia's nodes check on every block (CheckBlock, ContextualCheckBlock, ConnectBlock), for
 /// `consensus::check`: those of the params, except that a block may spend a reward of any age (only the pool and the
 /// wallet wait for the 20 blocks, a block's inputs are not asked) and that the signature operations of P2SH inputs
-/// count. The scripts sign the transaction's time and go through `consensus::tx_scripts` with [`script_flags`].
+/// count, 100 for each input from a Q address, and with SegWit those of the witnesses. The scripts sign the
+/// transaction's time and go through `consensus::tx_scripts` with [`script_flags`].
 pub fn rules() -> ChainParams {
-    let mut p = KOTIA_MAIN.clone();
+    let mut p = PARAMS.clone();
     p.value_rules = Some(ValueRules { maturity: |_| 0, ..KOTIA_VALUE_RULES });
-    p.block_rules = Some(BlockRules { script_flags: |_| SCRIPT_P2SH, ..KOTIA_BLOCK_RULES });
+    p.block_rules = Some(BlockRules {
+        script_flags: |h| SCRIPT_P2SH | VERIFY_KOTIA_CHECKPQ | if switch::on(h) { SCRIPT_WITNESS } else { 0 },
+        ..KOTIA_BLOCK_RULES
+    });
     p
+}
+
+/// What a block needs besides before it is stored: no witness before SegWit is on (nobody committed to it, so somebody
+/// has put it there: another copy may be fine), and its signature.
+fn block_check(b: &Block) -> Result<(), String> {
+    if !switch::on(b.coinbase_height().unwrap_or(0)) && b.txs.iter().any(|t| t.has_witness()) {
+        return Err("witness data before SegWit is on (unexpected-witness)".into());
+    }
+    block_signature(b)
 }
 
 /// A public key as secp256k1 reads it: the hybrid form (06 or 07, then both halves) is an uncompressed key whose first
@@ -116,6 +137,11 @@ pub struct Seen {
     pub time: u32,
 }
 
+/// The bits the next block of a kind must carry, after the last two of that kind (CalculateNextTargetRequired).
+pub fn bits_after(last: Seen, before: Seen) -> u32 {
+    if RETARGET { kotia_pos::next_bits(last.bits, last.time, before.time) } else { last.bits }
+}
+
 /// What the next block needs from the chain before it: the stake modifier after the tip, and the last two blocks of
 /// each kind (for the next difficulty of that kind).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,10 +189,9 @@ impl PosState {
     /// The bits a block of this kind must carry (GetNextTargetRequired; genesis counts as the block of either kind
     /// that is found when there is none).
     pub fn expected_bits(&self, is_pos: bool) -> u32 {
-        let limit = bits_from_target(kotia_pos::pos_limit());
-        let (a, b) = if is_pos { (self.pos[0], self.pos[1]) } else { (self.pow[0], self.pow[1]) };
-        let (Some(a), Some(b)) = (a, b) else { return limit };
-        kotia_pos::next_bits(a.bits, a.time, b.time)
+        let (limit, last) = if is_pos { (POS_LIMIT_BITS, self.pos) } else { (NETWORK.pow_limit_bits, self.pow) };
+        let [Some(a), Some(b)] = last else { return limit };
+        bits_after(a, b)
     }
 
     /// Kotia's rules for block `b` at `height` on top of this state (before its coins move; `kernel` for a staked
@@ -271,15 +296,33 @@ impl PosState {
 mod tests {
     use super::*;
 
+    use arcade_chain::params::KOTIA_MAIN;
+
     #[test]
-    fn script_flags_follow_protocol_v3() {
-        assert_eq!(script_flags(V3_TIME - 1) & ((1 << 9) | (1 << 4)), 0);
-        assert_eq!(script_flags(V3_TIME) & ((1 << 9) | (1 << 4)), (1 << 9) | (1 << 4));
-        // in every block: P2SH, DERSIG, LOW_S, CHECKSEQUENCEVERIFY, DERKEY
-        for t in [V3_TIME - 1, V3_TIME] {
-            let always = 1 | (1 << 2) | (1 << 3) | (1 << 10) | (1 << 29);
-            assert_eq!(script_flags(t) & always, always);
+    fn script_flags_follow_protocol_v3_and_the_start_of_segwit() {
+        // in every block: P2SH, DERSIG, LOW_S, CHECKSEQUENCEVERIFY, DERKEY, and the rule of the Q addresses
+        let always = 1 | (1 << 2) | (1 << 3) | (1 << 10) | (1 << 29) | VERIFY_KOTIA_CHECKPQ;
+        let v3 = (1 << 9) | (1 << 4);
+        for h in [1, LAST_POW_BLOCK, u32::MAX - 1] {
+            assert_eq!((script_flags(V3_TIME - 1, h), script_flags(V3_TIME, h)), (always, always | v3));
         }
+        switch::tests::with_start(1_581_000, || {
+            assert_eq!(script_flags(V3_TIME, 1_580_999), always | v3);
+            assert_eq!(script_flags(V3_TIME, 1_581_000), always | v3 | SCRIPT_WITNESS | SCRIPT_TAPROOT | VERIFY_KOTIA_P2MR);
+        });
+    }
+
+    /// What the node adds to the library's parameters, and that those stay as they are for the wallet and the others
+    #[test]
+    fn only_the_node_knows_of_segwit() {
+        assert!(PARAMS.format.segwit && !KOTIA_MAIN.format.segwit);
+        assert!(KOTIA_MAIN.bech32_hrp.is_none() && KOTIA_MAIN.pq_addresses.is_none(), "MoonBrix and the wallet ask for it");
+        assert_eq!((PARAMS.magic, PARAMS.p2p_port, PARAMS.genesis_hash()), (KOTIA_MAIN.magic, KOTIA_MAIN.p2p_port, KOTIA_MAIN.genesis_hash()));
+        for (h, _) in KOTIA_MAIN.checkpoints {
+            assert_eq!(PARAMS.checkpoint_at(*h), KOTIA_MAIN.checkpoint_at(*h));
+        }
+        assert_eq!(PARAMS.last_checkpoint(u32::MAX), Some(1_567_000));
+        assert_eq!(POS_LIMIT_BITS, arcade_chain::pow::bits_from_target(kotia_pos::pos_limit()));
     }
 
     #[test]
@@ -307,7 +350,7 @@ mod tests {
     /// A proof-of-work block (coinbase only, no signature); with `easy` its nonce is searched until Scrypt meets
     /// `bits`.
     fn pow_block(version: i32, time: u32, bits: u32, easy: bool) -> Block {
-        let cb = crate::stake::coinbase(H, time);
+        let cb = crate::stake::coinbase(H, time, None).0;
         let mut header = Header { version, prev: Hash256([7; 32]), merkle_root: merkle_root(&[sha256d(&cb)]), time, bits, nonce: 0 };
         while easy && !arcade_chain::pow::meets_target(&arcade_chain::pow::try_pow_hash(arcade_chain::pow::PowAlgo::Scrypt, &header.encode()).unwrap(), bits) {
             header.nonce += 1;

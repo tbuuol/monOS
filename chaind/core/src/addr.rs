@@ -167,7 +167,12 @@ pub fn segwit_encode(hrp: &str, ver: u8, prog: &[u8]) -> Option<String> {
 pub fn script_of(p: &ChainParams, a: &str) -> Option<Vec<u8>> {
     if let Some(hrp) = p.bech32_hrp {
         if let Some((h, ver, prog)) = segwit_decode(a) {
-            if h != hrp {
+            // Kotia: version 2 has a first part of its own, and a later one no address (Kotia Core 28 DecodeDestination)
+            let ours = match p.pq_addresses {
+                Some(pq) => ver == 0 && h == hrp || prog.len() == 32 && (ver == 1 && h == hrp || ver == 2 && h == pq.hrp),
+                None => h == hrp,
+            };
+            if !ours {
                 return None;
             }
             let mut s = vec![if ver == 0 { 0 } else { 0x50 + ver }, prog.len() as u8];
@@ -189,6 +194,11 @@ pub fn script_of(p: &ChainParams, a: &str) -> Option<Vec<u8>> {
         s.extend(&pl);
         s.push(0x87);
         Some(s)
+    } else if p.pq_addresses.is_some_and(|pq| v == pq.version) {
+        let mut s = vec![20];
+        s.extend(&pl);
+        s.push(0xb3);
+        Some(s)
     } else {
         None
     }
@@ -199,8 +209,10 @@ pub fn address_of(p: &ChainParams, s: &[u8]) -> Option<(&'static str, String)> {
     match s {
         [0x76, 0xa9, 20, .., 0x88, 0xac] if s.len() == 25 => Some(("pubkeyhash", base58check_encode(p.p2pkh_version, &s[3..23]))),
         [0xa9, 20, .., 0x87] if s.len() == 23 => Some(("scripthash", base58check_encode(p.p2sh_version, &s[2..22]))),
+        [20, .., 0xb3] if s.len() == 22 => Some(("pqkeyhash", base58check_encode(p.pq_addresses?.version, &s[1..21]))),
         [0x00, 20, ..] if s.len() == 22 => Some(("witness_v0_keyhash", segwit_encode(p.bech32_hrp?, 0, &s[2..])?)),
         [0x00, 32, ..] if s.len() == 34 => Some(("witness_v0_scripthash", segwit_encode(p.bech32_hrp?, 0, &s[2..])?)),
+        [0x52, 32, ..] if s.len() == 34 && p.pq_addresses.is_some() => Some(("witness_v2_p2mr", segwit_encode(p.pq_addresses?.hrp, 2, &s[2..])?)),
         [v @ 0x51..=0x60, n, ..] if s.len() == 2 + *n as usize && (2..=40).contains(n) => {
             let kind = if *v == 0x51 && *n == 32 { "witness_v1_taproot" } else { "witness_unknown" };
             Some((kind, segwit_encode(p.bech32_hrp?, v - 0x50, &s[2..])?))
