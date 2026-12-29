@@ -50,6 +50,12 @@ pub enum BlockError {
     NullPrevout(Hash256),
     #[error("transaction {0} spends the same coin twice (bad-txns-inputs-duplicate)")]
     DuplicateInput(Hash256),
+    /// this copy lost or gained something its hash does not cover ([`Block::check_uncovered`])
+    #[error("{0}")]
+    NotWhole(&'static str),
+    /// what the chain asks of a block besides (`BlockRules::block_check`)
+    #[error("{0}")]
+    Chain(String),
 }
 
 impl BlockError {
@@ -225,6 +231,54 @@ impl Block {
             return Err(BlockError::WitnessMismatch);
         }
         Ok(())
+    }
+
+    /// The height the coinbase script starts with (BIP34); None: it starts with no number. The block hash covers it, and
+    /// from the chain's BIP34 height on it is the block's height; older coinbases may start with any number.
+    pub fn coinbase_height(&self) -> Option<u32> {
+        let s = &self.txs.first()?.inputs.first()?.script_sig;
+        match *s.first()? {
+            n @ 1..=4 => {
+                let b = s.get(1..1 + n as usize)?;
+                if b[b.len() - 1] & 0x80 != 0 {
+                    return None; // a negative number
+                }
+                Some(b.iter().rev().fold(0u32, |x, y| x << 8 | *y as u32))
+            }
+            0 => Some(0),
+            op @ 0x51..=0x60 => Some(op as u32 - 0x50), // OP_1 to OP_16
+            _ => None,
+        }
+    }
+
+    /// What a peer can take from a block or add to it without changing its hash: the hash covers the transactions without
+    /// their witnesses and without Litecoin's HogEx marker, and nothing that follows them. Litecoin Core looks at the
+    /// same when a block arrives (IsBlockMutated). A block that fails is a wrong copy: another one may be fine.
+    /// - `segwit`: SegWit is on at this height, so the witnesses must be the ones the coinbase commits to, also when
+    ///   the copy has none at all
+    /// - `mweb`: from this height on every block ends with the HogEx (known by its first output, which the hash covers),
+    ///   that one alone carries the marker, and the extension block follows it. Everywhere else there is no marker,
+    ///   and nothing after the transactions. None: not known on this chain, nothing is looked at.
+    pub fn check_uncovered(&self, segwit: bool, mweb: Option<u32>) -> Result<(), BlockError> {
+        if segwit {
+            self.check_witness_commitment()?;
+        }
+        let Some(from) = mweb else { return Ok(()) };
+        let Some((last, before)) = self.txs.split_last() else { return Err(BlockError::Empty) };
+        let hogaddr = last.outputs.first().is_some_and(|o| o.script_pubkey.len() == 34 && o.script_pubkey.starts_with(&[0x58, 0x20]));
+        // both: a coinbase from before BIP34 may start with any number
+        let on = hogaddr && self.coinbase_height().is_some_and(|h| h >= from);
+        if before.iter().any(|t| t.hogex) {
+            return Err(BlockError::NotWhole(if on { "a HogEx marker in the wrong place (bad-hogex-position)" } else { "a HogEx marker where there is no MWEB (unexpected-mweb-data)" }));
+        }
+        match (on, last.hogex, self.extra.first()) {
+            (true, false, _) => Err(BlockError::NotWhole("the HogEx is not marked (hogex-missing)")),
+            (true, true, Some(1)) => Ok(()),
+            (true, true, _) => Err(BlockError::NotWhole("the MWEB part is missing (mweb-missing)")),
+            (false, false, None) => Ok(()),
+            (false, true, _) => Err(BlockError::NotWhole("a HogEx marker where there is no MWEB (unexpected-mweb-data)")),
+            (false, false, _) => Err(BlockError::NotWhole("bytes after the last transaction where there is no MWEB (unexpected-mweb-data)")),
+        }
     }
 
     /// Rebuild the exact wire bytes from parts (header, auxpow, txs, extra).
@@ -474,6 +528,107 @@ mod tests {
         assert!(make(&real, &real).check().is_ok());
         let e = make(&[cb(b"ok"), a, b.clone(), b], &real).check().unwrap_err();
         assert!(matches!(e, BlockError::Mutated) && !e.breaks_rules());
+    }
+
+    /// Litecoin testnet4 block 2,215,584 passes as it is; every copy that lost or gained something its hash does not
+    /// cover (all of them keep the hash) is told apart.
+    #[test]
+    fn a_copy_changed_where_the_hash_does_not_look_is_refused() {
+        use crate::params::{check_block_body, LITECOIN_TEST};
+        let raw = hex::decode(include_str!("../testdata/ltctest-2215584.hex").trim()).unwrap();
+        let fmt = Format::LITECOIN;
+        let real = Block::parse_with(&raw, &fmt).unwrap();
+        assert_eq!(real.coinbase_height(), Some(2_215_584));
+        check_block_body(&LITECOIN_TEST, &real).unwrap();
+        let copy = |txs: &[Vec<u8>], extra: &[u8]| {
+            let mut o = real.header.encode().to_vec();
+            write_varint(&mut o, txs.len() as u64);
+            o.extend(txs.iter().flatten());
+            o.extend_from_slice(extra);
+            Block::parse_with(&o, &fmt).unwrap()
+        };
+        let why = |b: Block| {
+            assert_eq!(b.hash(), real.hash());
+            assert_eq!(b.computed_merkle_root(), real.header.merkle_root);
+            let e = check_block_body(&LITECOIN_TEST, &b).unwrap_err();
+            assert!(!e.breaks_rules(), "another copy may be fine");
+            e.to_string()
+        };
+        let txs: Vec<Vec<u8>> = real.txs.iter().map(|t| t.raw.clone()).collect();
+        assert_eq!(copy(&txs, &real.extra).encode(), raw);
+        // the extension block gone, or only its "there is none" byte
+        assert!(why(copy(&txs, &[])).contains("mweb-missing"));
+        assert!(why(copy(&txs, &[0])).contains("mweb-missing"));
+        // the HogEx without its marker, as a node without MWEB gives the block
+        let mut t = txs.clone();
+        t[4] = real.txs[4].raw_without_mweb(&fmt).into_owned();
+        assert!(why(copy(&t, &[])).contains("hogex-missing"));
+        assert!(why(copy(&t, &real.extra)).contains("hogex-missing"));
+        // the marker on another transaction as well
+        let i = (1..4).find(|i| !real.txs[*i].has_witness()).map(|i| (i, true)).unwrap_or((1, false));
+        let r = real.txs[i.0].encode_legacy();
+        let mut t = txs.clone();
+        t[i.0] = [&r[..4], &[0, 8], &r[4..r.len() - 4], &[0], &r[r.len() - 4..]].concat();
+        let b = copy(&t, &real.extra);
+        assert!(b.txs[i.0].hogex);
+        assert!(b.check_uncovered(false, Some(2_215_584)).unwrap_err().to_string().contains("bad-hogex-position"));
+        // not one witness, the coinbase's nonce neither: before 2026-12-27 this copy passed
+        let mut t: Vec<Vec<u8>> = real.txs.iter().map(|t| t.encode_legacy()).collect();
+        t[4] = txs[4].clone();
+        let b = copy(&t, &real.extra);
+        assert!(!b.txs.iter().any(|t| t.has_witness()));
+        b.check().unwrap();
+        assert!(why(b).contains("bad-witness-nonce-size"));
+    }
+
+    /// Before MWEB and on every other chain: no marker, and nothing after the transactions. The height comes from the
+    /// coinbase; one from before BIP34 that happens to start with a high number is no MWEB block.
+    #[test]
+    fn where_there_is_no_mweb_nothing_of_it_may_be_there() {
+        const FROM: u32 = 2_265_984;
+        let tx = |script_sig: &[u8], to: &[u8], hogex: bool, null: bool| Tx {
+            version: 2,
+            time: None,
+            inputs: vec![crate::tx::TxIn { prevout: crate::tx::OutPoint { txid: Hash256([if null { 0 } else { 7 }; 32]), vout: if null { u32::MAX } else { 0 } }, script_sig: script_sig.to_vec(), sequence: 0, witness: vec![] }],
+            outputs: vec![crate::tx::TxOut { value: 1, script_pubkey: to.to_vec() }],
+            lock_time: 0,
+            txid: Hash256([9; 32]),
+            raw: vec![],
+            hogex,
+        };
+        let hogaddr = [&[0x58, 0x20][..], &[3; 32]].concat();
+        let block = |h: u32, to: &[u8], hogex: bool, extra: &[u8]| Block {
+            id: Hash256::ZERO,
+            header: Header { version: 2, prev: Hash256::ZERO, merkle_root: Hash256::ZERO, time: 1, bits: 0x207fffff, nonce: 0 },
+            auxpow: None,
+            txs: vec![tx(&crate::sigops::height_push(h), &[0x51], false, true), tx(&[], to, hogex, false)],
+            sig: None,
+            extra: extra.to_vec(),
+        };
+        let is = |b: Block, from: Option<u32>| b.check_uncovered(false, from).map_err(|e| e.to_string());
+        for from in [Some(FROM), Some(u32::MAX)] {
+            let h = if from == Some(FROM) { FROM - 1 } else { 5_000_000 };
+            assert!(is(block(h, &hogaddr, false, &[]), from).is_ok());
+            assert!(is(block(h, &[0x51], false, &[]), from).is_ok());
+            assert!(is(block(h, &hogaddr, true, &[]), from).unwrap_err().contains("unexpected-mweb-data"));
+            assert!(is(block(h, &hogaddr, false, &[1, 2, 3]), from).unwrap_err().contains("unexpected-mweb-data"));
+            assert!(is(block(h, &hogaddr, true, &[1, 2, 3]), from).unwrap_err().contains("unexpected-mweb-data"));
+        }
+        assert!(is(block(FROM, &hogaddr, true, &[1, 2, 3]), Some(FROM)).is_ok());
+        assert!(is(block(FROM, &hogaddr, true, &[]), Some(FROM)).unwrap_err().contains("mweb-missing"));
+        // an old coinbase that reads as a height after the start: its last transaction is no HogEx
+        assert!(is(block(3_000_000, &[0x51], false, &[]), Some(FROM)).is_ok());
+        assert!(is(block(3_000_000, &[0x51], false, &[1]), Some(FROM)).is_err());
+        // a chain whose start is not known: not looked at
+        assert!(is(block(3_000_000, &hogaddr, true, &[]), None).is_ok());
+        // the height in a coinbase as Core writes it, and what is none
+        let at = |s: &[u8]| Block { txs: vec![tx(s, &[0x51], false, true)], ..block(1, &[], false, &[]) }.coinbase_height();
+        for h in [1, 16, 17, 127, 128, 255, 256, 32_767, 32_768, 65_535, 65_536, 2_215_584, 8_388_607, 8_388_608, 16_777_216] {
+            assert_eq!(at(&crate::sigops::height_push(h)), Some(h));
+        }
+        for s in [&[][..], &[3, 1, 2], &[1, 0x81], &[4, 1, 2, 3, 0x90], &[5, 1, 2, 3, 4, 5], &[0x4d, 1, 0, 9]] {
+            assert_eq!(at(s), None, "{s:?}");
+        }
     }
 
     #[test]

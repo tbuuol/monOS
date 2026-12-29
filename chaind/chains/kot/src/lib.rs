@@ -1,6 +1,6 @@
 //! chaind chain module: Kotia. One chain, `kotia` (mainnet; Kotia's test network has no public nodes).
 //!
-//! What is Kotia's own and not the core's: its parameters (`arcade-chain`'s `KOTIA_MAIN`), its index run (the UTXO set
+//! What is Kotia's own and not the core's: its parameters (`kotia::PARAMS`), its index run (the UTXO set
 //! grouped by address, the stake modifier of every block, and Kotia's rules: proof of work and proof of stake mixed
 //! from the start, only stake after block 1,000,000; `index.rs`, `kotia.rs`, taken over from chaind-old) and the RPC
 //! methods that read that index (`getaddresscoins`), and the transaction index of the core (`getrawtransaction`, user
@@ -21,11 +21,13 @@ pub mod wallet;
 
 pub use index::{outpoint, Index, OutPoint};
 
-use arcade_chain::params::{ChainParams, KOTIA_MAIN};
+use arcade_chain::params::ChainParams;
 use chaind_core::config::ChainConf;
+use chaind_core::mempool::Moment;
 use chaind_core::module::{ChainRpc, ModuleRun, RpcError};
 use chaind_core::{ChainModule, ChainView};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct Kot;
@@ -37,7 +39,7 @@ impl ChainModule for Kot {
 
     fn params(&self, chain: &str) -> Option<&'static ChainParams> {
         match chain {
-            "kotia" => Some(&KOTIA_MAIN),
+            "kotia" => Some(&kotia::PARAMS),
             _ => None,
         }
     }
@@ -147,46 +149,50 @@ impl KotRpc {
             return Err((-28, "the chain is still in its first sync (stage init): no index yet".into()));
         }
         let with_mempool = p.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
-        let at = self.idx.indexed();
-        let mp = self.view.mempool.lock().unwrap();
-        let mut out = Vec::new();
+        let mut asked = Vec::with_capacity(addrs.len());
         for a in &addrs {
             let script = chaind_core::addr::script_of(self.view.params, a).ok_or_else(|| (-5, format!("Invalid address {a}")))?;
             let owner = owner::owner_of(&script).ok_or_else(|| (-5, format!("Invalid address {a}")))?;
+            asked.push((a.as_str(), script, owner));
+        }
+        let at = self.idx.indexed();
+        // the mempool first and only for a moment, as in the Litecoin module
+        let nr: HashMap<&[u8], usize> = asked.iter().enumerate().map(|(i, x)| (&x.1[..], i)).collect();
+        let seen = if with_mempool { self.view.mempool.lock().unwrap().moment(&|s| nr.get(s).copied()) } else { Moment::default() };
+        Ok(json!({"height": at, "coins": self.coins_seen(&asked, at, seen)}))
+    }
+
+    /// The coins of these (address, script, owner): those of the index, without what a waiting transaction spends, and what
+    /// waiting ones pay, both as `seen` has it from before the index is read
+    fn coins_seen(&self, asked: &[(&str, Vec<u8>, owner::Owner)], at: u32, seen: Moment) -> Vec<Value> {
+        let index: Vec<_> = asked.iter().map(|x| self.idx.utxos_of(&x.2)).collect();
+        let (spent, paid) = seen.with(index.iter().flatten().map(|c| c.0));
+        let parts = |op: &chaind_core::mempool::OutKey| (arcade_chain::Hash256(op[..32].try_into().unwrap()).to_hex(), u32::from_be_bytes(op[32..].try_into().unwrap()));
+        let mut out = Vec::new();
+        for ((a, script, _), coins) in asked.iter().zip(index) {
             let script_hex: String = script.iter().map(|x| format!("{x:02x}")).collect();
-            for (op, sats, height, coinbase) in self.idx.utxos_of(&owner) {
-                if with_mempool && mp.spends(&op).is_some() {
-                    continue;
-                }
-                let txid = arcade_chain::Hash256(op[..32].try_into().unwrap());
-                let vout = u32::from_be_bytes(op[32..].try_into().unwrap());
-                out.push(json!({"address": a, "txid": txid.to_hex(), "vout": vout, "sats": sats, "height": height,
+            for (op, sats, height, coinbase) in coins.into_iter().filter(|c| !spent.contains(&c.0)) {
+                let (txid, vout) = parts(&op);
+                out.push(json!({"address": a, "txid": txid, "vout": vout, "sats": sats, "height": height,
                     "confirmations": at.saturating_sub(height) + 1, "coinbase": coinbase, "scriptPubKey": script_hex}));
             }
-            if with_mempool {
-                for id in &mp.order {
-                    let t = &mp.txs[id];
-                    for (v, o) in t.tx.outputs.iter().enumerate() {
-                        let k = chaind_core::mempool::outkey(id, v as u32);
-                        if owner::owner_of(&o.script_pubkey) == Some(owner) && mp.spends(&k).is_none() {
-                            out.push(json!({"address": a, "txid": id.to_hex(), "vout": v, "sats": o.value, "height": null,
-                                "confirmations": 0, "coinbase": false, "scriptPubKey": script_hex}));
-                        }
-                    }
-                }
+            for (_, op, sats) in paid.iter().filter(|p| asked[p.0].1 == *script) {
+                let (txid, vout) = parts(op);
+                out.push(json!({"address": a, "txid": txid, "vout": vout, "sats": sats, "height": null,
+                    "confirmations": 0, "coinbase": false, "scriptPubKey": script_hex}));
             }
         }
-        Ok(json!({"height": at, "coins": out}))
+        out
     }
 }
 
 /// Index the blocks stored in `store` from 0 to `to` into a FRESH index at `dir`, with every rule checked from block
-/// `check_from` on (scripts and Kotia's own rules; the coin rules for all). For checking the module against real data
+/// `check_from` on, as the index run checks the blocks above Live. For checking the module against real data
 /// (a copy of chaind-old's blocks); never run on a live chain's directory. Returns the modifier after each block in
 /// `report(height, modifier, staked)` and stops at the first broken rule.
 pub fn replay(store: &chaind_core::store::ChainStore, dir: &std::path::Path, to: u32, check_from: u32, mut report: impl FnMut(u32, &arcade_chain::Hash256, bool)) -> Result<Index, String> {
-    let p = &KOTIA_MAIN;
-    let rules = chaind_core::consensus::enforced_only(p);
+    let p = &kotia::PARAMS;
+    let rules = kotia::rules();
     let idx = Index::open(dir)?;
     if idx.indexed() != 0 {
         return Err(format!("{}: not a fresh index", dir.display()));
@@ -217,4 +223,117 @@ pub fn replay(store: &chaind_core::store::ChainStore, dir: &std::path::Path, to:
         w.commit().map_err(|e| e.to_string())?;
     }
     Ok(idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcade_chain::{Hash256, Tx};
+    use chaind_core::mempool::Mempool;
+    use chaind_core::module::Progress;
+    use chaind_core::ram::Pool;
+    use chaind_core::store::ChainStore;
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+
+    /// A Kotia transaction (version, nTime, one input, outputs, lock time) on output 0 of `on`, which pays to the script
+    /// "true" behind its hash; `None` = a coinbase
+    fn tx(on: Option<Hash256>, outputs: &[(u64, Vec<u8>)]) -> Tx {
+        let mut v = [&1i32.to_le_bytes()[..], &1_700_000_000u32.to_le_bytes(), &[1]].concat();
+        v.extend(on.unwrap_or(Hash256::ZERO).0);
+        v.extend(if on.is_some() { 0 } else { u32::MAX }.to_le_bytes());
+        v.extend([2, 1, 0x51]);
+        v.extend(u32::MAX.to_le_bytes());
+        v.push(outputs.len() as u8);
+        for (value, s) in outputs {
+            v.extend(value.to_le_bytes());
+            v.push(s.len() as u8);
+            v.extend(s);
+        }
+        v.extend([0; 4]);
+        Tx::parse_with(&v, &kotia::PARAMS.format).unwrap()
+    }
+
+    /// A Live Kotia with an empty index: the module's interface, the index, the mempool, the directory, an address anybody
+    /// may spend from and its script
+    fn live(name: &str) -> (KotRpc, Arc<index::Index>, Arc<Mutex<Mempool>>, std::path::PathBuf, String, Vec<u8>) {
+        let d = std::env::temp_dir().join(format!("chaind-kot-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let progress = Arc::new(Progress::default());
+        progress.live.store(true, Ordering::SeqCst);
+        let pool = Arc::new(Pool::new(1 << 20));
+        let mempool = Arc::new(Mutex::new(Mempool::new("kotia", pool.clone(), 1000)));
+        let view = ChainView { chain: "kotia".into(), params: &kotia::PARAMS, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress, mem: pool, mempool: mempool.clone(), blocks_out: Default::default() };
+        let idx = Arc::new(index::Index::open(&d).unwrap());
+        let tx = Arc::new(chaind_core::txindex::TxIndex::open(&d).unwrap());
+        let rpc = KotRpc { view, idx: idx.clone(), wallet: None, stake: Default::default(), tx, mb: None };
+        let script = [&[0xa9, 20][..], &arcade_chain::hash::hash160(&[0x51]), &[0x87]].concat();
+        let addr = chaind_core::addr::address_of(&kotia::PARAMS, &script).unwrap().1;
+        (rpc, idx, mempool, d, addr, script)
+    }
+
+    /// As in the Litecoin module: a coin counts once, whether the index or the mempool hears of a block first
+    #[test]
+    fn waiting_transactions_count_once_for_an_address() {
+        let (rpc, idx, mempool, d, addr, script) = live("waiting");
+        let index = |t: &Tx, h: u32| {
+            let mut w = idx.env.write_txn().unwrap();
+            idx.apply_tx(&mut w, t, h, &mut index::Undo::default()).unwrap();
+            idx.set_indexed(&mut w, h.max(1000)).unwrap();
+            w.commit().unwrap();
+        };
+        // per coin: txid, vout, value, height
+        let coins = |p: &[Value]| -> Vec<(String, u64, u64, Option<u64>)> {
+            let v = rpc.call("getaddresscoins", p).unwrap().unwrap();
+            v["coins"].as_array().unwrap().iter().map(|c| (c["txid"].as_str().unwrap().into(), c["vout"].as_u64().unwrap(), c["sats"].as_u64().unwrap(), c["height"].as_u64())).collect()
+        };
+        let (cb, other) = (tx(None, &[(10_000_000, script.clone())]), tx(None, &[(500, script.clone())]));
+        index(&cb, 5);
+        index(&other, 6);
+        // `a` spends the coin of 10,000,000 and pays the address twice, `b` spends one of those and pays it again
+        let a = tx(Some(cb.txid), &[(5_000_000, script.clone()), (4_000_000, script.clone())]);
+        let b = tx(Some(a.txid), &[(4_500_000, script.clone())]);
+        for t in [&a, &b] {
+            mempool.lock().unwrap().accept(&kotia::PARAMS, &t.raw, &index::Coins(idx.clone())).unwrap();
+        }
+        let (t_cb, t_other, t_a, t_b) = (cb.txid.to_hex(), other.txid.to_hex(), a.txid.to_hex(), b.txid.to_hex());
+        let (free, a1, b0) = ((t_other, 0, 500, Some(6)), (t_a.clone(), 1, 4_000_000, None), (t_b, 0, 4_500_000, None));
+        assert_eq!(coins(&[json!(addr)]), [free.clone(), a1, b0.clone()], "the block's, then the waiting ones in their order");
+        assert_eq!(coins(&[json!([addr.clone(), addr.clone()])]).len(), 6, "asked for twice, answered twice");
+        // without the mempool: what the blocks have
+        let mut c = coins(&[json!(addr), json!(false)]);
+        c.sort_by_key(|c| c.3);
+        assert_eq!(c, [(t_cb, 0, 10_000_000, Some(5)), free.clone()]);
+        // `a` is in a block, the mempool has not heard of it yet
+        index(&a, 1001);
+        let mut c = coins(&[json!(addr)]);
+        c.sort_by_key(|c| (c.3.is_none(), c.3));
+        assert_eq!(c, [free, (t_a, 1, 4_000_000, Some(1001)), b0]);
+        assert_eq!(rpc.call("getaddresscoins", &[json!("nonsense")]).unwrap().unwrap_err().0, -5);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An address of very many coins takes its time; the mempool is free meanwhile (user 2026-12-26)
+    #[test]
+    fn a_long_address_query_leaves_the_mempool_free() {
+        let (rpc, idx, mempool, d, addr, script) = live("long");
+        let mut w = idx.env.write_txn().unwrap();
+        for n in 0..200u32 {
+            let t = tx(None, &vec![(1_000 + n as u64, script.clone()); 200]);
+            idx.apply_tx(&mut w, &t, n + 1, &mut index::Undo::default()).unwrap();
+        }
+        w.commit().unwrap();
+        let (mut free, mut held) = (0, 0);
+        let n = std::thread::scope(|s| {
+            let asked = s.spawn(|| rpc.call("getaddresscoins", &[json!(addr)]).unwrap().unwrap()["coins"].as_array().unwrap().len());
+            while !asked.is_finished() {
+                *(if mempool.try_lock().is_ok() { &mut free } else { &mut held }) += 1;
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            asked.join().unwrap()
+        });
+        assert_eq!(n, 40_000);
+        assert!(free > 10 * held, "free {free}, held {held}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

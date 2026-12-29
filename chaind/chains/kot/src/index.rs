@@ -18,9 +18,9 @@
 //! Kotia's own (as chaind-old and Kotia Core): a coin carries the time of its transaction (the kernel of a stake
 //! needs it); outputs of a coinstake mature as a coinbase's; an empty output (value 0, no script: the first output of
 //! every coinstake and the coinbase of a staked block) never enters the set (CTxOut::IsUnspendable).
-//! The coin and block rules (`chaind_core::consensus`) are checked for every block; the scripts and Kotia's own rules
-//! (`kotia.rs`: work or stake, signature, difficulty, time stamps) above the height at which the chain went Live. The
-//! modifier is carried for every block.
+//! Kotia's rules are checked for every block above the height at which the chain went Live: its own (`kotia.rs`: work or
+//! stake, signature, difficulty, time stamps), the coin and block rules (`chaind_core::consensus` with `kotia::rules`)
+//! and the scripts. The modifier is carried for every block.
 
 use crate::kotia::{Kernel, PosState, Seen};
 use crate::owner::{owner_of, script_of_owner, Owner, OTHER, OWNER_LEN};
@@ -285,7 +285,7 @@ impl Index {
     /// coin and block rules, scripts, Kotia's rules), in a write transaction that is never committed: nothing is
     /// written. For the staker before a block with transactions leaves (user 2026-12-19).
     pub fn try_block(&self, view: &ChainView, b: &Block, height: u32, state: &PosState) -> Result<(), String> {
-        let rules = consensus::enforced_only(view.params);
+        let rules = crate::kotia::rules();
         let mut st = state.clone();
         let mut w = self.env.write_txn().map_err(|e| e.to_string())?;
         let r = index_block(self, &mut w, view.params, &rules, b, height, &mut st, true, &|x| mtp(view, x));
@@ -472,8 +472,6 @@ fn mtp(view: &ChainView, h: u32) -> Option<u32> {
     t.get(t.len() / 2).copied()
 }
 
-/// One block on top of `state`: coins, the coin and block rules, and when `full` the scripts and Kotia's rules; the
-/// state moves on and the modifier is written. Used by the index run and by the replay of stored blocks.
 /// Kotia Core CheckInputs: no transaction is older than a coin it spends, coinstakes too
 /// (bad-txns-time-earlier-than-input).
 fn not_older_than_inputs(txs: &[Tx], coins: &[Vec<SpentCoin>]) -> Result<(), String> {
@@ -486,6 +484,27 @@ fn not_older_than_inputs(txs: &[Tx], coins: &[Vec<SpentCoin>]) -> Result<(), Str
     Ok(())
 }
 
+/// The rules of a block that need the coins it spends (`coins[i]` for transaction i, in input order): transaction times,
+/// the coin and block rules (`rules`: [`crate::kotia::rules`]), what the block may make in all, and every script.
+fn check_coins(rules: &arcade_chain::params::ChainParams, b: &Block, height: u32, coins: &[Vec<SpentCoin>], mtp: &dyn Fn(u32) -> Option<u32>) -> Result<(), String> {
+    not_older_than_inputs(&b.txs, coins)?;
+    let spent: Vec<Vec<Spent>> = coins
+        .iter()
+        .map(|v| v.iter().map(|c| Spent { value: c.coin.value, script: &c.coin.script, height: c.coin.height, coinbase: c.coin.coinbase, pegout: false }).collect())
+        .collect();
+    let broke = |e: consensus::Broken| format!("tx {}: {}", e.tx.to_hex(), e.why);
+    consensus::check(rules, b, height, &spent, None, mtp).map_err(broke)?;
+    crate::kotia::no_more_than_the_reward(b, spent.iter().flatten().map(|s| s.value as u128).sum(), height)?;
+    // a transaction's signatures cover its time, which `check` does not hand to the verifier
+    let flags = crate::kotia::script_flags(b.header.time);
+    for (tx, sp) in b.txs.iter().zip(&spent).skip(1) {
+        consensus::tx_scripts(rules, tx, sp, height, flags).map_err(broke)?;
+    }
+    Ok(())
+}
+
+/// One block on top of `state`: its coins, and when `full` every rule of Kotia; the state moves on and the modifier is
+/// written. Used by the index run and by the replay of stored blocks.
 pub fn index_block(idx: &Index, w: &mut RwTxn, view_params: &'static arcade_chain::params::ChainParams, rules: &arcade_chain::params::ChainParams, b: &Block, height: u32, state: &mut PosState, full: bool, mtp: &dyn Fn(u32) -> Option<u32>) -> Result<(), String> {
     index_block_why(idx, w, view_params, rules, b, height, state, full, mtp).map_err(|e| e.why)
 }
@@ -513,14 +532,8 @@ pub fn index_block_why(idx: &Index, w: &mut RwTxn, view_params: &'static arcade_
         let reactivated = height > crate::kotia::LAST_POW_BLOCK
             && crate::kotia::scrypt_reactivated(height, mtp(height - 1).ok_or_else(|| store(format!("no median time past at {}", height - 1)))?);
         state.check(view_params, b, height, kernel, reactivated).map_err(rule)?;
-        not_older_than_inputs(&b.txs, &coins).map_err(rule)?;
+        check_coins(rules, b, height, &coins, mtp).map_err(rule)?;
     }
-    let spent: Vec<Vec<Spent>> = coins
-        .iter()
-        .map(|v| v.iter().map(|c| Spent { value: c.coin.value, script: &c.coin.script, height: c.coin.height, coinbase: c.coin.coinbase, pegout: false }).collect())
-        .collect();
-    let flags = if full { Some(crate::kotia::script_flags(b.header.time)) } else { None };
-    consensus::check(rules, b, height, &spent, flags, mtp).map_err(|e| rule(format!("tx {}: {}", e.tx.to_hex(), e.why)))?;
     let staked = state.step(b);
     idx.put_pos(w, height, &state.modifier, staked).map_err(store)
 }
@@ -528,8 +541,8 @@ pub fn index_block_why(idx: &Index, w: &mut RwTxn, view_params: &'static arcade_
 /// The index thread: follows what the core has stored, from stage Live on. Ends when the chain stops.
 pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
     let say = |s: &str| chaind_core::log::log(&view.chain, &format!("index: {s}"));
-    // the rules a block is checked against when it is connected (a replay would check the others too)
-    let rules = consensus::enforced_only(view.params);
+    // the coin and block rules a block is checked against when it is connected
+    let rules = crate::kotia::rules();
     let mut last_say = Instant::now();
     let mut state: Option<PosState> = None;
     // a reorg's transactions back into the mempool (Core's MaybeUpdateMempoolForReorg)
@@ -575,10 +588,9 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
         }
         let stored = view.stored();
         if indexed >= stored {
-            // at the new tip after a reorg: what waits goes through the mempool's checks again (not announced)
-            if rp.waiting() && indexed >= view.htip() {
-                let (ok, of) = rp.readd(view.params, &Coins(idx.clone()), &mut view.mempool.lock().unwrap());
-                say(&format!("mempool: after the reorg {ok} of {of} transactions taken again"));
+            // at the tip after a start or a reorg: what comes back goes through the mempool's checks again (not announced)
+            if indexed >= view.htip() && chaind_core::reorgpool::bring_back(&view, &Coins(idx.clone())) {
+                continue;
             }
             view.set_busy(false);
             view.set_indexed(indexed);
@@ -800,5 +812,344 @@ mod tests {
         assert!(i.utxos_of(&owner_of(&p2pkh(3)).unwrap()).is_empty());
         assert_eq!(i.coin(&cb.txid, 0).unwrap().value, 50);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- whole blocks, checked as the index run checks each one above Live ----
+
+    use crate::kotia::{no_more_than_the_reward, rules, LAST_POW_BLOCK, SCRYPT_REACTIVATION_TIME};
+    use crate::wallet::p2pk;
+    use arcade_chain::hash::{merkle_root, sha256d};
+    use arcade_chain::params::KOTIA_MAIN;
+    use arcade_chain::Header;
+    use k256::ecdsa::signature::hazmat::PrehashSigner;
+    use k256::ecdsa::{Signature, SigningKey};
+    use std::sync::Arc;
+
+    const H: u32 = LAST_POW_BLOCK + 566_000;
+    /// a stake slot before Scrypt is back, and one after
+    const T: u32 = 1_798_300_000;
+    const T_BACK: u32 = SCRYPT_REACTIVATION_TIME + 3_600 - (SCRYPT_REACTIVATION_TIME + 3_600) % 16;
+    const KOT: u64 = 100_000_000;
+    /// worth just so much that its kernel hits at the easiest target (all but one hash in a million)
+    const KERNEL: u64 = 1 << 20;
+
+    fn key() -> (SigningKey, Vec<u8>) {
+        let sk = SigningKey::from_slice(&[0x11; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+        (sk, pk)
+    }
+
+    fn sign(sk: &SigningKey, digest: &Hash256) -> Vec<u8> {
+        let s: Signature = sk.sign_prehash(&digest.0).unwrap();
+        s.normalize_s().unwrap_or(s).to_der().as_bytes().to_vec()
+    }
+
+    fn encode(version: i32, time: u32, coin: &(Hash256, u32), script_sig: &[u8], sequence: u32, outputs: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut v = version.to_le_bytes().to_vec();
+        v.extend(time.to_le_bytes());
+        v.push(1);
+        v.extend(coin.0 .0);
+        v.extend(coin.1.to_le_bytes());
+        v.push(script_sig.len() as u8);
+        v.extend(script_sig);
+        v.extend(sequence.to_le_bytes());
+        v.push(outputs.len() as u8);
+        for (val, s) in outputs {
+            v.extend(val.to_le_bytes());
+            v.push(s.len() as u8);
+            v.extend(s);
+        }
+        v.extend(0u32.to_le_bytes());
+        v
+    }
+
+    /// A signed transaction spending output `vout` of `from` (its script takes a signature, a P2PKH the key too).
+    fn spend(sk: &SigningKey, version: i32, time: u32, from: &Tx, vout: u32, sequence: u32, outputs: &[(u64, Vec<u8>)]) -> Tx {
+        let (coin, script) = ((from.txid, vout), &from.outputs[vout as usize].script_pubkey);
+        let mut pre = encode(version, time, &coin, script, sequence, outputs);
+        pre.extend(1u32.to_le_bytes());
+        let mut sig = sign(sk, &sha256d(&pre));
+        sig.push(1);
+        let mut ss = vec![sig.len() as u8];
+        ss.extend(&sig);
+        if script.first() == Some(&0x76) {
+            let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+            ss.push(pk.len() as u8);
+            ss.extend(&pk);
+        }
+        Tx::parse_with(&encode(version, time, &coin, &ss, sequence, outputs), &KOTIA_MAIN.format).unwrap()
+    }
+
+    /// An index with a coin to stake (`kernel`:0) and one of 50 KOT to pay with (`money`:0, P2PKH of the same key).
+    struct World {
+        idx: Arc<Index>,
+        dir: std::path::PathBuf,
+        kernel: Tx,
+        money: Tx,
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn world(name: &str, extra: &[(u64, Vec<u8>)]) -> World {
+        let (idx, dir) = open_tmp(name);
+        let (_, pk) = key();
+        let none = [(Hash256::ZERO, u32::MAX)];
+        let kernel = tx(T - 90_000, &none, &[(KERNEL, p2pk(&pk))]);
+        let mut outs = vec![(50 * KOT, crate::wallet::p2pkh(&pk))];
+        outs.extend_from_slice(extra);
+        let money = tx(T - 90_000, &none, &outs);
+        apply(&idx, &kernel, H - 700);
+        apply(&idx, &money, H - 700);
+        World { idx: Arc::new(idx), dir, kernel, money }
+    }
+
+    impl World {
+        /// A signed staked block at `time` that carries `txs` and takes `over` more than the 20 KOT.
+        fn staked(&self, time: u32, txs: &[Tx], over: u64) -> Block {
+            let (sk, pk) = key();
+            let bits = PosState::genesis().expected_bits(true);
+            let b = crate::stake::build(&KOTIA_MAIN, 0x2000_0000, Hash256([7; 32]), H, time, bits, &self.kernel.txid, 0, KERNEL, &p2pk(&pk), Some((&sk, &pk)), txs, over).unwrap();
+            Block::parse_with(&b.raw, &KOTIA_MAIN.format).unwrap()
+        }
+
+        /// The same staked block with coinstake output 1 = `script` (0 KOT) and the coin behind it, the block signed anew.
+        fn staked_with_key_in(&self, script: &[u8]) -> Block {
+            let (sk, pk) = key();
+            let b = self.staked(T, &[], 0);
+            let cs = spend(&sk, 1, T, &self.kernel, 0, u32::MAX, &[(0, vec![]), (0, script.to_vec()), (KERNEL + 20 * KOT, p2pk(&pk))]);
+            self.block(b.header.version, T, b.header.bits, 0, &[b.txs[0].clone(), cs], true)
+        }
+
+        fn block(&self, version: i32, time: u32, bits: u32, nonce: u32, txs: &[Tx], signed: bool) -> Block {
+            let ids: Vec<Hash256> = txs.iter().map(|t| t.txid).collect();
+            let header = Header { version, prev: Hash256([7; 32]), merkle_root: merkle_root(&ids), time, bits, nonce };
+            let mut raw = header.encode().to_vec();
+            raw.push(txs.len() as u8);
+            txs.iter().for_each(|t| raw.extend_from_slice(&t.raw));
+            let sig = if signed { sign(&key().0, &KOTIA_MAIN.block_id(&header)) } else { vec![] };
+            raw.push(sig.len() as u8);
+            raw.extend(sig);
+            Block::parse_with(&raw, &KOTIA_MAIN.format).unwrap()
+        }
+
+        /// A proof-of-work block after Scrypt is back whose coinbase pays `pays`, with `txs`.
+        fn mined(&self, pays: u64, txs: &[Tx], nonce: u32) -> Block {
+            let mut ss = arcade_chain::sigops::height_push(H);
+            ss.push(0);
+            let cb = encode(1, T_BACK, &(Hash256::ZERO, u32::MAX), &ss, u32::MAX, &[(pays, p2pkh(9))]);
+            let mut all = vec![Tx::parse_with(&cb, &KOTIA_MAIN.format).unwrap()];
+            all.extend_from_slice(txs);
+            self.block(0x2800_0000, T_BACK, PosState::genesis().expected_bits(false), nonce, &all, false)
+        }
+
+        /// The block on top of the index, every rule checked; nothing is kept.
+        fn put(&self, b: &Block) -> Result<(), String> {
+            let mut w = self.idx.env.write_txn().unwrap();
+            let before = b.header.time - 600;
+            index_block(&self.idx, &mut w, &KOTIA_MAIN, &rules(), b, H, &mut PosState::genesis(), true, &|_| Some(before))
+        }
+
+        /// Only the rules that need the coins (a proof-of-work block's work left out).
+        fn put_coins(&self, b: &Block) -> Result<(), String> {
+            let mut w = self.idx.env.write_txn().unwrap();
+            let coins = self.idx.apply_block(&mut w, b, H).unwrap();
+            check_coins(&rules(), b, H, &coins, &|_| None)
+        }
+
+        fn pay(&self, time: u32, to: u64) -> Tx {
+            spend(&key().0, 1, time, &self.money, 0, u32::MAX, &[(to, p2pkh(3))])
+        }
+    }
+
+    fn refused(r: Result<(), String>, why: &str) {
+        let e = r.expect_err(&format!("taken, though it breaks {why}"));
+        assert!(e.contains(why), "refused for something else: {e}");
+    }
+
+    #[test]
+    fn a_staked_block_with_a_payment_goes_in() {
+        let w = world("ok", &[]);
+        w.put(&w.staked(T, &[], 0)).unwrap();
+        // the fee goes to the staker
+        w.put(&w.staked(T, &[w.pay(T - 5, 50 * KOT - 1_000)], 1_000)).unwrap();
+    }
+
+    #[test]
+    fn a_payment_needs_its_owners_signature_over_its_time_too() {
+        let w = world("sig", &[]);
+        let stranger = SigningKey::from_slice(&[0x22; 32]).unwrap();
+        let theirs = spend(&stranger, 1, T - 5, &w.money, 0, u32::MAX, &[(49 * KOT, p2pkh(3))]);
+        refused(w.put(&w.staked(T, &[theirs], 0)), "script check failed");
+        let mut raw = w.pay(T - 5, 49 * KOT).raw;
+        raw[4] ^= 1; // another time than the one signed
+        refused(w.put(&w.staked(T, &[Tx::parse_with(&raw, &KOTIA_MAIN.format).unwrap()], 0)), "script check failed");
+    }
+
+    #[test]
+    fn nobody_pays_out_more_than_there_is() {
+        let w = world("sum", &[]);
+        refused(w.put(&w.staked(T, &[w.pay(T - 5, 50 * KOT + 1)], 0)), "bad-txns-in-belowout");
+        // the staker: the 20 KOT and the fees, not a satoshi more
+        refused(w.put(&w.staked(T, &[], 1)), "bad-cs-amount");
+        refused(w.put(&w.staked(T, &[w.pay(T - 5, 50 * KOT - 1_000)], 1_001)), "bad-cs-amount");
+        // the miner: the 100 KOT and the fees
+        w.put_coins(&w.mined(100 * KOT, &[], 0)).unwrap();
+        w.put_coins(&w.mined(100 * KOT + 1_000, &[w.pay(T - 5, 50 * KOT - 1_000)], 0)).unwrap();
+        refused(w.put_coins(&w.mined(100 * KOT + 1, &[], 0)), "bad-cb-amount");
+        refused(w.put_coins(&w.mined(100 * KOT + 1_001, &[w.pay(T - 5, 50 * KOT - 1_000)], 0)), "bad-cb-amount");
+    }
+
+    #[test]
+    fn a_coinstake_is_the_second_transaction_or_none() {
+        let w = world("place", &[]);
+        let shaped = |to: u64| spend(&key().0, 1, T - 5, &w.money, 0, u32::MAX, &[(0, vec![]), (to, p2pkh(3))]);
+        let small = spend(&key().0, 1, T - 5, &w.kernel, 0, u32::MAX, &[(1, p2pkh(3))]);
+        for to in [49 * KOT, 51 * KOT, 5_000_000 * KOT] {
+            refused(w.put(&w.mined(100 * KOT, &[small.clone(), shaped(to)], 0)), "bad-cs-multiple");
+            refused(w.put(&w.staked(T, &[shaped(to)], 0)), "bad-cs-multiple");
+        }
+        // the sum of the whole block says so on its own
+        let spent = (50 * KOT + KERNEL) as u128;
+        no_more_than_the_reward(&w.mined(100 * KOT, &[small.clone(), shaped(50 * KOT)], 0), spent, H).unwrap();
+        refused(no_more_than_the_reward(&w.mined(100 * KOT, &[small, shaped(50 * KOT + KERNEL)], 0), spent, H), "bad-blk-amount");
+    }
+
+    #[test]
+    fn a_payment_has_no_empty_output() {
+        let w = world("empty", &[]);
+        let pay = spend(&key().0, 1, T - 5, &w.money, 0, u32::MAX, &[(50 * KOT, p2pkh(3)), (0, vec![])]);
+        refused(w.put(&w.staked(T, &[pay], 0)), "bad-txns-vout-empty");
+        // no value or no script alone is fine
+        let pay = spend(&key().0, 1, T - 5, &w.money, 0, u32::MAX, &[(0, vec![0x6a]), (50 * KOT, vec![])]);
+        w.put(&w.staked(T, &[pay], 0)).unwrap();
+    }
+
+    #[test]
+    fn the_mempool_takes_a_payment_only_with_its_owners_signature() {
+        let w = world("pool", &[]);
+        let mut t = w.idx.env.write_txn().unwrap();
+        w.idx.set_indexed(&mut t, H - 1).unwrap();
+        t.commit().unwrap();
+        let p = &crate::kotia::PARAMS;
+        let mut mp = chaind_core::mempool::Mempool::new("t", Arc::new(chaind_core::ram::Pool::new(64 << 20)), 10_000);
+        let mut take = |raw: &[u8]| mp.accept(p, raw, &Coins(w.idx.clone())).map(|_| ());
+        let script = "mandatory-script-verify-flag-failed";
+        let out = [(49 * KOT, p2pkh(3))];
+        let stranger = SigningKey::from_slice(&[0x22; 32]).unwrap();
+        refused(take(&spend(&stranger, 1, T - 5, &w.money, 0, u32::MAX, &out).raw), script);
+        refused(take(&encode(1, T - 5, &(w.money.txid, 0), &[], u32::MAX, &out)), script);
+        let good = w.pay(T - 5, 49 * KOT).raw;
+        let mut later = good.clone();
+        later[4] ^= 1; // another time than the one signed
+        refused(take(&later), script);
+        // a coinstake comes in a block only, and an empty output too
+        let with = |outs: &[(u64, Vec<u8>)]| spend(&key().0, 1, T - 5, &w.money, 0, u32::MAX, outs).raw;
+        refused(take(&with(&[(0, vec![]), (49 * KOT, p2pkh(3))])), "coinstake");
+        refused(take(&with(&[(49 * KOT, p2pkh(3)), (0, vec![])])), "bad-txns-vout-empty");
+        take(&good).unwrap();
+    }
+
+    #[test]
+    fn a_block_may_spend_a_young_reward() {
+        // Kotia's nodes do not ask a block for the 20 confirmations (only the pool and a stake's kernel wait)
+        let w = world("young", &[]);
+        let cb = tx(T - 100, &[(Hash256::ZERO, u32::MAX)], &[(100 * KOT, crate::wallet::p2pkh(&key().1))]);
+        apply(&w.idx, &cb, H - 1);
+        let pay = spend(&key().0, 1, T - 5, &cb, 0, u32::MAX, &[(100 * KOT, p2pkh(3))]);
+        w.put(&w.staked(T, &[pay], 0)).unwrap();
+    }
+
+    #[test]
+    fn check_sequence_verify_holds() {
+        // <5> OP_CHECKSEQUENCEVERIFY OP_DROP <key> OP_CHECKSIG
+        let mut lock = vec![0x55, 0xb2, 0x75];
+        lock.extend(p2pk(&key().1));
+        let w = world("csv", &[(7 * KOT, lock)]);
+        let pay = |version, sequence| spend(&key().0, version, T - 5, &w.money, 1, sequence, &[(7 * KOT, p2pkh(3))]);
+        w.put(&w.staked(T, &[pay(2, 5)], 0)).unwrap();
+        w.put(&w.staked(T, &[pay(2, 6)], 0)).unwrap();
+        refused(w.put(&w.staked(T, &[pay(2, 4)], 0)), "script check failed");
+        refused(w.put(&w.staked(T, &[pay(1, 5)], 0)), "script check failed");
+        refused(w.put(&w.staked(T, &[pay(2, u32::MAX)], 0)), "script check failed");
+    }
+
+    #[test]
+    fn the_block_key_in_every_form_kotia_reads() {
+        let w = world("key", &[]);
+        let pk = key().1;
+        let full = key().0.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+        let with = |head: &[u8], k: &[u8], tail: &[u8]| [head, k, tail].concat();
+        let mut hybrid = full.clone();
+        hybrid[0] = 6 + (full[64] & 1);
+        let mut wrong = full.clone();
+        wrong[0] = 7 - (full[64] & 1);
+        for ok in [
+            with(&[33], &pk, &[0xac]),
+            with(&[0x4c, 33], &pk, &[0xac]),
+            with(&[0x4d, 33, 0], &pk, &[0xac]),
+            with(&[65], &full, &[0xac]),
+            with(&[65], &hybrid, &[0xac]),
+            with(&[0x6a, 33], &pk, &[]),
+            with(&[0x6a, 0x4c, 33], &pk, &[]),
+            with(&[0x6a, 33], &pk, &[1, 7, 0x51]),
+        ] {
+            w.put(&w.staked_with_key_in(&ok)).unwrap_or_else(|e| panic!("{ok:02x?}: {e}"));
+        }
+        let other = SigningKey::from_slice(&[0x22; 32]).unwrap().verifying_key().to_encoded_point(true).as_bytes().to_vec();
+        for bad in [
+            with(&[65], &wrong, &[0xac]),
+            with(&[33], &other, &[0xac]),
+            with(&[33], &pk, &[]),
+            with(&[33], &pk, &[0xac, 0x61]),
+            with(&[0x6a, 33], &pk, &[0xac]),
+            with(&[0x6a, 65], &hybrid, &[]),
+            crate::wallet::p2pkh(&pk),
+            vec![],
+        ] {
+            refused(w.put(&w.staked_with_key_in(&bad)), "bad-block-signature");
+        }
+    }
+
+    /// The nonce with which the block of the next test meets Scrypt's easiest target. When that block changes: search it
+    /// again with `cargo test -p chaind-kot --release mine_the_test_block -- --ignored --nocapture`.
+    const NONCE: u32 = 1082770;
+
+    fn mined_with_payment(w: &World, nonce: u32) -> Block {
+        w.mined(100 * KOT + 1_000, &[w.pay(T - 5, 50 * KOT - 1_000)], nonce)
+    }
+
+    #[test]
+    fn a_mined_block_with_a_payment_goes_in_once_scrypt_is_back() {
+        let w = world("mined", &[]);
+        let b = mined_with_payment(&w, NONCE);
+        w.put(&b).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn mine_the_test_block() {
+        let w = world("mine", &[]);
+        let b = mined_with_payment(&w, 0);
+        let (n, step) = (std::sync::atomic::AtomicU32::new(u32::MAX), 3u32);
+        std::thread::scope(|s| {
+            for start in 0..step {
+                let (n, mut h) = (&n, b.header);
+                s.spawn(move || {
+                    h.nonce = start;
+                    while n.load(std::sync::atomic::Ordering::Relaxed) == u32::MAX {
+                        let ph = arcade_chain::pow::try_pow_hash(arcade_chain::pow::PowAlgo::Scrypt, &h.encode()).unwrap();
+                        if arcade_chain::pow::meets_target(&ph, h.bits) {
+                            n.store(h.nonce, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        h.nonce += step;
+                    }
+                });
+            }
+        });
+        println!("const NONCE: u32 = {};", n.into_inner());
     }
 }

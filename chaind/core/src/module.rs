@@ -164,7 +164,11 @@ impl Progress {
 
     fn wait(&self, d: Duration) {
         let g = self.wake.0.lock().unwrap();
-        let _ = self.wake.1.wait_timeout(g, d).unwrap();
+        // a stop wakes everybody once: who comes to wait after that must not (one that had just seen new blocks slept on for
+        // a minute, 2026-12-27)
+        if !self.stop.load(Ordering::SeqCst) {
+            let _ = self.wake.1.wait_timeout(g, d).unwrap();
+        }
     }
 }
 
@@ -184,6 +188,13 @@ impl BlockOut {
     pub fn send(&self, raw: &[u8]) -> Result<usize, String> {
         let r = self.relay.lock().unwrap().clone().ok_or("this chain sends no blocks (its module gives no coins)")?;
         r.send_block(raw)
+    }
+    /// The block at `height` once more, from another peer: the module found the copy on disk not whole, in what the
+    /// block's hash does not cover. The first copy that passes `good` takes its place (net/again.rs). Takes as long as the
+    /// peers take (at most 8 x 20 s). Err: why the copy on disk stays.
+    pub fn again(&self, height: u32, id: Hash256, good: &dyn Fn(&arcade_chain::Block) -> Result<(), String>) -> Result<(), String> {
+        let r = self.relay.lock().unwrap().clone().ok_or("this chain has no peers to ask (its module gives no coins)")?;
+        r.block_again(height, id, good)
     }
 }
 
@@ -309,6 +320,21 @@ mod tests {
         p.confirm(b);
         assert!(p.tip_confirmed(b, Duration::from_secs(120)).is_ok());
         assert!(p.tip_confirmed(a, Duration::from_secs(120)).is_err());
+    }
+
+    /// Whoever waits when the stop comes is woken, and nobody starts to wait after it
+    #[test]
+    fn a_stop_ends_every_wait() {
+        let p = std::sync::Arc::new(Progress::default());
+        let q = p.clone();
+        let waits = std::thread::spawn(move || q.wait(Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(50));
+        let t = std::time::Instant::now();
+        p.stop.store(true, Ordering::SeqCst);
+        p.wake();
+        waits.join().unwrap();
+        p.wait(Duration::from_secs(60));
+        assert!(t.elapsed() < Duration::from_secs(20));
     }
 }
 

@@ -550,8 +550,8 @@ fn core_call(ctx: &RpcCtx, m: &str, p: &[Value]) -> R {
         }
         "getmempoolinfo" => {
             let mp = ctx.mempool.lock().unwrap();
-            Ok(json!({"loaded": true, "size": mp.txs.len(), "bytes": mp.bytes, "usage": mp.bytes,
-                "minrelaytxfee": mp.min_fee_per_kb as f64 / 1e8, "mempoolminfee": mp.min_fee_per_kb as f64 / 1e8,
+            Ok(json!({"loaded": mp.loaded(), "size": mp.txs.len(), "bytes": mp.bytes, "usage": mp.usage, "maxmempool": mp.max_usage,
+                "minrelaytxfee": mp.min_fee_per_kb as f64 / 1e8, "mempoolminfee": mp.min_fee_now() as f64 / 1e8,
                 "relay_peers": ctx.relay.as_ref().map_or(0, |r| r.conns().iter().filter(|c| c.relay_txs).count())}))
         }
         "getmempoolentry" => {
@@ -591,7 +591,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 fn entry_json(t: &crate::mempool::MemTx) -> Value {
-    json!({"size": t.tx.raw.len(), "vsize": t.tx.raw.len(), "fee": t.fee as f64 / 1e8, "fees": {"base": t.fee as f64 / 1e8}, "time": t.time})
+    json!({"size": t.tx.raw.len(), "vsize": t.vsize, "fee": t.fee as f64 / 1e8, "fees": {"base": t.fee as f64 / 1e8}, "time": t.time})
 }
 
 /// Where the chain stands, chaind's own view: stage, headers, blocks on disk, index, network, slot, memory.
@@ -620,6 +620,16 @@ fn stage_json(ctx: &RpcCtx) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `vsize` is what the fee counts, not the bytes on the wire (`size`): a fee per vbyte comes out right (user 2026-12-26)
+    #[test]
+    fn a_waiting_transaction_says_both_its_sizes() {
+        let raw = [&[2u8, 0, 0, 0, 1][..], &[7; 32], &[0; 4], &[0], &[0xff; 4], &[1], &5u64.to_le_bytes(), &[1, 0x51], &[0; 4]].concat();
+        let tx = arcade_chain::Tx::parse(&raw).unwrap();
+        let v = entry_json(&crate::mempool::MemTx { tx, fee: 141, vsize: 40, time: 9, mweb: None, memory: 0 });
+        assert_eq!((v["size"].as_u64(), v["vsize"].as_u64(), v["time"].as_u64()), (Some(raw.len() as u64), Some(40), Some(9)));
+        assert_eq!(v["fees"]["base"], v["fee"]);
+    }
 
     /// B-06: the uid of a local client socket is read from its /proc/net/tcp line
     #[test]

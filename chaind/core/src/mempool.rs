@@ -8,13 +8,20 @@
 //! A peer's transaction that spends a coin we do not know is set aside for a while and checked again after the next
 //! block (user 2026-12-09): the network may have a block before our index does, and what spends its coins was refused
 //! and forgotten for good (tLTC: 21 of 21 missing transactions spent coins of the block we were late with).
+//!
+//! Since 2026-12-27 it outlives a restart, as Core's mempool.dat: a chain that stops writes what waits (`save`), the next
+//! start reads it (`load`) and checks every one again (`bring_back`), as after a reorg. Nothing of it is announced (user: no
+//! automatic resending). And it has Core's limits: 300 MB a chain, 14 days.
 
 use crate::consensus::{self, Spent};
 use crate::ram::Pool;
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Hash256, Tx};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The minimum fee the tests work with; a real chain's comes from its module (`ChainModule::min_fee_per_kb`)
 #[cfg(test)]
@@ -25,6 +32,18 @@ pub const TEST_MIN_FEE_PER_KB: u64 = 100_000;
 pub const MAX_TX_WEIGHT: usize = 400_000;
 /// Why a transaction is refused whose coin is not there: unknown (yet) or spent.
 pub const MISSING: &str = "bad-txns-inputs-missingorspent";
+/// How long a chain of waiting transactions may get, the new one counted: Core's DEFAULT_ANCESTOR_LIMIT. Kotia Core
+/// (qKotia main.h), Litecoin and Bitcoin Core have the same, so nobody passes a longer one on.
+pub const MAX_ANCESTORS: usize = 25;
+/// The most memory a chain's mempool takes (Core's DEFAULT_MAX_MEMPOOL_SIZE_MB, 300): over it, what pays least goes
+pub const MAX_USAGE: u64 = 300_000_000;
+/// How long a transaction waits at most, in seconds (Core's DEFAULT_MEMPOOL_EXPIRY_HOURS, 336)
+pub const EXPIRES: u64 = 336 * 3600;
+/// What the last stop left is a picture of what waits in the network for so long; later (the box was off) too much is missing
+const FRESH: Duration = Duration::from_secs(600);
+/// The first bytes of the file a stopped chain leaves; then for each transaction: when it came (8 bytes), its length (4),
+/// its bytes
+const FILE_HEAD: &[u8] = b"chaind-mempool-1\n";
 /// Core's DEFAULT_BYTES_PER_SIGOP (policy.h): weight per unit of signature-operation cost for the fee
 pub const BYTES_PER_SIGOP: u64 = 20;
 
@@ -59,6 +78,8 @@ pub struct Coin {
 /// MWEB (Litecoin, chain.conf mweb=on; user 2026-12-21, plan /state/log/mweb-senden-plan-2026-12-21.md): the confirmed
 /// MWEB coins as the module's MWEB index has them.
 pub trait MwebCoins: Send + Sync {
+    /// the block they are at (the MWEB index follows the coin index)
+    fn height(&self) -> u32;
     /// an unspent MWEB output by its id: (commitment, receiver key Ko)
     fn mweb_coin(&self, output_id: &[u8; 32]) -> Option<([u8; 33], [u8; 33])>;
 }
@@ -114,9 +135,57 @@ pub fn outkey(txid: &Hash256, vout: u32) -> OutKey {
 pub struct MemTx {
     pub tx: Tx,
     pub fee: u64,
+    /// its size as the fee counts it, in vbytes (Core's vsize: the witness a quarter, signature operations); 0 for a pure
+    /// MWEB transaction, which takes no room in the block's own part
+    pub vsize: u64,
     pub time: u64,
     /// Litecoin: its MWEB part (a pure MWEB transaction, a peg-in)
     pub mweb: Option<MwInfo>,
+    /// what it takes here, see [`memory`]
+    pub memory: u64,
+}
+
+/// The room a transaction pays for: its vbytes, and 100 for each unit of MWEB weight (what the MWEB fee is worked out on)
+fn room(vsize: u64, mweb: Option<&MwInfo>) -> u64 {
+    (vsize + mweb.map_or(0, |m| m.weight * 100)).max(1)
+}
+
+/// What a waiting transaction takes in memory, about: its bytes as they came and once more taken apart, its lists (every
+/// script and every witness item is one of its own), its places in the maps
+fn memory(tx: &Tx) -> u64 {
+    use std::mem::size_of;
+    const OWN: usize = 16;
+    let inputs: usize = tx.inputs.iter().map(|i| size_of::<arcade_chain::TxIn>() + OWN + i.witness.len() * (size_of::<Vec<u8>>() + OWN) + 2 * size_of::<(OutKey, Hash256)>()).sum();
+    let outputs = tx.outputs.len() * (size_of::<arcade_chain::TxOut>() + OWN);
+    (2 * tx.raw.len() + inputs + outputs + 2 * size_of::<(Hash256, MemTx)>()) as u64
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// What waiting transactions do to the coins of some output scripts, as the mempool stood at one moment. Taken in one go
+/// and BEFORE the index is read, so the mempool is free again while the index is: a block that comes in between then only
+/// makes a coin known twice (`with` counts it once), it never makes a spent one look free.
+#[derive(Default)]
+pub struct Moment {
+    /// every outpoint a waiting transaction spends
+    spent: Vec<OutKey>,
+    /// what they pay to the scripts asked for and none of them spends again, in the order they came: (which script,
+    /// outpoint, value)
+    paid: Vec<(usize, OutKey, u64)>,
+}
+
+impl Moment {
+    /// Together with the coins the index has (read after this moment): those of them a waiting transaction spends, and what
+    /// is paid but in no block yet.
+    pub fn with(self, index: impl Iterator<Item = OutKey>) -> (HashSet<OutKey>, Vec<(usize, OutKey, u64)>) {
+        if self.spent.is_empty() && self.paid.is_empty() {
+            return Default::default();
+        }
+        let index: HashSet<OutKey> = index.collect();
+        (self.spent.into_iter().filter(|k| index.contains(k)).collect(), self.paid.into_iter().filter(|p| !index.contains(&p.1)).collect())
+    }
 }
 
 /// A peer's transaction whose coins were not there at block `at`.
@@ -129,6 +198,15 @@ struct Waiting {
     since: std::time::Instant,
 }
 
+/// A transaction on its way back into the mempool, see `bring_back`.
+struct Back {
+    id: Hash256,
+    raw: Vec<u8>,
+    /// when it came at first
+    time: u64,
+    mweb: bool,
+}
+
 pub struct Mempool {
     chain: String,
     pool: std::sync::Arc<Pool>,
@@ -138,9 +216,29 @@ pub struct Mempool {
     /// in the order they came
     pub order: Vec<Hash256>,
     pub bytes: u64,
+    /// the memory all of them take, and how much that may be
+    pub usage: u64,
+    pub max_usage: u64,
+    /// what the last one paid for its room that had to go for others (sat for a vbyte): who pays no more is refused until
+    /// there is room again (Core's rolling minimum fee)
+    floor: f64,
     pub min_fee_per_kb: u64,
     /// set aside, oldest first
     waiting: Vec<Waiting>,
+    /// on their way back (a start, a reorg), in the order to check them; `late`: those that wait for the MWEB index
+    back: VecDeque<Back>,
+    late: Vec<Back>,
+    /// their ids: nobody is asked for these
+    back_ids: HashSet<Hash256>,
+    /// how many of them were taken again, of how many looked at since the last word about it
+    brought: (usize, usize),
+    /// where the last stop left them; removed when all are through
+    file: Option<PathBuf>,
+    /// whether what waits in the network can be here: not after a start that found no file, or one from long ago, until a
+    /// block came
+    complete: bool,
+    /// the coins have been at the tip since the start (a block that is only caught up with says nothing)
+    at_tip: bool,
     /// MWEB (chain.conf mweb=on): the confirmed MWEB coins; without them no MWEB transaction is taken
     mweb: Option<Arc<dyn MwebCoins>>,
     /// MWEB output id spent -> the mempool transaction spending it; kernel and output ids -> the transaction
@@ -158,8 +256,18 @@ impl Mempool {
             spent_by: HashMap::new(),
             order: Vec::new(),
             bytes: 0,
+            usage: 0,
+            max_usage: MAX_USAGE,
+            floor: 0.0,
             min_fee_per_kb,
             waiting: Vec::new(),
+            back: VecDeque::new(),
+            late: Vec::new(),
+            back_ids: HashSet::new(),
+            brought: (0, 0),
+            file: None,
+            complete: false,
+            at_tip: false,
             mweb: None,
             mw_spent: HashMap::new(),
             mw_kernels: HashMap::new(),
@@ -187,6 +295,7 @@ impl Mempool {
         for id in void {
             self.remove(&id);
         }
+        self.tidy();
     }
 
     /// An output of a mempool transaction (an unconfirmed parent).
@@ -203,8 +312,43 @@ impl Mempool {
         self.spent_by.get(k).copied()
     }
 
+    /// See [`Moment`]; `which` gives the number of a script asked for.
+    pub fn moment(&self, which: &dyn Fn(&[u8]) -> Option<usize>) -> Moment {
+        let mut paid = Vec::new();
+        for (id, t) in self.order.iter().filter_map(|id| Some((id, self.txs.get(id)?))) {
+            for (v, o) in t.tx.outputs.iter().enumerate() {
+                let Some(n) = which(&o.script_pubkey) else { continue };
+                let k = outkey(id, v as u32);
+                if self.spends(&k).is_none() {
+                    paid.push((n, k, o.value));
+                }
+            }
+        }
+        Moment { spent: self.spent_by.keys().copied().collect(), paid }
+    }
+
+    /// Would `tx` make a chain of waiting transactions longer than Core takes (CalculateMemPoolAncestors)? Each one it
+    /// builds on counts once, however many ways lead there, and itself.
+    fn chain_too_long(&self, tx: &Tx) -> bool {
+        let mut on: HashSet<Hash256> = HashSet::new();
+        let mut todo = vec![tx];
+        while let Some(t) = todo.pop() {
+            for i in &t.inputs {
+                let Some(parent) = self.txs.get(&i.prevout.txid) else { continue };
+                if on.insert(i.prevout.txid) {
+                    if on.len() >= MAX_ANCESTORS {
+                        return true;
+                    }
+                    todo.push(&parent.tx);
+                }
+            }
+        }
+        false
+    }
+
     /// Take one transaction out, only itself: a block has it. What spends its outputs stays, they are coins of the
-    /// chain now (user 2026-12-25: until then the children went too, and our miner never saw them again).
+    /// chain now (user 2026-12-25: until then the children went too, and our miner never saw them again). Whoever calls it
+    /// calls `tidy` when all are out.
     fn take_out(&mut self, txid: &Hash256) -> Option<MemTx> {
         let t = self.txs.remove(txid)?;
         for i in &t.tx.inputs {
@@ -221,26 +365,34 @@ impl Mempool {
                 self.mw_outputs.remove(o);
             }
         }
-        self.order.retain(|x| x != txid);
         self.bytes = self.bytes.saturating_sub(t.tx.raw.len() as u64);
-        self.pool.give_back(&self.chain, t.tx.raw.len() as u64);
+        self.usage = self.usage.saturating_sub(t.memory);
+        self.pool.give_back(&self.chain, t.memory);
         Some(t)
     }
 
-    /// A transaction that is void: whatever spent its outputs goes too
+    /// The order without what is gone, once for all that went (once for each of them, a block took seconds on a full mempool)
+    fn tidy(&mut self) {
+        if self.order.len() != self.txs.len() {
+            let txs = &self.txs;
+            self.order.retain(|x| txs.contains_key(x));
+        }
+    }
+
+    /// A transaction that is void: whatever spent its outputs goes too, and what spent theirs (one after the other from a
+    /// list, however many there are)
     fn remove(&mut self, txid: &Hash256) {
-        if let Some(t) = self.take_out(txid) {
-            for v in 0..t.tx.outputs.len() as u32 {
-                if let Some(child) = self.spent_by.get(&outkey(txid, v)).copied() {
-                    self.remove(&child);
-                }
-            }
+        let mut todo = vec![*txid];
+        while let Some(id) = todo.pop() {
+            let Some(t) = self.take_out(&id) else { continue };
+            todo.extend((0..t.tx.outputs.len() as u32).filter_map(|v| self.spends(&outkey(&id, v))));
         }
     }
 
     /// A block came: its transactions are confirmed (what builds on them stays), and what spends the same coins as they
-    /// do is void.
+    /// do is void. What waited too long goes as well.
     pub fn block_connected(&mut self, txs: &[Tx]) {
+        self.complete |= self.at_tip;
         for t in txs {
             self.take_out(&t.txid);
             if !t.is_coinbase() {
@@ -251,18 +403,207 @@ impl Mempool {
                 }
             }
         }
-    }
-
-    /// A reorg: what was checked against the old branch is not known to hold; start empty.
-    pub fn clear(&mut self) {
-        let ids: Vec<Hash256> = self.order.clone();
-        for id in ids {
+        let now = now();
+        let old: Vec<Hash256> = self.txs.iter().filter(|(_, t)| t.time + EXPIRES < now).map(|(id, _)| *id).collect();
+        for id in old {
             self.remove(&id);
         }
+        self.tidy();
+    }
+
+    /// What a transaction pays for its room; one whose children pay more counts together with them (Core's descendant score)
+    fn rate(&self, id: &Hash256) -> f64 {
+        let (mut fee, mut room) = (0, 0);
+        let mut own = 0.0;
+        let mut seen = HashSet::from([*id]);
+        let mut todo = vec![*id];
+        while let Some(x) = todo.pop() {
+            let Some(t) = self.txs.get(&x) else { continue };
+            let its = self::room(t.vsize, t.mweb.as_ref());
+            if x == *id {
+                own = t.fee as f64 / its as f64;
+            }
+            fee += t.fee;
+            room += its;
+            todo.extend((0..t.tx.outputs.len() as u32).filter_map(|v| self.spends(&outkey(&x, v))).filter(|c| seen.insert(*c)));
+        }
+        own.max(fee as f64 / room.max(1) as f64)
+    }
+
+    /// Over its limit: what pays least for its room goes, and what builds on it (Core's TrimToSize). A twentieth is free
+    /// afterwards, so that not every transaction that comes starts it again.
+    fn trim(&mut self) {
+        let mut all: Vec<(f64, Hash256)> = self.order.iter().map(|id| (self.rate(id), *id)).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (rate, id) in all {
+            if self.usage <= self.max_usage / 20 * 19 {
+                break;
+            }
+            self.remove(&id);
+            self.floor = rate;
+        }
+        self.tidy();
+    }
+
+    /// The least a transaction pays here now, per 1000 vbytes
+    pub fn min_fee_now(&self) -> u64 {
+        self.min_fee_per_kb.max((self.floor * 1000.0) as u64)
+    }
+
+    /// A reorg: what was checked against the old branch is not known to hold; start empty (what is set aside stays).
+    pub fn clear(&mut self) {
+        self.txs.clear();
+        self.spent_by.clear();
+        self.order.clear();
+        self.mw_spent.clear();
+        self.mw_kernels.clear();
+        self.mw_outputs.clear();
+        self.bytes = 0;
+        self.pool.give_back(&self.chain, std::mem::take(&mut self.usage));
+    }
+
+    // ---- back again after a start or a reorg ----
+
+    fn comes_back(&mut self, id: Hash256, raw: Vec<u8>, time: u64, mweb: bool) {
+        self.back_ids.insert(id);
+        self.back.push_back(Back { id, raw, time, mweb });
+    }
+
+    /// A reorg: what was checked against the old branch is not known to hold. The transactions of the blocks taken back
+    /// (`old`, in their order), then what waits here, then what was on its way back already (it may build on that, never
+    /// the other way round) are checked again at the new tip.
+    pub fn start_over(&mut self, old: Vec<Tx>) {
+        let before: Vec<Back> = std::mem::take(&mut self.late).into_iter().chain(std::mem::take(&mut self.back)).collect();
+        self.brought = (0, 0);
+        let now = now();
+        for t in old {
+            self.comes_back(t.txid, t.raw, now, false);
+        }
+        let here: Vec<Back> = self.order.iter().filter_map(|id| self.txs.get(id)).map(|t| Back { id: t.tx.txid, raw: t.tx.raw.clone(), time: t.time, mweb: t.mweb.is_some() }).collect();
+        self.clear();
+        for b in here.into_iter().chain(before) {
+            self.comes_back(b.id, b.raw, b.time, b.mweb);
+        }
+    }
+
+    /// On its way back: it is checked soon.
+    pub fn comes(&self, id: &Hash256) -> bool {
+        self.back_ids.contains(id)
+    }
+
+    /// Whether everything is back, and whether a block came since a start that had nothing to bring back (Core's `loaded`,
+    /// and more than that: before, what is here is no picture of what waits in the network)
+    pub fn loaded(&self) -> bool {
+        self.complete && self.back.is_empty()
+    }
+
+    /// Check what is on its way back, until `until`; to be called when the coins are at the tip. Nothing is announced. Returns
+    /// whether there is more, and when a round is through (taken again, of how many, how many still wait for the MWEB
+    /// index).
+    pub fn bring_back(&mut self, params: &ChainParams, coins: &dyn CoinSource, until: Instant) -> (bool, Option<(usize, usize, usize)>) {
+        self.at_tip = true;
+        // what has an MWEB part is checked against the MWEB index: not before that is where the coins are
+        let mweb_late = self.mweb.as_ref().is_some_and(|m| m.height() < coins.height());
+        if !mweb_late {
+            for b in std::mem::take(&mut self.late).into_iter().rev() {
+                self.back.push_front(b);
+            }
+        }
+        if self.back.is_empty() {
+            self.all_back();
+            return (false, None);
+        }
+        let now = now();
+        while let Some(b) = self.back.pop_front() {
+            let r = match () {
+                _ if b.time + EXPIRES < now => Err("too old".to_string()),
+                _ if b.mweb && mweb_late => Err(MISSING.to_string()),
+                _ => self.accept_at(params, &b.raw, coins, b.time),
+            };
+            // one that builds on one that waits for the MWEB index waits with it
+            if r.as_ref().is_err_and(|e| e == MISSING) && mweb_late && (b.mweb || !self.late.is_empty()) {
+                self.late.push(b);
+            } else {
+                self.back_ids.remove(&b.id);
+                self.brought.0 += usize::from(r.is_ok());
+                self.brought.1 += 1;
+            }
+            if Instant::now() >= until && !self.back.is_empty() {
+                return (true, None);
+            }
+        }
+        // a peer's child of one that was still on its way was set aside: it need not wait for a block
+        for w in &mut self.waiting {
+            w.at = u32::MAX;
+        }
+        self.all_back();
+        let (taken, of) = std::mem::take(&mut self.brought);
+        (false, Some((taken, of, self.late.len())))
+    }
+
+    /// Nothing is on its way back any more: what the last stop left is not needed again
+    fn all_back(&mut self) {
+        if self.late.is_empty() {
+            self.back_ids.clear();
+            if let Some(f) = self.file.take() {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+    }
+
+    /// Write what waits here, each with when it came, for the next start; what is still on its way back too. Returns how
+    /// many.
+    pub fn save(&self, file: &Path) -> Result<usize, String> {
+        let new = file.with_extension("new");
+        let here = self.order.iter().filter_map(|id| self.txs.get(id)).map(|t| (t.time, &t.tx.raw));
+        let mut n = 0;
+        (|| {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&new)?);
+            w.write_all(FILE_HEAD)?;
+            for (time, raw) in here.chain(self.late.iter().chain(&self.back).map(|b| (b.time, &b.raw))) {
+                w.write_all(&time.to_le_bytes())?;
+                w.write_all(&(raw.len() as u32).to_le_bytes())?;
+                w.write_all(raw)?;
+                n += 1;
+            }
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            std::fs::rename(&new, file)
+        })()
+        .map_err(|e: std::io::Error| format!("{}: {e}", file.display()))?;
+        Ok(n)
+    }
+
+    /// Read what the last stop left: it waits for `bring_back`. Returns how many. A file that ends too soon gives what is
+    /// whole in it, and an error.
+    pub fn load(&mut self, params: &ChainParams, file: &Path) -> Result<usize, String> {
+        let all = match std::fs::read(file) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        };
+        let mut b = all.strip_prefix(FILE_HEAD).ok_or_else(|| format!("{} is not a mempool of this program", file.display()))?;
+        self.file = Some(file.to_path_buf());
+        let mut n = 0;
+        while !b.is_empty() {
+            let next = b.split_at_checked(12).and_then(|(head, rest)| Some((head, rest.split_at_checked(u32::from_le_bytes(head[8..].try_into().unwrap()) as usize)?)));
+            let Some((head, (raw, rest))) = next else { return Err(format!("{} ends too soon: {n} transactions read", file.display())) };
+            b = rest;
+            if let Ok(d) = decode(params, raw) {
+                self.comes_back(d.tx.txid, d.tx.raw, u64::from_le_bytes(head[..8].try_into().unwrap()), d.mweb.is_some());
+                n += 1;
+            }
+        }
+        self.complete = std::fs::metadata(file).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() < FRESH);
+        Ok(n)
     }
 
     /// Check a transaction against the confirmed coins and the mempool and take it in. Ok(txid) or Core's reason.
     pub fn accept(&mut self, params: &ChainParams, raw: &[u8], coins: &dyn CoinSource) -> Result<Hash256, String> {
+        self.accept_at(params, raw, coins, now())
+    }
+
+    /// The same for one that came at `time`
+    fn accept_at(&mut self, params: &ChainParams, raw: &[u8], coins: &dyn CoinSource, time: u64) -> Result<Hash256, String> {
         let Decoded { tx, mweb } = decode(params, raw)?;
         // Litecoin MWEB: the canonical part counts as the block will have it (without the MWEB part); a pure MWEB
         // transaction has none (GetTransactionWeight)
@@ -273,6 +614,11 @@ impl Mempool {
         }
         if !only && (tx.inputs.is_empty() || tx.outputs.is_empty()) {
             return Err("bad-txns-vin-empty / vout-empty".into());
+        }
+        // proof of stake (Kotia's CheckTransaction and AcceptToMemoryPool): a coinstake is only valid in a block, and an
+        // output is empty only there
+        if params.value_rules.is_some_and(|v| v.stake_reward.is_some()) && tx.outputs.iter().any(|o| o.is_empty()) {
+            return Err(if tx.is_coinstake() { "coinstake" } else { "bad-txns-vout-empty" }.into());
         }
         if tx.encode_legacy().len() * 3 + canon_len > MAX_TX_WEIGHT {
             return Err("tx-size".into());
@@ -381,9 +727,16 @@ impl Mempool {
         if fee < need {
             return Err(format!("min relay fee not met: {fee} < {need} (66: insufficient priority)"));
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if !arcade_chain::sigops::is_final(&tx, height, now as u32) {
+        if self.usage <= self.max_usage / 10 * 9 {
+            self.floor = 0.0;
+        } else if fee as f64 / room(vsize, info.as_ref()) as f64 <= self.floor {
+            return Err("mempool min fee not met".into());
+        }
+        if !arcade_chain::sigops::is_final(&tx, height, now() as u32) {
             return Err("non-final".into());
+        }
+        if self.chain_too_long(&tx) {
+            return Err(format!("too-long-mempool-chain, too many unconfirmed ancestors [limit: {MAX_ANCESTORS}]"));
         }
         if let Some(flags) = consensus::script_flags(params, height, true) {
             let sp: Vec<Spent> = spent.iter().map(|c| Spent { value: c.value, script: &c.script, height: c.height.min(tip), coinbase: c.coinbase, pegout: c.pegout }).collect();
@@ -400,7 +753,8 @@ impl Mempool {
             consensus::tx_scripts(params, checked, &sp, height, flags).map_err(|e| format!("mandatory-script-verify-flag-failed ({})", e.why))?;
         }
         // its memory comes from the process' pool: a full pool refuses it (the chain's own work goes first)
-        if !self.pool.try_take(&self.chain, raw.len() as u64) {
+        let memory = memory(&tx);
+        if !self.pool.try_take(&self.chain, memory) {
             return Err("mempool full".into());
         }
         let txid = tx.txid;
@@ -419,8 +773,15 @@ impl Mempool {
             }
         }
         self.bytes += raw.len() as u64;
+        self.usage += memory;
         self.order.push(txid);
-        self.txs.insert(txid, MemTx { tx, fee, time: now, mweb: info });
+        self.txs.insert(txid, MemTx { tx, fee, vsize, time, mweb: info, memory });
+        if self.usage > self.max_usage {
+            self.trim();
+            if !self.txs.contains_key(&txid) {
+                return Err("mempool full".into());
+            }
+        }
         Ok(txid)
     }
 
@@ -586,7 +947,8 @@ mod tests {
         let low = tx(&[(Hash256([1; 32]), 0)], &[(7_860, ms.clone()), (7_860, ms.clone()), (10_000_000 - 15_720 - size, vec![0x51])]);
         assert_eq!(mp.accept(p, &low, &coins).unwrap_err(), format!("min relay fee not met: {size} < 800 (66: insufficient priority)"));
         let ok = tx(&[(Hash256([1; 32]), 0)], &[(7_860, ms.clone()), (7_860, ms), (10_000_000 - 15_720 - 800, vec![0x51])]);
-        assert!(mp.accept(p, &ok, &coins).is_ok());
+        let id = mp.accept(p, &ok, &coins).unwrap();
+        assert_eq!(mp.txs[&id].vsize, 800, "and this size is what it says of itself");
     }
 
     /// Size is weight (Core MAX_STANDARD_TX_WEIGHT): a 150 kB witness (an inscription's reveal) is taken, the same
@@ -611,7 +973,8 @@ mod tests {
         raw.extend(&script);
         raw.extend(0u32.to_le_bytes());
         assert!(raw.len() > 150_000);
-        mp.accept(p, &raw, &coins).unwrap();
+        let id = mp.accept(p, &raw, &coins).unwrap();
+        assert_eq!(mp.txs[&id].vsize, (base.len() as u64 * 3 + raw.len() as u64).div_ceil(4));
         // 110 kB in the base part (an output script that big) weighs 440,000: refused
         let mut big = tx(&[(Hash256([1; 32]), 0)], &[(9_000_000, vec![0x51])]);
         let n = big.len();
@@ -640,6 +1003,25 @@ mod tests {
     }
 
     #[test]
+    fn a_proof_of_stake_chain_takes_no_coinstake_and_no_empty_output() {
+        let (mut mp, coins, ltc) = setup();
+        let kot = &arcade_chain::params::KOTIA_MAIN;
+        // Kotia's layout: the transaction's time after the version
+        let timed = |raw: Vec<u8>| [&raw[..4], &1_700_000_000u32.to_le_bytes(), &raw[4..]].concat();
+        let pay = |outputs: &[(u64, Vec<u8>)]| tx(&[(Hash256([1; 32]), 0)], outputs);
+        let stake = pay(&[(0, vec![]), (9_000_000, vec![0x51])]);
+        let empty = pay(&[(9_000_000, vec![0x51]), (0, vec![])]);
+        assert_eq!(mp.accept(kot, &timed(stake.clone()), &coins).unwrap_err(), "coinstake");
+        assert_eq!(mp.accept(kot, &timed(empty.clone()), &coins).unwrap_err(), "bad-txns-vout-empty");
+        assert!(mp.accept(kot, &timed(pay(&[(9_000_000, vec![0x51])])), &coins).is_ok());
+        // elsewhere both are transactions like any other
+        for raw in [stake, empty] {
+            let (mut mp, coins, _) = setup();
+            assert!(mp.accept(ltc, &raw, &coins).is_ok());
+        }
+    }
+
+    #[test]
     fn a_script_that_fails_is_refused() {
         let (mut mp, mut coins, p) = setup();
         // OP_FALSE: nobody can spend it
@@ -656,10 +1038,294 @@ mod tests {
         let mut mp = Mempool::new("t", pool.clone(), TEST_MIN_FEE_PER_KB);
         let raw = tx(&[(Hash256([1; 32]), 0)], &[(9_000_000, vec![0x51])]);
         mp.accept(p, &raw, &coins).unwrap();
-        assert_eq!(pool.used_by("t"), raw.len() as u64);
+        // as it came, taken apart, in the maps: more than twice its bytes
+        assert!(mp.usage > 2 * raw.len() as u64 && mp.usage < 2_000, "{}", mp.usage);
+        assert_eq!((pool.used_by("t"), mp.bytes), (mp.usage, raw.len() as u64));
         mp.clear();
-        assert_eq!(pool.used_by("t"), 0);
+        assert_eq!((pool.used_by("t"), mp.usage, mp.bytes), (0, 0, 0));
         assert!(mp.txs.is_empty() && mp.order.is_empty());
+    }
+
+    /// Each one spends the one before, up to Core's limit; a block with the first makes room for one more
+    #[test]
+    fn a_chain_of_waiting_transactions_ends_where_cores_does() {
+        let (mut mp, coins, p) = setup();
+        let pay = |on: Hash256, value: u64| tx(&[(on, 0)], &[(value, vec![0x51])]);
+        let too_long = "too-long-mempool-chain, too many unconfirmed ancestors [limit: 25]";
+        let (mut on, mut chain) = (Hash256([1; 32]), Vec::new());
+        for i in 1..=MAX_ANCESTORS as u64 {
+            chain.push(pay(on, 10_000_000 - i * 10_000));
+            on = mp.accept(p, chain.last().unwrap(), &coins).unwrap();
+        }
+        let one_more = pay(on, 9_000_000);
+        assert_eq!(mp.accept(p, &one_more, &coins).unwrap_err(), too_long);
+        mp.block_connected(&[Tx::parse(&chain[0]).unwrap()]);
+        assert!(mp.accept(p, &one_more, &coins).is_ok());
+        // one that two ways lead to counts once: root, a and b on it, and one on both are four
+        let (mut mp, coins, p) = setup();
+        let root = mp.accept(p, &tx(&[(Hash256([1; 32]), 0)], &[(4_000_000, vec![0x51]), (4_000_000, vec![0x51])]), &coins).unwrap();
+        let a = mp.accept(p, &tx(&[(root, 0)], &[(3_900_000, vec![0x51])]), &coins).unwrap();
+        let b = mp.accept(p, &tx(&[(root, 1)], &[(3_900_000, vec![0x51])]), &coins).unwrap();
+        let mut on = mp.accept(p, &tx(&[(a, 0), (b, 0)], &[(7_000_000, vec![0x51])]), &coins).unwrap();
+        for i in 1..=MAX_ANCESTORS as u64 - 4 {
+            on = mp.accept(p, &pay(on, 7_000_000 - i * 10_000), &coins).unwrap();
+        }
+        assert_eq!(mp.accept(p, &pay(on, 5_000_000), &coins).unwrap_err(), too_long);
+    }
+
+    /// 10,000 waiting transactions, each spending the one before, put in as they are (`accept` takes no such chain): gone in
+    /// one go, on a thread with a small stack
+    #[test]
+    fn a_void_chain_of_any_length_goes_as_a_whole() {
+        let goes = |how: fn(&mut Mempool)| {
+            let work = move || {
+                let (mut mp, _, _) = setup();
+                let mut on = Hash256([1; 32]);
+                for i in 0..10_000 {
+                    let t = Tx::parse(&tx(&[(on, 0)], &[(i, vec![0x51])])).unwrap();
+                    let len = t.raw.len() as u64;
+                    assert!(mp.pool.try_take(&mp.chain, len));
+                    mp.spent_by.insert(outkey(&on, 0), t.txid);
+                    on = t.txid;
+                    mp.order.push(on);
+                    mp.bytes += len;
+                    mp.usage += len;
+                    mp.txs.insert(on, MemTx { tx: t, fee: 1, vsize: len, time: now(), mweb: None, memory: len });
+                }
+                how(&mut mp);
+                assert!(mp.txs.is_empty() && mp.order.is_empty() && mp.spent_by.is_empty());
+                assert_eq!((mp.bytes, mp.pool.used()), (0, 0));
+            };
+            std::thread::Builder::new().stack_size(256 << 10).spawn(work).unwrap().join().unwrap();
+        };
+        // a block spends the first one's coin another way; a reorg
+        goes(|mp| mp.block_connected(&[Tx::parse(&tx(&[(Hash256([1; 32]), 0)], &[(77_777, vec![0x51])])).unwrap()]));
+        goes(|mp| mp.clear());
+    }
+
+    /// A directory of its own for a test's files
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("chaind-mempool-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    /// (id, when it came) in their order
+    fn all(mp: &Mempool) -> Vec<(Hash256, u64)> {
+        mp.order.iter().map(|id| (*id, mp.txs[id].time)).collect()
+    }
+
+    /// What waits when a chain stops is there again after the next start: in the same order, with the time it came, checked
+    /// again; what a block confirmed meanwhile and what waited for 14 days is not
+    #[test]
+    fn it_outlives_a_restart() {
+        let (mut mp, mut coins, p) = setup();
+        for k in 3..=6 {
+            coins.0.insert(outkey(&Hash256([k; 32]), 0), Coin { value: 10_000_000, height: 10, coinbase: false, pegout: false, script: vec![0x51] });
+        }
+        let pay = |on: Hash256, value| tx(&[(on, 0)], &[(value, vec![0x51])]);
+        let t = now();
+        let a = mp.accept_at(p, &pay(Hash256([1; 32]), 9_000_000), &coins, t - 500).unwrap();
+        let b = mp.accept_at(p, &pay(a, 8_000_000), &coins, t - 400).unwrap();
+        let gone = mp.accept_at(p, &pay(Hash256([3; 32]), 9_000_000), &coins, t - 300).unwrap();
+        mp.accept_at(p, &pay(Hash256([4; 32]), 9_000_000), &coins, t - EXPIRES - 60).unwrap();
+        let c = mp.accept_at(p, &pay(Hash256([5; 32]), 9_000_000), &coins, t - 100).unwrap();
+        let file = dir("restart").join("mempool.dat");
+        assert_eq!(mp.save(&file).unwrap(), 5);
+        // the next start: nothing is here yet, everybody can see that, and nobody is asked for what comes
+        coins.0.remove(&outkey(&Hash256([3; 32]), 0));
+        let (mut new, _, _) = setup();
+        assert_eq!(new.load(p, &file).unwrap(), 5);
+        assert!(new.txs.is_empty() && new.comes(&a) && new.comes(&gone) && !new.loaded());
+        // a peer's child of one still on its way is set aside; when all are through it is tried without a new block
+        let child = pay(c, 8_000_000);
+        assert_eq!(new.accept(p, &child, &coins).unwrap_err(), MISSING);
+        new.set_aside(Hash256([77; 32]), &child, 9, coins.height());
+        assert!(new.recheck(p, &coins).is_empty());
+        assert_eq!(new.bring_back(p, &coins, soon()), (false, Some((3, 5, 0))));
+        assert_eq!(all(&new), vec![(a, t - 500), (b, t - 400), (c, t - 100)]);
+        assert!(new.loaded() && !new.comes(&a) && !new.comes(&gone));
+        assert!(!file.exists(), "it has done its work");
+        assert_eq!(new.recheck(p, &coins).iter().map(|x| x.1).collect::<Vec<_>>(), vec![9]);
+        // nothing waits: the next start knows that nothing waited, one without a file knows nothing until a block came
+        let (empty, _, _) = setup();
+        assert_eq!(empty.save(&file).unwrap(), 0);
+        let (mut new, _, _) = setup();
+        assert_eq!((new.load(p, &file).unwrap(), new.loaded()), (0, true));
+        assert_eq!((new.bring_back(p, &coins, soon()), new.loaded(), file.exists()), ((false, None), true, false));
+        let (mut new, _, _) = setup();
+        assert_eq!((new.load(p, &file).unwrap(), new.loaded()), (0, false));
+        new.block_connected(&[]);
+        assert!(!new.loaded(), "a block it catches up with says nothing");
+        new.bring_back(p, &coins, soon());
+        assert!(!new.loaded());
+        new.block_connected(&[]);
+        assert!(new.loaded(), "at the tip a block came");
+        // nor does one that was left long ago: too much came meanwhile
+        assert_eq!(mp.save(&file).unwrap(), 5);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() - FRESH).unwrap();
+        let (mut new, _, _) = setup();
+        assert_eq!(new.load(p, &file).unwrap(), 5);
+        new.bring_back(p, &coins, soon());
+        assert_eq!((new.txs.len(), new.loaded()), (3, false));
+    }
+
+    /// Piece by piece; a stop in between keeps what is here and what is still to come
+    #[test]
+    fn a_stop_while_they_come_back_loses_none() {
+        let (mut mp, _, p) = setup();
+        let coins = Coins((0..50).map(|k| (outkey(&Hash256([k; 32]), 0), Coin { value: 10_000_000, height: 10, coinbase: false, pegout: false, script: vec![0x51] })).collect(), 200);
+        let ids: Vec<Hash256> = (0..50).map(|k| mp.accept_at(p, &tx(&[(Hash256([k; 32]), 0)], &[(9_000_000, vec![0x51])]), &coins, now() - 1000 + k as u64).unwrap()).collect();
+        let want = all(&mp);
+        let file = dir("pieces").join("mempool.dat");
+        mp.save(&file).unwrap();
+        let (mut new, _, _) = setup();
+        new.load(p, &file).unwrap();
+        // no time at all: one goes through at a time
+        for k in 1..=20 {
+            assert_eq!(new.bring_back(p, &coins, Instant::now()), (true, None));
+            assert_eq!(new.txs.len(), k);
+        }
+        assert!(file.exists() && !new.loaded());
+        assert_eq!(new.save(&file).unwrap(), 50);
+        let (mut last, _, _) = setup();
+        assert_eq!(last.load(p, &file).unwrap(), 50);
+        assert_eq!(last.bring_back(p, &coins, soon()), (false, Some((50, 50, 0))));
+        assert_eq!(all(&last), want);
+        // a reorg while they come back: what is here first, then the rest
+        last.save(&file).unwrap();
+        let (mut new, _, _) = setup();
+        new.load(p, &file).unwrap();
+        for _ in 0..20 {
+            new.bring_back(p, &coins, Instant::now());
+        }
+        let old = Tx::parse(&tx(&[(ids[0], 0)], &[(1_000, vec![0x51])])).unwrap();
+        new.start_over(vec![old.clone()]);
+        assert!(new.txs.is_empty() && new.pool.used() == 0 && new.back.len() == 51 && new.comes(&old.txid));
+        // (the old block's one spends what comes after it: that coin is not there)
+        assert_eq!(new.bring_back(p, &coins, soon()), (false, Some((50, 51, 0))));
+        assert_eq!(all(&new), want);
+    }
+
+    #[test]
+    fn a_damaged_file_gives_what_is_whole_in_it_and_never_stops_a_start() {
+        let (mut mp, coins, p) = setup();
+        let a = mp.accept(p, &tx(&[(Hash256([1; 32]), 0)], &[(9_000_000, vec![0x51])]), &coins).unwrap();
+        mp.accept(p, &tx(&[(a, 0)], &[(8_000_000, vec![0x51])]), &coins).unwrap();
+        let file = dir("damaged").join("mempool.dat");
+        mp.save(&file).unwrap();
+        let whole = std::fs::read(&file).unwrap();
+        for cut in [1, 30, 70] {
+            std::fs::write(&file, &whole[..whole.len() - cut]).unwrap();
+            let (mut new, _, _) = setup();
+            assert!(new.load(p, &file).unwrap_err().ends_with("ends too soon: 1 transactions read"));
+            assert_eq!(new.bring_back(p, &coins, soon()), (false, Some((1, 1, 0))));
+            assert!(new.txs.contains_key(&a) && !new.loaded() && !file.exists());
+        }
+        // a length no file has; not ours; bytes that are no transaction
+        std::fs::write(&file, [FILE_HEAD, &[0; 8], &[0xff; 4], &[1, 2, 3]].concat()).unwrap();
+        assert!(setup().0.load(p, &file).unwrap_err().contains("ends too soon"));
+        std::fs::write(&file, b"something else").unwrap();
+        let (mut new, _, _) = setup();
+        assert!(new.load(p, &file).unwrap_err().ends_with("is not a mempool of this program"));
+        assert_eq!(new.bring_back(p, &coins, soon()), (false, None));
+        assert!(file.exists(), "not ours to remove");
+        std::fs::write(&file, [FILE_HEAD, &[0; 8], &[3, 0, 0, 0], &[1, 2, 3]].concat()).unwrap();
+        assert_eq!(setup().0.load(p, &file).unwrap(), 0);
+    }
+
+    /// Core's limits: over its size, what pays least for its room goes with what builds on it, one whose child pays for both
+    /// stays; a block takes away what waited for 14 days
+    #[test]
+    fn a_full_mempool_drops_what_pays_least_and_old_ones_go() {
+        let (_, _, p) = setup();
+        let coins = Coins((0..100).map(|k| (outkey(&Hash256([k; 32]), 0), Coin { value: 10_000_000, height: 10, coinbase: false, pegout: false, script: vec![0x51] })).collect(), 200);
+        let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), 1000);
+        let pay = |on: Hash256, value: u64, fee: u64| tx(&[(on, 0)], &[(value - fee, vec![0x51])]);
+        // the poorest, with a child that pays as little; a poor one whose child pays for both; then ever richer ones
+        let poor = mp.accept(p, &pay(Hash256([0; 32]), 10_000_000, 100), &coins).unwrap();
+        let child = mp.accept(p, &pay(poor, 9_999_900, 101), &coins).unwrap();
+        let carried = mp.accept(p, &pay(Hash256([1; 32]), 10_000_000, 102), &coins).unwrap();
+        let carrier = mp.accept(p, &pay(carried, 9_999_898, 50_000), &coins).unwrap();
+        let one = mp.usage / 4;
+        mp.max_usage = one * 20;
+        let rich: Vec<Hash256> = (2..18).map(|k| mp.accept(p, &pay(Hash256([k; 32]), 10_000_000, 200 + k as u64), &coins).unwrap()).collect();
+        assert_eq!((mp.txs.len(), mp.usage), (20, one * 20), "full, and no more than that");
+        // one more: the poorest goes and its child with it, no other
+        let more = mp.accept(p, &pay(Hash256([50; 32]), 10_000_000, 300), &coins).unwrap();
+        assert!(!mp.txs.contains_key(&poor) && !mp.txs.contains_key(&child));
+        assert_eq!(mp.order, [&[carried, carrier][..], &rich, &[more]].concat());
+        assert_eq!((mp.usage, mp.pool.used()), (one * 19, one * 19));
+        assert_eq!(mp.min_fee_now(), (100 + 101) * 1000 / (2 * mp.txs[&more].vsize), "what the poorest and its child paid");
+        // the poorest of all itself: refused; what pays no more than what went is refused at once
+        mp.accept(p, &pay(Hash256([51; 32]), 10_000_000, 301), &coins).unwrap();
+        assert_eq!(mp.accept(p, &pay(Hash256([52; 32]), 10_000_000, 150), &coins).unwrap_err(), "mempool full");
+        assert_eq!((mp.txs.len(), mp.spends(&outkey(&Hash256([52; 32]), 0))), (19, None));
+        assert!(!mp.txs.contains_key(&rich[0]) && mp.txs.contains_key(&rich[1]) && mp.txs.contains_key(&carried));
+        assert_eq!(mp.accept(p, &pay(Hash256([53; 32]), 10_000_000, 202), &coins).unwrap_err(), "mempool min fee not met");
+        assert_eq!(mp.txs.len(), 19);
+        mp.accept(p, &pay(Hash256([53; 32]), 10_000_000, 302), &coins).unwrap();
+        // a block makes room: whoever pays the least anybody may pay is welcome again
+        let had: Vec<Tx> = mp.order[15..].iter().map(|id| mp.txs[id].tx.clone()).collect();
+        mp.block_connected(&had);
+        let last = mp.accept(p, &pay(Hash256([54; 32]), 10_000_000, 100), &coins).unwrap();
+        assert_eq!((mp.min_fee_now(), mp.txs.len(), mp.order.last()), (1000, 16, Some(&last)));
+        // 14 days: gone with the next block, with what builds on it
+        let old = rich[2];
+        mp.txs.get_mut(&old).unwrap().time = now() - EXPIRES - 1;
+        mp.txs.get_mut(&rich[1]).unwrap().time = now() - EXPIRES + 60;
+        mp.block_connected(&[]);
+        assert!(!mp.txs.contains_key(&old) && mp.txs.contains_key(&rich[1]) && mp.order.len() == 15);
+        // a pure MWEB transaction pays for 100 a unit of its weight, not for nothing
+        assert_eq!(room(0, Some(&MwInfo { kernels: vec![], spent: vec![], outputs: vec![], weight: 39, only: true })), 3_900);
+    }
+
+    /// A full block out of a full mempool: one pass through the order, not one for each transaction
+    #[test]
+    fn a_big_block_leaves_a_big_mempool_in_no_time() {
+        let (mut mp, _, _) = setup();
+        let mut txs = Vec::new();
+        for i in 0..100_000u32 {
+            let mut on = [7; 32];
+            on[..4].copy_from_slice(&i.to_le_bytes());
+            let t = Tx::parse(&tx(&[(Hash256(on), 0)], &[(1, vec![0x51])])).unwrap();
+            mp.spent_by.insert(outkey(&Hash256(on), 0), t.txid);
+            mp.order.push(t.txid);
+            if i % 10 == 0 {
+                txs.push(t.clone());
+            }
+            mp.txs.insert(t.txid, MemTx { tx: t, fee: 1, vsize: 60, time: now(), mweb: None, memory: 0 });
+        }
+        let t = Instant::now();
+        mp.block_connected(&txs);
+        assert_eq!((mp.txs.len(), mp.order.len()), (90_000, 90_000));
+        assert!(t.elapsed().as_millis() < 1_000, "{:?}", t.elapsed());
+    }
+
+    /// The index is read after the mempool: whatever a block did in between, a coin counts once and a spent one never looks
+    /// free
+    #[test]
+    fn a_moment_of_the_mempool_fits_an_index_read_later() {
+        let (mut mp, coins, p) = setup();
+        // a pays me and someone else; b spends what a paid me and pays me again
+        let a = mp.accept(p, &tx(&[(Hash256([1; 32]), 0)], &[(5_000_000, vec![0x51]), (4_000_000, vec![0x52])]), &coins).unwrap();
+        let b = mp.accept(p, &tx(&[(a, 0)], &[(4_900_000, vec![0x51])]), &coins).unwrap();
+        let (coin, a0, b0, free) = (outkey(&Hash256([1; 32]), 0), outkey(&a, 0), outkey(&b, 0), outkey(&Hash256([9; 32]), 0));
+        let with = |index: [OutKey; 2]| mp.moment(&|s| (s == [0x51]).then_some(3)).with(index.into_iter());
+        // no block in between: the index has the coin a spends
+        assert_eq!(with([coin, free]), (HashSet::from([coin]), vec![(3, b0, 4_900_000)]));
+        // a is in a block now: what it paid me is there, and b spends it
+        assert_eq!(with([a0, free]), (HashSet::from([a0]), vec![(3, b0, 4_900_000)]));
+        // both are in a block: mine is in the index and not waiting any more
+        assert_eq!(with([b0, free]), (HashSet::new(), vec![]));
+        // nothing waits
+        let (empty, _, _) = setup();
+        assert_eq!(empty.moment(&|_| Some(0)).with([coin, free].into_iter()), (HashSet::new(), vec![]));
     }
 
     #[test]
@@ -737,8 +1403,11 @@ mod mweb_tests {
         }
     }
     /// the MWEB coins: the inputs' own (commitment, Ko), as the index would have them
-    struct Mw(HashMap<[u8; 32], ([u8; 33], [u8; 33])>);
+    struct Mw(HashMap<[u8; 32], ([u8; 33], [u8; 33])>, std::sync::atomic::AtomicU32);
     impl MwebCoins for Mw {
+        fn height(&self) -> u32 {
+            self.1.load(std::sync::atomic::Ordering::SeqCst)
+        }
         fn mweb_coin(&self, id: &[u8; 32]) -> Option<([u8; 33], [u8; 33])> {
             self.0.get(id).copied()
         }
@@ -758,7 +1427,7 @@ mod mweb_tests {
                 }
             }
         }
-        mp.set_mweb(Arc::new(Mw(m)));
+        mp.set_mweb(Arc::new(Mw(m, 200.into())));
         let mut c = HashMap::new();
         c.insert(outkey(&Hash256([7; 32]), 0), Coin { value: 30_000_000, height: 10, coinbase: false, pegout: false, script: vec![0x51] });
         (mp, Coins(c))
@@ -776,7 +1445,7 @@ mod mweb_tests {
         let (mut mp, coins) = setup(true);
         let id = mp.accept(p, &only(&mw), &coins).unwrap();
         assert_eq!(id.0, chaind_mwebzkp::mweb_txid(&mw));
-        assert_eq!(mp.txs[&id].fee, 3_900);
+        assert_eq!((mp.txs[&id].fee, mp.txs[&id].vsize), (3_900, 0), "it takes no room in the block's own part");
         assert_eq!(mp.accept(p, &only(&mw), &coins).unwrap_err(), "txn-already-in-mempool");
         // the same coin spent again (the peg-out spends it too): conflict
         assert_eq!(mp.accept(p, &only(&load("js-pegout.hex")), &coins).unwrap_err(), "txn-mempool-conflict");
@@ -787,6 +1456,46 @@ mod mweb_tests {
         let mut bad = mw.clone();
         bad[64 + 1 + 1 + 32 + 33 + 33 + 33 + 5] ^= 1;
         assert!(mp.accept(p, &only(&bad), &coins).is_err());
+    }
+
+    /// After a start (or a reorg) an MWEB transaction is checked when the MWEB index is where the coins are, not before; what
+    /// may build on it waits with it, everything else is there at once
+    #[test]
+    fn what_has_an_mweb_part_comes_back_after_the_mweb_index() {
+        let p = &arcade_chain::params::LITECOIN_REGTEST;
+        let (mut mp, mut coins) = setup(true);
+        let pay = |on: [u8; 32], value: u64| {
+            let out = [&value.to_le_bytes()[..], &[1, 0x51]].concat();
+            [&[2, 0, 0, 0, 1][..], &on, &[0; 5], &[0xfe, 0xff, 0xff, 0xff, 1], &out, &[0; 4]].concat()
+        };
+        let mw = mp.accept(p, &only(&load("js-mweb-to-mweb.hex")), &coins).unwrap();
+        let plain = mp.accept(p, &pay([7; 32], 29_000_000), &coins).unwrap();
+        coins.0.insert(outkey(&Hash256([8; 32]), 0), Coin { value: 9_000_000, height: 10, coinbase: false, pegout: false, script: vec![0x51] });
+        let orphan = mp.accept(p, &pay([8; 32], 8_000_000), &coins).unwrap();
+        coins.0.remove(&outkey(&Hash256([8; 32]), 0));
+        let file = std::env::temp_dir().join(format!("chaind-mempool-mweb-{}", std::process::id()));
+        assert_eq!(mp.save(&file).unwrap(), 3);
+        let (mut new, _) = setup(true);
+        let at = Arc::new(Mw(HashMap::new(), 199.into()));
+        let real = new.mweb.take().unwrap();
+        new.set_mweb(at.clone());
+        new.load(p, &file).unwrap();
+        let soon = Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(new.bring_back(p, &coins, soon), (false, Some((1, 1, 2))));
+        assert_eq!(new.order, vec![plain]);
+        // that is enough for the fees; nobody is asked for the others, and the file stays for them
+        assert!(new.loaded() && new.comes(&mw) && new.comes(&orphan) && file.exists());
+        assert_eq!(new.bring_back(p, &coins, soon), (false, None));
+        assert_eq!(new.save(&file).unwrap(), 3, "a stop now loses none");
+        // the MWEB index is there
+        new.set_mweb(real);
+        assert_eq!(new.bring_back(p, &coins, soon), (false, Some((1, 2, 0))));
+        assert_eq!(new.order, vec![plain, mw]);
+        assert!(!new.comes(&orphan) && !file.exists());
+        // ... with a block that has it: not taken again
+        let (mut new, _) = setup(false);
+        new.comes_back(mw, only(&load("js-mweb-to-mweb.hex")), now(), true);
+        assert_eq!(new.bring_back(p, &coins, soon), (false, Some((0, 1, 0))));
     }
 
     /// GetTransactionWeight: a peg-out output counts as a CTxOut x 4 at the relay rate, on top of 100 per weight

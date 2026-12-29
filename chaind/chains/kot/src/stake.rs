@@ -355,6 +355,28 @@ struct StakeCoin {
     script: Vec<u8>,
 }
 
+/// The block for a hit, and why it may not be sent (None: it passed every check). A stake is never lost for a
+/// transaction: if the block with `txs` cannot be made or does not pass, it is made again without them.
+fn make_and_check(
+    txs: &[Tx], fees: u64, make: impl Fn(&[Tx], u64) -> Result<Built, String>, check: impl Fn(&Built, &[Tx], u64) -> Result<(), String>, say: impl Fn(&str),
+) -> (Result<Built, String>, Option<String>) {
+    let once = |txs: &[Tx], fees: u64| {
+        let built = make(txs, fees);
+        let why = match &built {
+            Ok(b) => check(b, txs, fees).err(),
+            Err(e) => Some(e.clone()),
+        };
+        (built, why)
+    };
+    match once(txs, fees) {
+        (_, Some(e)) if !txs.is_empty() => {
+            say(&format!("{e}; built again without transactions"));
+            once(&[], 0)
+        }
+        made => made,
+    }
+}
+
 struct Hit {
     slot: u32,
     coin: OutPoint,
@@ -642,39 +664,20 @@ impl Staker {
                     }
                     Ok(())
                 };
-                let mut built = make(&txs, fees);
-                let mut checked = match (&built, can_sign) {
-                    (Ok(b), true) => match check(b, &txs, fees) {
-                        Ok(()) => true,
-                        Err(e) if !txs.is_empty() => {
-                            // never lose the stake for a transaction: the block goes without them
-                            self.say(&format!("block {height}: {e}; built again without transactions"));
-                            built = make(&[], 0);
-                            match &built {
-                                Ok(b) => match check(b, &[], 0) {
-                                    Ok(()) => true,
-                                    Err(e) => {
-                                        n_refused += 1;
-                                        self.say(&format!("block {height}: our own check REFUSED it, not sent: {e}"));
-                                        false
-                                    }
-                                },
-                                Err(_) => false,
-                            }
-                        }
-                        Err(e) => {
-                            n_refused += 1;
-                            self.say(&format!("block {height}: our own check REFUSED it, not sent: {e}"));
-                            false
-                        }
-                    },
-                    _ => false,
+                let (built, refused) = if can_sign {
+                    make_and_check(&txs, fees, make, check, |e| self.say(&format!("block {height}: {e}")))
+                } else {
+                    (make(&[], 0), None)
                 };
+                if let (Ok(_), Some(e)) = (&built, &refused) {
+                    n_refused += 1;
+                    self.say(&format!("block {height}: our own check REFUSED it, not sent: {e}"));
+                }
+                let checked = can_sign && built.is_ok() && refused.is_none();
                 let carried = built.as_ref().ok().and_then(|b| Block::parse_with(&b.raw, &p.format).ok()).map(|b| b.txs.len().saturating_sub(2)).unwrap_or(0);
                 if checked && carried > 0 {
                     self.say(&format!("block {height}: carries {carried} transaction(s), fees {} KOT to the stake", fees as f64 / 1e8));
                 }
-                checked &= built.is_ok();
                 let what = match (&built, checked) {
                     (Err(e), _) => format!("not built: {e}"),
                     (Ok(_), true) => "built, signed, passed every check".to_string(),
@@ -802,6 +805,33 @@ mod tests {
         let late = [some_tx(time + 1, 3)];
         let b2 = build(p, 0x2000_0000, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, &txid, 3, v, &script, Some((&sk, &pk)), &late, 0).unwrap();
         assert!(verify(p, &b2.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v, &script, 0, &pk, &late, 0).is_err());
+    }
+
+    #[test]
+    fn a_stake_is_not_lost_for_a_transaction() {
+        let sk = SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+        let time = 1_800_000_000 & !STAKE_TIMESTAMP_MASK;
+        let script = p2pk(&pk);
+        let made = |txs: &[Tx], fees: u64| build(&KOTIA_MAIN, 0x2000_0000, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, &sha256d(&script), 3, 123_456_789, &script, Some((&sk, &pk)), txs, fees);
+        let carried = |b: Result<Built, String>| Block::parse_with(&b.unwrap().raw, &KOTIA_MAIN.format).unwrap().txs.len() - 2;
+        let (txs, said) = ([some_tx(time, 1)], std::cell::RefCell::new(Vec::new()));
+        let say = |s: &str| said.borrow_mut().push(s.to_string());
+        let ok = |_: &Built, _: &[Tx], _: u64| Ok(());
+        let (b, why) = make_and_check(&txs, 5, made, ok, say);
+        assert_eq!((carried(b), why, said.take().len()), (1, None, 0));
+        // it cannot be made with them (the signer refuses one), or does not pass with them: without, and it says so
+        let signer = |txs: &[Tx], fees: u64| if txs.is_empty() { made(txs, fees) } else { Err("signer: refused".to_string()) };
+        let (b, why) = make_and_check(&txs, 5, signer, ok, say);
+        assert_eq!((carried(b), why, said.take()), (0, None, vec!["signer: refused; built again without transactions".to_string()]));
+        let index = |_: &Built, txs: &[Tx], _: u64| if txs.is_empty() { Ok(()) } else { Err("index: refused".to_string()) };
+        let (b, why) = make_and_check(&txs, 5, made, index, say);
+        assert_eq!((carried(b), why, said.take().len()), (0, None, 1));
+        // what fails without transactions too is not sent
+        let (b, why) = make_and_check(&txs, 5, made, |_: &Built, _: &[Tx], _: u64| Err("no".to_string()), say);
+        assert_eq!((carried(b), why), (0, Some("no".to_string())));
+        let (b, why) = make_and_check(&[], 0, |_: &[Tx], _: u64| Err("no signer".to_string()), ok, say);
+        assert!(b.is_err() && why.is_some());
     }
 
     #[test]

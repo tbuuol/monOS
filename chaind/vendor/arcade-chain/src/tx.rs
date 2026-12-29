@@ -31,6 +31,13 @@ pub struct TxOut {
     pub script_pubkey: Vec<u8>,
 }
 
+impl TxOut {
+    /// PPCoin's empty output (CTxOut::IsEmpty): no value and no script.
+    pub fn is_empty(&self) -> bool {
+        self.value == 0 && self.script_pubkey.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tx {
     pub version: i32,
@@ -59,8 +66,7 @@ impl Tx {
         !self.inputs.is_empty()
             && !self.inputs[0].prevout.is_null()
             && self.outputs.len() >= 2
-            && self.outputs[0].value == 0
-            && self.outputs[0].script_pubkey.is_empty()
+            && self.outputs[0].is_empty()
     }
 
     /// Whether serialized transaction bytes are a Litecoin HogEx (the MWEB flag in the extended

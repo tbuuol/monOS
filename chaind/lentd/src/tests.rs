@@ -227,11 +227,13 @@ fn a_chain_comes_in_packs_from_good_and_bad_arcades_and_is_the_same_as_written_b
     assert_eq!(c.store.idx.env.tables().iter().filter(|t| *t == "amounts").count(), 0, "no amounts on a borrowed chain");
     // the note's rows: only the last KEEP blocks
     assert_eq!(rows(&p)[2].1.len(), KEEP as usize);
-    // who named other ids or sent a wrong block is not asked any more, and gave nothing
+    // who named other ids or sent a wrong block is not asked any more
     let left: Vec<String> = c.lender.sharers().into_iter().map(|s| s.peer).collect();
     assert!(!left.contains(&"other".into()) && !left.contains(&"bad".into()), "{left:?}");
     assert!(left.contains(&"h1".into()) && left.contains(&"small".into()));
-    assert!(w.blocks_from.lock().unwrap()["h1"] > 0 && !w.blocks_from.lock().unwrap().contains_key("other"));
+    // ("other" may be asked for blocks of the first pack while its ids are still on the way: every block is checked
+    // against the id most arcades name)
+    assert!(w.blocks_from.lock().unwrap()["h1"] > 0);
     let s = c.status();
     assert_eq!((s["height"].clone(), s["top"].clone(), s["pct"].clone(), s["state"].clone()), (json!(2650), json!(2650), json!(100.0), json!("done")));
     assert!(s["agree"].as_u64().unwrap() >= 3);
@@ -423,4 +425,64 @@ fn a_sample_of_real_blocks_passes() {
     }
     println!("{n} blocks with {txs} transactions pass, {} do not: {:?}", bad.len(), &bad[..bad.len().min(20)]);
     assert!(bad.is_empty() && n > 0);
+}
+
+/// What the arcades we are linked to send today, against everything that is asked of a block that comes (it asks each of them
+/// three times a chain, slowly: they answer 10 questions a minute, the services' own are among them):
+/// REAL_MESH=/run/meshd/ext.sock REAL_NETS=dgb,doge,main, run by hand before the checks become stricter
+#[test]
+#[ignore]
+fn what_the_linked_arcades_send_is_whole() {
+    let m = crate::mesh::Mesh::new(&std::env::var("REAL_MESH").unwrap());
+    let run = m.clone();
+    std::thread::spawn(move || run.run());
+    // (their offers come at once, how far away they are every 15 s)
+    std::thread::sleep(Duration::from_secs(20));
+    let ask = |peer: &str, net: &str, calls: &[Call]| {
+        std::thread::sleep(Duration::from_secs(8));
+        m.ask(peer, net, calls)
+    };
+    let mut bad = 0;
+    for net in std::env::var("REAL_NETS").unwrap().split(',') {
+        let (_, name, p) = crate::known(net).unwrap();
+        let all = m.sharers(net);
+        println!("{name}: {} arcades share it", all.len());
+        for s in all {
+            let calls: Vec<Call> = (s.height - 25..s.height - 5).map(|h| ("getblockhash", json!([h]))).collect();
+            let ids: Vec<String> = match ask(&s.peer, net, &calls) {
+                Ok(v) => v.iter().filter_map(|a| a["r"].as_str().map(String::from)).collect(),
+                Err(e) => {
+                    println!("  {}: {e}", &s.peer[..12]);
+                    continue;
+                }
+            };
+            let (mut n, mut witness, mut commits) = (0, 0, 0);
+            for part in ids.chunks(10) {
+                let calls: Vec<Call> = part.iter().map(|id| ("getblock", json!([id, 0]))).collect();
+                let blocks = ask(&s.peer, net, &calls).unwrap_or_else(|e| {
+                    println!("  {}: {e}", &s.peer[..12]);
+                    Vec::new()
+                });
+                for (id, b) in part.iter().zip(blocks) {
+                    let Some(raw) = b["r"].as_str().and_then(|x| hex::decode(x).ok()) else {
+                        println!("  {} {id}: {b}", &s.peer[..12]);
+                        continue;
+                    };
+                    match crate::check::block(p, &raw, &Hash256::from_hex(id).unwrap()) {
+                        Ok(b) => {
+                            n += 1;
+                            witness += b.txs[1..].iter().any(Tx::has_witness) as u32;
+                            commits += b.txs[0].outputs.iter().any(|o| o.script_pubkey.starts_with(&[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed])) as u32;
+                        }
+                        Err(e) => {
+                            bad += 1;
+                            println!("  {} {id}: {e}", &s.peer[..12]);
+                        }
+                    }
+                }
+            }
+            println!("  {} (block {}): {n} of {} pass, {commits} of them name their witnesses, {witness} carry some", &s.peer[..12], s.height, ids.len());
+        }
+    }
+    assert_eq!(bad, 0);
 }

@@ -24,11 +24,35 @@ struct Running {
     handles: Vec<JoinHandle<()>>,
     /// the RPC cookie file: removed when the chain has stopped (as Core does)
     cookie: Option<PathBuf>,
+    /// what waits for a block, and the file it goes to when the chain has stopped (as Core's mempool.dat)
+    mempool: Arc<std::sync::Mutex<Mempool>>,
+    mempool_file: PathBuf,
 }
 
 impl Running {
     fn finished(&self) -> bool {
         self.handles.iter().all(|h| h.is_finished())
+    }
+
+    /// The state and what waits for a block, onto the disk
+    fn persist(&self) {
+        self.chain.persist();
+        match self.mempool.lock().unwrap_or_else(|e| e.into_inner()).save(&self.mempool_file) {
+            Ok(n) => log(&self.entry.name, &format!("mempool: {n} transactions kept for the next start")),
+            Err(why) => log(&self.entry.name, &format!("mempool: not kept: {why}")),
+        }
+    }
+
+    /// Its threads have all ended
+    fn close(self) {
+        self.persist();
+        for h in self.handles {
+            let _ = h.join();
+        }
+        if let Some(c) = &self.cookie {
+            let _ = std::fs::remove_file(c);
+        }
+        log(&self.entry.name, "stopped");
     }
 }
 
@@ -62,11 +86,18 @@ impl Engine {
         let blocks_dir = conf.get("blocks_dir").map(PathBuf::from).unwrap_or_else(|| dir.clone());
         let progress = Arc::new(Progress::default());
         let chain = Chain::open(&e.name, params, &blocks_dir, &conf, self.pool.clone(), self.slot.clone(), progress.clone())?;
-        let mempool = Arc::new(std::sync::Mutex::new(Mempool::new(&e.name, self.pool.clone(), min_fee)));
+        let mut mempool = Mempool::new(&e.name, self.pool.clone(), min_fee);
+        let mempool_file = dir.join("mempool.dat");
+        match mempool.load(params, &mempool_file) {
+            Ok(0) => {}
+            Ok(n) => log(&e.name, &format!("mempool: {n} transactions of the last stop are checked again")),
+            Err(why) => log(&e.name, &format!("mempool: {why}")),
+        }
+        let mempool = Arc::new(std::sync::Mutex::new(mempool));
         let blocks_out = Arc::new(crate::module::BlockOut::default());
         let view = ChainView { chain: e.name.clone(), params, dir: dir.clone(), store: chain.store.clone(), progress: progress.clone(), mem: self.pool.clone(), mempool: mempool.clone(), blocks_out: blocks_out.clone() };
         let handles = chain.spawn();
-        let mut r = Running { entry: e.clone(), chain: chain.clone(), progress: progress.clone(), handles, cookie: None };
+        let mut r = Running { entry: e.clone(), chain: chain.clone(), progress: progress.clone(), handles, cookie: None, mempool: mempool.clone(), mempool_file };
         // what fails from here on: the threads already running go to `closing` (they must end before the same
         // files are opened again)
         let fail = |this: &mut Engine, r: Running, why: String| {
@@ -224,15 +255,8 @@ impl Engine {
             while i < self.closing.len() {
                 if self.closing[i].finished() {
                     let r = self.closing.remove(i);
-                    for h in r.handles {
-                        let _ = h.join();
-                    }
                     self.pool.forget(&r.entry.name);
-                    r.chain.persist();
-                    if let Some(c) = &r.cookie {
-                        let _ = std::fs::remove_file(c);
-                    }
-                    log(&r.entry.name, "stopped");
+                    r.close();
                 } else {
                     i += 1;
                 }
@@ -258,15 +282,7 @@ impl Engine {
             let mut i = 0;
             while i < self.closing.len() {
                 if self.closing[i].finished() {
-                    let r = self.closing.remove(i);
-                    for h in r.handles {
-                        let _ = h.join();
-                    }
-                    r.chain.persist();
-                    if let Some(c) = &r.cookie {
-                        let _ = std::fs::remove_file(c);
-                    }
-                    log(&r.entry.name, "stopped");
+                    self.closing.remove(i).close();
                 } else {
                     i += 1;
                 }
@@ -274,7 +290,7 @@ impl Engine {
             std::thread::sleep(Duration::from_millis(200));
         }
         for r in &self.closing {
-            r.chain.persist();
+            r.persist();
             log(&r.entry.name, "threads still busy (a peer read); state written");
         }
     }

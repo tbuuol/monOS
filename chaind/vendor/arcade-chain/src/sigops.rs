@@ -24,7 +24,7 @@ pub const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 
 /// CScript::GetOp: the next opcode at `*pc` and its pushed bytes (empty for non-push opcodes);
 /// None at the end or when a push runs past it.
-fn get_op<'a>(s: &'a [u8], pc: &mut usize) -> Option<(u8, &'a [u8])> {
+pub(crate) fn get_op<'a>(s: &'a [u8], pc: &mut usize) -> Option<(u8, &'a [u8])> {
     let op = *s.get(*pc)?;
     *pc += 1;
     if op > OP_PUSHDATA4 {

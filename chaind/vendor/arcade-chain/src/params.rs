@@ -52,12 +52,22 @@ pub struct ValueRules {
 
 /// [`Block::check`], except for the chain's genesis block: Core never checks that one (it is built
 /// in), and some chains' genesis breaks rules every later block keeps (Luckycoin's coinbase script
-/// is over 100 bytes). The genesis is known by its hash, checked against the params.
+/// is over 100 bytes). The genesis is known by its hash, checked against the params. Then what the
+/// block's hash does not cover ([`crate::block::Block::check_uncovered`]), and what the chain asks
+/// besides ([`BlockRules::block_check`]).
 pub fn check_block_body(params: &ChainParams, b: &crate::block::Block) -> Result<(), crate::block::BlockError> {
     if b.hash() == params.genesis_hash() {
         return Ok(());
     }
-    b.check_with(params.coinbase_script_max)
+    b.check_with(params.coinbase_script_max)?;
+    let br = params.block_rules;
+    let segwit = br.is_some_and(|r| (r.script_flags)(b.coinbase_height().unwrap_or(0)) & SCRIPT_WITNESS != 0);
+    let mweb = if params.format.mweb { br.and_then(|r| r.mweb_from) } else { Some(u32::MAX) };
+    b.check_uncovered(segwit, mweb)?;
+    match br.and_then(|r| r.block_check) {
+        Some(f) => f(b).map_err(crate::block::BlockError::Chain),
+        None => Ok(()),
+    }
 }
 
 /// Script flags, as libbitcoinconsensus (and Core's interpreter) number them.
@@ -86,6 +96,9 @@ pub struct BlockRules {
     pub script_flags: fn(u32) -> u32,
     /// From this height the coinbase script starts with the height (BIP34).
     pub bip34_height: u32,
+    /// From this height every block carries Litecoin's MWEB extension block, and its last transaction is the
+    /// HogEx. None: a chain without MWEB, or one whose start is not a fixed height (regtest).
+    pub mweb_from: Option<u32>,
     /// The lowest version a block at `height` may carry: its base version (nVersion % 256) on a
     /// chain with AuxPoW, the whole nVersion on the others (see [`rule_version`]).
     pub min_version: fn(u32) -> i32,
@@ -102,6 +115,10 @@ pub struct BlockRules {
     /// A chain's own version rule besides the floor (Bellscoin's base-version mask, Junkcoin's
     /// version bits), on the whole nVersion at a height; the reason when it fails.
     pub version_rule: Option<fn(u32, i32) -> Result<(), String>>,
+    /// What a chain asks of a block by itself besides [`crate::block::Block::check`], before it is
+    /// stored; the reason when it fails (Kotia: its signature). This library verifies no
+    /// signatures: whoever can puts it into the parameters it runs the chain with.
+    pub block_check: Option<fn(&crate::block::Block) -> Result<(), String>>,
     /// Whether libbitcoinconsensus can run the chain's scripts (not Kotia's: its transactions
     /// carry a time, which its signatures hash too).
     pub scripts: bool,
@@ -456,12 +473,14 @@ pub const PEPECOIN_VALUE_RULES: ValueRules = ValueRules {
 pub const PEPECOIN_BLOCK_RULES: BlockRules = BlockRules {
     script_flags: |h| SCRIPT_P2SH | if h >= 1000 { SCRIPT_DERSIG | SCRIPT_CHECKLOCKTIMEVERIFY } else { 0 },
     bip34_height: 1000,
+    mweb_from: None,
     min_version: |h| if h >= 1000 { 4 } else { 0 },
     max_block_size: 1_000_000,
     max_block_weight: 4_000_000,
     max_sigops: 20_000,
     sighash_prefix: no_sighash_prefix,
     version_rule: None,
+    block_check: None,
     scripts: true,
     enforced: true,
 };
@@ -470,12 +489,14 @@ pub const PEPECOIN_BLOCK_RULES: BlockRules = BlockRules {
 pub const PEPECOIN_REGTEST_BLOCK_RULES: BlockRules = BlockRules {
     script_flags: |h| SCRIPT_P2SH | if h >= 1251 { SCRIPT_DERSIG } else { 0 } | if h >= 1351 { SCRIPT_CHECKLOCKTIMEVERIFY } else { 0 },
     bip34_height: 100_000_000,
+    mweb_from: None,
     min_version: |h| if h >= 1351 { 4 } else if h >= 1251 { 3 } else { 0 },
     max_block_size: 1_000_000,
     max_block_weight: 4_000_000,
     max_sigops: 20_000,
     sighash_prefix: no_sighash_prefix,
     version_rule: None,
+    block_check: None,
     scripts: true,
     enforced: true,
 };
@@ -499,6 +520,7 @@ pub const DOGECOIN_VALUE_RULES: ValueRules = ValueRules {
 pub const DOGECOIN_BLOCK_RULES: BlockRules = BlockRules {
     script_flags: |h| SCRIPT_P2SH | if h >= 1_034_383 { SCRIPT_DERSIG } else { 0 } | if h >= 3_464_751 { SCRIPT_CHECKLOCKTIMEVERIFY } else { 0 },
     bip34_height: 1_034_383,
+    mweb_from: None,
     min_version: |h| if h >= 3_464_751 { 4 } else if h >= 1_034_383 { 3 } else { 0 },
     max_block_size: 1_000_000,
     max_block_weight: 4_000_000,
@@ -506,6 +528,7 @@ pub const DOGECOIN_BLOCK_RULES: BlockRules = BlockRules {
     // Not yet: until the MiniPC's replay of Dogecoin's whole history finds no block breaking them.
     sighash_prefix: no_sighash_prefix,
     version_rule: None,
+    block_check: None,
     scripts: true,
     enforced: false,
 };
@@ -526,12 +549,14 @@ pub const FLOPCOIN_VALUE_RULES: ValueRules = ValueRules {
 pub const FLOPCOIN_BLOCK_RULES: BlockRules = BlockRules {
     script_flags: |h| SCRIPT_P2SH | if h >= 101 { SCRIPT_DERSIG } else { 0 } | if h >= 111_000 { SCRIPT_CHECKLOCKTIMEVERIFY } else { 0 },
     bip34_height: 100,
+    mweb_from: None,
     min_version: |h| if h >= 111_000 { 4 } else if h >= 101 { 3 } else { 0 },
     max_block_size: 1_000_000,
     max_block_weight: 4_000_000,
     max_sigops: 20_000,
     sighash_prefix: no_sighash_prefix,
     version_rule: None,
+    block_check: None,
     scripts: true,
     enforced: false,
 };
@@ -551,12 +576,14 @@ pub const SHIBACOIN_VALUE_RULES: ValueRules = ValueRules {
 pub const SHIBACOIN_BLOCK_RULES: BlockRules = BlockRules {
     script_flags: |h| SCRIPT_P2SH | if h >= 1000 { SCRIPT_DERSIG | SCRIPT_CHECKLOCKTIMEVERIFY } else { 0 },
     bip34_height: 1000,
+    mweb_from: None,
     min_version: |h| if h >= 1000 { 4 } else { 0 },
     max_block_size: 1_000_000,
     max_block_weight: 4_000_000,
     max_sigops: 20_000,
     sighash_prefix: no_sighash_prefix,
     version_rule: None,
+    block_check: None,
     scripts: true,
     enforced: false,
 };
@@ -577,12 +604,14 @@ pub const LUCKYCOIN_VALUE_RULES: ValueRules = ValueRules {
 pub const LUCKYCOIN_BLOCK_RULES: BlockRules = BlockRules {
     script_flags: |h| SCRIPT_P2SH | if h >= 95_551 { SCRIPT_DERSIG | SCRIPT_CHECKLOCKTIMEVERIFY } else { 0 },
     bip34_height: 95_551,
+    mweb_from: None,
     min_version: |h| if h >= 95_551 { 4 } else { 0 },
     max_block_size: 1_000_000,
     max_block_weight: 4_000_000,
     max_sigops: 20_000,
     sighash_prefix: crate::luckycoin::sighash_prefix,
     version_rule: None,
+    block_check: None,
     scripts: true,
     enforced: true,
 };
@@ -616,6 +645,7 @@ pub const BITCOIN_BLOCK_RULES: BlockRules = BlockRules {
         f
     },
     bip34_height: 227_931,
+    mweb_from: None,
     min_version: |h| match h {
         388_381.. => 4,
         363_725.. => 3,
@@ -627,6 +657,7 @@ pub const BITCOIN_BLOCK_RULES: BlockRules = BlockRules {
     max_sigops: 20_000,
     sighash_prefix: no_sighash_prefix,
     version_rule: None,
+    block_check: None,
     scripts: true,
     enforced: false,
 };
@@ -821,6 +852,7 @@ pub const LITECOIN_BLOCK_RULES: BlockRules = BlockRules {
         f
     },
     bip34_height: 710_000,
+    mweb_from: Some(2_265_984),
     min_version: |h| match h {
         1_201_536.. => 0x2000_0000,
         918_684.. => 4,
@@ -833,6 +865,7 @@ pub const LITECOIN_BLOCK_RULES: BlockRules = BlockRules {
     max_sigops: 20_000,
     sighash_prefix: no_sighash_prefix,
     version_rule: None,
+    block_check: None,
     scripts: true,
     enforced: false,
 };
@@ -847,6 +880,7 @@ pub const LITECOIN_TEST_BLOCK_RULES: BlockRules = BlockRules {
         f
     },
     bip34_height: 76,
+    mweb_from: Some(2_215_584),
     min_version: |h| match h {
         6_048.. => 0x2000_0000,
         76.. => 4,
@@ -1656,6 +1690,7 @@ pub static LITECOIN_REGTEST: ChainParams = ChainParams {
             f
         },
         bip34_height: 500,
+        mweb_from: None,
         min_version: |_| 0x2000_0000,
         enforced: true,
         ..LITECOIN_BLOCK_RULES
@@ -2002,6 +2037,17 @@ mod tests {
 
     fn child(p: &ChainParams, parent: &Header, time: u32, bits: u32) -> Header {
         Header { version: 1, prev: p.block_id(parent), merkle_root: Hash256::ZERO, time, bits, nonce: 0 }
+    }
+
+    #[test]
+    fn mweb_starts_only_where_the_format_has_it() {
+        for p in ALL_CHAINS {
+            let from = p.block_rules.and_then(|r| r.mweb_from);
+            assert!(from.is_none() || p.format.mweb, "{}", p.key);
+        }
+        assert_eq!(LITECOIN_MAIN.block_rules.unwrap().mweb_from, Some(2_265_984));
+        assert_eq!(LITECOIN_TEST.block_rules.unwrap().mweb_from, Some(2_215_584));
+        assert_eq!(LITECOIN_REGTEST.block_rules.unwrap().mweb_from, None);
     }
 
     #[test]

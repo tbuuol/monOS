@@ -16,7 +16,9 @@
 //! - PegOutCoin = VARINT amount, script (CompactSize + bytes)
 //!
 //! Hashes (libmw Hasher.h): BLAKE3 of the serialized bytes. Output id (Output.h ComputeHash) = BLAKE3(commitment,
-//! sender pubkey, Ko, BLAKE3(message), BLAKE3(range proof), signature). Kernel id = BLAKE3(kernel).
+//! sender pubkey, Ko, BLAKE3(message), BLAKE3(range proof), signature). Kernel id = BLAKE3(kernel). Header hash =
+//! BLAKE3(header): the canonical block names it in the first output of its HogEx. The header's output and leafset root
+//! need the outputs before this block (mmr.rs); its kernel root needs only the block and is checked here.
 
 /// Bytes of a range proof (crypto/RangeProof.h)
 pub const PROOF: usize = 675;
@@ -60,11 +62,15 @@ pub struct Kernel {
     pub lock_height: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MwBlock {
+    /// the header's hash
+    pub hash: [u8; 32],
     pub height: u64,
+    pub output_root: [u8; 32],
+    pub leafset_root: [u8; 32],
+    /// how many outputs there are after this block, on the whole chain
     pub output_mmr: u64,
-    pub kernel_mmr: u64,
     pub inputs: Vec<Input>,
     pub outputs: Vec<Output>,
     pub kernels: Vec<Kernel>,
@@ -174,16 +180,23 @@ fn output(r: &mut R) -> Result<Output, E> {
     Ok(Output { id, commitment, sender, ko, std })
 }
 
-fn kernel(r: &mut R) -> Result<Kernel, E> {
+/// A kernel, and its bytes as Core hashes them: an empty list (peg-outs, extra data) is not written there at all, though
+/// its feature bit is set and its count 0 stands in the block (Kernel.h Serialize; real blocks may have it)
+fn kernel(r: &mut R) -> Result<(Kernel, Vec<u8>), E> {
     let k0 = r.i;
+    let mut empty = Vec::new();
     let features = r.u8()?;
     let fee = if features & 0x01 != 0 { r.varint()? } else { 0 };
     let pegin = if features & 0x02 != 0 { r.varint()? } else { 0 };
     let mut pegouts = Vec::new();
     if features & 0x04 != 0 {
+        let at = r.i;
         for _ in 0..r.count(2)? {
             let amount = r.varint()?;
             pegouts.push((amount, r.bytes()?.to_vec()));
+        }
+        if pegouts.is_empty() {
+            empty.push(at..r.i);
         }
     }
     let lock_height = if features & 0x08 != 0 { Some(r.varint()? as u32) } else { None };
@@ -191,23 +204,32 @@ fn kernel(r: &mut R) -> Result<Kernel, E> {
         r.take(33)?;
     }
     if features & 0x20 != 0 {
-        r.bytes()?;
+        let at = r.i;
+        if r.bytes()?.is_empty() {
+            empty.push(at..r.i);
+        }
     }
     r.take(33 + 64)?; // excess, signature
-    let id = hash(&[&r.b[k0..r.i]]);
-    Ok(Kernel { id, features, fee, pegin, pegouts, lock_height })
+    let raw: Vec<u8> = (k0..r.i).filter(|i| !empty.iter().any(|x| x.contains(i))).map(|i| r.b[i]).collect();
+    Ok((Kernel { id: hash(&[&raw]), features, fee, pegin, pegouts, lock_height }, raw))
 }
 
-/// The bytes after a block's transactions (`Block::extra`). Ok(None): no extension block there.
+/// The bytes after a block's transactions (`Block::extra`). Ok(None): no extension block there. Its kernels are the
+/// ones its header names (kernel root), the rest is the caller's to check (run.rs `whole`).
 pub fn parse(extra: &[u8]) -> Result<Option<MwBlock>, E> {
     let mut r = R { b: extra, i: 0 };
     if extra.is_empty() || r.u8()? == 0 {
         return Ok(None);
     }
+    let h0 = r.i;
     let height = r.varint()?;
-    r.take(32 * 5)?;
+    let output_root = r.arr()?;
+    let kernel_root = r.arr::<32>()?;
+    let leafset_root = r.arr()?;
+    r.take(32 * 2)?; // kernel offset, stealth offset
     let output_mmr = r.varint()?;
     let kernel_mmr = r.varint()?;
+    let head = hash(&[&extra[h0..r.i]]);
     let mut inputs = Vec::new();
     for _ in 0..r.count(1 + 32 + 33 + 33 + 64)? {
         inputs.push(input(&mut r)?);
@@ -217,13 +239,19 @@ pub fn parse(extra: &[u8]) -> Result<Option<MwBlock>, E> {
         outputs.push(output(&mut r)?);
     }
     let mut kernels = Vec::new();
+    let mut tree = crate::mmr::Mmr::default();
     for _ in 0..r.count(1 + 33 + 64)? {
-        kernels.push(kernel(&mut r)?);
+        let (k, raw) = kernel(&mut r)?;
+        tree.add(&raw);
+        kernels.push(k);
     }
     if r.i != extra.len() {
         return Err(format!("MWEB: {} bytes left after the extension block", extra.len() - r.i));
     }
-    Ok(Some(MwBlock { height, output_mmr, kernel_mmr, inputs, outputs, kernels }))
+    if tree.leaves() != kernel_mmr || tree.root() != kernel_root {
+        return Err("MWEB: its kernels are not the ones its header names (bad-blk-mweb)".into());
+    }
+    Ok(Some(MwBlock { hash: head, height, output_root, leafset_root, output_mmr, inputs, outputs, kernels }))
 }
 
 #[cfg(test)]
@@ -267,6 +295,33 @@ mod tests {
         }
         assert!(!m.outputs.is_empty());
         assert!(m.outputs.iter().all(|o| o.std.is_some()));
+        // the HogEx names this very header, and nothing was there before: its roots are those of its own outputs
+        assert_eq!(b.txs.last().unwrap().outputs[0].script_pubkey[2..], m.hash);
+        let mut st = crate::mmr::State::default();
+        assert!(!st.is_after(&m));
+        let n = st.next(&m).unwrap();
+        st.take(n);
+        assert!(st.is_after(&m));
+        assert_eq!(st.outputs.leaves(), m.output_mmr);
+        assert_eq!(st.unspent(), m.outputs.len());
+    }
+
+    /// Kernel.h: a feature bit whose list is empty. The count 0 stands in the block, not in what is hashed.
+    #[test]
+    fn an_empty_list_of_a_kernel_is_not_hashed() {
+        let tail = [5u8; 33 + 64];
+        let raw = [&[0x01 | 0x04 | 0x20, 7][..], &[0], &[0], &tail].concat();
+        let mut r = R { b: &raw, i: 0 };
+        let (k, h) = kernel(&mut r).unwrap();
+        assert_eq!(r.i, raw.len());
+        assert_eq!(h, [&[0x01 | 0x04 | 0x20, 7][..], &tail].concat());
+        assert_eq!((k.id, k.fee, k.pegouts.len()), (hash(&[&h]), 7, 0));
+        // lists with something in them, and the lists not asked for
+        let raw = [&[0x04 | 0x20][..], &[1, 9, 2, 0x51, 0x52], &[1, 3], &tail].concat();
+        let (k, h) = kernel(&mut R { b: &raw, i: 0 }).unwrap();
+        assert_eq!((h, k.pegouts), (raw, vec![(9, vec![0x51, 0x52])]));
+        let raw = [&[0][..], &tail].concat();
+        assert_eq!(kernel(&mut R { b: &raw, i: 0 }).unwrap().1, raw);
     }
 
     #[test]

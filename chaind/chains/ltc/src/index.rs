@@ -17,14 +17,16 @@
 //!         "amounts"      -> set when the index was made with `amounts` from block 0 (an older one needs a rebuild)
 //!
 //! `out` stays because an input names only an outpoint: it points at the owner, small; the owner's UTXOs are in `addr`.
-//! The index run reads the raw blocks the core has put on disk and never touches the network. Every block is checked
-//! against the coin and block rules (amounts, maturity, lock times, sizes: `chaind_core::consensus`); the scripts are
-//! run for the blocks above the height at which the chain went Live. The history under it is not run (its proof of
-//! work is trusted, as with assume-valid; chaind 0.1's staged index did the same).
+//! The index run reads the raw blocks the core has put on disk and never touches the network. Where the chain's parameters
+//! enforce them (Pepecoin's testnet), every block is checked against the coin and block rules (amounts, maturity, lock
+//! times, sizes: `chaind_core::consensus`), and the scripts are run for the blocks above the height at which the chain went
+//! Live. The history under it is not run (its proof of work is trusted, as with assume-valid; chaind 0.1's staged index did
+//! the same). Litecoin and Bitcoin do not enforce them: there chain.conf says what happens with a new block (rules.rs).
 
 use crate::owner::{owner_of, script_of_owner, Owner, OTHER, OWNER_LEN};
+use crate::rules::{Mode, Report};
 use arcade_chain::{Block, Hash256, Tx};
-use chaind_core::consensus::{self, Spent};
+use chaind_core::consensus;
 use chaind_core::mempool::{Coin, CoinSource};
 use chaind_core::sink::BlockSource;
 use chaind_core::ChainView;
@@ -33,7 +35,7 @@ use chaind_core::kv::{self, Env, RoTxn, RwTxn, Table};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const UNDO_KEEP: u32 = 300;
@@ -758,7 +760,7 @@ impl CoinSource for Coins {
 }
 
 /// The median time past at a height (its time and the 10 before it), from the headers.
-fn mtp(view: &ChainView, h: u32) -> Option<u32> {
+pub(crate) fn mtp(view: &ChainView, h: u32) -> Option<u32> {
     let mut t: Vec<u32> = (0..11u32).take_while(|i| *i <= h).map(|i| view.header(h - i).map(|x| x.time)).collect::<Option<_>>()?;
     t.sort_unstable();
     t.get(t.len() / 2).copied()
@@ -783,10 +785,23 @@ impl BlockSource for ViewBlocks<'_> {
 }
 
 /// The index thread: follows what the core has stored, from stage Live on. Ends when the chain stops.
-pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
+pub fn run(view: ChainView, idx: Arc<Index>) {
+    run_with(view, idx, None)
+}
+
+/// The same; `mode`: what happens with the rules this chain does not enforce (rules.rs)
+pub(crate) fn run_with(view: ChainView, idx: Arc<Index>, mode: Option<Mode>) {
     let say = |s: &str| chaind_core::log::log(&view.chain, &format!("index: {s}"));
-    // the rules a block is checked against when it is connected (a replay would check the others too)
+    // the rules a block is checked against when it is connected (a replay would check the others too), and a new one
     let rules = consensus::enforced_only(view.params);
+    let new_rules = if mode == Some(Mode::Live) { view.params } else { &rules };
+    let report = match (mode == Some(Mode::Check)).then(|| Report::start(view.clone())).transpose() {
+        Ok(r) => r,
+        Err(e) => {
+            say(&format!("new blocks go unchecked: {e}"));
+            None
+        }
+    };
     let mut last_say = Instant::now();
     // a reorg's transactions back into the mempool (Core's MaybeUpdateMempoolForReorg)
     let mut rp = chaind_core::reorgpool::ReorgPool::new();
@@ -847,10 +862,9 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
         }
         let stored = view.stored();
         if indexed >= stored {
-            // at the new tip after a reorg: what waits goes through the mempool's checks again (not announced)
-            if rp.waiting() && indexed >= view.htip() {
-                let (ok, of) = rp.readd(view.params, &Coins(idx.clone()), &mut view.mempool.lock().unwrap());
-                say(&format!("mempool: after the reorg {ok} of {of} transactions taken again"));
+            // at the tip after a start or a reorg: what comes back goes through the mempool's checks again (not announced)
+            if indexed >= view.htip() && chaind_core::reorgpool::bring_back(&view, &Coins(idx.clone())) {
+                continue;
             }
             view.set_busy(false);
             view.set_indexed(indexed);
@@ -876,7 +890,10 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
         // a bulk batch buffers and leaves hardly any undo: it ends where a reorg could reach
         let end = if bulk { stored.min(settled) } else { stored };
         let mut held = LEASE;
-        let mut confirmed: Vec<Block> = Vec::new();
+        // each new block, with the coins it spent (for `rules=check`, and not when a bulk batch holds many)
+        let mut confirmed: Vec<(Arc<Block>, Option<Vec<Vec<Coin>>>)> = Vec::new();
+        // the block that broke the rules, for the core (it drops its branch)
+        let mut broke: Option<u32> = None;
         // a bulk batch: other threads read and parse the next blocks and ask the database for their coins
         let make = |h: u32| {
             let raw = view.block(h)?;
@@ -917,15 +934,19 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                 let (b, looked_up) = made?;
                 let coins = idx.apply_block_with(&mut w, &b, next, &ViewBlocks(&view), looked_up).map_err(|e| format!("block {next}: {e}"))?;
                 // the rules: coin and block rules always; the scripts above the height at which the chain went Live
-                let spent: Vec<Vec<Spent>> = coins
-                    .iter()
-                    .map(|v| v.iter().map(|c| Spent { value: c.value, script: &c.script, height: c.height, coinbase: c.coinbase, pegout: c.pegout }).collect())
-                    .collect();
-                let flags = if next > live_at { consensus::script_flags(&rules, next, true) } else { None };
-                consensus::check(&rules, &b, next, &spent, flags, &|x| mtp(&view, x))
-                    .map_err(|e| format!("block {next} breaks the rules: tx {}: {}", e.tx.to_hex(), e.why))?;
+                let spent = crate::rules::spent(&coins);
+                let kept = if next > live_at {
+                    consensus::check_all(new_rules, &b, next, &spent, &|x| mtp(&view, x), workers)
+                } else {
+                    consensus::check(&rules, &b, next, &spent, None, &|x| mtp(&view, x))
+                };
+                if let Err(e) = kept {
+                    broke = (mode == Some(Mode::Live)).then_some(next);
+                    return Err(format!("block {next} breaks the rules: tx {}: {}", e.tx.to_hex(), e.why));
+                }
                 if next > live_at {
-                    confirmed.push(b);
+                    drop(spent);
+                    confirmed.push((Arc::new(b), (report.is_some() && !bulk).then_some(coins)));
                 }
                 h = next;
                 n += 1;
@@ -968,12 +989,16 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                 // what the new blocks confirm leaves the mempool, and what spends the same coins
                 if !confirmed.is_empty() {
                     let mut mp = view.mempool.lock().unwrap();
-                    for b in &confirmed {
+                    for (b, _) in &confirmed {
                         mp.block_connected(&b.txs);
                     }
+                    drop(mp);
                     // where they lie, for a reorg (the confirmed ones are the last of the batch)
-                    for x in h + 1 - confirmed.len() as u32..=h {
+                    for (x, (b, coins)) in (h + 1 - confirmed.len() as u32..=h).zip(confirmed) {
                         rp.took(x, view.store.block_pos(x));
+                        if let Some(r) = &report {
+                            r.block(x, b, coins);
+                        }
                     }
                 }
                 if last_say.elapsed() > Duration::from_secs(30) {
@@ -986,9 +1011,15 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                 // what was in memory is gone with the failed piece
                 view.set_indexed_ram(indexed);
                 say(&format!("stopped at block {}: {e}; trying again in a minute", indexed + 1));
+                if let Some(h) = broke {
+                    view.block_unusable(h, &e);
+                }
                 view.wait_for_blocks(Duration::from_secs(60));
             }
         }
+    }
+    if let Some(r) = report {
+        r.end();
     }
     say("stopped");
 }

@@ -44,6 +44,8 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod again;
+
 /// Core: MAX_OUTBOUND_FULL_RELAY_CONNECTIONS, MAX_BLOCK_RELAY_ONLY_CONNECTIONS
 pub const OUTBOUND: usize = 8;
 pub const BLOCK_RELAY: usize = 2;
@@ -77,9 +79,10 @@ const MAX_LAG: u32 = 6;
 /// NODE_BLOOM: the peer serves bloom filters, and with them the `mempool` request (BIP111).
 const NODE_BLOOM: u64 = 1 << 2;
 /// A block asked for over a lasting connection (plan 2026-12-11) that has not come in this long goes back to the
-/// downloaders
+/// downloaders (20 s since 2026-12-26: on Bitcoin testnet every eighth block was announced by a node that never gave it, and
+/// 60 s went by before another one was asked)
 #[cfg(not(test))]
-const RELAY_BLOCK_WAIT: Duration = Duration::from_secs(60);
+const RELAY_BLOCK_WAIT: Duration = Duration::from_secs(20);
 #[cfg(test)]
 const RELAY_BLOCK_WAIT: Duration = Duration::from_secs(2);
 /// Headers in a row from one peer that do not connect: up to this many we ask it with our locator, then they only
@@ -272,6 +275,8 @@ pub struct Net {
     stopping: AtomicBool,
     /// new headers and blocks over these connections since the last log line (at most one a minute)
     relayed: Mutex<(Instant, u32, u32)>,
+    /// blocks asked for once more (net/again.rs)
+    again: again::Again,
 }
 
 impl Net {
@@ -293,6 +298,7 @@ impl Net {
             own: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
             relayed: Mutex::new((Instant::now(), 0, 0)),
+            again: again::Again::default(),
         })
     }
 
@@ -417,12 +423,12 @@ impl Net {
         g.as_ref().is_some_and(|t| t.mempool.lock().unwrap().txs.get(id).is_some_and(|m| m.mweb.is_some()))
     }
 
-    /// Waiting here already: in the mempool, or set aside until the next block.
+    /// Waiting here already: in the mempool, on its way back into it, or set aside until the next block.
     fn mempool_has(&self, id: &Hash256) -> bool {
         let g = self.txs.lock().unwrap();
         g.as_ref().is_some_and(|t| {
             let mp = t.mempool.lock().unwrap();
-            mp.txs.contains_key(id) || mp.is_waiting(id)
+            mp.txs.contains_key(id) || mp.comes(id) || mp.is_waiting(id)
         })
     }
 
@@ -615,6 +621,13 @@ impl Net {
             chain.book().forget(lease.addr());
             return Err("this node itself (its own address): forgotten".into());
         }
+        // a chain with MWEB: a node without it cannot give us its new blocks (the downloaders leave it too, sync.rs), so it
+        // gets none of our few places (Litecoin Core: HasAllDesirableServiceFlags). It may still connect to us.
+        if !chain.serves_blocks(pv.services) {
+            self.book.forget(lease.addr());
+            chain.book().forget(lease.addr());
+            return Err(format!("no MWEB (services {:#x}): out of the book", pv.services));
+        }
         lease.connected();
         chain.note_peer_height(pv.start_height);
         let us = if kind == Kind::Full { self.our_address(&vraw) } else { None };
@@ -801,6 +814,9 @@ impl Net {
                 let mut want = Vec::new();
                 for (kind, id) in crate::listen::parse_inv(p) {
                     if kind & 0xffff == MSG_BLOCK {
+                        if !chain.serves_blocks(c.services()) {
+                            continue; // see "headers"
+                        }
                         chain.hint_block();
                         // a block we do not know: its headers over this connection (Core)
                         if chain.store.height_of(&id).is_none() {
@@ -853,6 +869,9 @@ impl Net {
                     asked.remove(h);
                 }
                 drop(asked);
+                for (_, id) in items.iter().filter(|(k, _)| k & 0xffff == MSG_BLOCK) {
+                    self.again.answer(c.id, id, None);
+                }
                 // a new block it cannot give after all: to the downloaders
                 let gone: Vec<(u32, Hash256)> = {
                     let mut b = c.blocks.lock().unwrap();
@@ -865,6 +884,13 @@ impl Net {
             // new headers (since 2026-12-11 taken from here in Live, plan /state/log/header-relay-plan-2026-12-11.md);
             // the header thread is woken as before and stays the fallback
             "headers" => {
+                // Litecoin: a node without MWEB tells of a block it cannot give us. Taken from it, the header sent a
+                // downloader to any other node, which often did not have the block yet and said nothing for a minute (every
+                // seventh block, 2026-12-26). It counts for nothing, not even as a hint: the first node that has the block
+                // whole brings header and block over one connection.
+                if !chain.serves_blocks(c.services()) {
+                    return Ok(());
+                }
                 chain.hint_block();
                 let entries = arcade_chain::p2p::parse_headers(p, &chain.params.format).map_err(|e| format!("headers that do not parse: {e}"))?;
                 let last = entries.last().map(|e| chain.params.block_id(&e.header));
@@ -892,12 +918,15 @@ impl Net {
             }
             "block" => {
                 let Some(id) = chain.raw_block_id(p) else { return Ok(()) };
+                let again = self.again.answer(c.id, &id, Some(p));
                 let asked = c.blocks.lock().unwrap().remove(&id);
                 match asked {
                     Some((h, _)) => {
+                        self.again.note(id, c.id);
                         chain.block_from_peer(h, id, p.to_vec()).map_err(|e| format!("block {h}: {e}"))?;
                         self.note_relayed(&chain, c, 0, 1, h);
                     }
+                    None if again => {}
                     // not asked for here: the header thread looks, as before
                     None => chain.hint_block(),
                 }
@@ -1337,9 +1366,13 @@ mod tests {
 
     /// The node's side of a handshake with our outbound connection.
     fn shake(s: &mut TcpStream, relay: bool) -> PeerVersion {
+        shake_as(s, relay, CORE_SERVICES)
+    }
+
+    fn shake_as(s: &mut TcpStream, relay: bool, services: u64) -> PeerVersion {
         let (cmd, ours) = read_msg(s, P.magic, MAX_SMALL).unwrap();
         assert_eq!(cmd, "version");
-        s.write_all(&encode_message(P.magic, "version", &their_version(relay, CORE_SERVICES))).unwrap();
+        s.write_all(&encode_message(P.magic, "version", &their_version(relay, services))).unwrap();
         s.write_all(&encode_message(P.magic, "verack", &[])).unwrap();
         loop {
             let (cmd, _) = read_msg(s, P.magic, MAX_SMALL).unwrap();
@@ -1571,7 +1604,8 @@ mod tests {
         let last = ss.len() - 1;
         ss[last].write_all(&encode_message(P.magic, "headers", &bad_headers)).unwrap();
         assert!(ping(&mut ss[last], 41), "the kept peer still answers after a wrong message");
-        assert_eq!(c.net.counts().2, 1);
+        // (the one before may still be on its way out)
+        assert!(until(Duration::from_secs(5), || c.net.counts().2 == 1));
         c.progress.stop.store(true, Ordering::SeqCst);
         c.net.shutdown();
         for h in lh {
@@ -1670,6 +1704,40 @@ mod tests {
             got.push(cmd);
         }
         assert!(!got.iter().any(|c| c == "inv" || c == "getaddr" || c == "addr" || c == "mempool"), "{got:?}");
+        c.net.shutdown();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What the last stop left is checked again and waits here as before. But nobody is told of it (user: no automatic
+    /// resending), and nobody is asked for it; who asks us gets it
+    #[test]
+    fn what_comes_back_after_a_start_is_not_announced() {
+        let (l, a) = listener();
+        let (c, mp, d) = chain("back", &format!("peers={a}\noutbound=1\nblock_relay=0\n"));
+        let coins = Coins(HashMap::from([(outkey(&Hash256([1; 32]), 0), Coin { value: 10_000_000, height: 10, coinbase: false, pegout: false, script: vec![0x51] })]));
+        let mut before = Mempool::new("t", Arc::new(Pool::new(1 << 20)), crate::mempool::TEST_MIN_FEE_PER_KB);
+        let id = before.accept(P, &spend(Hash256([1; 32]), 9_000_000), &coins).unwrap();
+        let file = d.join("mempool.dat");
+        before.save(&file).unwrap();
+        assert_eq!(mp.lock().unwrap().load(P, &file).unwrap(), 1);
+        let hs = c.net.spawn();
+        let mut s = accept_within(&l, Duration::from_secs(5)).unwrap();
+        shake(&mut s, true);
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 0)));
+        s.write_all(&encode_message(P.magic, "inv", &inv_payload(MSG_TX, &[id]))).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(mp.lock().unwrap().bring_back(P, &coins, Instant::now() + Duration::from_secs(9)), (false, Some((1, 1, 0))));
+        s.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+        while let Ok((cmd, _)) = read_msg(&mut s, P.magic, MAX_BIG) {
+            assert!(cmd != "inv" && cmd != "getdata", "{cmd}");
+        }
+        assert!(mp.lock().unwrap().txs.contains_key(&id));
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(&encode_message(P.magic, "getdata", &inv_payload(MSG_TX, &[id]))).unwrap();
+        assert_eq!(wait_for(&mut s, "tx"), spend(Hash256([1; 32]), 9_000_000));
         c.net.shutdown();
         for h in hs {
             h.join().unwrap();
@@ -1880,6 +1948,256 @@ mod tests {
         assert!(until(Duration::from_secs(5), || c.net.counts() == (0, 0, 0)), "closed");
         assert!(until(Duration::from_secs(5), || c.queued() == vec![1]));
         assert_eq!(c.stored(), 0);
+        relay_end(c, d, hs);
+    }
+
+    // ---- a block once more, from another peer (net/again.rs) ----
+
+    /// The chain listens; how a node connects to it
+    fn door(c: &Arc<Chain>) -> (String, Vec<JoinHandle<()>>) {
+        let (l, a) = listener();
+        drop(l);
+        (a.clone(), crate::listen::start(c.clone(), &a, vec![]).unwrap())
+    }
+
+    /// A node that comes to us and answers every request for a block with `copy` (None: notfound; Some(empty): it says
+    /// nothing). How often it was asked.
+    fn node_with(at: &str, copy: Option<Vec<u8>>) -> Arc<AtomicU64> {
+        let mut s = TcpStream::connect(at).unwrap();
+        s.write_all(&encode_message(P.magic, "version", &their_version(true, CORE_SERVICES))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        wait_for(&mut s, "verack");
+        s.write_all(&encode_message(P.magic, "verack", &[])).unwrap();
+        let n = Arc::new(AtomicU64::new(0));
+        let asked = n.clone();
+        std::thread::spawn(move || {
+            while let Ok((cmd, p)) = read_msg(&mut s, P.magic, MAX_BIG) {
+                if cmd != "getdata" {
+                    continue;
+                }
+                asked.fetch_add(1, Ordering::SeqCst);
+                let (cmd, p) = match &copy {
+                    Some(raw) if raw.is_empty() => continue,
+                    Some(raw) => ("block", raw.clone()),
+                    None => ("notfound", p),
+                };
+                if s.write_all(&encode_message(P.magic, cmd, &p)).is_err() {
+                    return;
+                }
+            }
+        });
+        n
+    }
+
+    #[test]
+    fn a_changed_copy_of_a_block_is_replaced_by_another_peers_and_its_giver_closed() {
+        let (c, d, mut hs, mut s) = relay_setup("again");
+        let (id, h, raw) = block_on(&genesis(&c), 1, true);
+        let with = |x: &[u8]| [&raw[..], x].concat();
+        // the first node gives a copy with something behind the transactions: the hash is right all the same
+        s.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h]))).unwrap();
+        wait_for(&mut s, "getdata");
+        s.write_all(&encode_message(P.magic, "block", &with(&[1, 2, 3]))).unwrap();
+        assert!(until(Duration::from_secs(5), || c.stored() == 1));
+        assert_eq!(c.store.block(1).unwrap(), with(&[1, 2, 3]));
+        let good = |b: &arcade_chain::Block| if b.extra.is_empty() { Ok(()) } else { Err("changed".to_string()) };
+        // who gave it is not asked again, and there is nobody else
+        assert_eq!(c.net.block_again(1, id, &good).unwrap_err(), "no other peer to ask for it");
+        let (at, lh) = door(&c);
+        hs.extend(lh);
+        let others = [node_with(&at, Some(with(&[9]))), node_with(&at, None), node_with(&at, Some(vec![]))];
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 3)));
+        assert_eq!(c.net.block_again(1, id, &good).unwrap_err(), "3 other peers asked: 1 gave no better copy, 2 gave none");
+        assert!(others.iter().all(|n| n.load(Ordering::SeqCst) == 1));
+        // nobody is blamed while nobody has a better one, and the copy stays
+        assert_eq!(c.net.counts(), (1, 0, 3));
+        assert_eq!(c.store.block(1).unwrap(), with(&[1, 2, 3]));
+        // one with the whole block comes
+        let right = node_with(&at, Some(raw.clone()));
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 4)));
+        c.net.block_again(1, id, &good).unwrap();
+        assert_eq!(right.load(Ordering::SeqCst), 1);
+        assert_eq!(c.store.block(1).unwrap(), raw);
+        assert_eq!((c.stored(), c.htip()), (1, 1));
+        assert!(until(Duration::from_secs(5), || c.net.counts().0 == 0), "the giver of the changed copy is closed");
+        // a block that is not on the best chain (any more): nobody is asked
+        let (other, _, _) = block_on(&genesis(&c), 2, true);
+        assert!(c.net.block_again(1, other, &good).unwrap_err().contains("not on the best chain"));
+        assert_eq!(right.load(Ordering::SeqCst), 1);
+        relay_end(c, d, hs);
+    }
+
+    /// A copy without any witness beside one with it: the second transaction lies elsewhere in the block, and the txindex
+    /// points to where it lay. Such a copy is not replaced behind the txindex's back.
+    #[test]
+    fn a_copy_whose_transactions_lie_elsewhere_is_not_replaced() {
+        let (c, d, mut hs, mut s) = relay_setup("again-moved");
+        let tx = |script: &[u8], from: [u8; 32], outs: &[(u64, Vec<u8>)], wit: Option<&[u8]>| {
+            let mut o = 1i32.to_le_bytes().to_vec();
+            if wit.is_some() {
+                o.extend([0, 1]);
+            }
+            o.push(1);
+            o.extend(from);
+            o.extend(if from == [0; 32] { u32::MAX } else { 0 }.to_le_bytes());
+            o.push(script.len() as u8);
+            o.extend(script);
+            o.extend(u32::MAX.to_le_bytes());
+            o.push(outs.len() as u8);
+            for (v, s) in outs {
+                o.extend(v.to_le_bytes());
+                o.push(s.len() as u8);
+                o.extend(s);
+            }
+            if let Some(w) = wit {
+                o.extend([1, w.len() as u8]);
+                o.extend(w);
+            }
+            o.extend(0u32.to_le_bytes());
+            o
+        };
+        let spend = |wit| tx(&[], [7; 32], &[(1, vec![0x51])], wit);
+        let root = sha256d(&[&[0u8; 32][..], &sha256d(&spend(Some(&[5; 9]))).0].concat());
+        let commit = sha256d(&[&root.0[..], &[0; 32]].concat());
+        let outs = [(0, vec![0x51]), (0, [&[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed][..], &commit.0].concat())];
+        let coinbase = |wit| tx(&[1, 1, 7], [0; 32], &outs, wit);
+        let parent = genesis(&c);
+        let ids = [sha256d(&coinbase(None)).0, sha256d(&spend(None)).0].concat();
+        let mut h = Header { version: 0x2000_0000, prev: P.block_id(&parent), merkle_root: sha256d(&ids), time: parent.time + 60, bits: 0x207f_ffff, nonce: 0 };
+        while crate::sync::pow_ok(P, &P.block_id(&h), &HeaderEntry { header: h, auxpow: None }).is_err() {
+            h.nonce += 1;
+        }
+        let block = |a: Vec<u8>, b: Vec<u8>| [&h.encode()[..], &[2], &a, &b].concat();
+        let (whole, bare) = (block(coinbase(Some(&[0; 32])), spend(Some(&[5; 9]))), block(coinbase(None), spend(None)));
+        s.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h]))).unwrap();
+        wait_for(&mut s, "getdata");
+        // since 2026-12-27 a copy without its witnesses is not taken when it comes; one from before may be on disk
+        assert!(crate::sync::check_raw(P, P.block_id(&h), &bare).is_err());
+        s.write_all(&encode_message(P.magic, "block", &whole)).unwrap();
+        assert!(until(Duration::from_secs(5), || c.stored() == 1));
+        c.store.put_block(1, &bare).unwrap();
+        let (at, lh) = door(&c);
+        hs.extend(lh);
+        node_with(&at, Some(whole));
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 1)));
+        let e = c.net.block_again(1, P.block_id(&h), &|b| b.txs[0].has_witness().then_some(()).ok_or("no witness".into())).unwrap_err();
+        assert!(e.contains("txindex"), "{e}");
+        assert_eq!(c.store.block(1).unwrap(), bare);
+        relay_end(c, d, hs);
+    }
+
+    /// Litecoin Core before 0.21: NETWORK, WITNESS, NETWORK_LIMITED, no MWEB
+    const OLD_SERVICES: u64 = 1 | 8 | 1024;
+
+    /// A Litecoin node as all threads of the chain meet it (headers, downloads, the lasting connection). It has the block
+    /// from `has` on; asked for a block it does not have it says nothing, as Core does.
+    #[derive(Default)]
+    struct Node {
+        has: AtomicBool,
+        headers_asked: AtomicU64,
+        blocks_asked: AtomicU64,
+        /// the lasting connection, to announce over
+        lasting: Mutex<Option<TcpStream>>,
+    }
+
+    fn node(l: std::net::TcpListener, h: Header, raw: Vec<u8>) -> Arc<Node> {
+        let node = Arc::new(Node::default());
+        let n = node.clone();
+        std::thread::spawn(move || {
+            while let Some(mut s) = accept_within(&l, Duration::from_secs(20)) {
+                let (n, raw) = (n.clone(), raw.clone());
+                std::thread::spawn(move || {
+                    let mut version = arcade_chain::p2p::version_payload_with(P, None, 0, true, CORE_SERVICES);
+                    version[72..80].copy_from_slice(&(arcade_chain::p2p::node_nonce() ^ 0x77).to_le_bytes());
+                    while let Ok((cmd, p)) = read_msg(&mut s, P.magic, MAX_BIG) {
+                        let has = n.has.load(Ordering::SeqCst);
+                        let answers = match cmd.as_str() {
+                            "version" => vec![("version", version.clone()), ("verack", Vec::new())],
+                            "ping" => vec![("pong", p)],
+                            "sendheaders" => {
+                                *n.lasting.lock().unwrap() = Some(s.try_clone().unwrap());
+                                continue;
+                            }
+                            "getheaders" => {
+                                n.headers_asked.fetch_add(1, Ordering::SeqCst);
+                                let new = has && crate::listen::parse_locator(&p).unwrap().0.first() != Some(&P.block_id(&h));
+                                vec![("headers", headers_msg(if new { std::slice::from_ref(&h) } else { &[] }))]
+                            }
+                            "getdata" => {
+                                n.blocks_asked.fetch_add(1, Ordering::SeqCst);
+                                if !has {
+                                    continue;
+                                }
+                                vec![("block", raw.clone())]
+                            }
+                            _ => continue,
+                        };
+                        for (cmd, p) in answers {
+                            if s.write_all(&encode_message(P.magic, cmd, &p)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        node
+    }
+
+    /// As on Litecoin main (2026-12-26, every seventh block over 30 s late): an old node tells of a new block first, the
+    /// others do not have it yet. Nothing may start from that; the block comes with the first node that has it whole.
+    #[test]
+    fn a_node_that_cannot_give_the_new_block_starts_nothing() {
+        let (l, a) = listener();
+        let (c, _mp, d) = chain("old-first", &format!("peers={a}\nper_peer=8\noutbound=1\nblock_relay=0\n"));
+        let (id, h, raw) = block_on(&genesis(&c), 8, true);
+        let node = node(l, h, raw);
+        let mut hs = c.net.spawn();
+        hs.extend(c.spawn());
+        let (lb, b) = listener();
+        drop(lb);
+        hs.extend(crate::listen::start(c.clone(), &b, Vec::new()).unwrap());
+        // the header thread has asked once and waits for the next block, the lasting connection is there
+        assert!(until(Duration::from_secs(5), || node.headers_asked.load(Ordering::SeqCst) == 1 && node.lasting.lock().unwrap().is_some()));
+        let mut old = TcpStream::connect(&b).unwrap();
+        old.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        old.write_all(&encode_message(P.magic, "version", &their_version(true, OLD_SERVICES))).unwrap();
+        wait_for(&mut old, "verack");
+        old.write_all(&encode_message(P.magic, "verack", &[])).unwrap();
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 1)));
+        old.write_all(&encode_message(P.magic, "inv", &inv_payload(MSG_BLOCK, &[id]))).unwrap();
+        old.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h]))).unwrap();
+        // it is asked for nothing, nobody else is, and it stays connected
+        old.set_read_timeout(Some(Duration::from_millis(2500))).unwrap();
+        while let Ok((cmd, _)) = read_msg(&mut old, P.magic, MAX_BIG) {
+            assert!(cmd != "getheaders" && cmd != "getdata", "{cmd} to the old node");
+        }
+        assert_eq!((c.htip(), node.headers_asked.load(Ordering::SeqCst), node.blocks_asked.load(Ordering::SeqCst)), (0, 1, 0));
+        assert_eq!(c.net.counts(), (1, 0, 1));
+        // the other node has the block now and says so
+        node.has.store(true, Ordering::SeqCst);
+        node.lasting.lock().unwrap().as_mut().unwrap().write_all(&encode_message(P.magic, "headers", &headers_msg(&[h]))).unwrap();
+        assert!(until(Duration::from_secs(3), || c.stored() == 1), "header and block over its connection, at once");
+        assert_eq!(node.blocks_asked.load(Ordering::SeqCst), 1);
+        relay_end(c, d, hs);
+    }
+
+    /// The few outbound places are for nodes that can give us new blocks
+    #[test]
+    fn an_old_node_gets_no_outbound_place() {
+        let ((lo, old), (lg, good)) = (listener(), listener());
+        let (c, _mp, d) = chain("old-out", &format!("peers={old},{good}\noutbound=1\nblock_relay=0\n"));
+        let hs = c.net.spawn();
+        let mut s = accept_within(&lo, Duration::from_secs(5)).expect("the first one in the book");
+        shake_as(&mut s, true, OLD_SERVICES);
+        let mut s2 = accept_within(&lg, Duration::from_secs(5)).expect("the other one instead");
+        shake(&mut s2, true);
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 0)));
+        assert_eq!(c.book().addrs(), vec![good], "out of the sync's book too");
+        assert!(accept_within(&lo, Duration::from_millis(1500)).is_none(), "and not asked again");
+        // on a chain without MWEB every node can
+        let k = Chain::open("k", &arcade_chain::params::KOTIA_MAIN, &d.join("k"), &ChainConf::parse(""), Arc::new(Pool::new(1 << 20)), Arc::new(InitSlot::new()), Arc::new(Progress::default())).unwrap();
+        assert!(k.serves_blocks(5) && !c.serves_blocks(5));
         relay_end(c, d, hs);
     }
 
