@@ -57,9 +57,10 @@ pub static LITECOIN_TEST4: Net = Net { name: "Litecoin Testnet4", key: "ltctest"
 /// Only for the private regtest of the tests (chaind's btcregtest is never a real network)
 pub static BITCOIN_REGTEST: Net = Net { name: "Bitcoin Regtest", key: "btcregtest", params: &arcade_chain::params::BITCOIN_REGTEST, mono_ref: false, spacing: 600, price_blocks: 52_560, op_return: (420, 1) };
 
-/// The params of a coin key in a wallet proof (the chains of arcade_chain, and the regtest of the tests)
+/// The params of a coin key in a wallet proof: the chains of arcade_chain, and those MoonBrix itself runs on (Bitcoin
+/// Testnet4 and the regtest of the tests are left out of arcade_chain's list)
 pub fn coin_params(key: &str) -> Option<&'static arcade_chain::params::ChainParams> {
-    arcade_chain::params::by_key(key).or_else(|| (key == "btcregtest").then_some(&arcade_chain::params::BITCOIN_REGTEST))
+    arcade_chain::params::by_key(key).or_else(|| net_of(&key.to_ascii_lowercase()).map(|n| n.params))
 }
 
 /// The net of a chain's params key, if MoonBrix runs there

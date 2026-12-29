@@ -603,6 +603,60 @@ fn random_trades(seed: u64) -> (u32, u32) {
     (taken, paid)
 }
 
+// ------------------------------------------------------------------ wallet proofs
+
+/// Every chain the wallet page links an address on (the ids of the admin; app.js proofChains takes at most seven of
+/// them): its proof holds, for this owner, this chain and this address only
+#[test]
+fn a_wallet_proof_holds_on_every_chain_the_page_links() {
+    let sk = k256::ecdsa::SigningKey::from_bytes(&[7; 32].into()).unwrap();
+    let h = arcade_chain::hash::hash160(sk.verifying_key().to_encoded_point(true).as_bytes());
+    let proof = |owner: &str, coin: &str, address: &str| -> crate::cmd::Proof {
+        let (s, r) = sk.sign_prehash_recoverable(&rules::proof_digest(&rules::proof_message(owner, coin, address))).unwrap();
+        let mut sig = [31 + r.to_byte(); 65];
+        sig[1..].copy_from_slice(&s.to_bytes());
+        (coin.into(), address.into(), sig)
+    };
+    let pages = ["ltc", "btc", "doge", "main", "dgb", "ltctest", "btctest", "test"];
+    let mut own = Vec::new();
+    for coin in pages {
+        let p = crate::coin_params(coin).unwrap_or_else(|| panic!("{coin}: no such chain"));
+        let wpkh = [&[0x00, 20][..], &h].concat();
+        let mut scripts = vec![[&[0x76, 0xa9, 20][..], &h, &[0x88, 0xac]].concat()];
+        if p.bech32_hrp.is_some() {
+            scripts.push([&[0xa9, 20][..], &arcade_chain::hash::hash160(&wpkh), &[0x87]].concat());
+            scripts.push(wpkh);
+        }
+        for s in &scripts {
+            let ad = chaind_core::addr::address_of(p, s).unwrap().1;
+            let good = proof(&a(1), coin, &ad);
+            assert!(rules::proof_ok(&a(1), &good), "{coin} {ad}");
+            assert!(!rules::proof_ok(&a(2), &good), "{coin} {ad}: another owner");
+            for other in pages.iter().filter(|o| **o != coin) {
+                assert!(!rules::proof_ok(&a(1), &(other.to_string(), ad.clone(), good.2)), "{coin} {ad} as {other}");
+            }
+            assert!(!rules::proof_ok(&a(1), &(coin.into(), chaind_core::addr::address_of(p, &who(9).script()).unwrap().1, good.2)), "{coin}: another address");
+        }
+        // the page links SegWit where the chain has it, else Legacy
+        own.push(proof(&a(1), coin, &chaind_core::addr::address_of(p, scripts.last().unwrap()).unwrap().1));
+    }
+
+    // a whole record as "Link now" sends it: seven chains at once
+    let mut t = T::new("links");
+    let first = own[..7].to_vec();
+    t.ok(1, Cmd::Wallets { set: 5, proofs: first.clone() });
+    let w = t.rpc("mb_wallets", json!([a(1)]));
+    assert_eq!((&w["set"], &w["proofs"]), (&json!(5), &json!(first.iter().map(|(c, x, _)| json!([c, x])).collect::<Vec<_>>())));
+    assert_eq!(t.rpc("mb_owner", json!([a(1)]))["wallets"], w);
+    // one that does not hold refuses the record, and the old one stays; the number has to rise
+    let mut bad = own[1..].to_vec();
+    bad[5].2[40] ^= 1;
+    assert_eq!(t.no(1, Cmd::Wallets { set: 6, proofs: bad }), "wallet proof 6 does not hold");
+    assert_eq!(t.no(1, Cmd::Wallets { set: 5, proofs: own[1..].to_vec() }), "the set number must rise");
+    t.ok(1, Cmd::Wallets { set: 6, proofs: own[1..].to_vec() });
+    assert_eq!(t.rpc("mb_wallets", json!([a(1)]))["proofs"].as_array().unwrap().last().unwrap()[0], "test");
+}
+
 // ------------------------------------------------------------------ whole blocks, a reorg, new rules
 
 struct Fake {
