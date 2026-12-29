@@ -248,7 +248,7 @@ impl Client {
         let code = head.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
         let body = if chunked { dechunk(rest) } else { rest.to_string() };
-        let set = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: arcade=").map(|c| c.split(';').next().unwrap_or("").to_string()));
+        let set = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: __Host-arcade=").map(|c| c.split(';').next().unwrap_or("").to_string()));
         (code, serde_json::from_str(&body).unwrap_or(json!({"raw": body})), set)
     }
     fn api(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
@@ -266,7 +266,7 @@ impl Client {
         let (nonce, sig) = c.signed_nonce(k);
         let (code, v, set) = c.call("POST", "/api/login", Some(&json!({"pubkey": k.ed_pub(), "nonce": nonce, "sig": sig})));
         match (code, set) {
-            (200, Some(tok)) if !tok.is_empty() => c.cookie = format!("arcade={tok}"),
+            (200, Some(tok)) if !tok.is_empty() => c.cookie = format!("__Host-arcade={tok}"),
             _ => die(format!("Login: HTTP {code}: {v} (erst: signup)")),
         }
         c

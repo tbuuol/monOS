@@ -12,7 +12,8 @@
 //! Grenzen: hoechstens PER_MINUTE Anfragen je Arcade und Minute (Swap-Einloesungen und -Rueckzahlungen ausgenommen), AT_ONCE_PER_PEER einer Arcade zugleich, CORE_AT_ONCE fuer alle
 //! zusammen (der Knoten arbeitet fuer uns selbst weiter), MAX_CALLS Aufrufe je Anfrage, MAX_ASKED Bytes je
 //! Anfrage, RATE Bytes/s hinaus fuer ALLE Arcades zusammen (Antworten + Mempool-Strom), Antwort hoechstens
-//! MAX_ANSWER. Antworten unkomprimiert (ohne `z`: so liest sie jede Arcade).
+//! MAX_ANSWER. Warten schon Antworten fuer mehr als eine Minute (QUEUE), gibt es gleich ein "busy". Antworten
+//! unkomprimiert (ohne `z`: so liest sie jede Arcade).
 //!
 //! Auf dem Mesh (ueber meshd, /run/meshd/ext.sock):
 //!   offer {nets: {net: {h, b, l}}}         beim Verbindungsaufbau und wenn sich das Angebot aendert
@@ -208,6 +209,10 @@ const POOL_RATE: f64 = RATE / 2.0;
 const PER_MINUTE: usize = 10;
 const AT_ONCE_PER_PEER: usize = 4;
 const CORE_AT_ONCE: usize = 2;
+/// So viel darf schon auf die Drossel warten, wenn noch eine Anfrage angenommen wird: was in einer Minute hinausgeht. Vorher stauten
+/// sich bis zu 39 gleiche Antworten zu 13 MB im Speicher, und jede kam erst an, als der Frager laengst aufgegeben hatte
+/// (gesehen 2026-12-27, Website-Plan Paket 8)
+const QUEUE: usize = RATE as usize * 60;
 const MAX_CALLS: usize = 500;
 const MAX_ASKED: usize = 8 * 1024 * 1024;
 const MAX_ANSWER: usize = 64 * 1024 * 1024;
@@ -252,6 +257,13 @@ impl Rate {
 struct Asks(HashMap<String, VecDeque<Instant>>);
 
 impl Asks {
+    /// Die letzte Anfrage dieser Arcade zaehlt doch nicht: sie bekam nur "busy"
+    fn back(&mut self, peer: &str) {
+        if let Some(q) = self.0.get_mut(peer) {
+            q.pop_back();
+        }
+    }
+
     /// Darf diese Arcade noch eine Anfrage stellen? Wenn ja, zaehlt sie.
     fn take(&mut self, peer: &str, now: Instant) -> bool {
         self.0.retain(|_, q| {
@@ -277,6 +289,65 @@ fn asks() -> &'static Mutex<Asks> {
 fn rate() -> &'static Mutex<Rate> {
     static R: OnceLock<Mutex<Rate>> = OnceLock::new();
     R.get_or_init(Default::default)
+}
+
+/// Die fertigen Antworten, die noch hinaus muessen: ihre Bytes, alle Arcades zusammen
+#[derive(Default)]
+struct Queue(std::sync::atomic::AtomicUsize);
+
+/// Eine davon; was von ihr noch fehlt, steht in der Reihe, bis es hinaus oder die Antwort weggeworfen ist
+struct Queued<'a> {
+    queue: &'a Queue,
+    left: usize,
+}
+
+impl Queue {
+    fn full(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) >= QUEUE
+    }
+    fn put(&self, len: usize) -> Queued<'_> {
+        self.0.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        Queued { queue: self, left: len }
+    }
+}
+
+impl Queued<'_> {
+    fn sent(&mut self, len: usize) {
+        let n = len.min(self.left);
+        self.left -= n;
+        self.queue.0.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.sent(self.left);
+    }
+}
+
+static QUEUED: Queue = Queue(std::sync::atomic::AtomicUsize::new(0));
+
+/// Ein Platz am Knoten (CORE_AT_ONCE fuer alle fremden Arcades zusammen); frei, sobald er faellt
+struct Slot;
+
+impl Slot {
+    fn take() -> Slot {
+        let (m, c) = core_slots();
+        let mut n = m.lock().unwrap();
+        while *n >= CORE_AT_ONCE {
+            n = c.wait(n).unwrap();
+        }
+        *n += 1;
+        Slot
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let (m, c) = core_slots();
+        *m.lock().unwrap() -= 1;
+        c.notify_one();
+    }
 }
 
 #[derive(Default)]
@@ -725,7 +796,13 @@ fn on_request(peer: &str, f: &Value, blob: Vec<u8>) {
         drop(g);
         return answer_err(peer, id, "not a batch");
     };
-    if !only_swap_spends(&net, &calls) && !asks().lock().unwrap().take(peer, Instant::now()) {
+    let swap = only_swap_spends(&net, &calls);
+    // die Reihe ist voll: gleich absagen, bevor es fuer PER_MINUTE zaehlt; wer fragt, holt es sich bei einer anderen Arcade
+    if !swap && QUEUED.full() {
+        drop(g);
+        return answer_err(peer, id, "busy");
+    }
+    if !swap && !asks().lock().unwrap().take(peer, Instant::now()) {
         drop(g);
         return answer_err(peer, id, "busy: too many requests this minute");
     }
@@ -733,7 +810,7 @@ fn on_request(peer: &str, f: &Value, blob: Vec<u8>) {
     drop(g);
     let peer = peer.to_string();
     std::thread::spawn(move || {
-        answer(&peer, id, &net, calls);
+        answer(&peer, id, &net, calls, swap);
         let mut g = st().lock().unwrap();
         if let Some(p) = g.peers.get_mut(&peer) {
             p.busy = p.busy.saturating_sub(1);
@@ -741,25 +818,18 @@ fn on_request(peer: &str, f: &Value, blob: Vec<u8>) {
     });
 }
 
-fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
+fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>, swap: bool) {
     let Some(chain) = chains().into_iter().find(|c| c.net == net) else { return answer_err(peer, id, "unknown chain") };
     // nur served(); der Rest bekommt eine Absage an seiner Stelle
     let asked: Vec<(String, Value)> = calls.iter().filter(|(m, _)| served(m)).cloned().collect();
-    // hoechstens CORE_AT_ONCE Anfragen fremder Arcades zugleich am Knoten
-    {
-        let (m, c) = core_slots();
-        let mut n = m.lock().unwrap();
-        while *n >= CORE_AT_ONCE {
-            n = c.wait(n).unwrap();
-        }
-        *n += 1;
+    // hoechstens CORE_AT_ONCE Anfragen fremder Arcades zugleich am Knoten; der Platz bleibt belegt, bis die Antwort in der Reihe steht
+    let slot = Slot::take();
+    // waehrend diese hier auf ihren Platz wartete, koennen andere die Reihe gefuellt haben
+    if !swap && QUEUED.full() {
+        asks().lock().unwrap().back(peer);
+        return answer_err(peer, id, "busy");
     }
     let got = if asked.is_empty() { Ok(Vec::new()) } else { ask_node(&chain.rpc, &asked) };
-    {
-        let (m, c) = core_slots();
-        *m.lock().unwrap() -= 1;
-        c.notify_one();
-    }
     let got = match got {
         Ok(g) => g,
         Err(e) => return answer_err(peer, id, &format!("node: {}", e.chars().take(150).collect::<String>())),
@@ -773,6 +843,8 @@ fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
     if data.len() > MAX_ANSWER {
         return answer_err(peer, id, "answer too large");
     }
+    let mut queued = QUEUED.put(data.len());
+    drop(slot);
     let parts: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(CHUNK).collect() };
     let n = parts.len();
     for (seq, part) in parts.into_iter().enumerate() {
@@ -781,6 +853,7 @@ fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
         if !send(peer, json!({"t": "cr", "op": "a", "id": id, "seq": seq, "end": seq + 1 == n}), part) {
             return;
         }
+        queued.sent(part.len());
     }
     let mut g = st().lock().unwrap();
     g.served_total += 1;
@@ -922,18 +995,8 @@ fn pool_loop() {
 
 /// Der Knoten, mit hoechstens CORE_AT_ONCE fremden Anfragen zugleich
 fn core_ask(chain: &Chain, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
-    let (m, c) = core_slots();
-    {
-        let mut n = m.lock().unwrap();
-        while *n >= CORE_AT_ONCE {
-            n = c.wait(n).unwrap();
-        }
-        *n += 1;
-    }
-    let r = ask_node(&chain.rpc, calls);
-    *m.lock().unwrap() -= 1;
-    c.notify_one();
-    r
+    let _slot = Slot::take();
+    ask_node(&chain.rpc, calls)
 }
 
 /// Warten, bis `len` Bytes Mempool-Strom hinaus duerfen
@@ -1020,6 +1083,47 @@ mod tests {
         assert!(a.take("a", at(60)) && a.take("a", at(60)) && !a.take("a", at(60)));
         assert!(a.take("a", at(200)));
         assert_eq!(a.0.len(), 1, "idle arcades are forgotten");
+    }
+
+    /// Website-Plan 2026-12-26, Paket 8: es warten nie mehr Antworten, als in einer Minute hinausgehen, plus die eine, die noch dazukam
+    #[test]
+    fn a_full_queue_says_busy_and_empties_again() {
+        assert_eq!(QUEUE, 6_000_000, "one minute at 0.1 MB/s");
+        let q = Queue::default();
+        assert!(!q.full());
+        // one big answer (a Bitcoin block or some) is taken even alone above the minute, the next one is not
+        let mut big = q.put(13_000_000);
+        assert!(q.full());
+        for _ in 0..145 {
+            big.sent(48 * 1024);
+        }
+        assert!(!q.full(), "less than a minute is left: the next is taken");
+        // small ones add up
+        let more: Vec<Queued> = (0..60).map(|_| q.put(100_000)).collect();
+        assert!(q.full());
+        // a borrower that went away: what was left of its answer leaves the queue with it
+        drop(more);
+        assert!(!q.full());
+        drop(big);
+        assert_eq!(q.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // never below zero, whatever is reported
+        let mut s = q.put(10);
+        s.sent(50);
+        drop(s);
+        assert_eq!(q.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_request_that_only_got_busy_is_not_counted() {
+        let t = Instant::now();
+        let mut a = Asks::default();
+        for _ in 0..PER_MINUTE {
+            assert!(a.take("a", t));
+        }
+        assert!(!a.take("a", t));
+        a.back("a");
+        assert!(a.take("a", t) && !a.take("a", t));
+        a.back("nobody");
     }
 
     #[test]

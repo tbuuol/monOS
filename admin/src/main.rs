@@ -292,6 +292,10 @@ impl App {
         let v = r.lines().find_map(|l| l.strip_prefix("VERSION=")).unwrap_or("?");
         format!("monOS {v}")
     }
+    /// Die Fassung fuer andere Arcades: nur Jahr und Monat (Website-Plan 2026-12-26, K17). Welcher Stand hier genau laeuft, sagt nur der Admin
+    fn version_told(&self) -> String {
+        month_of(&self.version())
+    }
     /// Der Betreiber auf ARCADE (Nutzer 2026-12-19: "Der Admin account soll auf ARCADE bleiben", sonst erkennen andere
     /// Arcades uns nicht als @atlantis): derselbe Schluessel in ARCADE-Form
     fn operator_arc(&self) -> Option<String> {
@@ -316,7 +320,7 @@ impl App {
             Some(Err(_)) => std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()?["tag"].as_str().map(str::to_string)).unwrap_or_default(),
             None => String::new(),
         };
-        let mut about = json!({"tag": tag, "name": admin["name"], "version": self.version()});
+        let mut about = json!({"tag": tag, "name": admin["name"], "version": self.version_told()});
         if !admin["owner"].is_null() {
             about["owner"] = admin["owner"].clone();
         }
@@ -566,6 +570,15 @@ const PROOF_PKH: u8 = 113;
 
 fn proof_words(node: &str, tag: &str) -> String {
     format!("arcade operator\nnode {node}\nhandle @{tag}\nchain {PROOF_NET}")
+}
+
+/// "monOS 20261226.0031-f69ce0b+mbfee" -> "monOS 2026.12"; steht dort keine solche Fassung, nur "monOS"
+fn month_of(version: &str) -> String {
+    let v = version.strip_prefix("monOS ").unwrap_or(version);
+    match v.get(..8).filter(|d| d.bytes().all(|b| b.is_ascii_digit())) {
+        Some(d) => format!("monOS {}.{}", &d[..4], &d[4..6]),
+        None => "monOS".into(),
+    }
 }
 
 /// Den Beweis fuer meshd, wenn er fuer genau diesen Knoten und diesen @namen unterschrieben ist
@@ -893,6 +906,15 @@ mod proof_tests {
         assert!(proof_frame(&p, None, "atlantis").is_none());
         assert!(proof_frame(&p, Some("ab12"), "other").is_none());
         assert!(proof_frame(&Value::Null, Some("ab12"), "").is_none());
+    }
+
+    #[test]
+    fn other_arcades_learn_only_the_month_of_the_version() {
+        assert_eq!(month_of("monOS 20261226.0031-f69ce0b+mbfee"), "monOS 2026.12");
+        assert_eq!(month_of("monOS 20270103.1200-abc"), "monOS 2027.01");
+        for v in ["monOS ?", "monOS dev-build", "monOS 2026", "", "monOS "] {
+            assert_eq!(month_of(v), "monOS", "{v}");
+        }
     }
 }
 

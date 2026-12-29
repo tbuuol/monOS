@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::{arc::NET, arcpay, ledger, App};
+use crate::ledger::{self, look};
+use crate::{arc::NET, arcpay, App};
 
 type Out = Result<Value, (u16, String)>;
 
@@ -52,11 +53,11 @@ type Keys = (u32, String, Value);
 /// jetzt haelt, nicht der, den ihr Eintrag behauptet; nur Eintraege, die ihre eigene Adresse nennen (v1 "stated").
 fn keys() -> Result<Keys, String> {
     static K: Mutex<Option<Keys>> = Mutex::new(None);
-    let h = ledger::height(NET).ok_or("this arcade's ledger is not answering right now, try again in a moment")?;
+    let h = look::height(NET).ok_or("this arcade's ledger is not answering right now, try again in a moment")?;
     if let Some(k) = K.lock().unwrap().as_ref().filter(|k| k.0 == h) {
         return Ok(k.clone());
     }
-    let list = key_list(ledger::rows(NET, PROFILE)?.into_iter().map(|x| x.1), &*names(h)?);
+    let list = key_list(look::rows(NET, PROFILE)?.into_iter().map(|x| x.1), &*names(h)?);
     let rev = hex::encode(&crate::sha256(list.to_string().as_bytes())[..8]);
     let k = (h, rev, list);
     *K.lock().unwrap() = Some(k.clone());
@@ -69,7 +70,7 @@ fn names(h: u32) -> Result<Arc<HashMap<String, String>>, String> {
     if let Some(n) = N.lock().unwrap().as_ref().filter(|n| n.0 == h) {
         return Ok(n.1.clone());
     }
-    let m: Arc<HashMap<String, String>> = Arc::new(ledger::rows(NET, TAGS)?.into_iter()
+    let m: Arc<HashMap<String, String>> = Arc::new(look::rows(NET, TAGS)?.into_iter()
         .filter_map(|(k, v)| Some((String::from_utf8(hex::decode(k).ok()?).ok()?, v.as_str()?.to_string()))).collect());
     *N.lock().unwrap() = Some((h, m.clone()));
     Ok(m)
@@ -90,8 +91,8 @@ fn own_key(addr: &str) -> Result<Value, String> {
 /// niemand, und die Seite nennt kein Datum
 fn tag_until(tag: &str) -> Option<u64> {
     let key = hex::encode(tag);
-    let end = ledger::row(NET, SEEN, &key).ok()??["t"].as_u64()? + TAG_KEEPS;
-    ledger::row(NET, DUE, &format!("{end:016x}{key}")).ok()?.map(|_| end)
+    let end = look::row(NET, SEEN, &key).ok()??["t"].as_u64()? + TAG_KEEPS;
+    look::row(NET, DUE, &format!("{end:016x}{key}")).ok()?.map(|_| end)
 }
 
 /// Der Verlauf dieser Adresse aus dem eigenen Knoten, das Neueste zuerst, LINES je Seite; `before`: die letzte txid der Seite davor
@@ -113,7 +114,7 @@ fn history(addr: &str, before: &str) -> Out {
     let times = if ids.is_empty() { Vec::new() } else { crate::arc::call(&ids.iter().map(|h| ("getblockheader".to_string(), json!([h["r"]]))).collect::<Vec<_>>()).map_err(down)? };
     let mut items: Vec<Value> = list.iter().zip(raws).map(|(x, r)| line(addr, x, r["r"]["hex"].as_str().unwrap_or(""))).collect();
     items.iter_mut().zip(times).for_each(|(i, t)| i["time"] = t["r"]["time"].clone());
-    if let Some(n) = ledger::height(NET).and_then(|h| names(h).ok()) {
+    if let Some(n) = look::height(NET).and_then(|h| names(h).ok()) {
         for w in items.iter_mut().flat_map(|i| i["with"].as_array_mut().into_iter().flatten()) {
             w["tag"] = json!(w["address"].as_str().and_then(|a| n.get(a)));
         }
@@ -190,11 +191,11 @@ pub(crate) fn me(app: &App, addr: &str) -> Out {
         }),
         Err(e) => error = json!(e),
     }
-    let tag = ledger::holder(NET, "address", addr).map_err(down)?.map(|h| h.0);
+    let tag = look::holder(NET, "address", addr).map_err(down)?.map(|h| h.0);
     let claiming = if tag.is_none() { arcpay::claim_of(addr) } else { None };
     let until = tag.as_deref().and_then(tag_until);
     Ok(json!({"address": addr, "tag": tag, "tag_until": until, "operator": operator(&app.cfg.state.join("about.json")), "claiming": claiming, "confirmed": conf, "unconfirmed": wait, "error": error,
-        "unit": crate::home::arcade().unit, "msgkey": own_key(addr).map_err(down)?, "height": ledger::height(NET)}))
+        "unit": crate::home::arcade().unit, "msgkey": own_key(addr).map_err(down)?, "height": look::height(NET), "late": look::late(NET)}))
 }
 
 /// Ein Zeiger in die Nachrichten: Hoehe und Stelle im Block, 16 Hex-Zeichen
@@ -215,17 +216,17 @@ fn msgs(after: &str, rev: &str) -> Out {
         return Err((400, "after: unreadable".into()));
     }
     let k = keys().map_err(down)?;
-    let rows = ledger::rows_after(NET, CAND, after, PAGE).map_err(down)?;
+    let rows = look::rows_after(NET, CAND, after, PAGE).map_err(down)?;
     let mut items: Vec<Value> = rows.iter().filter(|(_, v)| v["kind"].as_u64().is_some_and(|n| PRIVATE.contains(&(n as u8))))
         .map(|(c, v)| json!({"h": at(c), "txid": v["txid"], "from": v["from"], "p": v["payload"]})).collect();
     if !items.is_empty() {
-        // die Blockzeit dazu: Apps lesen Gruppen nach Zeit (arcade.groups read)
+        // die Blockzeit dazu: Apps lesen Gruppen nach Zeit (arcade.groups read). Startet der Knoten noch, kennt sie niemand (null)
         let hs: Vec<Value> = items.iter().map(|i| i["h"].clone()).collect();
-        let t = ledger::explore(NET, "block_times", &json!({"heights": hs})).map_err(down)?;
+        let t = look::explore(NET, "block_times", &json!({"heights": hs})).map_err(down)?;
         items.iter_mut().zip(t["times"].as_array().into_iter().flatten()).for_each(|(i, t)| i["t"] = t.clone());
     }
     let full = rows.len() == PAGE;
-    let mut out = json!({"items": items, "next": next(rows.last().map(|r| r.0.as_str()), full, k.0), "more": full, "rev": k.1});
+    let mut out = json!({"items": items, "next": next(rows.last().map(|r| r.0.as_str()), full, k.0), "more": full, "rev": k.1, "late": look::late(NET).is_some()});
     if rev != k.1 {
         out["keys"] = k.2;
     }
@@ -329,6 +330,10 @@ pub fn api(app: &App, addr: &str, method: &str, op: &str, query: &str, b: &Value
 
 fn route(app: &App, addr: &str, method: &str, op: &str, query: &str, b: &Value) -> Out {
     let q = |k: &str| query.split('&').find_map(|x| x.split_once('=').filter(|x| x.0 == k)).map(|x| crate::explorer::pct_decode(x.1)).unwrap_or_default();
+    // auf dem letzten Stand von vor einem Start wird nichts gebaut: ein @name oder ein Schluessel kann inzwischen ein anderer sein
+    if method == "POST" && op != "send" && look::late(NET).is_some() {
+        return Err((503, "The ARCADE node of this arcade is still starting, please try again in a few minutes.".into()));
+    }
     match (method, op) {
         ("GET", "me") => me(app, addr),
         ("GET", "msgs") => msgs(&q("after"), &q("rev")),
@@ -349,7 +354,7 @@ fn route(app: &App, addr: &str, method: &str, op: &str, query: &str, b: &Value) 
         // Profil und Folgen (arcledger feed.rs): Karten, wie sie jeder sieht
         ("GET", "profile" | "follows" | "search") => {
             let who = Some(q("who")).filter(|w| !w.is_empty()).unwrap_or_else(|| addr.to_string());
-            ledger::explore(NET, &format!("a_{op}"), &json!({"who": who, "q": q("q"), "me": addr})).map_err(|e| (400, e))
+            look::explore(NET, &format!("a_{op}"), &json!({"who": who, "q": q("q"), "me": addr})).map_err(|e| (400, e))
         }
         ("POST", "profile" | "follow") => {
             let plan = ledger::plan(NET, &format!("a_{op}"), addr, b).map_err(|e| (400, e))?;
@@ -357,7 +362,7 @@ fn route(app: &App, addr: &str, method: &str, op: &str, query: &str, b: &Value) 
             arcpay::fund_outputs(app, addr, crate::writes::outputs(NET, addr, None, &plan).map_err(|e| (400, e))?, what)
         }
         // das eigene Adressbuch, versiegelt (arcledger feed.rs contact_rows); geoeffnet wird es nur im Browser
-        ("GET", "contacts") => ledger::explore(NET, "a_contact_rows", &json!({"address": addr})).map_err(down),
+        ("GET", "contacts") => look::explore(NET, "a_contact_rows", &json!({"address": addr})).map_err(down),
         ("POST", "contact") => {
             let op = if b["remove"] == true { "a_contact_del" } else { "a_contact" };
             let plan = ledger::plan(NET, op, addr, b).map_err(|e| (400, e))?;

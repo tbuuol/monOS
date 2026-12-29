@@ -6,8 +6,8 @@
 //!   * Keine Nutzerdatenbank (Plan 2026-12-16): die 12 Woerter bleiben im Browser (versiegelt mit einem lokalen
 //!     Passwort im Tab); die Box haelt Sitzung, Adresse, wartenden Namens-Claim, Verlauf dieser Sitzung und die
 //!     App-Zustimmungen nur im RAM. Der @name kommt aus der ARCADE-Chain, ohne Namen heisst man @guest<Nummer>
-//!     (aus der Adresse abgeleitet). accounts.json (die 9 alten Konten mit ihren Vaults) bleibt als Sicherung liegen
-//!     und wird nur noch gelesen (alte Sende-Notizen fuer den Verlauf). Kein /signin/<name>, kein Faucet.
+//!     (aus der Adresse abgeleitet). Die alte accounts.json (9 Konten mit ihren Vaults) liest dieser Dienst seit dem
+//!     2026-12-29 gar nicht mehr; sie liegt nur noch als Sicherung bei root. Kein /signin/<name>, kein Faucet.
 //!   * @name beanspruchen: Box baut unsigniert, Browser signiert, Box sendet nur genau diese Transaktion.
 
 use std::collections::HashMap;
@@ -43,13 +43,22 @@ pub fn net_key(ip: &str) -> String {
 }
 
 pub struct Pub {
-    accounts: Mutex<Value>, // nur RAM: { pubkey: {address, coinpub, tag (wartender Claim), pending, history} }
-    old: Value,             // accounts.json, nur gelesen (die 9 alten Konten)
+    accounts: Mutex<Value>, // nur RAM: { pubkey: {address, coinpub, tag (wartender Claim), pending} }
     sessions: Mutex<HashMap<String, (String, u64)>>, // nur RAM: sha256(token) -> (pubkey, Ablauf)
     hits: Mutex<HashMap<String, Vec<u64>>>,
     /// Spiel-Tickets (A-08): sha256(ticket) -> (pubkey, Ablauf); gelten TICKET_SECS und nur fuer GET /api/me
     tickets: Mutex<HashMap<String, (String, u64)>>,
     host: String,
+}
+
+/// Das Anmelde-Cookie. Mit diesem Vornamen nimmt der Browser es nur ueber HTTPS, nur fuer genau diesen Namen und fuer die ganze Seite
+/// an: eine andere Adresse unter derselben Domain kann es nicht setzen (Website-Plan 2026-12-26, K11). Das Spiel-Ticket unten
+/// heisst weiter "arcade": so liest es das LWQ-Haus
+const COOKIE: &str = "__Host-arcade";
+
+/// Der Wert eines Cookies aus der Kopfzeile, "" wenn es fehlt
+fn cookie_of<'a>(header: &'a str, name: &str) -> &'a str {
+    header.split(';').find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('=')).unwrap_or("")
 }
 
 /// Spiel-Ticket (Sicherheits-Fix 2026-12-21, A-08): Caddy holt es beim Verbinden mit dem LWQ-Haus (forward_auth auf
@@ -65,13 +74,8 @@ fn conf(app: &App, key: &str, default: &str) -> String {
 
 impl Pub {
     pub fn new(app: &App) -> Pub {
-        let old = std::fs::read_to_string(app.cfg.state.join("accounts.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}));
         Pub {
             accounts: Mutex::new(json!({})),
-            old,
             sessions: Default::default(),
             hits: Default::default(),
             tickets: Default::default(),
@@ -100,8 +104,7 @@ impl Pub {
         true
     }
     fn session(&self, cookie: &str) -> Option<String> {
-        let tok = cookie.split(';').find_map(|c| c.trim().strip_prefix("arcade="))?;
-        let h = hex::encode(sha256(tok.as_bytes()));
+        let h = hex::encode(sha256(cookie_of(cookie, COOKIE).as_bytes()));
         let s = self.sessions.lock().unwrap();
         s.get(&h).filter(|(_, exp)| *exp > now()).map(|(pk, _)| pk.clone())
     }
@@ -121,8 +124,7 @@ impl Pub {
     }
     /// A-08: das Konto zu einem Spiel-Ticket (nur fuer GET /api/me)
     fn ticket(&self, cookie: &str) -> Option<String> {
-        let tok = cookie.split(';').find_map(|c| c.trim().strip_prefix("arcade=")).filter(|t| t.starts_with('t'))?;
-        let h = hex::encode(sha256(tok.as_bytes()));
+        let h = hex::encode(sha256(cookie_of(cookie, "arcade").as_bytes()));
         self.tickets.lock().unwrap().get(&h).filter(|(_, exp)| *exp > now()).map(|(pk, _)| pk.clone())
     }
     fn new_session(&self, pubkey: &str) -> String {
@@ -140,9 +142,8 @@ impl Pub {
         tok
     }
     fn end_session(&self, cookie: &str) {
-        let Some(tok) = cookie.split(';').find_map(|c| c.trim().strip_prefix("arcade=")) else { return };
         let mut s = self.sessions.lock().unwrap();
-        let Some((pk, _)) = s.remove(&hex::encode(sha256(tok.as_bytes()))) else { return };
+        let Some((pk, _)) = s.remove(&hex::encode(sha256(cookie_of(cookie, COOKIE).as_bytes()))) else { return };
         // A-05: ohne weitere Sitzung und ohne wartenden Claim braucht das Konto keinen Platz im RAM mehr
         let other = s.values().any(|(p, exp)| *p == pk && *exp > now());
         drop(s);
@@ -283,14 +284,9 @@ fn login(app: &App, p: &Pub, r: &Req) -> Out {
         let mut a = p.accounts.lock().unwrap();
         let known = a.get(pk).filter(|x| x["address"] == addr.as_str()).cloned();
         a[pk] = match known {
-            // schon in einem anderen Tab angemeldet: Claim und Verlauf dieser Sitzung bleiben
+            // schon in einem anderen Tab angemeldet: der Claim dieser Sitzung bleibt
             Some(x) => x,
-            None => {
-                // alte Sende-Notizen eines der 9 alten Konten (accounts.json, nur gelesen)
-                let hist = p.old.get(pk).filter(|o| o["address"].as_str().is_some_and(|x| crate::home::same_key(x, &addr)))
-                    .and_then(|o| o["history"].as_array().cloned()).unwrap_or_default();
-                json!({"address": addr, "coinpub": coinpub, "tag": null, "pending": null, "history": hist})
-            }
+            None => json!({"address": addr, "coinpub": coinpub, "tag": null, "pending": null}),
         };
         if let Some(h) = &test_key {
             a[pk]["test_key"] = json!(h);
@@ -994,9 +990,9 @@ fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http:
         }
         if let Some(tok) = set {
             let c = if tok.is_empty() {
-                "Set-Cookie: arcade=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0".to_string()
+                format!("Set-Cookie: {COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
             } else {
-                format!("Set-Cookie: arcade={tok}; Path=/; HttpOnly; Secure; SameSite=Strict")
+                format!("Set-Cookie: {COOKIE}={tok}; Path=/; HttpOnly; Secure; SameSite=Strict")
             };
             resp = resp.with_header(c.parse::<tiny_http::Header>().unwrap());
         }
@@ -1068,7 +1064,6 @@ mod login_tests {
     fn pub_for_test() -> Pub {
         Pub {
             accounts: Mutex::new(json!({})),
-            old: json!({}),
             sessions: Default::default(),
             hits: Default::default(),
             tickets: Default::default(),
@@ -1130,7 +1125,12 @@ mod login_tests {
         assert!(t.starts_with("arcade=t"));
         assert_eq!(p.ticket(&t).as_deref(), Some("pkA"));
         assert_eq!(p.session(&t), None, "ein Ticket oeffnet keine Sitzung");
+        assert_eq!(p.session(&t.replace("arcade=", &format!("{COOKIE}="))), None, "auch nicht unter dem anderen Namen");
         assert_eq!(p.ticket(&format!("arcade={sess}")), None, "eine Sitzung ist kein Ticket");
+        // die Sitzung gilt nur unter ihrem Namen, auch neben anderen Cookies; das alte Cookie ("arcade") ist keine mehr (K11)
+        assert_eq!(p.session(&format!("a=1; {COOKIE}={sess}; arcade=x")).as_deref(), Some("pkA"));
+        assert!(p.session(&format!("arcade={sess}")).is_none() && p.session(&format!("x{COOKIE}={sess}")).is_none() && p.session("").is_none());
+        assert_eq!(p.ticket(&format!("{COOKIE}={sess}; {t}")).as_deref(), Some("pkA"));
         assert_eq!(p.ticket("arcade=none"), None);
         // abgelaufen
         for v in p.tickets.lock().unwrap().values_mut() {
@@ -1146,9 +1146,9 @@ mod login_tests {
         p.accounts.lock().unwrap()["pkA"] = json!({"address": "x", "tag": null, "pending": null});
         let s1 = p.new_session("pkA");
         let s2 = p.new_session("pkA");
-        p.end_session(&format!("arcade={s1}"));
+        p.end_session(&format!("{COOKIE}={s1}"));
         assert!(p.accounts.lock().unwrap().get("pkA").is_some(), "zweite Sitzung noch offen");
-        p.end_session(&format!("arcade={s2}"));
+        p.end_session(&format!("{COOKIE}={s2}"));
         assert!(p.accounts.lock().unwrap().get("pkA").is_none());
     }
 }

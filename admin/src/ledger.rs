@@ -7,7 +7,9 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -38,10 +40,16 @@ const GIVEN: &[&str] = &[
 const SITES: &[&str] = &["sites", "site", "mesh"];
 const SITES_GIVEN: &[&str] = &["chain", "have", "page", "per"];
 
-fn addr() -> &'static str {
+#[cfg(not(test))]
+fn addr() -> String {
     static A: OnceLock<String> = OnceLock::new();
-    // Tests fragen nie den laufenden Ledger
-    A.get_or_init(|| if cfg!(test) { "127.0.0.1:1".into() } else { crate::env("ADMIN_LEDGER", "127.0.0.1:47720") })
+    A.get_or_init(|| crate::env("ADMIN_LEDGER", "127.0.0.1:47720")).clone()
+}
+
+/// Tests fragen nie den laufenden Ledger: jeder Faden nennt seinen eigenen, sonst antwortet keiner
+#[cfg(test)]
+fn addr() -> String {
+    tests::AT.with(|a| a.borrow().clone())
 }
 
 pub fn encode(s: &str) -> String {
@@ -100,14 +108,19 @@ fn as_chaind(m: &str, run: &str, v: &Value) -> Value {
     v["held"].as_array().into_iter().flatten().map(|x| json!({"indexed": x.is_boolean(), "inscriptions": x, "runes": false})).collect()
 }
 
-/// (Hoehe, auf dem obersten Block des Knotens?), wenn der Ledger dieser Kette laeuft und nicht gerade neu einliest
-fn standing(net: &str) -> Option<(u32, bool)> {
+/// Was der Ledger ueber diese Kette sagt (/status), hoechstens FRESH alt
+fn told(net: &str) -> Value {
     static S: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
     let mut g = S.lock().unwrap();
-    if g.as_ref().is_none_or(|(at, _)| at.elapsed() > FRESH) {
+    if cfg!(test) || g.as_ref().is_none_or(|(at, _)| at.elapsed() > FRESH) {
         *g = Some((Instant::now(), get("/status", &[]).map(|r| r.1).unwrap_or(Value::Null)));
     }
-    let l = &g.as_ref()?.1[net];
+    g.as_ref().map_or(Value::Null, |s| s.1[net].clone())
+}
+
+/// (Hoehe, auf dem obersten Block des Knotens?), wenn der Ledger dieser Kette laeuft und nicht gerade neu einliest
+fn standing(net: &str) -> Option<(u32, bool)> {
+    let l = told(net);
     let (h, tip) = (l["height"].as_u64()?, l["tip"].as_u64()?);
     (h + NEAR >= tip).then_some((h as u32, l["synced"] == true))
 }
@@ -211,41 +224,18 @@ pub fn read(net: &str, parts: &[&str], query: &str) -> Option<Value> {
     page(net, parts, query)?.ok().filter(|r| r.0 == 200).map(|r| r.1)
 }
 
+fn good((code, v): (u16, Value)) -> R {
+    if code == 200 { Ok(v) } else { Err(v["error"].as_str().unwrap_or(DOWN).to_string()) }
+}
+
 /// Ein Name des Explorers oder der Repos (arcledger explore.rs)
 pub fn explore(net: &str, name: &str, args: &Value) -> R {
-    let (code, v) = ask(net, &format!("/explorer/{name}"), &[("args", &args.to_string())])?;
-    if code == 200 { Ok(v) } else { Err(v["error"].as_str().unwrap_or(DOWN).to_string()) }
+    good(ask(net, &format!("/explorer/{name}"), &[("args", &args.to_string())])?)
 }
 
 /// Was die Bitte `op` von `who` auf die Kette schreiben wuerde, geprueft am jetzigen Stand (arcledger write.rs)
 pub fn plan(net: &str, op: &str, who: &str, args: &Value) -> R {
-    let (code, v) = ask(net, &format!("/write/{op}"), &[("who", who), ("args", &args.to_string())])?;
-    if code == 200 { Ok(v) } else { Err(v["error"].as_str().unwrap_or(DOWN).to_string()) }
-}
-
-/// Zeilen einer Tabelle des Ledgers (Schluessel hex, Wert), hoechstens `limit`, nach dem Schluessel `after`
-pub fn rows_after(net: &str, table: &str, after: &str, limit: usize) -> Result<Vec<(String, Value)>, String> {
-    let n = limit.to_string();
-    let mut q = vec![("table", table), ("limit", n.as_str())];
-    if !after.is_empty() {
-        q.push(("after", after));
-    }
-    let (code, mut v) = ask(net, "/rows", &q)?;
-    if code != 200 {
-        return Err(v["error"].as_str().unwrap_or(DOWN).to_string());
-    }
-    let list = match v["rows"].take() { Value::Array(a) => a, _ => return Err(DOWN.into()) };
-    Ok(list.into_iter().filter_map(|mut r| Some((r[0].as_str()?.to_string(), r[1].take()))).collect())
-}
-
-/// Die Zeile mit genau diesem Schluessel (hex)
-pub fn row(net: &str, table: &str, key: &str) -> Result<Option<Value>, String> {
-    let (code, mut v) = ask(net, "/rows", &[("table", table), ("limit", "1"), ("prefix", key)])?;
-    if code != 200 {
-        return Err(v["error"].as_str().unwrap_or(DOWN).to_string());
-    }
-    let mut r = v["rows"][0].take();
-    Ok((r[0].as_str() == Some(key)).then(|| r[1].take()))
+    good(ask(net, &format!("/write/{op}"), &[("who", who), ("args", &args.to_string())])?)
 }
 
 /// Private Nachrichten im Mempool, noch in keinem Block: {txid, from, payload} (arcledger live.rs)
@@ -257,31 +247,144 @@ pub fn waiting(net: &str) -> Result<Vec<Value>, String> {
     }
 }
 
-/// Eine ganze Tabelle (kleine Tabellen: Namen, Profile)
-pub fn rows(net: &str, table: &str) -> Result<Vec<(String, Value)>, String> {
-    const STEP: usize = 5_000;
-    let mut out: Vec<(String, Value)> = Vec::new();
-    loop {
-        let part = rows_after(net, table, out.last().map_or("", |r| r.0.as_str()), STEP)?;
-        let full = part.len() == STEP;
-        out.extend(part);
-        if !full {
-            return Ok(out);
-        }
-    }
-}
-
 /// Der @name auf genau dieser Kette: (Name, Adresse, Hoehe des Claims); gefragt wird mit `tag` oder `address`
 pub fn holder(net: &str, by: &str, v: &str) -> Result<Option<(String, String, u32)>, String> {
-    match ask(net, "/holder", &[(by, v)])? {
-        (200, r) => Ok((|| Some((r["tag"].as_str()?.to_string(), r["address"].as_str()?.to_string(), r["height"].as_u64()? as u32)))()),
-        (_, r) => Err(r["error"].as_str().unwrap_or(DOWN).to_string()),
+    held_by(ask(net, "/holder", &[(by, v)])?)
+}
+
+fn held_by(a: (u16, Value)) -> Result<Option<(String, String, u32)>, String> {
+    let r = good(a)?;
+    Ok((|| Some((r["tag"].as_str()?.to_string(), r["address"].as_str()?.to_string(), r["height"].as_u64()? as u32)))())
+}
+
+/// Dieselben Fragen, nur zum Ansehen (K6): startet der Knoten noch oder holt der Ledger gerade auf, gilt hier der letzte ganze
+/// Stand, und late() sagt, bis zu welchem Block er reicht. Nie fuer etwas, das geschrieben, gesendet oder erlaubt wird: ein @name
+/// kann inzwischen jemand anderem gehoeren.
+pub mod look {
+    use super::*;
+
+    /// (Hoehe, der letzte Stand statt des jetzigen?)
+    fn stand(net: &str) -> Option<(u32, bool)> {
+        let l = told(net);
+        let (h, tip) = (l["height"].as_u64()?, l["tip"].as_u64());
+        if tip.is_some_and(|t| h + NEAR >= t) {
+            return Some((h as u32, false));
+        }
+        (l["whole"] == true).then_some((h as u32, true))
+    }
+
+    pub fn height(net: &str) -> Option<u32> {
+        stand(net).map(|s| s.0)
+    }
+
+    /// Der Block, bis zu dem das Gezeigte reicht, solange er noch aufholt
+    pub fn late(net: &str) -> Option<u32> {
+        stand(net).filter(|s| s.1).map(|s| s.0)
+    }
+
+    fn ask(net: &str, path: &str, q: &[(&str, &str)]) -> Result<(u16, Value), String> {
+        if !appchain::is_app_net(net) || stand(net).is_none() {
+            return Err(DOWN.into());
+        }
+        get(path, &[&[("net", net)][..], q].concat())
+    }
+
+    pub fn explore(net: &str, name: &str, args: &Value) -> R {
+        good(ask(net, &format!("/explorer/{name}"), &[("args", &args.to_string())])?)
+    }
+
+    pub fn holder(net: &str, by: &str, v: &str) -> Result<Option<(String, String, u32)>, String> {
+        held_by(ask(net, "/holder", &[(by, v)])?)
+    }
+
+    /// Zeilen einer Tabelle des Ledgers (Schluessel hex, Wert), hoechstens `limit`, nach dem Schluessel `after`
+    pub fn rows_after(net: &str, table: &str, after: &str, limit: usize) -> Result<Vec<(String, Value)>, String> {
+        let n = limit.to_string();
+        let mut q = vec![("table", table), ("limit", n.as_str())];
+        if !after.is_empty() {
+            q.push(("after", after));
+        }
+        let list = match good(ask(net, "/rows", &q)?)?["rows"].take() { Value::Array(a) => a, _ => return Err(DOWN.into()) };
+        Ok(list.into_iter().filter_map(|mut r| Some((r[0].as_str()?.to_string(), r[1].take()))).collect())
+    }
+
+    /// Eine ganze Tabelle (kleine Tabellen: Namen, Profile)
+    pub fn rows(net: &str, table: &str) -> Result<Vec<(String, Value)>, String> {
+        const STEP: usize = 5_000;
+        let mut out: Vec<(String, Value)> = Vec::new();
+        loop {
+            let part = rows_after(net, table, out.last().map_or("", |r| r.0.as_str()), STEP)?;
+            let full = part.len() == STEP;
+            out.extend(part);
+            if !full {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Die Zeile mit genau diesem Schluessel (hex)
+    pub fn row(net: &str, table: &str, key: &str) -> Result<Option<Value>, String> {
+        let mut r = good(ask(net, "/rows", &[("table", table), ("limit", "1"), ("prefix", key)])?)?["rows"][0].take();
+        Ok((r[0].as_str() == Some(key)).then(|| r[1].take()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub static AT: std::cell::RefCell<String> = std::cell::RefCell::new("127.0.0.1:1".into());
+    }
+
+    /// Ein Ledger, der auf /status `status` antwortet und auf alles andere {"tag": "a", ...}; ab jetzt fragt ihn dieser Faden
+    fn stub(status: Value) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        AT.with(|a| *a.borrow_mut() = l.local_addr().unwrap().to_string());
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let (mut b, mut part) = (Vec::new(), [0; 1024]);
+                while !b.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut part) {
+                        Ok(n) if n > 0 => b.extend(&part[..n]),
+                        _ => break,
+                    }
+                }
+                let v = if b.starts_with(b"GET /status?") { status.clone() } else { json!({"tag": "a", "address": "n1", "height": 5, "rows": [["6161", "b"]]}) };
+                let _ = write!(s, "HTTP/1.0 200 OK\r\n\r\n{v}");
+            }
+        });
+    }
+
+    /// K6, Einwand der tARC-Session 2026-12-29: der letzte Stand von vor einem Start ist zum Ansehen da, nie zum Schreiben
+    #[test]
+    fn the_last_state_may_be_shown_but_nothing_is_written_on_it() {
+        let n = "arctest";
+        let shown = || look::explore(n, "a_profile", &json!({})).is_ok() && look::holder(n, "address", "n1").unwrap().is_some_and(|h| h.0 == "a")
+            && look::rows(n, "t").unwrap().len() == 1 && look::row(n, "t", "6161").unwrap() == Some(json!("b"));
+        // alles, woran Geld oder Rechte haengen
+        let strict = || on(n) || height(n).is_some() || caught_up(n) || plan(n, "name", "n1", &json!({})).is_ok() || holder(n, "tag", "a").is_ok()
+            || explore(n, "git_repo", &json!({})).is_ok() || read(n, &["tag", "a"], "").is_some() || waiting(n).is_ok();
+        // der Knoten startet noch, der Ledger war schon einmal ganz
+        stub(json!({n: {"height": 90, "tip": null, "synced": false, "whole": true}}));
+        assert!(shown() && !strict());
+        assert_eq!((look::height(n), look::late(n)), (Some(90), Some(90)));
+        // er holt auf
+        stub(json!({n: {"height": 90, "tip": 500, "synced": false, "whole": true}}));
+        assert!(shown() && !strict() && look::late(n) == Some(90));
+        // nie ganz gewesen (erstes Einlesen, andere Regeln), oder ein aelteres arcledger: nichts zu zeigen
+        for l in [json!({"height": 90, "tip": null, "whole": false}), json!({"height": 90, "tip": 500}), json!({"height": null, "tip": null, "whole": true})] {
+            stub(json!({n: l}));
+            assert!(look::explore(n, "a_profile", &json!({})).is_err() && look::height(n).is_none() && look::late(n).is_none() && !strict());
+        }
+        // nah am Knoten: alles wie immer, auch ohne "whole"
+        stub(json!({n: {"height": 90, "tip": 91, "synced": false}}));
+        assert!(shown() && on(n) && plan(n, "name", "n1", &json!({})).is_ok() && look::late(n).is_none() && !caught_up(n));
+        stub(json!({n: {"height": 91, "tip": 91, "synced": true, "whole": true}}));
+        assert!(caught_up(n) && look::late(n).is_none());
+        // Ketten ohne Ledger bekommen auch hier keine Antwort
+        assert!(look::explore("kot", "a_profile", &json!({})).is_err());
+    }
 
     #[test]
     fn questions_go_out_with_the_chains_addresses_and_without_the_ticket() {
