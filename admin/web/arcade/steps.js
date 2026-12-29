@@ -12,8 +12,8 @@ import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=17';
 import * as T from './ordtx.js?v=3';
 import * as S from './ordsign.js?v=1';
-import * as MB from './moonbrix.js?v=8';
-import * as K from './kit.js?v=4';
+import * as MB from './moonbrix.js?v=9';
+import * as K from './kit.js?v=5';
 
 // Helfer aus app.js: {api, esc, msg, toast, note (notify.js), confirmCard, unlock, acct() -> Account 1 des offenen Wallets, all() -> seine
 // Accounts, accountRow(Account) -> Zeile der Karte, chainParams, mbBuild(Nutzlast, o) -> ein Befehl auf Kotia, sent(Kette)}
@@ -307,7 +307,7 @@ export async function run(net, box, steps, o = {}) {
       say('', 'muted');
       if (o.auto && p.total > o.most) return { dear: p.total };   // teurer als bestaetigt, und niemand sieht zu: die Meldung fragt
       if (o.ask === false || o.most >= p.total) break;
-      const c = cardOf(p, o), ok = await K.askFee(fee, (f) => X.confirmCard(box, what, c.lines, o.ok || 'Sign and send', { chain: net, warn: c.warn, fee: f, details: c.details }));
+      const c = cardOf(p, o), ok = await K.askFee(fee, (f) => X.confirmCard(box, what, c.lines, o.ok || 'Sign and send', { chain: net, warn: c.warn, fee: f, details: c.details, more: o.more }));
       if (!ok) { say('Cancelled. Nothing was sent.', 'muted'); return null; }
       if (ok === true && p.sends === K.sends()) break;
       p = null;

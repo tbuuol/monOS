@@ -10,12 +10,12 @@
 import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=17';
 import * as T from './ordtx.js?v=3';
-import * as MB from './moonbrix.js?v=8';
+import * as MB from './moonbrix.js?v=9';
 import * as TD from './tokdata.js?v=2';
-import * as KIT from './kit.js?v=4';
-import * as PT from './parts.js?v=1';
-import * as ST from './steps.js?v=1';
-import * as BUY from './buy.js?v=1';
+import * as KIT from './kit.js?v=5';
+import * as PT from './parts.js?v=2';
+import * as ST from './steps.js?v=2';
+import * as BUY from './buy.js?v=2';
 
 // Helfer aus app.js: {api, esc, msg, toast, note (notify.js), panel, unlock, loadParams, chain, chainParams, acct, pot, all, nameOf, cw() -> Zeile der offenen
 // Kette mit ihren Guthaben, moved(): der Reiter steht jetzt auf einer anderen Adresse, fate, flying, going (activity.js)}

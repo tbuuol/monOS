@@ -6,7 +6,7 @@
 // Schluessel aus den 12 Woertern (kit.js marks, "accounts:top"). Die Box erfaehrt weder das noch, welche Wallets hier liegen.
 import * as V from './vault.js?v=1';
 import * as W from './wallet.js?v=17';
-import * as K from './kit.js?v=4';
+import * as K from './kit.js?v=5';
 
 let X = null;   // Helfer aus app.js
 export function setup(x) { X = x; }

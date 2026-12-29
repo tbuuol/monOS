@@ -5,7 +5,7 @@
 //   Austritt   = Zeile LEFT, gilt nur von der eigenen Adresse; Aenderung = Zeile UPDATE von einem Admin
 //   Entfernen  = neuer Schluessel mit rotated_from, nur an die uebrigen Mitglieder
 // Nichts davon wird gespeichert: der Stand entsteht bei jedem Laden neu aus den Nachrichten auf der Chain.
-import * as M from './arcmsg.js?v=3';
+import * as M from './arcmsg.js?v=4';
 
 export const INVITE = '\u0000arcade-group/1\n', LEFT = '\u0000arcade-group-left/1\n', UPDATE = '\u0000arcade-group-v1/1\n';
 export const MOST = 50;
@@ -44,19 +44,22 @@ export function book(me, address) {
   const entry = (it, x, gid) => ({ ...M.parseBody(x.message), id: x.first, sender: x.sender, from: it.from, h: it.h, t: it.t || 0, gid, n: it.n, stamp: x.stamp });
 
   function newest(g) { let x = g; for (let i = 0; x.next && groups.has(x.next) && i < 1000; i++) x = groups.get(x.next); return x; }
+  /** Wer uns einlud (Paket 7): Schluessel und Adresse, wann. Was in der Gruppe davor geschrieben wurde, ist fuer uns nicht neu */
+  const by = (e) => ({ id: e.id, key: e.sender, from: e.from, h: e.h, t: e.t });
   function invite(e) {
     const g = invited(e.text);
     if (!g) return false;
     const old = groups.get(g.id);
     if (old) {   // wer ausgetreten ist, kann wieder eingeladen werden
-      if (old.mineLeft) { old.mineLeft = false; old.members = g.members; old.left.delete(address); }
+      if (old.mineLeft) { old.mineLeft = false; old.members = g.members; old.left.delete(address); old.by = by(e); }
       return true;
     }
     const prev = g.rotated && groups.get(g.rotated);
     if (prev) {
       if (!isAdmin(prev, e.sender) || prev.next) return true;   // nur ein Admin vergibt einen neuen Schluessel
-      prev.next = g.id; g.root = prev.root; g.mineLeft = prev.mineLeft;
+      prev.next = g.id; g.root = prev.root; g.mineLeft = prev.mineLeft; g.by = prev.by;
     }
+    g.by ||= by(e);
     groups.set(g.id, g);
     return true;
   }

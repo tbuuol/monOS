@@ -12,8 +12,8 @@
 //   swap     arcade.swap.trade: Tausch zwischen zwei @name-Spielern im selben Raum, eine Transaktion (trade.rs)
 import { makeMedia } from './media.js?v=1';
 import { makeDoors } from './doors.js?v=2';
-import * as K from '../kit.js?v=4';
-import * as H from '../activity.js?v=3';
+import * as K from '../kit.js?v=5';
+import * as H from '../activity.js?v=4';
 import { back } from '../back.js?v=1';
 const $ = (s) => document.querySelector(s);
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -139,6 +139,33 @@ function askTab(note) {
     } catch { res(null); }
   });
 }
+// Wer die App im Arcade-Tab mit einem Klick geoeffnet hat, bekam eine Nummer mit (hinter dem #): nur mit ihr gibt jener Tab den Nachweis her, wer hier
+// spielt (app.js proofFor). Sie bleibt in diesem Fenster und steht nicht mehr in der Adresse, die jemand weitergibt
+const PASS = 'arcade-pass';
+const number = (() => {
+  const h = location.hash.slice(1);
+  try {
+    if (/^[0-9a-f]{32}$/.test(h)) { sessionStorage.setItem(PASS, h); history.replaceState(null, '', location.pathname + location.search); return h; }
+    return sessionStorage.getItem(PASS) || '';
+  } catch { return ''; }
+})();
+/** Den Arcade-Tab um den Nachweis bitten -> {cert} oder {as: 'guest' | 'ask'}; null: er antwortet nicht, dann fragt die Karte wie immer */
+function proof(more = {}) {
+  return new Promise((ok) => {
+    if (!number || !account) return ok(null);
+    let bc, t = 0;
+    try { bc = new BroadcastChannel('arcade-seal'); } catch { return ok(null); }
+    const q = Math.random().toString(36).slice(2), end = (v) => { clearTimeout(t); bc.close(); ok(v); };
+    t = setTimeout(() => end(null), 900);
+    bc.onmessage = ({ data: d }) => {
+      if (d?.id !== q) return;
+      if (d.a === 'mine') { clearTimeout(t); t = setTimeout(() => end(null), 15000); }
+      if (d.a === 'proof') end(d.cert ? { cert: d.cert } : d.as ? { as: d.as } : null);
+    };
+    bc.postMessage({ q: 'proof', id: q, n: number, ...more });
+  });
+}
+let early = null;   // gleich beim Start gefragt: dann ist der Arcade-Tab noch wach
 /** Dieses Konto in den Merkern des Browsers: Hash des Anmeldeschluessels, wie app.js localId */
 async function localId() {
   C = C || await loadC();
@@ -154,7 +181,7 @@ try {
     if (d.q === 'in') return hold(d.acct !== mine);
     if (!(d.ids || [d.acct]).includes(mine)) return;
     try { sessionStorage.removeItem(SEAL); } catch { /* egal */ }
-    account = acct = cert = ringCert = null;
+    account = acct = cert = ringCert = early = null;
     walletOn = false; showWallet();
     leaveRooms();
     frame = held = null;
@@ -606,11 +633,12 @@ async function ringOut(m) {
     const h = await get('/rt/hello?net=arctest');
     if (!h.online) return { rung: false, why: h.why || 'this arcade is not on the mesh' };
     if (!h.sign || !h.who.address) throw new Error('Reload the Arcade tab and sign in again: a ring says who you are');
+    const tab = acct ? null : await proof({ ring: true });
     const a = acct || await keyCard(`Ring someone from ${(appInfo && appInfo.name) || 'this app'}?`,
-      ['They see your @name or address. It only rings if you are in their address book and they switched ringing on for this app.', 'Your browser signs a proof for this once (valid for one day). Nobody can spend anything with it.'], 'Ring', 'Not now');
+      ['They see your @name or address. It only rings if you are in their address book and they switched ringing on for this app.', 'Your browser signs a proof for this once (valid for one day). Nobody can spend anything with it.'], 'Ring', 'Not now', tab && (() => proof({ ring: true, yes: true })));
     if (!a) return { rung: false, why: 'not now' };
     C = C || await loadC();
-    ringCert = { address: h.who.address, expires: h.sign.expires, sig: C.signMessage(a.priv, h.sign.message) };
+    ringCert = a.cert || { address: h.who.address, expires: h.sign.expires, sig: C.signMessage(a.priv, h.sign.message) };
   }
   const r = await post('/rt/ring', { page, to: String(m.to || ''), line: String(m.line || ''), link: String(m.link || ''), ...ringCert });
   return { rung: !!r.rung, why: r.why || '' };
@@ -705,15 +733,17 @@ const myAddress = () => (account ? (ownNet() ? (account.apps || {})[appInfo.chai
 
 // ------------------------------------------------------------------ als @name in Raeumen (rt.rs "wer ist wer")
 // Angemeldet spielt man als die eigene Adresse: der Browser signiert einmal je Sitzung die Worte, die die Box nennt
-// (arcade-realtime / Netz / Knoten / Adresse / Ablauf, wie signmessage). Wer das Passwort nicht eingeben will,
-// spielt als Gast. Die Worte und der Schluessel bleiben hier; die Box prueft nur die Signatur.
+// (arcade-realtime / Netz / Knoten / Adresse / Ablauf, wie signmessage). Aus dem Arcade-Tab geoeffnet, unterschreibt jener (proof oben):
+// der Klick auf "Open" war das Ja, ein Passwort braucht es nicht (Paket 7, E2). Sonst fragt die Karte; wer nicht mag, spielt als Gast.
+// Die Worte und der Schluessel bleiben im Browser; die Box prueft nur die Signatur.
 let cert = null, asGuest = false, certAsking = null;
 
-const certCard = (who) => keyCard(`Play in ${(appInfo && appInfo.name) || 'This app'} as ${who.tag ? `@${who.tag}` : 'yourself'}?`,
-  ['The other players then see your @name and your address instead of a guest name; trading only works this way. Your browser signs a proof for this once (valid for one day). Nobody can spend anything with it.'],
-  'Play as me', 'Play as guest');
-/** Eine Frage, die zugleich den Tresor oeffnet (Passwort nur, solange er zu ist). -> das Konto, oder null bei Nein */
-function keyCard(title, lines, yes, no) {
+const certCard = (who, quick) => keyCard(`Play in ${(appInfo && appInfo.name) || 'This app'} as ${who.tag ? (who.tag.includes('.') ? who.tag : `@${who.tag}`) : 'yourself'}?`,
+  ['The other players then see your name and your address instead of a guest name. Your browser signs a proof for this once (valid for one day). Nobody can spend anything with it.'],
+  'Play as me', 'Play as guest', quick);
+/** Eine Frage, die zugleich den Tresor oeffnet (Passwort nur, solange er zu ist). -> das Konto, oder null bei Nein. `quick`: der Arcade-Tab
+ *  unterschreibt selbst, dann ohne Passwort -> {cert}; antwortet er nicht mehr, kommt das Feld doch noch */
+function keyCard(title, lines, yes, no, quick = null) {
   return new Promise((done) => {
     const box = document.createElement('div'); box.className = 'ask';
     const c = document.createElement('div'); c.className = 'card';
@@ -722,11 +752,13 @@ function keyCard(title, lines, yes, no) {
     lines.forEach((t) => add('p', t));
     const why = add('p', '');
     let pw = null;
-    if (!acct) {
+    const field = () => {
       pw = document.createElement('input'); pw.type = 'password'; pw.className = 'pw';
       pw.placeholder = 'Password of your Arcade tab'; pw.autocomplete = 'current-password';
-      c.append(pw);
-    }
+      pw.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+      why.after(pw);
+    };
+    if (!acct && !quick) field();
     const row = document.createElement('div'); row.className = 'row';
     const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = no;
     const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = yes;
@@ -735,11 +767,15 @@ function keyCard(title, lines, yes, no) {
     bn.onclick = () => end(null);
     const go = async () => {
       by.disabled = bn.disabled = true;
-      try { end(await unlockWith(pw ? pw.value : '', why)); }
-      catch (e) { why.textContent = String(e.message || e); by.disabled = bn.disabled = false; }
+      try {
+        if (!quick || acct) return end(await unlockWith(pw ? pw.value : '', why));
+        const r = await quick();
+        if (r?.cert) return end(r);
+        quick = null; field(); pw.focus();
+        throw new Error('Your Arcade tab does not answer. Its password works, too.');
+      } catch (e) { why.textContent = String(e.message || e); by.disabled = bn.disabled = false; }
     };
     by.onclick = go;
-    if (pw) pw.onkeydown = (e) => { if (e.key === 'Enter') go(); };
     $('#stage').append(box);
     (pw || by).focus();
   });
@@ -770,11 +806,16 @@ async function playerCert() {
   if (cert && cert.expires > Date.now() / 1000 + 600) return cert;
   if (certAsking) { const r = await certAsking; return r === 'guest' ? guestPass() : r; }
   certAsking = (async () => {
+    const first = early, tab = acct ? null : await first || await proof();
+    early = null;
+    if (tab?.as === 'guest') { asGuest = true; return 'guest'; }
+    if (tab?.cert) { cert = tab.cert; return cert; }
     let h;
     try { h = await get(`/rt/hello?page=${page}`); } catch { return null; }
     if (!h.online || !h.sign || !h.who || !h.who.address) return null;
-    const a = acct || await certCard(h.who);
+    const a = acct || await certCard(h.who, tab && (() => proof({ yes: true })));
     if (!a) { asGuest = true; return 'guest'; }
+    if (a.cert) { cert = a.cert; return cert; }
     if (a.address !== h.who.address) return null;
     C = C || await loadC();
     cert = { address: a.address, expires: h.sign.expires, sig: C.signMessage(a.priv, h.sign.message) };
@@ -1097,7 +1138,7 @@ async function allowed(kind) {
 async function arcMod() {
   if (!AR) {
     AR = (async () => {
-      const m = await import('../arc.js?v=13');
+      const m = await import('../arc.js?v=14');
       arcMe = await get('/api/arc/me');
       let params = null;
       m.setup({ api: call, esc, pep, me: () => ({ arc: arcMe }), acct: () => acct, loadParams: async () => (params ??= await get('/api/chainparams')), msg() {}, toast() {}, setBusy() {},
@@ -1254,6 +1295,8 @@ async function socialDoor(m) {
 // Arcade kann es nicht lesen und bekommt 'failed'.
 const TRADE = '\u001farcade-trade:', TRADE_PIECE = 360, TRADE_PIECES = 64, TRADE_WATCH = 30 * 60 * 1000;
 const trades = {}, proposeParts = {};
+let tradesOpen = false;   // sagt die Box mit der App-Liste
+const CLOSED = 'Trades between players are not open on this arcade yet.';
 const nftSide = (l) => !!(l && l.inscription);
 function iSign(t) {
   if (t.bundle) return t.role === 'proposer';
@@ -1476,6 +1519,7 @@ function tradeHeard(room, s, from, text) {
   }
   if (msg.t === 'propose') {
     if (t || !tid || me.guest || from.guest || !from.address || !account) return;
+    if (!tradesOpen) { const n = whoIs(from); notice(`${n[0].toUpperCase()}${n.slice(1)} offers you a trade. ${CLOSED}`); tradeSend({ id: tid, room, peer: from }, { t: 'decline', why: CLOSED }).catch(() => {}); return; }
     const bundle = Array.isArray(msg.give) || Array.isArray(msg.get);
     let give, getSide;
     try { give = tradeSide(msg.get, bundle); getSide = tradeSide(msg.give, bundle); } catch { return; }
@@ -1513,7 +1557,8 @@ async function swapDoor(m) {
     const pieces = await get(`/r/inscriptions/${encodeURIComponent(mine)}?limit=500&v=${page}`).catch(() => []);
     return { address: mine, inscriptions: pieces, balances: [] };
   }
-  if (['shop', 'offer', 'accept', 'status', 'replies'].includes(m.op)) throw new Error('shops are not available on this arcade yet: trades between players are');
+  if (['shop', 'offer', 'accept', 'status', 'replies'].includes(m.op)) throw new Error('shops are not available on this arcade yet');
+  if (m.op === 'trade' && !tradesOpen) { notice(CLOSED, true); throw new Error(CLOSED); }
   if (!account || !account.tag) throw new Error('trades are signed with your own key: sign in with your @name first');
   if (m.chain && !['arctest'].includes(String(m.chain))) throw new Error('only ARCADE: this arcade trades on its home chain only');
   if (m.op === 'trade') {
@@ -1628,7 +1673,7 @@ async function moonbrixDoor(m) {
   try { return await moonbrixSend(m, ticker, int); } finally { sendBusy = false; }
 }
 async function moonbrixSend(m, ticker, int) {
-  const MB = await import('../moonbrix.js?v=8');
+  const MB = await import('../moonbrix.js?v=9');
   const p = await mbRead('mb_property', [ticker]);
   if (!p) throw new Error(`there is no ${ticker}`);
   const to = String(m.to || '').trim();
@@ -1720,7 +1765,9 @@ window.addEventListener('message', async (e) => {
 async function start() {
   let app;
   try {
-    app = ((await get('/api/apps')).apps || []).find((a) => a.card && (a.id === wanted || a.card === wanted))
+    const all = await get('/api/apps');
+    tradesOpen = all.trades === true;
+    app = (all.apps || []).find((a) => a.card && (a.id === wanted || a.card === wanted))
       || (await get(`/api/apps?find=${encodeURIComponent(wanted)}`)).app;   // ein Link auf eine fruehere Version
     if (!app) { instead('This app is not enabled on this arcade.'); return; }
     // nur wer wirklich nicht angemeldet ist, spielt als Gast; schweigt die Box, waere der Stand sonst am falschen Platz
@@ -1748,6 +1795,7 @@ async function start() {
       catch (e) { notice(`The app still sees your wallet: ${e.message}`, true); }
     };
   }
+  if (number && account && app.multiplayer === true) early = proof();
   const said = account ? await guestProgress() : '';
   frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-scripts allow-pointer-lock');

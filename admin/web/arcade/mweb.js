@@ -16,7 +16,7 @@ import * as M from './mwebcore.js?v=4';
 import * as C from './crypto.js?v=17';
 import * as T from './mwebtx.js?v=3';
 import * as Z from './mwebzkp.js?v=1';
-import * as K from './kit.js?v=4';
+import * as K from './kit.js?v=5';
 
 let X = null;
 /** helpers: {api, esc, acct, top, changed, found, settled, came} – acct(): der offene Account; top(): die hoechste Nummer dieses

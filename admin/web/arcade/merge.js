@@ -4,7 +4,7 @@
 // Bestaetigung fuer alle zusammen, ueber /api/chainsend. Coins mit Inscription oder Runes und unreife bleiben liegen.
 import * as W from './wallet.js?v=17';
 import * as T from './ordtx.js?v=3';
-import * as K from './kit.js?v=4';
+import * as K from './kit.js?v=5';
 
 let X = null;   // Helfer aus app.js (api, esc, pep, msg, toast, confirmCard, unlock, acct, many, chainParams, setBusy, changed)
 export function setup(x) { X = x; }

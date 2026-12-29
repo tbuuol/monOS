@@ -1,6 +1,7 @@
 // Gemeinsame Bausteine der Nutzer-Seite (Paket 2, Nutzer 2026-12-26). Jeder Reiter benutzt dieselben:
 //   num, read, sats, numLine   getippte Zahlen: "5,000" wird nie still zu 5
 //   about, blocks, nextBlock   wie lange etwas dauert: neben jeder Zahl von Bloecken steht die Zeit (Paket 5)
+//   clock                      wann etwas war oder ist, als Uhrzeit: heute, gestern, sonst mit Datum (Paket 7)
 //   level, feeField, arrival   Netzgebuehr: vorbelegt ist der Vorschlag fuer den naechsten Block, aendern kann sie der Nutzer immer
 //   feeLine                    dieselbe Gebuehr als eine Zeile, das Feld erst nach "change" (Paket 5)
 //   begin                      was gerade laeuft: steht im Kopf, der Browser fragt beim Schliessen, das Handy bleibt wach
@@ -9,10 +10,12 @@
 //   txidOf, sendTx             senden; reisst die Verbindung ab, nachsehen statt noch einmal senden. Jede steht vorher in der Activity
 //   safe, marks                Merker je Konto im Browser, verschluesselt mit einem Schluessel aus den 12 Woertern
 //   renew, remember, clear     eine Ansicht still neu zeichnen: Getipptes bleibt, getauscht wird nur, was sich geaendert hat
+//   picType, dataUrl, bytes    Bilder aus Nachrichten und Profilen: nur echte, nur als data: (CSP)
 //   watchVersion               "A new version is ready"
 import { bytesToHex, hexToBytes, sha256 } from './crypto.js?v=17';
 
 let X = null;   // Helfer aus app.js: api, esc, chain(net) -> {name, unit, testnet} oder null, live(id, Meldung oder null), full() (Speicher voll), mine(Adresse) -> eigener Account oder leer,
+// marked(): ein anderer Tab hat Merker geaendert (Gelesenes, Ausgeblendete),
 // log {start, sent, failed, unsure, own} -> die Activity (activity.js)
 export function setup(x) { X = x; }
 const e = (v) => X.esc(v);
@@ -52,6 +55,9 @@ export function read(input) {
   if (n.bad) throw new Error(`“${raw}” is not a number.`);
   return n.v;
 }
+
+/** Ein Satz als HTML; nennt er den Weg "(Wallet → First steps)", fuehrt dorthin ein Link */
+export const way = (text) => e(text).replace(' (Wallet → First steps).', '. <a href="#wallet">Open your wallet</a>');
 
 /** Ein Betrag in der kleinsten Einheit (BigInt), auf 8 Nachkommastellen genau */
 export function sats(input, empty = 'Please enter an amount.') {
@@ -97,6 +103,15 @@ export function about(secs) {
   const five = Math.round(m / 5) * 5, h = Math.floor(five / 60);
   if (h < 10) return `${h} h${five % 60 ? ` ${five % 60} min` : ''}`;
   return m < 2880 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} days`;
+}
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** Unixzeit -> "14:32", "yesterday 21:05", "03:10 tomorrow", "Dec 24, 18:02", in einem anderen Jahr mit Jahr. `brief`: an einem anderen Tag nur der Tag */
+export function clock(t, brief = false) {
+  const d = new Date(t * 1000), now = new Date(), two = (n) => String(n).padStart(2, '0'), at = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  const day = (x) => Date.UTC(x.getFullYear(), x.getMonth(), x.getDate()) / 86400e3, off = day(now) - day(d);
+  if (!off) return at;
+  const word = off === 1 ? 'yesterday' : off === -1 ? 'tomorrow' : `${MONTHS[d.getMonth()]} ${d.getDate()}${d.getFullYear() === now.getFullYear() ? '' : `, ${d.getFullYear()}`}`;
+  return brief ? word : off === -1 ? `${at} ${word}` : `${word}${off === 1 ? '' : ','} ${at}`;
 }
 /** So lange dauert ein Block dieser Kette gerade (Sekunden, von der Box gemessen); 0: nicht bekannt */
 export const pace = (chain) => levels.get(chain)?.pace || X.chain(chain)?.pace || 0;
@@ -293,7 +308,6 @@ const SENTENCES = [
   [/^Another active sell offer from the given address/, 'This address already has an offer on the market, and Omnilayer allows one at a time. Change it or take it back first.'],
   [/^No matching sell offer/, 'This offer is not there any more.'],
   [/^No matching accept order/, 'There is no open reservation for this payment any more. Nothing was sent.'],
-  [/^too many requests\b/, 'That was a lot of requests within one hour. This arcade answers again in a few minutes.'],
   [/mempool is incomplete/i, 'This arcade cannot see all waiting payments right now, so it cannot suggest a fee.'],
   [/^(details missing|coinpub|coinsig|testpub|nonce)\b/, 'Sign-in did not work. Please reload the page and try again.'],
   [/^Failed to fetch$|^NetworkError|^Load failed$/, 'The arcade cannot be reached right now.'],
@@ -324,7 +338,9 @@ export function dropCards() { document.querySelectorAll('.ask').forEach((d) => {
 /** Fragt nach und liefert true, false oder {rate, second}: dann hat der Nutzer eine Gebuehr geaendert, und die Karte muss neu
  *  gebaut werden. `opt`: ein Warnsatz, oder {chain, warn (Satz oder mehrere), fee: {rate, level}, second: {key, rate, level}} – mit `chain` kommt die
  *  rote Karte bei echtem Geld von selbst (C4); mit `fee` laesst sich die Gebuehr in der Zeile "Fee" aendern, mit `second` eine
- *  zweite in der Zeile `key`. `details`: Zeilen, die erst hinter "Details" stehen (Adressen, Groesse, Satz); Warnungen sind immer zu sehen. */
+ *  zweite in der Zeile `key`. `details`: Zeilen, die erst hinter "Details" stehen (Adressen, Groesse, Satz); Warnungen sind immer zu sehen.
+ *  `more`: ein Satz dazu, {text, button, act}: der Knopf bricht ab und fuehrt woanders hin (PAE4). `pick`: Zeile, deren Wert sich in der Karte
+ *  aendern laesst, {key, open(Zeile, fertig(Wert))}: dann kommt {pick: Wert} zurueck, und es wird neu gebaut (Tausch) */
 export function card(box, title, lines, ok = 'Send', opt = '') {
   const o = typeof opt === 'string' ? { warn: opt } : opt || {}, real = isReal(o.chain), id = `ask${++cards}`;
   const warns = [real ? `REAL MONEY on ${X.chain(o.chain)?.name || o.chain}. What is sent cannot be undone – check everything carefully.` : '', ...[].concat(o.warn || [])].filter(Boolean);
@@ -337,7 +353,7 @@ export function card(box, title, lines, ok = 'Send', opt = '') {
     d.className = `ask confirm${warns.length ? ' danger' : ''}`;
     d.setAttribute('role', 'alertdialog');
     d.setAttribute('aria-labelledby', id);
-    d.innerHTML = `${warns.map((w) => `<p class="warnline">${e(w)}</p>`).join('')}<p class="askt" role="heading" aria-level="3" id="${id}">${e(title)}</p>${lines.length ? kv(lines, true) : ''}${o.details?.length ? `<details class="askd"><summary>Details</summary>${kv(o.details)}</details>` : ''}
+    d.innerHTML = `${warns.map((w) => `<p class="warnline">${e(w)}</p>`).join('')}<p class="askt" role="heading" aria-level="3" id="${id}">${e(title)}</p>${lines.length ? kv(lines, true) : ''}${o.more ? `<p class="small askm">${e(o.more.text)}${o.more.button ? ` <button type="button" class="link" data-more>${e(o.more.button)}</button>` : ''}</p>` : ''}${o.details?.length ? `<details class="askd"><summary>Details</summary>${kv(o.details)}</details>` : ''}
       <div class="row"><button type="button" class="yes">${e(ok)}</button><button type="button" class="alt no">Cancel</button></div>`;
     const loose = !box.isConnected && inRun && float(d);
     if (!loose) box.querySelector('h2') ? box.querySelector('h2').after(d) : box.prepend(d);
@@ -354,6 +370,11 @@ export function card(box, title, lines, ok = 'Send', opt = '') {
       done(out);
     };
     no.onclick = () => done(false);
+    if (o.more?.button) d.querySelector('[data-more]').onclick = () => { done(false); o.more.act(); };
+    if (o.pick) {
+      const at = lines.findIndex(([k]) => k === o.pick.key), row = at < 0 ? null : d.querySelectorAll('.kv')[0].children[2 * at + 1], b = document.createElement('button');
+      if (row) { b.type = 'button'; b.className = 'link'; b.textContent = 'change'; b.onclick = () => o.pick.open(row, (v) => done({ pick: v })); row.append(' · ', b); }
+    }
     for (const f of fees) feeRow(d.querySelector(`[data-feerow="${f.key}"]`), f, (x) => { f.open = x; }, () => { yes.textContent = fees.some(other) ? 'Update fee' : ok; }, () => yes.click());
     if (loose) return;   // sie kam von selbst: den Fokus nimmt sie niemandem weg
     (real ? no : yes).focus();   // bei echtem Geld schickt die Eingabetaste nichts ab (F7)
@@ -518,7 +539,7 @@ export function safe({ prefix, label, unpack = (o) => new Map(Object.entries(o |
 }
 
 // Merker, die nur dieser Browser hat: bezahlte Reservierungen, angefangene Dateien, Rueckhol-Notizen. Schluessel = "bereich:name"
-const kept = safe({ prefix: 'arcade-marks:', label: 'arcade-marks-v1', failed: () => X.full?.() });
+const kept = safe({ prefix: 'arcade-marks:', label: 'arcade-marks-v1', changed: () => X.marked?.(), failed: () => X.full?.() });
 const told = [];   // wer beim Entsperren etwas aus der alten, offenen Ablage holt
 export const marks = {
   open: async (words, id) => { await kept.open(words, id); for (const f of told) { try { f(id); } catch { /* egal */ } } },
@@ -531,6 +552,14 @@ export const marks = {
   /** Vor Paket 2 lagen manche Merker offen im Browser: `f(localId)` holt sie einmal herein und loescht sie dort */
   adopt: (f) => { told.push(f); },
 };
+
+// ------------------------------------------------------------------ Bilder (Paket 7: aus arc.js hierher, auch die Anhaenge brauchen sie)
+/** Was fuer ein Bild das ist, nach seinen ersten Bytes; '' = keines, das die Seite zeigt */
+export const picType = (b) => (b[0] === 0x89 && b[1] === 0x50 ? 'image/png' : b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg'
+  : b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45 ? 'image/webp' : b[0] === 0x47 && b[1] === 0x49 ? 'image/gif' : '');
+/** Die Seite erlaubt Bilder nur von sich selbst und als data: (CSP), nicht als blob: */
+export const dataUrl = (b, type) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(new Blob([b], { type })); });
+export const bytes = (n) => (n < 1000 ? `${n} bytes` : `${(n / 1000).toFixed(n < 10000 ? 1 : 0)} KB`);
 
 // ------------------------------------------------------------------ Ansichten still auffrischen (D1, LW3)
 const FIELDS = 'input[id], select[id], textarea[id]';
