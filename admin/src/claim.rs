@@ -216,7 +216,7 @@ fn complete(l: &Lot, kind_token: bool, price_: u64, me: &[u8], coins: &[(String,
     }
     let (with, without) = (fee(tx.ins.len(), &tx.outs, true), fee(tx.ins.len(), &tx.outs, false));
     if have < need + without || mine.is_empty() {
-        return Err(format!("not enough coins to claim it: it needs about {}", crate::fmt_pep(need + fee(tx.ins.len().max(3), &tx.outs, false))));
+        return Err(format!("not enough coins to claim it: it needs about {}", crate::nice(need + fee(tx.ins.len().max(3), &tx.outs, false))));
     }
     let left = have.saturating_sub(need + with);
     if left >= DUST {
@@ -487,7 +487,7 @@ fn coins(app: &App, w: &Who) -> Result<Vec<(String, u32, u64)>, (u16, String)> {
     let mut list = crate::wallets::spendable(app, w.net, w.address).map_err(|e| (503, e))?;
     if list.is_empty() {
         // die Gebuehr darf auch aus eigenem Wechselgeld kommen, das noch auf seinen Block wartet
-        list = crate::wallets::waiting_change(w.net, w.address, &[]).map_err(|e| (503, e))?;
+        list = crate::wallets::waiting_change(w.net, w.address, &[], 2_000, &mut Default::default()).map_err(|e| (503, e))?;
     }
     Ok(list.iter()
         .filter_map(|c| Some((c["txid"].as_str()?.to_string(), c["vout"].as_u64()? as u32, c["sats"].as_u64()?))).collect())

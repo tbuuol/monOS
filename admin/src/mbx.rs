@@ -11,9 +11,11 @@
 //!   grosse Befehle als Taproot-Umschlag (Commit + Reveal wie eine Inschrift).
 //! * Gebuehr wie bei jeder Zahlung (wallets.rs pay_offer): der Browser fragt zuerst mit fee 0, signiert, liest die
 //!   Groesse ab und fragt mit (vByte + 1) x Satz noch einmal.
+//! * Ein Vorhaben aus mehreren Befehlen: waiting.rs `Row` ("after", "parent", "loose"), alle mit einer Bestaetigung in einem Block.
 
 use serde_json::{json, Value};
 
+use crate::waiting::{Choice, Need, Picked, Row};
 use crate::App;
 
 /// Das Netz der Heimat (chaind kotia)
@@ -109,8 +111,13 @@ fn payer(account: &str, b: &Value) -> Result<String, String> {
 }
 
 /// Das Angebot fuer einen MoonBrix-Befehl: `b` = {"payload": hex, "pay": [{"to", "value"}], "fee": sat, "from": Adresse}. Wen ein
-/// Befehl meint, steht in ihm selbst (Nutzer 2026-12-25): eine Transaktion an sich selbst, ausser den Zahlungen
+/// Befehl meint, steht in ihm selbst (Nutzer 2026-12-25): eine Transaktion an sich selbst, ausser den Zahlungen. Mit "after", "parent"
+/// und "loose" ein Schritt eines Vorhabens (waiting.rs Row); {"later"}: er geht erst nach dem naechsten Block
 pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
+    crate::waiting::later(b, command(app, account, b))
+}
+
+fn command(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     let payload = payload_of(b["payload"].as_str().unwrap_or(""))?;
     let from = payer(account, b)?;
     let fee = b["fee"].as_u64().unwrap_or(0);
@@ -134,14 +141,17 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         let s = crate::home::script_of(to).ok_or_else(|| format!("{to} is not a Kotia address."))?;
         let dust = crate::wallets::dust_hex(NET, &s);
         if v < dust {
-            return Err(format!("A payment below the dust limit for {to} ({} KOT) cannot be sent.", crate::fmt_pep(dust)));
+            return Err(format!("A payment below the dust limit for {to} ({} KOT) cannot be sent.", crate::nice(dust)));
         }
         outputs.push(json!({"value": v, "script": s}));
     }
     // `parent`: eine eigene, noch unbestaetigte MoonBrix-Transaktion, deren Wechselgeld diese ausgibt -> sie steht im
     // Block zwingend danach (Name-Claim: IP claimen + benennen im selben Block, Nutzer 2026-12-19)
-    let parent = b["parent"].as_str().filter(|p| p.len() == 64 && p.bytes().all(|c| c.is_ascii_hexdigit()));
-    let mut v = fund_after(app, account, &from, outputs, fee, parent)?;
+    let mut row = Row::of(app, account, NET, b)?;
+    if let (true, Some(t)) = (row.is_empty(), b["parent"].as_str()) {
+        row.waits_on(&|m, q| call(m, q), crate::wallets::params(NET).ok_or("unknown chain")?, &from, t)?;
+    }
+    let mut v = fund_after(app, account, &from, outputs, fee, &row)?;
     v["payload"] = json!(hex::encode(&payload));
     Ok(v)
 }
@@ -150,13 +160,13 @@ pub fn offer(app: &App, account: &str, b: &Value) -> Result<Value, String> {
 /// des Kontos (bestaetigt, groesste zuerst), genau `fee` Gebuehr, Wechselgeld zurueck; als Angebot gemerkt
 /// (/api/chainsend sendet nur genau dieses)
 pub fn fund(app: &App, account: &str, outputs: Vec<Value>, fee: u64) -> Result<Value, String> {
-    fund_after(app, account, &payer(account, &Value::Null)?, outputs, fee, None)
+    fund_after(app, account, &payer(account, &Value::Null)?, outputs, fee, &Row::default())
 }
 
-/// Die Kotia-Coins einer Adresse, die ein Befehl ausgeben darf: bestaetigt (oder `also`), reif, nicht gesperrt
-fn usable(app: &App, from: &str, also: &dyn Fn(&Value) -> bool) -> Result<Vec<Value>, String> {
+/// Die Kotia-Coins einer Adresse, die ein Befehl ausgeben darf: bestaetigt, reif, nicht gesperrt
+fn usable(app: &App, from: &str) -> Result<Vec<Value>, String> {
     let mut coins = crate::wallets::coins_on(app, NET, from)?;
-    coins.retain(|c| (c["confirmations"].as_u64().unwrap_or(0) > 0 || also(c)) && !crate::wallets::blocked(c));
+    coins.retain(|c| c["confirmations"].as_u64().unwrap_or(0) > 0 && !crate::wallets::blocked(c));
     Ok(coins)
 }
 
@@ -205,7 +215,7 @@ pub fn split(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     }
     let (n, value) = split_of(b)?;
     let from = payer(account, b)?;
-    let coins = usable(app, &from, &|_| false)?;
+    let coins = usable(app, &from)?;
     if coins.iter().filter(|c| c["sats"].as_u64().unwrap_or(0) >= value).count() as u64 >= n {
         return Ok(json!({"ready": true}));
     }
@@ -213,12 +223,35 @@ pub fn split(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         return Ok(json!({"wait": true}));
     }
     let mine = crate::home::script_of(&from).ok_or("this account has no Kotia address")?;
-    fund_after(app, account, &from, vec![json!({"value": value, "script": mine}); n as usize], b["fee"].as_u64().unwrap_or(0), None)
+    fund_after(app, account, &from, vec![json!({"value": value, "script": mine}); n as usize], b["fee"].as_u64().unwrap_or(0), &Row::default())
 }
 
-/// Wie fund, bezahlt von `from`; mit `parent` zuerst (und als einzige unbestaetigte) die Ausgaben dieser Transaktion an `from`.
-/// Das Angebot gehoert der Anmeldung (`account`): nur sie kann es senden
-fn fund_after(app: &App, account: &str, from: &str, mut outputs: Vec<Value>, fee: u64, parent: Option<&str>) -> Result<Value, String> {
+/// So viele Bytes hat eine Kotia-Transaktion mit diesen Ausgaben hoechstens (Unterschrift 72, Schluessel 33)
+fn raw_size(ins: usize, outputs: &[Value]) -> u64 {
+    let len = |n: usize| crate::ord::varint(n as u64).len();
+    let out = |o: &Value| { let n = o["script"].as_str().map_or(0, str::len) / 2; 8 + len(n) + n };
+    // Version, Zeit und Sperrzeit; je Eingang 41 + 107
+    (12 + len(ins) + 148 * ins + len(outputs.len()) + outputs.iter().map(out).sum::<usize>()) as u64
+}
+
+/// Die Coins einer Zahlung ueber `need` sat mit genau `fee` Gebuehr, der Reihe nach, bis es reicht (die ersten `fixed` immer); Wechselgeld
+/// unter `dust` geht in die Gebuehr
+fn pick(fixed: usize, coins: &[Value], need: u64, fee: u64, dust: u64) -> Option<Picked> {
+    let (mut k, mut total) = (0, 0);
+    for c in coins {
+        (k, total) = (k + 1, total + c["amount"].as_u64().unwrap_or(0));
+        if k >= fixed && (total >= need + fee + dust || total == need + fee) {
+            break;
+        }
+    }
+    let rest = total.checked_sub(need + fee).filter(|_| k > 0)?;
+    let (fee, change) = if rest >= dust { (fee, rest) } else { (fee + rest, 0) };
+    Some(Picked { inputs: coins[..k].to_vec(), fee, change })
+}
+
+/// Wie fund, bezahlt von `from`, als naechste Transaktion der Reihe `row`. Das Angebot gehoert der Anmeldung (`account`): nur sie
+/// kann es senden
+fn fund_after(app: &App, account: &str, from: &str, mut outputs: Vec<Value>, fee: u64, row: &Row) -> Result<Value, String> {
     let h = crate::home::home();
     let mine = crate::home::script_of(from).ok_or("this account has no Kotia address")?;
     let dust = crate::wallets::dust_hex(NET, &mine);
@@ -232,39 +265,29 @@ fn fund_after(app: &App, account: &str, from: &str, mut outputs: Vec<Value>, fee
         }
     }
     let need: u64 = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum();
-    let from_parent = |c: &Value| parent.is_some_and(|p| c["txid"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(p)));
-    let mut coins = usable(app, from, &from_parent)?;
-    if parent.is_some() && !coins.iter().any(from_parent) {
-        return Err("The first transaction is not in the mempool (yet): its change cannot be spent.".into());
-    }
-    coins.sort_by_key(|c| (!from_parent(c), std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0))));
+    let input = |c: &Value| json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]});
+    let mut coins = usable(app, from)?;
+    coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
+    let with_change = [outputs.clone(), vec![json!({"script": mine})]].concat();
+    let size = |ins: usize| raw_size(ins, &with_change);
+    let p = crate::wallets::params(NET).ok_or("unknown chain")?;
     // reicht das bestaetigte Geld nicht, zaehlt danach auch das eigene Wechselgeld, das noch auf seinen Block wartet (D4)
-    let sum = |l: &[Value]| l.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
-    if sum(&coins) < need + fee {
-        let p = crate::wallets::params(NET).ok_or("unknown chain")?;
-        let mut more = crate::waiting::change(&|m, q| call(m, q), p, from, &[], &|_| {})?;
-        more.retain(|c| !coins.iter().any(|k| k["txid"] == c["txid"] && k["vout"] == c["vout"]));
-        more.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
-        coins.extend(more);
-    }
-    let (mut inputs, mut total) = (Vec::new(), 0u64);
-    for c in &coins {
-        inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]}));
-        total += c["sats"].as_u64().unwrap_or(0);
-        if total >= need + fee + dust || total == need + fee {
-            break;
+    let change = |room: crate::waiting::Room| Ok(crate::waiting::change(&|m, q| call(m, q), p, from, &[], &|_| {}, Some(room))?.iter().map(input).collect());
+    let choice = row.choose(&mine, coins.iter().map(input).collect(), &Need { fixed: Vec::new(), n: 1, size: &size, pick: &|fixed, l| pick(fixed, l, need, fee, dust), change: &change })?;
+    let (got, pile) = match choice {
+        Choice::Go(got, pile) => (got, pile),
+        Choice::Short(coins) => {
+            let there = crate::wallets::coins_on(app, NET, from).unwrap_or_default();
+            let free: u64 = coins.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
+            return Err(format!("Not enough KOT on {from}: {} needed (with fee), {} free.{}", crate::nice(need + fee), crate::nice(free), crate::waiting::note(&there, &coins, "KOT")));
         }
+    };
+    if got.change > 0 {
+        outputs.push(json!({"value": got.change, "script": mine}));
     }
-    if inputs.is_empty() || total < need + fee {
-        let there = crate::wallets::coins_on(app, NET, from).unwrap_or_default();
-        return Err(format!("Not enough KOT on {from}: {} needed (with fee), {} free.{}", crate::fmt_pep(need + fee), crate::fmt_pep(total), crate::waiting::note(&there, &coins, "KOT")));
-    }
-    let change = total - need - fee;
-    if change >= dust {
-        outputs.push(json!({"value": change, "script": mine}));
-    }
-    let fee = total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>();
-    let tx = json!({"version": 1, "locktime": 0, "time": crate::now(), "inputs": inputs, "outputs": outputs, "fee": fee, "chain": NET, "kind": "legacy"});
+    let size = raw_size(got.inputs.len(), &outputs);
+    let mut tx = json!({"version": 1, "locktime": 0, "time": crate::now(), "inputs": got.inputs, "outputs": outputs, "fee": got.fee, "chain": NET, "kind": "legacy"});
+    crate::waiting::note_size(&mut tx, size, &pile);
     let id = crate::wallets::store_offer(app, NET, &tx, account);
     Ok(json!({"offer": id, "tx": tx, "from": from, "unit": h.unit, "min_rate": crate::wallets::min_rate(NET)}))
 }
@@ -287,6 +310,22 @@ mod tests {
         assert_eq!(payer(&one, &json!({"from": two})).unwrap(), two);
         assert!(payer(&one, &json!({"from": crate::b58check(crate::home::home().p2sh, &[2; 20])})).is_err(), "P2SH");
         assert!(payer(&one, &json!({"from": crate::b58check(113, &[2; 20])})).is_err() && payer(&one, &json!({"from": ""})).is_err());
+    }
+
+    /// Die Coins eines Befehls: was feststeht, immer; dann nur so viele wie noetig; Wechselgeld unter der Staubgrenze wird Gebuehr
+    #[test]
+    fn a_command_takes_what_it_needs() {
+        let c = |sats: u64| json!({"txid": "ab".repeat(32), "vout": 0, "amount": sats});
+        let told = |fixed: usize, l: &[Value], need: u64, fee: u64| pick(fixed, l, need, fee, 600).map(|x| (x.inputs.len(), x.fee, x.change));
+        assert_eq!(told(0, &[c(5_000), c(4_000)], 1_000, 200), Some((1, 200, 3_800)));
+        assert_eq!(told(2, &[c(5_000), c(700), c(4_000)], 1_000, 200), Some((2, 200, 4_500)), "both have to go along");
+        assert_eq!(told(0, &[c(1_300), c(4_000)], 1_000, 200), Some((2, 200, 4_100)), "no dust as long as there is another coin");
+        assert_eq!(told(0, &[c(1_300)], 1_000, 200), Some((1, 300, 0)));
+        assert_eq!(told(0, &[c(1_200), c(4_000)], 1_000, 200), Some((1, 200, 0)));
+        assert_eq!((told(0, &[c(1_100)], 1_000, 200), told(0, &[], 0, 0)), (None, None));
+        // Groesse mit einer Unterschrift von 72 Bytes: 4 + 4 + 1 + 148 + 1 + 19 + 34 + 4
+        assert_eq!(raw_size(1, &[json!({"value": 0, "script": "6a084d42030474657374"}), json!({"value": 5, "script": "76a914".to_string() + &"07".repeat(20) + "88ac"})]), 215);
+        assert_eq!(raw_size(2, &[json!({"value": 0, "script": "6a".repeat(300)})]), 12 + 1 + 296 + 1 + 8 + 3 + 300);
     }
 
     #[test]

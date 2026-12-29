@@ -261,7 +261,7 @@ fn quote(app: &App, addr: &str, payloads: &Value) -> Out {
     let coins = arcpay::spendable(app, addr).map_err(|e| (503, format!("tARC coins of {addr}: {e}")))?;
     let have: u64 = coins.iter().map(|c| c.2).sum();
     if have < fee {
-        let t = |v: u64| crate::fmt_pep(v);
+        let t = crate::nice;
         return Err((400, format!("Not enough tARC on {addr}: about {} tARC needed for {} transactions, {} there. Nothing was sent.{}", t(fee), list.len(), t(have), arcpay::waits(app, addr, &coins))));
     }
     Ok(json!({"fee": fee, "transactions": list.len(), "have": have}))

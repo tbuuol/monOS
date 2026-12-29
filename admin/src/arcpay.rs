@@ -86,7 +86,7 @@ fn sent() -> &'static Mutex<Vec<Sent>> {
 fn coins(app: &App, account: &str, script_hex: &str) -> Result<Vec<(String, u32, u64)>, String> {
     let arc = address(account).ok_or("P2PKH addresses only")?;
     let own = crate::arc::own();
-    let change = if own { crate::wallets::waiting_change(crate::arc::NET, &arc, &[])? } else { Vec::new() };
+    let change = if own { crate::wallets::waiting_change(crate::arc::NET, &arc, &[], 0, &mut Default::default())? } else { Vec::new() };
     let there = crate::wallets::coins_on(app, crate::arc::NET, &arc)?;
     let mut s = sent().lock().unwrap();
     let t = now();

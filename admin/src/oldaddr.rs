@@ -273,7 +273,7 @@ fn step(net: &str, borrowed: bool, old: &[Coin], payer: &[Coin], stay: &HashSet<
     };
     let own: Vec<Coin> = by_size(payer.iter().filter(|c| c.plain()).cloned().collect());
     let plain: Vec<Coin> = by_size(old.iter().filter(|c| c.plain() && !stay.contains(&c.address)).cloned().collect());
-    let poor = || format!("Not enough free coins for the fee: neither the old addresses nor your new address hold {} {} to spare.", crate::fmt_pep(fee), wallets::unit(net));
+    let poor = || format!("Not enough free coins for the fee: neither the old addresses nor your new address hold {} {} to spare.", crate::nice(fee), wallets::unit(net));
     if borrowed {
         // kleinste zuerst, der groesste zuletzt: von seinem Ende geht die Gebuehr
         let mut list: Vec<Coin> = plain.iter().filter(|c| c.sats >= least).cloned().collect();
@@ -332,7 +332,7 @@ fn step(net: &str, borrowed: bool, old: &[Coin], payer: &[Coin], stay: &HashSet<
     if have >= fee + dust {
         values.push(have - fee);
     } else if alone {
-        return Err(format!("The free coins there ({} {}) are worth less than the fee – nothing to move.", crate::fmt_pep(have), wallets::unit(net)));
+        return Err(format!("The free coins there ({} {}) are worth less than the fee – nothing to move.", crate::nice(have), wallets::unit(net)));
     } else {
         let (more, rest) = fund(&own.iter().collect::<Vec<_>>(), have, fee, dust).ok_or_else(poor)?;
         inputs.extend(more);
