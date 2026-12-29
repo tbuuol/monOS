@@ -27,7 +27,8 @@ self.addEventListener('push', (e) => {
 // Explorer, und er wird nicht neu geladen: er bekommt nur gesagt, wohin (app.js followLink). Gibt es keinen, kommt ein neuer Tab
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
-  const url = new URL(e.notification.data?.url || '/#wallet', self.location.origin);
+  let url = new URL(e.notification.data?.url || '/#wallet', self.location.origin);
+  if (url.origin !== self.location.origin) url = new URL('/#wallet', self.location.origin);   // nur zur eigenen Seite (K18)
   e.waitUntil((async () => {
     const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const tab = all.find((c) => { const u = new URL(c.url); return u.origin === self.location.origin && u.pathname === '/'; });

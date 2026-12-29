@@ -1,7 +1,8 @@
 //! Lesen auf 127.0.0.1 (nur dieses Geraet: Admin und Monitor)
 //!
 //!   /status                              Stand beider Ketten und der Ordinals von tPEP ("test-ord", auch bei /rows), dazu
-//!                                        "arctest-coins": was auf den Coins von tARC liegt
+//!                                        "arctest-coins": was auf den Coins von tARC liegt. "tip" ist null, solange der Knoten
+//!                                        nach einem Start schweigt; "whole": was hier steht, war schon einmal alles
 //!   /digest?net=&at=                     Pruefsummen: d (Bloecke ab der ersten Hoehe bis `at`), s (Gesamtstand), n (@namen);
 //!                                        ohne `at` der Pruefpunkt, den arcade-v1 im Mesh nennt (engine::checkpoint)
 //!   /records?net=&h=                     was ein Block im Ledger geaendert hat (die Zeilen hinter seiner Pruefsumme)

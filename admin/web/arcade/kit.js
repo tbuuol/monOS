@@ -12,7 +12,7 @@
 //   renew, remember, clear     eine Ansicht still neu zeichnen: Getipptes bleibt, getauscht wird nur, was sich geaendert hat
 //   picType, dataUrl, bytes    Bilder aus Nachrichten und Profilen: nur echte, nur als data: (CSP)
 //   watchVersion               "A new version is ready"
-import { bytesToHex, hexToBytes, sha256 } from './crypto.js?v=17';
+import { bytesToHex, hexToBytes, sha256 } from './crypto.js?v=18';
 
 let X = null;   // Helfer aus app.js: api, esc, chain(net) -> {name, unit, testnet} oder null, live(id, Meldung oder null), full() (Speicher voll), mine(Adresse) -> eigener Account oder leer,
 // marked(): ein anderer Tab hat Merker geaendert (Gelesenes, Ausgeblendete),

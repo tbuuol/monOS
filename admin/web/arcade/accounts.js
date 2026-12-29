@@ -4,9 +4,9 @@
 // 12 Woerter = ein Wallet: ein Name, ein Messenger, eine Anmeldung. Account 2, 3 … sind weitere Toepfe darin mit eigenen Adressen
 // (die letzte Zahl im Ableitungspfad: …/0/1, …/0/2). Wie viele es gibt, steht nur in diesem Browser, verschluesselt mit einem
 // Schluessel aus den 12 Woertern (kit.js marks, "accounts:top"). Die Box erfaehrt weder das noch, welche Wallets hier liegen.
-import * as V from './vault.js?v=1';
-import * as W from './wallet.js?v=17';
-import * as K from './kit.js?v=5';
+import * as V from './vault.js?v=2';
+import * as W from './wallet.js?v=18';
+import * as K from './kit.js?v=6';
 
 let X = null;   // Helfer aus app.js
 export function setup(x) { X = x; }
@@ -106,7 +106,7 @@ function keys(ev) {
 function place() {
   const b = $('#whobtn');
   if (!menu || !b) return;
-  const r = b.getBoundingClientRect(), y = Math.round(r.bottom + 6), narrow = matchMedia('(max-width:700px), (orientation:portrait)').matches;
+  const r = b.getBoundingClientRect(), y = Math.round(r.bottom + 6), narrow = matchMedia('(max-width:700px), (orientation:portrait), (max-height:500px)').matches;
   menu.style.top = `${y}px`;
   menu.style.maxHeight = `${Math.round(innerHeight - y - 10)}px`;
   menu.style.right = `${narrow ? 8 : Math.max(8, Math.round(innerWidth - r.right))}px`;

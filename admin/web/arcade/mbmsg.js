@@ -4,9 +4,9 @@
 // Ein Gespraech gehoert der ADRESSE des anderen, nicht einem Namen: wer zwei Namen hat, ist eine Person (E24).
 // Eine Kopie des Gesendeten steht nicht auf der Chain. Die letzten 200 Texte behaelt darum dieser Browser, je Wallet und verschluesselt mit
 // einem Schluessel aus den 12 Woertern (Nutzer 2026-12-29); ein anderes Geraet kennt sie nicht.
-import * as C from './crypto.js?v=17';
-import * as MB from './moonbrix.js?v=9';
-import * as K from './kit.js?v=5';
+import * as C from './crypto.js?v=18';
+import * as MB from './moonbrix.js?v=10';
+import * as K from './kit.js?v=6';
 
 export const id = 'k';
 const MOST = 200, ROOM = 500_000;   // so viele gesendete Texte, zusammen hoechstens so viele Zeichen
@@ -22,10 +22,11 @@ let box = empty();
 const names = new Map(), nick = new Map();   // Adresse -> ihr gezeigter Name (mb_owner; null: keiner); -> ein Name, den jemand hier getippt hat
 const all = new Map();                       // Adresse -> alle ihre Namen
 const keys = new Map();                      // Adresse -> wohin und mit welchem Schluessel geschrieben wird
+const mute = new Map();                      // Adresse -> warum man ihr noch nicht schreiben kann (kein Schluessel)
 const on = new Map();                        // eigener Name -> hat er einen Schluessel?
 const sent = K.safe({ prefix: 'arcade-talk:', label: 'arcade-talk-v1', changed: () => X.changed(), failed: () => X.full() });
 export const open = (words, slot) => (sent.ready() ? Promise.resolve() : sent.open(words, slot));
-export function forget() { sent.close(); box = empty(); [names, nick, all, keys, on, prices].forEach((m) => m.clear()); }
+export function forget() { sent.close(); box = empty(); [names, nick, all, keys, mute, on, prices].forEach((m) => m.clear()); }
 export const ready = () => box.ready;
 
 // ------------------------------------------------------------------ Wer das ist
@@ -37,25 +38,40 @@ export async function nameFor(addr, again = false) {
 const brief = (a) => `${String(a).slice(0, 10)}…`;
 export const label = (peer) => names.get(peer) || nick.get(peer) || brief(peer);
 export const short = label;
-export const who = (peer) => (!peer ? null : { address: peer, name: names.get(peer) || nick.get(peer) || '', label: label(peer), no: names.has(peer) && !names.get(peer) && !nick.get(peer) ? NO_NAME : '' });
+export const who = (peer) => (!peer ? null : { address: peer, name: names.get(peer) || nick.get(peer) || '', label: label(peer), no: names.has(peer) && !names.get(peer) && !nick.get(peer) ? NO_NAME : mute.get(peer) || '' });
 /** Fuer die Karte einer Person: unter welchen Namen sie hier steht; kommt nach, dann `then()` */
 export function about(p, then) {
   if (!names.has(p.address)) nameFor(p.address).then((n) => { if (n) then(); });
   return { names: all.get(p.address) || [] };
 }
-/** Ein Link auf eine Person (/#who/name.tld): ihre Karte neben dem Gespraech. -> '' oder warum nicht */
-export async function openLink(t, open) {
-  try { open((await full(t)).peer); return ''; } catch (e) { return e.message; }
+/** Ein Link auf eine Person (/#who/name.tld): ihre Karte neben dem Gespraech, auch wenn man ihr noch nicht schreiben kann; ein eigener Name geht an
+ *  `own(ip)`. -> '' oder warum nicht */
+export async function openLink(t, open, own) {
+  try {
+    const x = await named(t), { owner } = x.ip;
+    if (owner === X.acct()?.address) { own(x.ip); return ''; }
+    nick.set(owner, x.t);
+    const [k] = await Promise.all([X.mb('mb_msgkey', [x.tld, x.who]), nameFor(owner)]);
+    if (k?.key) mute.delete(owner); else mute.set(owner, noKey(x.t));
+    open(owner);
+    return '';
+  } catch (e) { return e.message; }
 }
-/** name.tld -> {tld, ip, key, owner, label} */
-async function look(to) {
+const noKey = (t) => `Nobody can write to ${t} yet: its owner has not sent anything on ${X.name} so far.`;
+/** name.tld -> {who, tld, t: beides zusammen, ip: mb_ip}; wirft, wenn ihn niemand hat */
+async function named(to) {
   const n = X.splitName(to);
   if (!n) throw new Error('Messages go to names: write name.tld.');
   const t = `${n.who}.${n.tld}`, ip = await X.mb('mb_ip', [n.tld, n.who]);
   if (!ip) throw new Error(`Nobody has the name ${t} yet.`);
-  const k = await X.mb('mb_msgkey', [n.tld, n.who]);
-  if (!k?.key) throw new Error(`Nobody can write to ${t} yet: its owner has not sent anything on ${X.name} so far.`);
-  return { tld: n.tld, ip: ip.ip, key: k.key, owner: ip.owner, label: t };
+  return { ...n, t, ip };
+}
+/** name.tld -> {tld, ip, key, owner, label} */
+async function look(to) {
+  const { who: w, tld, t, ip } = await named(to), k = await X.mb('mb_msgkey', [tld, w]);
+  if (!k?.key) throw new Error(noKey(t));
+  mute.delete(ip.owner);
+  return { tld, ip: ip.ip, key: k.key, owner: ip.owner, label: t };
 }
 /** Wohin eine Nachricht an diese Person geht. Gehoert ihr Name inzwischen jemand anderem, geht nichts an ihn */
 async function target(peer, now = false) {

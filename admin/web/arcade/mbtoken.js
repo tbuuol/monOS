@@ -5,13 +5,13 @@
 // genau der volle Preis der Annahme, ganz oder gar nicht; das Bezahlen uebernimmt buy.js.
 //
 // Halten, senden, handeln: der offene Account (H.me). Einen Namen hat nur Account 1 (H.main): dort entstehen neue Token und NFTs.
-import * as MB from './moonbrix.js?v=9';
+import * as MB from './moonbrix.js?v=10';
 import * as TD from './tokdata.js?v=2';
-import * as KIT from './kit.js?v=5';
-import * as ST from './steps.js?v=2';
-import * as PT from './parts.js?v=2';
-import * as MF from './mbfiles.js?v=2';
-import * as BUY from './buy.js?v=2';
+import * as KIT from './kit.js?v=6';
+import * as ST from './steps.js?v=3';
+import * as PT from './parts.js?v=3';
+import * as MF from './mbfiles.js?v=3';
+import * as BUY from './buy.js?v=3';
 
 let X = null, H = null;
 /** `h`: die Helfer aus mbtools.js (Kette, Lesen, Auswaehlen) */
@@ -78,7 +78,7 @@ const ipOf = (ips, d) => ips.find((x) => H.ipKey(x) === d.ip) || ips[0];
 
 // ------------------------------------------------------------------ Token
 export async function tokens(v, a, quiet) {
-  const s = H.spot('tok'), me = H.me(), [bal, mine] = await Promise.all([H.mb('mb_balances', [me]), H.mb('mb_owner', [H.main()])]), props = (await myProps(mine)).filter((p) => p.kind !== NFT);
+  const s = H.spot('tok'), me = H.me(), [bal, mine] = await Promise.all([H.mb('mb_balances', [me]), H.mb('mb_owner', [H.main()])]), made = await myProps(mine), props = made.filter((p) => p.kind !== NFT);
   const have = (bal || []).filter((b) => b.kind !== NFT), own = [...have, ...props.filter((p) => !have.some((b) => b.ticker === p.ticker)).map((p) => ({ ...p, free: '0', offered: '0', reserved: '0' }))];
   const mints = (t) => props.find((p) => p.ticker === t && (p.kind === 1 || p.kind === 3)), fly = (t) => H.flying('tok', `tok ${t}`), left = (b) => { const n = BigInt(b.free) - fly(b.ticker); return n > 0n ? n : 0n; };
   tally(bal);
@@ -89,18 +89,24 @@ export async function tokens(v, a, quiet) {
     <h2>All tokens <span class="hx">${e(H.name())}</span></h2><div class="plist all"><p class="muted">Loading …</p></div>`;
   const list = allTokens(at(v, '.all'), s, own).catch((err) => { at(v, '.all').innerHTML = `<p class="msg err">${e(KIT.say(err.message))}</p>`; });
   if (quiet) await list;   // getauscht wird erst, wenn alles da ist
-  const go = await PT.picks(v, a, s, (k, p) => {
+  const go = await PT.picks(v, a, s, (k, x) => {
     if (!k) return newToken(a, s, mine?.ips || []);
-    const b = own.find((x) => x.ticker === k), f = H.fate('tok', `tok ${k}`), mint = mints(k);
-    if (!b && !p) return PT.gone(a, H.net(), f, k);
+    const p = x?.p, b = own.find((y) => y.ticker === k), f = H.fate('tok', `tok ${k}`), mint = mints(k);
+    if (!b && !p) return PT.gone(a, H.net(), f, k) || PT.lost(a, s, k, k, `There is no token ${k} on ${H.name()}.`);
+    // eine Sammlung: die eigenen NFTs daraus und das Minten stehen im Reiter NFTs
+    const col = p?.kind === NFT, held = col && (bal || []).some((y) => y.ticker === k && sumOf(y) > 0n), issuer = col && made.some((y) => y.ticker === k);
     const n = b ? left(b) : 0n, dec = (b || p).decimals, part = b && ['offered', 'reserved'].filter((x) => b[x] !== '0').map((x) => `${PT.fmt(b[x], dec)} ${x === 'offered' ? 'on the DEX' : 'reserved by a buyer'}`);
     a.innerHTML = `${PT.head(k, (b || p).name)}${b ? `<p class="much"><b>${e(PT.fmt(n, dec))}</b> <span class="muted">free${part.length ? ` · ${e(part.join(' · '))}` : ''}</span></p>` : ''}${f?.busy ? PT.fateLine(H.net(), f) : ''}<div class="dd"></div><div class="ml"></div>`;
     const some = { ticker: k, dec, free: n };
     PT.deeds(at(a, '.dd'), s, [n > 0n && { k: 'send', t: 'Send', draw: (el) => sendTok(el, s, some) }, n > 0n && { k: 'sell', t: 'Sell', draw: (el) => sellForm(el, s, some) },
-      mint && { k: 'mint', t: 'Mint', draw: (el) => mintTok(el, s, mint) }, !n && { k: 'dex', t: `${k} on the DEX`, run: () => H.go('dex', '', (y) => { y.tab = k; }) }]);
+      mint && { k: 'mint', t: 'Mint', draw: (el) => mintTok(el, s, mint) },
+      held && { k: 'mine', t: `Your ${k}`, main: true, run: async () => { const [r] = await H.mb('mb_nfts', [me, k, null, 1]).catch(() => []); H.go('nft', r ? `${k} ${r.from}` : '', (y) => { y.tab = k; }); } },
+      issuer && { k: 'more', t: 'Mint', main: !held, run: () => H.go('nft', '', (y) => { Object.assign(PT.draft(y, 'new'), { col: k, other: false }); }) },
+      !n && (b || x.sale) && { k: 'dex', t: x?.sale ? `Buy ${k}` : `${k} on the DEX`, main: !held && !issuer, run: () => H.go('dex', '', (y) => { y.tab = k; }) }]);
+    if (!b && !x.sale && !held && !issuer) at(a, '.dd').innerHTML = `<p class="muted small">You have none of it, and nobody offers any right now. It belongs to ${H.xa(`ip/${p.ip}.${p.tld}`, e(`${p.ip}.${p.tld}`))}.</p>`;
     if (p) PT.fold(at(a, '.ml'), s, `mb ${H.net()} ${k}`, () => details(p));
     return true;
-  }, (k) => H.mb('mb_property', [k]));
+  }, async (k) => { const [p, l] = await Promise.all([H.mb('mb_property', [k]), H.mb('mb_offers', [k, null, 50]).catch(() => [])]); return { p, sale: l.some((o) => o.left !== '0' && o.seller !== me) }; });
   list.then(() => go.mark());
   return go;
 }
@@ -267,16 +273,20 @@ export async function nfts(v, a) {
     const raw = pictureOf(n), more = [['issuer', 'From the issuer'], ['holder', 'From the holder']].filter(([x]) => n.data[x] && n.data[x] !== raw), o = r?.state === 'offered' ? offerOf(tic, i) : null, name = nameOf(tic) || got.p?.name || '';
     a.innerHTML = `${PT.head(k)}<div class="shot" data-keep="${e(`nft ${net} ${k} ${raw}`)}"></div><p class="cap muted small">${e(name)} · minted in block ${e(KIT.fmt(n.h))} · ${H.xa(`nft/${tic}/${i}`, 'Explorer')}</p>
       ${more.map(([x, title]) => `<h3>${title}</h3><div class="shot" data-keep="${e(`nft ${net} ${k} ${x} ${n.data[x]}`)}" data-x="${x}"></div>`).join('')}
-      ${r ? '' : `<div class="kv"><b>Held by</b><span class="brk">${H.xa(`address/${n.holder}`, e(X.nameOf(n.holder) || PT.short(n.holder)))}</span></div>`}${f && (f.busy || (!r && f.goes && Date.now() - f.at < 864e5)) ? PT.fateLine(net, f, k) : ''}
+      ${r ? '' : `<div class="kv"><b>Held by</b><span class="brk">${H.xa(`address/${n.holder}`, e(X.nameOf(n.holder) || PT.short(n.holder)))}</span></div>${got.sale || n.holder === me ? '' : `<p class="muted small">${n.state === 'reserved' ? 'Someone is buying it right now.' : 'It is not for sale right now.'}</p>`}`}${f && (f.busy || (!r && f.goes && Date.now() - f.at < 864e5)) ? PT.fateLine(net, f, k) : ''}
       ${r?.state === 'reserved' ? '<p class="msg wait small">A buyer has reserved it and has yet to pay. If the time runs out, it is yours again.</p>' : o && o.to > o.from ? `<p class="small">It is offered together with others: ${e(what(o))} for ${e(price(o.price))}.</p>` : ''}<div class="dd"></div>`;
     if (raw) showField(at(a, '.shot'), raw).catch(() => {}); else at(a, '.shot').innerHTML = '<div class="dbig"><p class="muted">No picture yet.</p></div>';
     a.querySelectorAll('[data-x]').forEach((x) => { showField(x, n.data[x.dataset.x]).catch(() => {}); });
     if (f?.busy) return true;
     const some = r && { ticker: tic, from: i, max: r.to }, free = r?.state === 'free';
     PT.deeds(at(a, '.dd'), s, [free && { k: 'send', t: 'Send', draw: (el) => sendNft(el, s, some) }, free && { k: 'sell', t: 'Sell', draw: (el) => sellForm(el, s, some) }, ...(o ? offerDeeds(s, o) : []),
-      (free || issuer) && { k: 'pic', t: 'Set picture', draw: (el) => setPicture(el, s, { ticker: tic, i, n, free, issuer }) }]);
+      !r && got.sale && { k: 'buy', t: `Buy${got.sale.to > got.sale.from ? ` ${what(got.sale)}` : ''} for ${price(got.sale.price)}`, main: true, run: () => H.go('dex', got.sale.id, (y) => { y.tab = ''; }) }, (free || issuer) && { k: 'pic', t: 'Set picture', draw: (el) => setPicture(el, s, { ticker: tic, i, n, free, issuer }) }]);
     return true;
-  }, async (k) => { const [tic, no] = k.split(' '), [n, p] = await Promise.all([H.mb('mb_nft', [tic, Number(no)]), H.mb('mb_property', [tic])]); return { n, p }; });
+  }, async (k) => {
+    const [tic, no] = k.split(' '), i = Number(no), [n, p] = await Promise.all([H.mb('mb_nft', [tic, i]), H.mb('mb_property', [tic])]);
+    const sale = n?.state === 'offered' && n.holder !== me ? (await H.mb('mb_offers', [tic, null, 500]).catch(() => [])).find((x) => x.from <= i && i <= x.to && x.left !== '0') : null;
+    return { n, p, sale };
+  });
   return go;
 }
 function sendNft(el, s, o) {
@@ -422,7 +432,7 @@ export async function dex(v, a) {
       return true;
     }
     const o = all.find((x) => x.id === k), mine = t.offers.find((x) => x.id === k), f = H.fate('dex', `offer ${k}`);
-    if (!o && !mine) return false;
+    if (!o && !mine) return PT.lost(a, s, k, 'Offer', 'This offer is gone: someone bought it, or its seller took it back.');
     if (mine) {
       a.innerHTML = `${PT.head(what(mine, mine.left), 'your offer')}${pic(mine) ? '<div class="shot"></div>' : ''}<div class="kv"><b>Price</b><span>${e(price(priceLeft(mine)))}</span>${mine.from == null ? `<b>Each</b><span>${e(PT.each(mine.price, mine.amount, mine.decimals, H.unit()))}</span>` : ''}<b>Buyers pay within</b><span>${e(KIT.blocks(mine.window, net))}</span></div>${f?.busy ? PT.fateLine(net, f) : ''}<div class="dd"></div>`;
       shot(a, mine);

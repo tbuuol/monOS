@@ -5,12 +5,12 @@
 // Die Box gibt jedem dieselben verschluesselten Nachrichten und dieselbe Schluesselliste (/api/arc/msgs); welche fuer uns
 // sind und an wen wir schreiben, weiss nur dieser Tab. Gesendetes steht als eigene Kopie auf der Chain, an den eigenen
 // Schluessel (wie arcade-v1). Gespeichert wird nichts, weder hier noch auf der Box.
-import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=17';
+import * as C from './crypto.js?v=18';
+import * as W from './wallet.js?v=18';
 import * as M from './arcmsg.js?v=4';
 import * as G from './arcgroups.js?v=4';
-import * as K from './kit.js?v=5';
-import * as T from './talk.js?v=1';
+import * as K from './kit.js?v=6';
+import * as T from './talk.js?v=2';
 
 export const NET = 'arctest';
 export const NAME = 'ARCADE';
@@ -36,10 +36,15 @@ const dot = (t) => (/[.!?]$/.test(t) ? t : `${t}.`);
 /** Reicht es fuer eine Gebuehr? true, false, oder null: die Coins sind gerade nicht zu lesen (K2: ein stiller Knoten heisst nie "0") */
 const rich = () => { const m = arc(); return m.confirmed + m.unconfirmed > 0 || (m.error ? null : false); };
 /** Warum ein Knopf gesperrt ist: '' (ist er nicht), der Knoten schweigt, oder `need` */
-const why = (need = `You need some ${UNIT} first.`) => (rich() ? '' : rich() === null ? `The ${NAME} node is not answering right now. Your coins are safe.` : need);
+const why = (need = `You need some ${UNIT} first.`) => (rich() ? '' : rich() === null ? `The ${NAME} node is ${arc().late == null ? 'not answering right now' : 'still starting'}. Your coins are safe.` : need);
 
-/** Der Stand auf der ARCADE-Chain: {address, tag, claiming, confirmed, unconfirmed, msgkey, height} */
-export const load = () => get('me');
+/** Der Stand auf der ARCADE-Chain: {address, tag, claiming, confirmed, unconfirmed, msgkey, height, late}. `late`: der Knoten der Arcade
+ *  startet noch, Name, Nachrichten und Leute sind so lange die von diesem Block (K6). Das steht dann oben in den Meldungen */
+export async function load() {
+  const a = await get('me');
+  X.note?.live('arc-late', a.late == null ? null : { kind: 'wait', text: `The ${NAME} node is still starting: you see everything up to block ${a.late.toLocaleString('en-US')}.`, foot: 'Sending works again in a few minutes.' });
+  return a;
+}
 
 // ------------------------------------------------------------------ Unterschreiben
 /** Der Schluessel der ARCADE-Adresse von Account 1 (m/44'/1'/0'/0/0), geprueft gegen die Adresse, die die Box nennt. Name, Nachrichten und
@@ -123,7 +128,7 @@ export function nameBox() {
   const has = rich();
   if (!put(el, `<div class="box" id="atbox">${head}<p class="muted">You have none yet. With an @name people in the Arcade network can find you, write to you and pay you.</p>
     <label for="atn">Choose a name</label><div class="inrow"><span class="muted">@</span><input id="atn" autocapitalize="none" spellcheck="false" maxlength="24" placeholder="your name"><button type="button" class="alt sm" id="atgo" disabled>Claim</button></div>
-    <p class="msg muted small" id="atm">2–24 of a–z, 0–9 and _</p>
+    <p class="msg muted small" id="atm" aria-live="polite">2–24 of a–z, 0–9 and _</p>
     ${has ? '' : `<p class="msg wait small">${esc(why(`You need some ${UNIT} for the fee first (see First steps).`))}</p>`}</div>`)) return;
   let good = '';
   $('#atn').oninput = () => {
@@ -191,7 +196,7 @@ const fresh = () => ({ next: '', rev: '', keys: [], book: null, sent: [], first:
 let S = fresh();           // alles nur in diesem Tab
 let announced = false, polling = null;
 let crew = new Map();      // neue Gruppe: wer dabei sein soll, Gespraech -> Name
-export function reset() { S = fresh(); announced = false; crew.clear(); dues = null; F = null; form = null; seen = null; asked.clear(); pending.follow.clear(); pending.profile = null; known.clear(); found = []; }
+export function reset() { X?.note?.live('arc-late', null); S = fresh(); announced = false; crew.clear(); dues = null; F = null; form = null; seen = null; asked.clear(); pending.follow.clear(); pending.profile = null; known.clear(); found = []; }
 
 const mk = () => X.acct().msg;   // {secret, pubkey}: aus den 12 Woertern, wie arcade-v1
 const keyOn = () => !!arc().msgkey && arc().msgkey.pubkey === mk().pubkey;
@@ -252,14 +257,17 @@ async function fetchNew() {
   const s = S;
   s.book ??= G.book(mk(), arc().address);
   if (s.first || s.cwait.size) await loadContacts().catch(() => {});
+  // kam das erste Lesen, als der Knoten noch startete, fehlen die Zeiten und das Neueste: ist er da, einmal alles frisch (K6)
+  const again = !!s.late && arc().late == null, to = again ? { book: G.book(mk(), arc().address), next: '' } : s;
   let r;
   do {
-    r = await get('msgs', { after: s.next, rev: s.rev });
+    r = await get('msgs', { after: to.next, rev: s.rev });
     if (s !== S) return;   // inzwischen abgemeldet
     if (r.keys) { s.keys = r.keys; s.rev = r.rev; }
-    s.book.add(r.items);
-    s.next = r.next;
+    to.book.add(r.items);
+    to.next = r.next;
   } while (r.more);
+  if (s.first || again) Object.assign(s, to, { late: !!r.late });
   await waits(s);
   if (s === S) s.first = false;
 }

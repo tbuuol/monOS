@@ -12,8 +12,8 @@
 //   swap     arcade.swap.trade: Tausch zwischen zwei @name-Spielern im selben Raum, eine Transaktion (trade.rs)
 import { makeMedia } from './media.js?v=1';
 import { makeDoors } from './doors.js?v=2';
-import * as K from '../kit.js?v=5';
-import * as H from '../activity.js?v=4';
+import * as K from '../kit.js?v=6';
+import * as H from '../activity.js?v=5';
 import { back } from '../back.js?v=1';
 const $ = (s) => document.querySelector(s);
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -94,7 +94,7 @@ back($('.back'));
 // Krypto erst bei Bedarf, dann auf die Heimat-Chain der Arcade gestellt (Adressform, Signatur-Praefix: crypto.js setHome)
 let HOMEP = null;   // /api/home (Kotia)
 async function loadC() {
-  const c = await import('../crypto.js?v=17');
+  const c = await import('../crypto.js?v=18');
   HOMEP = await get('/api/home').catch(() => null);
   c.setHome(HOMEP);
   return c;
@@ -829,7 +829,7 @@ const pep = (s) => (s / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
 async function unlockWith(pw, note) {
   if (acct) return acct;
   C = C || await loadC();
-  const V = await import('../vault.js?v=1'), W = await import('../wallet.js?v=17');
+  const V = await import('../vault.js?v=2'), W = await import('../wallet.js?v=18');
   const me = await get('/api/me'), blob = await sealedBlob(V, note), id = await localId();
   if (!blob) throw new Error('Open the Arcade page in this browser and sign in with your 12 words first (or unlock it there).');
   // im Block koennen mehrere Wallets liegen: gemeint ist das angemeldete, sein Account 1 (wallet.js homeAccount, Electrum-Pfad 44'/10')
@@ -1138,7 +1138,7 @@ async function allowed(kind) {
 async function arcMod() {
   if (!AR) {
     AR = (async () => {
-      const m = await import('../arc.js?v=14');
+      const m = await import('../arc.js?v=15');
       arcMe = await get('/api/arc/me');
       let params = null;
       m.setup({ api: call, esc, pep, me: () => ({ arc: arcMe }), acct: () => acct, loadParams: async () => (params ??= await get('/api/chainparams')), msg() {}, toast() {}, setBusy() {},
@@ -1636,7 +1636,7 @@ const doors = makeDoors({
   /** Der ARCADE-Schluessel des Spielers (m/44'/1'/0'/0/0), nach dem Ja der Karte schon offen */
   async arcadeKey() {
     if (!acct && !await this.one(() => keyCard('Unlock your words', [`${appInfo.name || 'This app'} asks a service in your name.`], 'Unlock', 'No'))) throw new Error('Cancelled.');
-    const W = await import('../wallet.js?v=17');
+    const W = await import('../wallet.js?v=18');
     me ??= await get('/api/arc/me');
     return { C, key: W.keyFor(acct, { chain: 'arctest', testnet: true }, 'legacy'), address: me.address };
   },
@@ -1673,7 +1673,7 @@ async function moonbrixDoor(m) {
   try { return await moonbrixSend(m, ticker, int); } finally { sendBusy = false; }
 }
 async function moonbrixSend(m, ticker, int) {
-  const MB = await import('../moonbrix.js?v=9');
+  const MB = await import('../moonbrix.js?v=10');
   const p = await mbRead('mb_property', [ticker]);
   if (!p) throw new Error(`there is no ${ticker}`);
   const to = String(m.to || '').trim();

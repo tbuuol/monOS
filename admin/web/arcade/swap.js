@@ -12,10 +12,10 @@
 // eine Karte; bei jedem laufenden Swap steht, was als Naechstes geschieht und bis wann. Echte Coins gibt es nur gegen echte (swaps.rs trading).
 // Seit 2026-12-26 (Website-Plan, Paket 2): vor dem Sperren wird alles geprueft, auch das KOT fuer die Annahme; eine Karte nennt beide
 // Gebuehren (vorbelegt mit dem Vorschlag fuer den naechsten Block, aenderbar). Der letzte Stand bleibt stehen, bis der neue da ist.
-import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=17';
-import * as K from './kit.js?v=5';
-import * as PT from './parts.js?v=2';
+import * as C from './crypto.js?v=18';
+import * as W from './wallet.js?v=18';
+import * as K from './kit.js?v=6';
+import * as PT from './parts.js?v=3';
 
 // Hilfen aus app.js (setup); fuer den Tausch besonders: mine() (mb_owner des Kontos), loadMine(), name() (der eigene Name), names() (einen holen), link(Kasten)
 // ("Link now"), linking() (es wartet auf seinen Block), freeCoins() (Faucet -> "0.1 KOT"), typeName
@@ -285,7 +285,7 @@ async function subscribe(ask) {
   if (!ov?.vapid) throw new Error('The box has no push key yet.');
   if (ask && Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted') throw new Error('Notifications were not allowed – a swap needs them.');
   if (Notification.permission !== 'granted') return false;
-  const reg = await navigator.serviceWorker.register('/sw.js?v=2', { scope: '/' });
+  const reg = await navigator.serviceWorker.register('/sw.js?v=3', { scope: '/' });
   await navigator.serviceWorker.ready;
   let sub = await reg.pushManager.getSubscription();
   const key = b64u(ov.vapid);
@@ -604,11 +604,13 @@ function toLead() {
 }
 /** Jeder Reiter bleibt gezeichnet und wird nur aus- und eingeblendet: was im Formular steht, bleibt (C16) */
 function showTab() {
-  mask.querySelectorAll('#swaptabs button').forEach((b) => b.classList.toggle('on', b.dataset.t === maskTab));
+  mask.querySelectorAll('#swaptabs button').forEach((b) => { const on = b.dataset.t === maskTab; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); });
   mask.querySelectorAll('[data-tab]').forEach((x) => x.classList.toggle('hidden', x.dataset.tab !== maskTab));
   mask.querySelector('#swapbody > .msg')?.remove();
 }
 function escClose(e) { if (e.key === 'Escape' && !mask?.querySelector('.ask')) closeMask(); }
+/** Von aussen, wenn darunter etwas gezeigt wird */
+export function close() { if (mask?.isConnected) closeMask(); }
 function closeMask() {
   mask?.remove();
   document.removeEventListener('keydown', escClose);
@@ -617,7 +619,7 @@ function closeMask() {
 function drawMask(err = null) {
   const tab = (k) => mask.querySelector(`[data-tab="${k}"]`), mine = mask.querySelector('#swapmine'), exp = mask.querySelector('#swapexp');
   const all = (html) => { for (const [k] of TABS) put(tab(k), html); };
-  if (!ov) { if (err) all(`<p class="msg err">${X.esc(err.message)}</p>`); return; }
+  if (!ov) { if (err) all(`<p class="msg err" role="alert">${X.esc(err.message)}</p>`); return; }
   if (!ov.enabled) { put(mine, ''); all('<p class="muted">Atomic swaps are switched off on this arcade.</p>'); return; }
   const live = ov.mine.filter(shown);
   if (put(mine, live.length ? `<h3>My swaps</h3>${live.map(card).join('')}` : '')) wire(mine);
@@ -865,13 +867,13 @@ function drawNew(el) {
     const d = drafts.get(give);
     if (!to.some((c) => c.chain === d.y)) d.y = to[0].chain;
     el.innerHTML = `<div data-needs></div><div data-have></div><div class="swapform">
-      <label for="nwn">You give (${X.esc(U(give))})</label><div class="inrow"><input id="nwn" inputmode="decimal" autocomplete="off" placeholder="e.g. 0.5"><button type="button" class="alt sm" id="nwall">All</button></div>
+      <label for="nwn">You give (${X.esc(U(give))})</label><div class="inrow"><input id="nwn" inputmode="decimal" autocomplete="off" enterkeyhint="next" placeholder="e.g. 0.5"><button type="button" class="alt sm" id="nwall">All</button></div>
       <p class="muted small" id="nwof"></p>
-      <label for="nwm">You get</label><div class="inrow"><input id="nwm" inputmode="decimal" autocomplete="off" placeholder="e.g. 0.5">${to.length > 1 ? `<select id="nwy" aria-label="The coin you get">${to.map((c) => `<option value="${X.esc(c.chain)}"${c.chain === d.y ? ' selected' : ''}>${X.esc(c.unit)}</option>`).join('')}</select>` : `<span class="unitbox">${X.esc(to[0].unit)}</span>`}</div>
+      <label for="nwm">You get</label><div class="inrow"><input id="nwm" inputmode="decimal" autocomplete="off" enterkeyhint="next" placeholder="e.g. 0.5">${to.length > 1 ? `<select id="nwy" aria-label="The coin you get">${to.map((c) => `<option value="${X.esc(c.chain)}"${c.chain === d.y ? ' selected' : ''}>${X.esc(c.unit)}</option>`).join('')}</select>` : `<span class="unitbox">${X.esc(to[0].unit)}</span>`}</div>
       <p class="muted small" id="nweach"></p>
       <p class="small"><span id="nwtimes"></span> · <button type="button" class="link" id="nwch" aria-expanded="false" aria-controls="nwtime">change</button></p>
-      <div class="hidden" id="nwtime"><div class="row2"><div><label for="nwv">Open for (hours, at most 168)</label><input id="nwv" inputmode="numeric" autocomplete="off"></div>
-        <div><label for="nwd">Time to swap (hours, ${ov.limits.dmin}–${ov.limits.dmax})</label><input id="nwd" inputmode="numeric" autocomplete="off"></div></div>
+      <div class="hidden" id="nwtime"><div class="row2"><div><label for="nwv">Open for (hours, at most 168)</label><input id="nwv" inputmode="numeric" autocomplete="off" enterkeyhint="next"></div>
+        <div><label for="nwd">Time to swap (hours, ${ov.limits.dmin}–${ov.limits.dmax})</label><input id="nwd" inputmode="numeric" autocomplete="off" enterkeyhint="next"></div></div>
         <p class="muted small" id="nwlong"></p></div>
       <p class="muted small">Others see it while this page is open and for ${hours(reach())} after that.</p>
       <div data-fee></div>
@@ -906,6 +908,8 @@ function drawNew(el) {
       i.value = d[k];
       if (k === 'n' || k === 'm') K.numLine(i, '', { quiet: true });
       i.addEventListener('input', () => { d[k] = i.value.trim(); paint(); soon(); });
+      // die Eingabetaste geht weiter: ins naechste leere Feld, sonst zur Karte; gesendet wird erst dort (F15)
+      i.onkeydown = (ev) => { if (ev.key !== 'Enter' || ev.isComposing) return; ev.preventDefault(); if (k === 'n' && !m.value.trim()) m.focus(); else if (!q('#nwgo').disabled) q('#nwgo').click(); };
     }
     if (y) y.onchange = () => { d.y = y.value; if (m.value) K.put(m, m.value); paint(); soon(); };
     // "All": ein wenig bleibt fuer die Gebuehren der Sperre und des Abholens, sonst liesse sich spaeter nicht sperren

@@ -7,6 +7,8 @@
 //   Transaktionen: Legacy-P2PKH, SIGHASH_ALL
 //
 // Gebuendelt mit esbuild aus @noble/hashes, @noble/curves, @scure/base, @scure/bip32, @scure/bip39 (MIT, Paul Miller).
+// arcade/crypto.js = esbuild crypto.js --bundle --format=esm --minify. Die Fehlertexte sind Englisch wie die Seite; die Einrichtungsseite
+// (static/) ist Deutsch und behaelt ihr eigenes, aelteres Buendel mit deutschen Texten.
 
 import { secp256k1, schnorr } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -65,7 +67,7 @@ export function address(pubkey, version = NETWORK.pubkeyhash) {
 /** Konto aus den 12 Woertern: {priv, pub (komprimiert, hex), address}. */
 export function account(words) {
   const w = norm(words);
-  if (!validateMnemonic(w, wordlist)) throw new Error('Die Woerter stimmen nicht (Rechtschreibung oder Pruefsumme).');
+  if (!validateMnemonic(w, wordlist)) throw new Error('These 12 words do not fit together. Check the order, and look for a similar word.');
   const key = HDKey.fromMasterSeed(seedNow(w)).derive(NETWORK.path);
   return { priv: key.privateKey, pub: bytesToHex(key.publicKey), address: address(key.publicKey) };
 }
@@ -110,10 +112,10 @@ export async function sealWords(words, password) {
 }
 
 export async function openWords(sealed, password) {
-  if (!sealed || sealed.v !== 2) throw new Error('Unbekanntes Format, bitte mit den 12 Woertern anmelden.');
+  if (!sealed || sealed.v !== 2) throw new Error('This wallet is stored in a form this page does not know. Please sign in with your 12 words.');
   const key = await vaultKey(password, hexToBytes(sealed.salt));
   let pt;
-  try { pt = gcm(key, hexToBytes(sealed.iv)).decrypt(hexToBytes(sealed.ct)); } catch { throw new Error('Falsches Passwort.'); }
+  try { pt = gcm(key, hexToBytes(sealed.iv)).decrypt(hexToBytes(sealed.ct)); } catch { throw new Error('The password is wrong.'); }
   return new TextDecoder().decode(pt);
 }
 
@@ -187,10 +189,10 @@ export async function arcadeSeal(words, password) {
   return { kdf: 'PBKDF2-SHA512', iterations: ARCADE_ROUNDS, salt: bytesToHex(salt), nonce: bytesToHex(nonce), sealed: bytesToHex(sealed) };
 }
 export async function arcadeOpen(blob, password) {
-  if (!blob || blob.kdf !== 'PBKDF2-SHA512' || !(blob.iterations >= 100000)) throw new Error('Unbekanntes Wallet-Format.');
+  if (!blob || blob.kdf !== 'PBKDF2-SHA512' || !(blob.iterations >= 100000)) throw new Error('This wallet is stored in a form this page does not know.');
   const key = await arcadeKey(password, hexToBytes(blob.salt), blob.iterations);
   let pt;
-  try { pt = gcm(key, hexToBytes(blob.nonce)).decrypt(hexToBytes(blob.sealed)); } catch { throw new Error('Falsches Passwort.'); }
+  try { pt = gcm(key, hexToBytes(blob.nonce)).decrypt(hexToBytes(blob.sealed)); } catch { throw new Error('The password is wrong.'); }
   return new TextDecoder().decode(pt);
 }
 
@@ -220,7 +222,7 @@ function serialize(tx, scripts) {
 export function signTx(tx, acct) {
   const pub = hexToBytes(acct.pub);
   const mine = bytesToHex(concatBytes(Uint8Array.of(0x76, 0xa9, 0x14), hash160(pub), Uint8Array.of(0x88, 0xac)));
-  for (const i of tx.inputs) if (i.script !== mine) throw new Error('Ein Input gehoert nicht zu diesem Konto - nichts signiert.');
+  for (const i of tx.inputs) if (i.script !== mine) throw new Error('One of the coins does not belong to this account. Nothing was signed.');
   const empty = tx.inputs.map(() => new Uint8Array(0));
   const sigScripts = tx.inputs.map((inp, n) => {
     const scripts = empty.slice(); scripts[n] = hexToBytes(inp.script);
@@ -239,7 +241,7 @@ export function signTx(tx, acct) {
 export function signTxPart(tx, acct) {
   const pub = hexToBytes(acct.pub);
   const mine = bytesToHex(concatBytes(Uint8Array.of(0x76, 0xa9, 0x14), hash160(pub), Uint8Array.of(0x88, 0xac)));
-  if (!tx.inputs.some((i) => i.script === mine)) throw new Error('Kein Input gehoert zu diesem Konto - nichts signiert.');
+  if (!tx.inputs.some((i) => i.script === mine)) throw new Error('None of the coins belongs to this account. Nothing was signed.');
   const empty = tx.inputs.map(() => new Uint8Array(0));
   const sigScripts = tx.inputs.map((inp, n) => {
     if (inp.script !== mine) return new Uint8Array(0);

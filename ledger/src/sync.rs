@@ -19,6 +19,8 @@ fn step_of(c: &Chain) -> u32 {
 }
 
 const EVERY: Duration = Duration::from_secs(5);
+/// In STATE, sobald alles gelesen ist (Led::whole); fresh() leert auch das
+const WHOLE: &[u8] = b"whole";
 
 pub struct Led {
     pub chain: Chain,
@@ -53,15 +55,30 @@ impl Led {
         let height = self.db.height().ok().flatten();
         json!({
             "start": self.chain.start, "height": height, "tip": tip, "error": error,
-            "synced": height.is_some() && height == tip && error.is_none(), "bytes": self.db.store(0).bytes(),
+            "synced": height.is_some() && height == tip && error.is_none(), "whole": self.whole(), "bytes": self.db.store(0).bytes(),
         })
     }
 
-    /// Err, solange er weit hinter dem Knoten liegt: dann laese man einen alten Stand als den von heute
+    /// Stand er seit dem letzten Neubeginn schon einmal auf dem obersten Block? Das ueberlebt einen Neustart: solange der
+    /// Knoten danach noch schweigt (er liest selbst erst ein), ist das hier der letzte Stand und kein halber
+    fn whole(&self) -> bool {
+        self.db.store(0).read(|r| r.contains(STATE, WHOLE)).unwrap_or(false)
+    }
+
+    fn read_whole(&self) -> Result<(), String> {
+        if self.whole() {
+            return Ok(());
+        }
+        self.db.store(0).write(|w| w.put(STATE, WHOLE, b"1")).map_err(e)
+    }
+
+    /// Err, solange er weit hinter dem Knoten liegt: dann laese man einen alten Stand als den von heute. Hat der Knoten nach
+    /// einem Start noch gar nichts gesagt, gilt der letzte ganze Stand
     pub fn ready(&self) -> Result<(), String> {
         let (tip, h) = (self.seen.lock().unwrap().0, self.db.height().map_err(e)?);
         match (h, tip) {
             (Some(h), Some(t)) if h + 20 >= t => Ok(()),
+            (Some(_), None) if self.whole() => Ok(()),
             (h, t) => Err(format!("the names of {} are still being read (block {} of {})", self.chain.params.name, h.unwrap_or(0), t.unwrap_or(0))),
         }
     }
@@ -100,8 +117,12 @@ impl Led {
         let tip = self.node.tip()?;
         self.seen.lock().unwrap().0 = Some(tip);
         self.follow(tip)?;
-        let from = self.db.height().map_err(e)?.map_or(self.chain.start, |h| h + 1);
+        let at = self.db.height().map_err(e)?;
+        let from = at.map_or(self.chain.start, |h| h + 1);
         if from > tip {
+            if at == Some(tip) {
+                self.read_whole()?;
+            }
             return Ok(false);
         }
         // Block 0 der ARCADE-Chain allein: der uebernommene Stand kommt genau danach
@@ -120,6 +141,9 @@ impl Led {
         self.db.connect(self.chain.params, self.chain.ixs, &rows, tip.saturating_sub(undo::DEPTH)).map_err(e)?;
         if to == 0 {
             self.carry_in()?;
+        }
+        if to == tip {
+            self.read_whole()?;
         }
         Ok(to < tip)
     }
@@ -223,6 +247,72 @@ fn fresh(db: &ChainDb, c: &Chain) -> Result<(), String> {
 mod tests {
     use super::*;
     use arcade_ledger::{engine, index};
+
+    /// Ein Knoten, der nur seinen obersten Block nennt: Hoehe `tip`, Kennung `id` (JSON-RPC in Paketen, wie node.rs fragt)
+    fn knot(tip: u32, id: Hash256) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let (mut r, mut len) = (BufReader::new(s.try_clone().unwrap()), 0);
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    len = line.strip_prefix("Content-Length: ").map_or(len, |n| n.trim().parse().unwrap());
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut b = vec![0; len];
+                r.read_exact(&mut b).unwrap();
+                let calls: Value = serde_json::from_slice(&b).unwrap();
+                let out: Value = calls.as_array().unwrap().iter().map(|c| {
+                    let v = if c["method"] == "getblockcount" { json!(tip) } else { json!(id.to_hex()) };
+                    json!({"id": c["id"], "result": v, "error": null})
+                }).collect();
+                let _ = write!(s, "HTTP/1.0 200 OK\r\n\r\n{out}");
+            }
+        });
+        at
+    }
+
+    /// K6: nach einem Start gilt der letzte Stand, solange der Knoten schweigt - aber nur, wenn er einmal ganz war
+    #[test]
+    fn after_a_start_the_last_whole_state_counts_until_the_node_speaks() {
+        const OFF: &str = "127.0.0.1:1";
+        let d = std::env::temp_dir().join(format!("arcledger-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let open = |c: Chain, node: &str| Led::open(&d, c, Node { addr: node.into() }).unwrap();
+        let (h, id) = (chains::tpep().start + 7, Hash256([9; 32]));
+        let l = open(chains::tpep(), OFF);
+        assert!(l.step().is_err() && l.ready().is_err() && l.status()["whole"] == false);
+        // mitten im Lesen angehalten: ein halber Stand gilt nie
+        l.db.store(0).write(|w| { w.put(arcade_chaindb::BLOCKS, &h.to_be_bytes(), &id.0)?; w.put(STATE, b"h", &h.to_be_bytes()) }).unwrap();
+        assert!(l.ready().is_err());
+        drop(l);
+        // der Knoten hat denselben obersten Block: jetzt ist er ganz
+        let l = open(chains::tpep(), &knot(h, id));
+        assert_eq!(l.step(), Ok(false));
+        assert!(l.ready().is_ok() && l.status()["synced"] == true && l.status()["whole"] == true);
+        drop(l);
+        // neu gestartet, der Knoten schweigt noch
+        let l = open(chains::tpep(), OFF);
+        assert!(l.step().is_err() && l.ready().is_ok());
+        let s = l.status();
+        assert_eq!((s["height"].as_u64(), s["tip"].is_null(), s["synced"] == true, s["whole"] == true), (Some(h as u64), true, false, true));
+        // von vorn begonnen (eine Umordnung, die zu tief ist): nichts davon bleibt
+        fresh(&l.db, &l.chain).unwrap();
+        assert!(l.ready().is_err() && l.status()["whole"] == false && l.status()["height"].is_null());
+        l.db.store(0).write(|w| { w.put(STATE, b"h", &h.to_be_bytes())?; w.put(STATE, WHOLE, b"1") }).unwrap();
+        assert!(l.ready().is_ok());
+        drop(l);
+        // andere Regeln: ebenso
+        let l = open(Chain { rules: "others", ..chains::tpep() }, OFF);
+        assert!(l.ready().is_err() && l.status()["whole"] == false);
+        drop(l);
+        std::fs::remove_dir_all(d).unwrap();
+    }
 
     /// Alles, was der Ledger einer Kette haelt, als eine Pruefsumme (ohne Bloecke und Stand)
     fn all(l: &Led) -> String {

@@ -206,7 +206,8 @@ Für Pepecoin dieselbe Version, Prüfsumme, Signatur und Konfiguration wie der A
 `S71web` betreibt Caddy (`/usr/sbin/caddy`) über `web-supervise` als eigener Nutzer (1002) mit nur
 `CAP_NET_BIND_SERVICE` (`/usr/lib/monos/runas -b`, Quelle `tools/runas.c`). Konfiguration `/state/web/Caddyfile`
 (beim ersten Start aus `/usr/share/monos/web/Caddyfile`), Websites unter `/state/web/sites/<domain>/`, Zertifikate
-automatisch (Let's Encrypt) in `/state/web/caddy`. Die Monitoring-Seite und `/admin/` gibt Caddy auf Port 80 nur an
+automatisch (Let's Encrypt) in `/state/web/caddy`. Eine geänderte Caddyfile oder ein neues IPv6-Präfix übernimmt
+`web-supervise` binnen 30 s im laufenden Betrieb (SIGUSR1), eine fehlerhafte Datei gar nicht. Die Monitoring-Seite und `/admin/` gibt Caddy auf Port 80 nur an
 Anfragen aus dem LAN weiter (`@lan`: private Adressen und das aktuelle IPv6-Präfix, `/run/web/lan.caddy`); httpd
 lauscht dann nur auf 127.0.0.1:8080. Abschalten: `touch /state/web/disabled`.
 

@@ -7,16 +7,16 @@
 //
 // Accounts (Paket 4): Namen, TLDs, Dateien, Apps und neue Token gehoeren dem Wallet und liegen auf Account 1. Token und NFTs halten,
 // verschicken und handeln kann jeder Account fuer sich.
-import * as K from './mbtoken.js?v=7';
-import * as MF from './mbfiles.js?v=2';
-import * as U from './upload.js?v=24';
-import * as KIT from './kit.js?v=5';
-import * as MB from './moonbrix.js?v=9';
-import * as ST from './steps.js?v=2';
-import * as PT from './parts.js?v=2';
+import * as K from './mbtoken.js?v=8';
+import * as MF from './mbfiles.js?v=3';
+import * as U from './upload.js?v=25';
+import * as KIT from './kit.js?v=6';
+import * as MB from './moonbrix.js?v=10';
+import * as ST from './steps.js?v=3';
+import * as PT from './parts.js?v=3';
 
 // Helfer aus app.js: {api, esc, pep, msg, toast, confirmCard, unlock, loadParams, chainParams, chain, acct, pot, mb, panel, setBusy, named, dustFor, checkDust, feeFields,
-// readFees, priceLines, fate, flying, going}
+// readFees, priceLines, fate, flying, going, pay}
 let X = null;
 export function setup(x) { X = x; K.setup(x, H); MF.setup(x, H); }
 
@@ -179,16 +179,25 @@ async function names(v, a) {
   v.innerHTML = `<h2>Your names <span class="hx">${e(name())}</span></h2><div class="plist">${PT.plus(ips.length ? 'New name' : 'Get a name', ips.length ? '' : 'Others can pay you and write to you by it')}
     ${now && !ips.some((x) => ipKey(x) === ipKey(now)) ? `<div class="pick going"><span class="pw"><b>${e(full(now))}</b><small>on its way, yours with the next block</small></span></div>` : ''}
     ${ips.map((x, i) => PT.row({ key: ipKey(x), title: full(x), sub: fate(x)?.busy ? '<span class="going">sending …</span>' : `${x.name ? e(x.ip) : 'no name yet'}${!i && ips.length > 1 ? (x.name ? ' · the name others see' : ' · others see this number') : ''}`, side: PT.arrow(href(`ip/${x.ip}.${x.tld}`)) })).join('')}</div>`;
-  return PT.picks(v, a, s, (k) => {
+  return PT.picks(v, a, s, (k, other) => {
     if (!k) return newName(a, s, ips, ends);
     const x = ips.find((y) => ipKey(y) === k), f = H.fate('names', `ip ${k}`), [tld, ip] = k.split(' ');
-    if (!x) return PT.gone(a, net(), f, `${ip}.${tld}`);
+    if (!x) return PT.gone(a, net(), f, `${ip}.${tld}`) || foreign(a, s, k, other);
     const t = all.find((y) => y.tld === tld);
     a.innerHTML = `${PT.head(full(x))}<div class="kv"><b>IP</b><span>${xa(`ip/${x.ip}.${x.tld}`, e(`${x.ip}.${x.tld}`))}</span>${x.since ? `<b>Yours since</b><span>block ${e(KIT.fmt(x.since[0]))}</span>` : ''}</div>${f?.busy ? PT.fateLine(net(), f) : ''}<div class="dd"></div>`;
     if (!(f?.busy && f.goes)) PT.deeds(at(a, '.dd'), s, [{ k: 'name', t: x.name ? 'Rename' : 'Give it a name', draw: (el) => rename(el, s, x) }, { k: 'give', t: 'Give', draw: (el) => give(el, s, x, t, ips) },
       { k: 'files', t: 'Files', run: () => go('files', '', (y) => { y.tab = k; y.dir = ''; }) }, { k: 'apps', t: 'Apps', run: () => go('apps') }]);
     return true;
-  });
+  }, (k) => (s.asked === k && !ips.some((y) => ipKey(y) === k) ? mb('mb_ip', k.split(' ')) : null));
+}
+/** Aus dem Explorer (LW6): der Name gehoert jemand anderem. Wem, und was trotzdem geht */
+function foreign(a, s, k, x) {
+  const [tld, ip] = k.split(' ');
+  if (s.asked !== k || !x) return PT.lost(a, s, k, `${ip}.${tld}`, `Nobody has ${ip}.${tld} on ${name()} right now.`);
+  a.innerHTML = `${PT.head(full(x))}<div class="kv"><b>IP</b><span>${xa(`ip/${x.ip}.${x.tld}`, e(`${x.ip}.${x.tld}`))}</span><b>Belongs to</b><span class="brk">${xa(`address/${x.owner}`, e(X.nameOf(x.owner) || PT.short(x.owner)))}</span></div>
+    <p class="muted small">This name on ${e(name())} belongs to someone else.</p><div class="row"><button type="button" data-do="pay">Send ${e(unit())} to its owner</button></div>`;
+  PT.does(a, { pay: () => X.pay({ chain: net(), to: x.owner }) });
+  return true;
 }
 function newName(a, s, ips, ends) {
   const d = PT.draft(s, 'new'), had = ips.find((x) => x.tld === PUBLIC_TLD), n = net();

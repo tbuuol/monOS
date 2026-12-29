@@ -4,12 +4,12 @@ html, body { margin:0; height:100%; background:var(--bg); color:var(--text); fon
 body { display:flex; flex-direction:column; }
 .bar { display:flex; align-items:center; gap:12px; padding:8px 14px; background:var(--bar); border-bottom:1px solid var(--line); flex:none; }
 .bar a, .note a { color:var(--acc); text-decoration:none; }
-.bar .name { font-weight:600; } .bar .by, .bar .who { color:var(--muted); font-size:.85rem; } .bar .who { margin-left:auto; }
+.bar .name { font-weight:600; } .bar .by, .bar .who { color:var(--muted); font-size:max(12px, .85rem); } .bar .who { margin-left:auto; }
 main { flex:1; position:relative; min-height:0; }
 main iframe { position:absolute; inset:0; width:100%; height:100%; border:0; background:#fff; }
 .note { max-width:520px; margin:40px auto; padding:0 16px; color:var(--muted); text-align:center; } .note button { margin-top:14px; }
-.bar .run { color:var(--acc); font-size:.85rem; }
-.bar .wallet { font-size:.85rem; color:var(--muted); display:none; align-items:center; gap:6px; }
+.bar .run { color:var(--acc); font-size:max(12px, .85rem); }
+.bar .wallet { font-size:max(12px, .85rem); color:var(--muted); display:none; align-items:center; gap:6px; }
 .bar .wallet.on { display:flex; }
 .bar button, .ask button, .note button, .told button { font:inherit; border-radius:6px; border:1px solid var(--line); background:#1a2633; color:var(--text); padding:3px 10px; cursor:pointer; }
 .ask { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(5,8,12,.72); z-index:2; padding:16px; }
@@ -21,7 +21,7 @@ main iframe { position:absolute; inset:0; width:100%; height:100%; border:0; bac
 .ask .askt { margin:0 0 10px; color:var(--text); font-size:1.1rem; font-weight:600; }
 .ask .warnline { padding:6px 10px; color:#ff8f7a; font-weight:600; border:1px solid #ff8f7a; border-radius:6px; }
 .ask .kv { display:grid; grid-template-columns:auto minmax(0, 1fr); gap:6px 14px; } .ask .kv b { color:var(--muted); font-weight:400; } .ask .kv span { overflow-wrap:anywhere; }
-.ask .small { font-size:.85rem; } .ask .muted { color:var(--muted); } .ask .low, .ask .numline.bad { color:#ffb45e; } .ask [data-h] { display:block; }
+.ask .small { font-size:max(12px, .85rem); } .ask .muted { color:var(--muted); } .ask .low, .ask .numline.bad { color:#ffb45e; } .ask [data-h] { display:block; }
 .ask .numline { margin:4px 0 0; } .ask .numline:empty { display:none; }
 .ask .inrow { display:flex; gap:8px; align-items:center; max-width:15rem; margin:6px 0 4px; } .ask .inrow input { flex:1; min-width:0; font:inherit; padding:5px 8px; border-radius:6px; border:1px solid var(--line); background:#0b0f14; color:var(--text); }
 .ask button.link { padding:0; border:0; background:none; color:var(--acc); text-decoration:underline; }
@@ -33,8 +33,16 @@ main iframe { position:absolute; inset:0; width:100%; height:100%; border:0; bac
 .ask button.yes { background:var(--acc); color:#111; border-color:var(--acc); font-weight:600; }
 .ask input.pw { width:100%; font:inherit; padding:6px 8px; border-radius:6px; border:1px solid var(--line); background:#0b0f14; color:var(--text); }
 .ask button:disabled { opacity:.5; cursor:default; }
-.bar .onair { display:none; align-items:center; gap:7px; font-size:.85rem; }
+.bar .onair { display:none; align-items:center; gap:7px; font-size:max(12px, .85rem); }
 .bar .onair.on { display:flex; }
 .bar .onair i { width:9px; height:9px; border-radius:50%; background:#ff4d4d; flex:none; }
+/* Handy, hochkant und quer (dieselbe Bedingung wie in ../style.css): was man antippt, ist mindestens 40 px hoch, und beim Tippen zoomt kein Telefon hinein */
+@media (max-width:700px), (orientation:portrait), (max-height:500px) {
+  .bar { flex-wrap:wrap; gap:2px 12px; padding:2px max(10px, env(safe-area-inset-right)) 2px max(10px, env(safe-area-inset-left)); }
+  .bar .back { display:inline-flex; align-items:center; min-height:40px; } .bar .name { min-width:0; overflow-wrap:anywhere; }
+  .bar button, .ask button, .note button, .told button { min-height:40px; padding:3px 14px; } .told button { min-width:40px; }
+  .ask button.link { padding:0; margin:-9px 0; } .ask summary { min-height:40px; padding-top:9px; }
+  .ask .inrow input, .ask input.pw { min-height:40px; font-size:16px; } .ask .card { padding:14px 16px; }
+}
 .tiles { position:absolute; inset:0; overflow:hidden; pointer-events:none; z-index:1; }
 .tiles .tile { position:absolute; background:#000; border-radius:6px; object-position:center; }

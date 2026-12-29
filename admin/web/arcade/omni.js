@@ -7,15 +7,15 @@
 //     zuruecklaesst (Class B), holt die Seite gleich danach zurueck.
 //   Litecoin main ist genau wie OmniLite 0.18.1 (Nutzer 2026-12-22): mit Exodus, echtem Geld und nur Warnungen, wo OmniLite dort anders ist
 //     als auf den Testnetzen, keine eigenen Sperren.
-import * as C from './crypto.js?v=17';
-import * as W from './wallet.js?v=17';
-import * as T from './ordtx.js?v=3';
-import * as MB from './moonbrix.js?v=9';
+import * as C from './crypto.js?v=18';
+import * as W from './wallet.js?v=18';
+import * as T from './ordtx.js?v=4';
+import * as MB from './moonbrix.js?v=10';
 import * as TD from './tokdata.js?v=2';
-import * as KIT from './kit.js?v=5';
-import * as PT from './parts.js?v=2';
-import * as ST from './steps.js?v=2';
-import * as BUY from './buy.js?v=2';
+import * as KIT from './kit.js?v=6';
+import * as PT from './parts.js?v=3';
+import * as ST from './steps.js?v=3';
+import * as BUY from './buy.js?v=3';
 
 // Helfer aus app.js: {api, esc, msg, toast, note (notify.js), panel, unlock, loadParams, chain, chainParams, acct, pot, all, nameOf, cw() -> Zeile der offenen
 // Kette mit ihren Guthaben, moved(): der Reiter steht jetzt auf einer anderen Adresse, fate, flying, going (activity.js)}
@@ -198,7 +198,7 @@ export function draw(view, act) {
   if (!here()) unsaid();
 }
 export const refresh = () => { if (here()) F.tick(); else unsaid(); };
-export const { news } = F;
+export const { news, choose } = F;
 /** Ein Kauf ging weiter: Mitte und Boerse neu */
 export const bought = () => F.redraw('tok', 'dex', 'hist');
 /** Beim Abmelden: nichts von diesem Konto bleibt */
@@ -551,7 +551,9 @@ function token(a, me, s, id, x) {
     ${t.frozen > 0n ? '<p class="msg wait small">The issuer has frozen it on this address: it cannot be sent until that is lifted.</p>' : ''}${!nft && f && (f.busy || (f.goes && !held && Date.now() - f.at < 864e5)) ? PT.fateLine(net, f, t.name) : ''}<div class="dd"></div><div class="det"></div>`;
   if (!nft) {
     show(at(a, '.shot'), p.data);
-    PT.deeds(at(a, '.dd'), s, tokenDeeds(me, s, t, x, issuer));
+    const l = tokenDeeds(me, s, t, x, issuer);
+    PT.deeds(at(a, '.dd'), s, l);
+    if (!held && !l.some(Boolean)) at(a, '.dd').innerHTML = `<p class="muted small">You have none of it, and nobody sells any here right now.${p.issuer ? ` Its issuer is ${whoHtml(net, p.issuer)}.` : ''}</p>`;
   } else nftPart(a, me, s, t, x, { issuer, cap });
   PT.fold(at(a, '.det'), s, `omni ${net} ${id}`, () => details(me, id, p, issuer), (box) => box.querySelectorAll('[data-ice]').forEach((b) => { b.onclick = () => ice(me, at(box, '.icebox'), t, b.dataset.ice, b.dataset.on !== '1'); }));
   return true;
@@ -565,7 +567,7 @@ function tokenDeeds(me, s, t, { p, c }, issuer) {
     t.free > 0n && fuel && { k: 'owners', t: 'Send to owners', draw: (el) => sendOwners(el, me, s, t) }].filter(Boolean);
   return [t.free > 0n && { k: 'send', t: 'Send', draw: (el) => sendTok(el, me, s, t) }, t.free > 0n && !mine && { k: 'sell', t: 'Sell', draw: (el) => sellTok(el, me, s, t) }, ...(mine ? offerDeeds(me, s, mine) : []),
     issuer && managed && { k: 'mint', t: Number(p.totaltokens) ? 'Mint more' : 'Mint', draw: (el) => mintMore(el, me, s, t) }, issuer && managed && t.free > 0n && { k: 'burn', t: 'Burn', draw: (el) => burn(el, me, s, t) },
-    others && { k: 'buy', t: 'Buy', run: () => F.go('dex', '', (y) => { y.tab = String(t.id); }) }, more.length && { k: 'more', t: 'More …', draw: (el) => PT.deeds(el, s.under?.of === t.id ? s.under : (s.under = { of: t.id, act: '' }), more, true) }];
+    others && { k: 'buy', t: 'Buy', main: true, run: () => F.go('dex', '', (y) => { y.tab = String(t.id); }) }, !issuer && c?.active && { k: 'in', t: 'Buy in', main: !others, run: () => F.go('dex', `sale ${t.id}`) }, more.length && { k: 'more', t: 'More …', draw: (el) => PT.deeds(el, s.under?.of === t.id ? s.under : (s.under = { of: t.id, act: '' }), more, true) }];
 }
 
 function sendTok(el, me, s, t) {
@@ -935,7 +937,7 @@ async function market(v, a) {
       return true;
     }
     const o = d.sells.find((x) => x.id === k);
-    return !o ? false : o.seller === addr ? offerView(a, me, s, o) : buyForm(a, me, s, o);
+    return !o ? PT.lost(a, s, k, 'Offer', 'This offer is gone: someone bought it, or its seller took it back.') : o.seller === addr ? offerView(a, me, s, o) : buyForm(a, me, s, o);
   });
   toButtons(v, go);
   return go;

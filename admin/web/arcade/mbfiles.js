@@ -3,10 +3,10 @@
 //
 // Eine Datei auf der Kette aendert sich nie. In einem Ordner liegt nur ein Eintrag, der auf sie zeigt: den kann man umbenennen, verschieben und
 // loeschen. Auch NFTs und Apps nehmen ihre Bilder von hier.
-import * as KIT from './kit.js?v=5';
-import * as ST from './steps.js?v=2';
-import * as BF from './bigfile.js?v=2';
-import * as PT from './parts.js?v=2';
+import * as KIT from './kit.js?v=6';
+import * as ST from './steps.js?v=3';
+import * as BF from './bigfile.js?v=3';
+import * as PT from './parts.js?v=3';
 
 let X = null, H = null;   // Helfer aus app.js und mbtools.js
 export function setup(x, h) { X = x; H = h; }
@@ -93,17 +93,18 @@ async function all(v, a, s, ips) {
   const more = at(v, '[data-more]');
   if (more) more.onclick = () => { s.pages = (s.pages || 1) + 1; more.disabled = true; H.again(); };
   dropTile(v, s, () => go(''));
-  const go = await PT.picks(v, a, s, (k) => {
+  const go = await PT.picks(v, a, s, (k, got) => {
     if (!k) { a.innerHTML = `${PT.head('New file')}<div class="fo"></div>${ips.length ? '' : '<p class="muted small">With a name of your own you can also sort your files into folders.</p>'}`; upload(at(a, '.fo'), s, null, []); return true; }
-    const x = l.find((y) => y.id === k);
-    if (!x) return false;
+    const x = l.find((y) => y.id === k) || (got && { ...got, id: k, block: got.h }), own = !x?.sender || x.sender === H.main();   // aus dem Explorer (LW6) auch fremde
+    if (!x) return PT.lost(a, s, k, 'File', `There is no such file on ${H.name()}.`);
     a.innerHTML = `${PT.head(x.name || 'without a name')}<div class="shot" data-keep="${e(`file ${H.net()} ${k}`)}"></div><div class="kv"><b>Type</b><span class="brk">${e(x.mime)}</span>${x.size ? `<b>Size</b><span>${e(PT.size(x.size))}</span>` : ''}
-      <b>In block</b><span>${e(KIT.fmt(x.block))}</span><b>Number</b><span class="mono brk small">${H.xa(`inscription/${k}`, e(k))}</span></div><div class="dd"></div>`;
+      <b>In block</b><span>${e(KIT.fmt(x.block))}</span><b>Number</b><span class="mono brk small">${H.xa(`inscription/${k}`, e(k))}</span>${own ? '' : `<b>Uploaded by</b><span class="brk">${H.xa(`address/${x.sender}`, e(X.nameOf(x.sender) || PT.short(x.sender)))}</span>`}</div>${own ? '' : '<p class="muted small">Someone else put this file on the chain: you can look at it, but not change it.</p>'}<div class="dd"></div>`;
     show(at(a, '.shot'), k).catch(() => {});
+    if (!own) return true;
     const take = (sub, form, f, change) => () => H.go(sub, '', (y) => { change?.(y); PT.draft(y, form)[f] = pickable(x); });
     PT.deeds(at(a, '.dd'), s, [isImage(x) && { k: 'nft', t: 'Make it an NFT', run: take('nft', 'new', 'pic') }, ips.length && { k: 'dir', t: 'Put in a folder', run: take('files', 'up', 'file', (y) => { y.tab = H.ipKey(ips[0]); y.dir = ''; }) }]);
     return true;
-  });
+  }, (k) => (s.asked === k && !l.some((y) => y.id === k) ? H.mb('mb_inscription', [k, false]) : null));
   return go;
 }
 /** Eine Datei, die jemand auf "+" zieht, steht gleich im Formular */

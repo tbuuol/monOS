@@ -1,6 +1,6 @@
 # Webserver der Box (Caddy) – Vorlage. Die echte Konfiguration ist /state/web/Caddyfile
-# (beim ersten Start von hier kopiert). Nach dem Bearbeiten: /etc/init.d/S71web restart
-# (die Datei wird vorher geprueft; ist sie fehlerhaft, laeuft die alte weiter).
+# (beim ersten Start von hier kopiert). Eine geaenderte Datei uebernimmt die Aufsicht (web-supervise) binnen 30 s von
+# selbst; sie wird vorher geprueft, ist sie fehlerhaft, laeuft die alte weiter.
 #
 # Websites:     /state/web/sites/<domain>/            (statische Dateien, root gehoert alles)
 # Zertifikate:  /state/web/caddy                      (Let's Encrypt, automatisch)
@@ -11,8 +11,7 @@
 	storage file_system /state/web/caddy
 }
 
-(site) {
-	encode zstd gzip
+(safe) {
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options nosniff
@@ -20,10 +19,23 @@
 		# ? = nur wenn noch keiner gesetzt ist: /content/* setzt no-referrer (Betrachter-Ticket in der Adresse)
 		-Server
 	}
+}
+
+(site) {
+	encode zstd gzip
+	import safe
 	# Webseiten auf Namen zeigt die App "Browser" in ihrem Rahmen (siehe unten); Inschriften des Ordinals-Explorers stecken
 	# auch ineinander, und ein Rahmen in der Sandbox hat keine Herkunft. Fuer /content/* gilt frame-ancestors der CSP
 	@framed not path /site/* /lib/* /ord-explorer/on/* /content/*
 	header @framed X-Frame-Options SAMEORIGIN
+}
+
+# Dateien aus einem oeffentlichen Ordner. Alte Kopien (x.bak, x.bak-1203 ...) gibt es nach aussen nie, auch wenn einmal
+# eine liegen bleibt (Paket 8, 2026-12-29)
+(files) {
+	file_server {
+		hide *.bak*
+	}
 }
 
 # Inhalte von der Kette, in der Sandbox; {args[0]} = wer sie einrahmen darf
@@ -148,7 +160,7 @@ liteworlds.quest {
 		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 		header Cache-Control no-cache
 		try_files {path} /index.html
-		file_server
+		import files
 	}
 	# Ordinals-Explorer (Nutzer 2026-12-24): wie der Omni-Explorer, Fragen und Inhalte an ordexplorer (127.0.0.1:47750).
 	# blob: fuer die Bilder in 3D-Modellen (three.js); Rahmen nur fuer Inschriften in ihrer Sandbox
@@ -165,7 +177,7 @@ liteworlds.quest {
 		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self' data: blob:; frame-src https://liteworlds.quest/ord-explorer/on/; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 		header Cache-Control no-cache
 		try_files {path} /index.html
-		file_server
+		import files
 	}
 	# MoonBrix-Explorer (Nutzer 2026-12-25): wie der Omni-Explorer, Fragen an mbexplorer (127.0.0.1:47760). Der Inhalt von
 	# Inschriften kommt vom Weg /content/ oben, HTML nur in einem Rahmen in der Sandbox; /extern.html fuer Bilder von aussen
@@ -179,7 +191,7 @@ liteworlds.quest {
 		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-src https://liteworlds.quest/content/ https://liteworlds.quest/extern.html; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 		header Cache-Control no-cache
 		try_files {path} /index.html
-		file_server
+		import files
 	}
 	# LiteWorldsQuest beta: the house (WebSocket, sign-in through the arcade cookie) and the game page
 	handle /lwq/ws {
@@ -206,7 +218,7 @@ liteworlds.quest {
 		root * /state/web/sites/arcade.liteworlds.quest
 		header Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-xWtmUPvg1/wYZs/ZavvoeZeskRBAEsAuFlYyjiAlhIw='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 		header Cache-Control no-cache
-		file_server
+		import files
 	}
 	# LiteWorldsQuest rebuild (lwq2), beside the beta. /lwq2/a/ holds files named by their hash: cached for good and
 	# readable from other arcades. Everything else is asked for again each time. No COEP here (other arcades embed).
@@ -222,12 +234,24 @@ liteworlds.quest {
 		header /lwq2/manifest.json Access-Control-Allow-Origin *
 		file_server {
 			precompressed zstd br gzip
+			hide *.bak*
 		}
 	}
 	handle {
 		root * /state/web/sites/arcade.liteworlds.quest
 		header Cache-Control no-cache
-		file_server
+		import files
+	}
+	# Adressen, die es nicht gibt: wer sie im Browser oeffnet, bekommt eine Seite mit dem Weg zurueck; alles andere
+	# (Bilder, Skripte, Programme) wie immer nur den Status
+	handle_errors 404 {
+		@opened header Accept *text/html*
+		handle @opened {
+			import safe
+			root * /state/web/sites/arcade.liteworlds.quest
+			rewrite * /404.html
+			file_server
+		}
 	}
 }
 # Alles andere auf Port 80 (Aufruf ueber IP oder Geraetenamen): die Monitor-Seite, nur aus dem LAN (der Admin: Port 81).

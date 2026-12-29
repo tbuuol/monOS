@@ -15,8 +15,8 @@
 //   own(el), group(el, peer), make(el)   rechts der eigene Messenger oder die Gruppe; in der Mitte eine neue Gruppe; pick(peer): dort jemanden dazunehmen
 // Gemerkt wird je Wallet und nur in diesem Browser, verschluesselt (kit.js marks): read (bis wohin gelesen), hide (wer ausgeblendet ist),
 // ok (fremde Einladung angenommen), shut (Meldung weggeklickt). Auf einem neuen Geraet gilt alles als gelesen.
-import * as K from './kit.js?v=5';
-import * as N from './notify.js?v=8';
+import * as K from './kit.js?v=6';
+import * as N from './notify.js?v=9';
 
 const MOST = 7000, NEAR = 6500;   // so viele Zeichen fasst das Feld; ab hier steht ein Zaehler daneben
 const STEEP = 10;                 // mehr als das 10-Fache des Minimums der Kette: dann fragt die Karte
@@ -74,7 +74,7 @@ function doors(rows) {
     if (hidden(g.peer)) { off.add(g.peer); continue; }
     if (g.own || mine.has(g.peer) || K.marks.get('ok', key(g.peer)) || !base || g.by.h < base.h) continue;
     const shut = K.marks.get('hide', key(g.by.from));
-    if (shut && g.by.t >= shut.t) off.add(g.peer);
+    if (shut && (!g.by.t || g.by.t >= shut.t)) off.add(g.peer);   // ohne Zeit (der Knoten startet noch) lieber still
     else if (!mine.has(g.by.key) && !L.knows(g.by.from)) { ask.push(g); off.add(g.peer); }
   }
   return { ask, off };
@@ -124,7 +124,7 @@ export function settle() {
   for (const [peer, c] of by) {
     const id = `talk:${key(peer)}`, old = N.get(id), last = tiny(c.last.id);
     const data = { l: L.id, peer, n: c.n, last, who: L.label(peer, c.last.at), text: `${from(c.last)}${said(c.last)}` };
-    if (old?.data.last === last) { if (old.data.n !== c.n || old.data.who !== data.who) N.update(id, { data }); } else if (K.marks.get('shut', key(peer)) !== last) N.add({ id, type: 'talk', kind: 'ok', text: '', data, t: c.last.h === Infinity ? 0 : Math.min(Date.now(), c.last.t * 1000) });
+    if (old?.data.last === last) { if (old.data.n !== c.n || old.data.who !== data.who) N.update(id, { data }); } else if (K.marks.get('shut', key(peer)) !== last && (c.last.t || c.last.h === Infinity)) N.add({ id, type: 'talk', kind: 'ok', text: '', data, t: c.last.h === Infinity ? 0 : Math.min(Date.now(), c.last.t * 1000) });
   }
   // was dieser Tab eben erst sah, meldet sich einmal; was kam, als er zu war, steht oben in den Meldungen
   if (told) for (const [peer, c] of by) { const n = rows.filter((r) => r.peer === peer && isNew(r) && !told.has(r.id)).length; if (n) call(peer, c.last, n); }
@@ -227,7 +227,7 @@ export function draw() {
 }
 
 // ------------------------------------------------------------------ Links: die Gespraeche, oder was die Suche findet
-const when = (r, brief) => (r.h === Infinity && r.in ? 'just now' : r.t ? K.clock(r.t, brief) : 'just now');
+const when = (r, brief) => (r.h === Infinity && r.in ? 'just now' : r.t ? K.clock(r.t, brief) : r.h && r.h !== Infinity ? `block ${r.h.toLocaleString('en-US')}` : 'just now');
 const item = (k, on, fresh, name, sub, tag) => `<button type="button" class="li conv${on ? ' on' : ''}${fresh ? ' new' : ''}" data-k="${X.esc(k)}"><span><b>${X.esc(name)}</b><span class="muted small">${X.esc(sub)}</span></span>${tag ? `<span class="tag">${X.esc(tag)}</span>` : ''}</button>`;
 function drawList({ rows, ask }) {
   const cv = $('#convs'), q = query.trim();
@@ -264,7 +264,7 @@ function drawHits(cv, q, rows) {
   X.putHtml(cv, `<div class="list convs">${people.length || whole ? '<p class="muted small sect">People</p>' : ''}${people.slice(0, 12).map((p) => `<button type="button" class="li conv hit" data-p="${X.esc(p.peer)}"><span><b>${X.esc(p.name)}</b><span class="muted small">${X.esc(p.sub)}</span></span>${grouping ? '<span class="tag">add</span>' : ''}</button>`).join('')}${people.length > 12 ? `<p class="muted small">${people.length - 12} more – keep typing.</p>` : ''}
     ${whole ? `<button type="button" class="li conv hit" data-full="${X.esc(name)}"><span><b>${X.esc(name)}</b><span class="muted small">${grouping ? 'add this person' : 'write to this person'}</span></span></button>` : ''}
     ${texts.length ? '<p class="muted small sect">Messages</p>' : ''}${texts.map((r) => `<button type="button" class="li conv hit" data-m="${X.esc(r.id)}" data-p="${X.esc(r.peer)}"><span><b>${X.esc(L.label(r.peer, r.at))}</b><span class="muted small">${r.in ? X.esc(from(r)) : 'You: '}${part(r.text)}</span></span><span class="tag">${X.esc(when(r, true))}</span></button>`).join('')}</div>
-    ${people.length || whole || texts.length ? '' : `<p class="muted small">Nothing found for “${X.esc(q)}”. ${X.esc(L.hint)}</p>`}<p class="msg small" id="cqm"></p>`);
+    ${people.length || whole || texts.length ? '' : `<p class="muted small">Nothing found for “${X.esc(q)}”. ${X.esc(L.hint)}</p>`}<p class="msg small" id="cqm" aria-live="polite"></p>`);
   cv.querySelectorAll('.hit').forEach((b) => {
     b.onclick = async () => {
       const { full, m, p } = b.dataset;

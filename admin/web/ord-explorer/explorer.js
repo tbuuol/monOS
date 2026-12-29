@@ -5,12 +5,13 @@
 // Herkunft und wird, wie Video, Ton und 3D, immer einzeln gestartet.
 import * as BM from '/blockmap.js';
 import { back } from '/back.js?v=1';
+import * as X from '/omni-explorer/common.js?v=1';
 
 const BASE = '/ord-explorer';
 const NETS = {
-  ltc: { path: '', name: 'Litecoin', unit: 'LTC', tx: 'https://litecoinspace.org/tx/', token: 'LTC-20', map: 'litemap', names: '.ltc names', colour: BM.COLOUR.ltc },
-  tltc: { path: '/tltc', name: 'Litecoin testnet', unit: 'tLTC', tx: 'https://litecoinspace.org/testnet/tx/', token: 'LTC-20', map: 'litemap', names: '.ltc names', colour: BM.COLOUR.ltc },
-  tbtc: { path: '/tbtc', name: 'Bitcoin testnet4', unit: 'tBTC', tx: 'https://mempool.space/testnet4/tx/', token: 'BRC-20', map: 'bitmap', names: 'Sats names', colour: BM.COLOUR.btctest },
+  ltc: { path: '', name: 'Litecoin', unit: 'LTC', token: 'LTC-20', map: 'litemap', names: '.ltc names', colour: BM.COLOUR.ltc },
+  tltc: { path: '/tltc', name: 'Litecoin testnet', unit: 'tLTC', token: 'LTC-20', map: 'litemap', names: '.ltc names', colour: BM.COLOUR.ltc },
+  tbtc: { path: '/tbtc', name: 'Bitcoin testnet4', unit: 'tBTC', token: 'BRC-20', map: 'bitmap', names: 'Sats names', colour: BM.COLOUR.btctest },
 };
 const $ = (s, el = document) => el.querySelector(s);
 const main = $('#main');
@@ -38,7 +39,7 @@ const short = (s, n = 8) => { const t = String(s ?? ''); return t.length > 2 * n
 const addr = (s, full) => (s ? `<span class="mono" title="${esc(s)}">${a(`address/${e1(s)}`, esc(full ? s : short(s)))}</span>` : '');
 const out = (o) => (o ? `<span class="mono brk">${a(`output/${o}`, esc(o))}</span>` : '');
 const blk = (h) => (h == null ? '' : a(`block/${h}`, group(h)));
-const txl = (t) => `<span class="mono brk"><a href="${esc(NETS[net].tx + t)}" target="_blank" rel="noopener noreferrer">${esc(t)} ↗</a></span>`;
+const txl = (t) => `<span class="mono brk"><a href="${esc(X.txPage(net, t))}" target="_blank" rel="noopener">${esc(t)} ↗</a></span>`;
 const insc = (id, number) => a(`inscription/${id}`, number == null ? `<span class="mono">${esc(short(id))}</span>` : num(number));
 const ofRune = (n) => a(`rune/${e1(n)}`, esc(n));
 
@@ -67,8 +68,8 @@ const tag = (t, cls = '') => `<span class="tag ${cls}">${esc(t)}</span>`;
 const box = (title, body, more = '') => `<section class="box"><h2>${title}${more}</h2>${body}</section>`;
 const kv = (rows) => `<dl class="kv">${rows.filter(([, v]) => v !== '' && v != null).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
 const none = (t) => `<p class="muted">${t}</p>`;
-/** Tabelle; auf dem Handy wird jede Zeile eine Karte (data-l = Name der Spalte) */
-const table = (cols, rows, cls = '') => `<div class="twrap"><table class="${cls}"><thead><tr>${cols.map(([c, k]) => `<th class="${k || ''}">${c}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((v, i) => `<td class="${cols[i][1] || ''}" data-l="${cols[i][0]}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+/** Tabelle; am Handy zwei Zeilen je Eintrag. Die Klassen p1, p2, p3, pe, pl, pn der Spalten: siehe Omni-Explorer */
+const table = (cols, rows, cls = '') => `<div class="twrap"><table class="${cls}"><thead><tr>${cols.map(([c, k]) => `<th class="${k || ''}">${c}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((v, i) => `<td class="${cols[i][1] || ''}" data-l="${cols[i][2] ?? cols[i][0]}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 const here = (q) => { const s = new URLSearchParams(Object.entries(q).filter(([, v]) => v)).toString(); return `${location.pathname}${s ? `?${s}` : ''}`; };
 /** Blaettern: mit Gesamtzahl (total, size) oder nur "gibt es mehr" (more); die Seite steht in der Adresse */
 function pager(v, q = {}) {
@@ -143,8 +144,8 @@ function runeNumbers(e) {
   return { per, cap, mints, supply: big(e.premine) + mints * per, start: t && at(0, Math.max), end: t && at(1, Math.min) };
 }
 const runeAmount = (v, e) => `${units(v, e.divisibility)} ${esc(e.symbol || '¤')}`;
-const runeTable = (list) => table([['Number', 'num'], ['Rune'], ['Supply', 'r'], ['Mints', 'r'], ['Etched']], list.map(([, e]) => { const n = runeNumbers(e); return [num(e.number), `<b>${ofRune(e.spaced_rune)}</b>`, runeAmount(n.supply, e), e.terms ? `${group(e.mints)}${n.cap < ENDLESS ? ` <small class="muted">of ${group(n.cap)}</small>` : ''}` : '<span class="muted">not mintable</span>', e.timestamp ? when(e.timestamp) : blk(e.block)]; }), 'runes');
-const tokenTable = (list) => table([['Ticker'], ['Holders', 'r'], ['Minted', 'r'], ['Supply', 'r'], ['Progress', 'r'], ['Deployed']], list.map((t) => [`<b>${a(`token/${e1(t.ticker)}`, esc(t.ticker))}</b>${t.self_mint ? ` ${tag('self mint')}` : ''}`, group(t.holders), amount(t.minted), amount(t.max), percent(t.minted, t.max), blk(t.block)]), 'tokens');
+const runeTable = (list) => table([['Number', 'num'], ['Rune', 'p1'], ['Supply', 'r p3'], ['Mints', 'r pl'], ['Etched', 'pe']], list.map(([, e]) => { const n = runeNumbers(e); return [num(e.number), `<b>${ofRune(e.spaced_rune)}</b>`, runeAmount(n.supply, e), e.terms ? `${group(e.mints)}${n.cap < ENDLESS ? ` <small class="muted">of ${group(n.cap)}</small>` : ''}` : '<span class="muted nl">not mintable</span>', e.timestamp ? when(e.timestamp) : blk(e.block)]; }), 'runes');
+const tokenTable = (list) => table([['Ticker', 'p1'], ['Holders', 'r p3 pl'], ['Minted', 'r pn'], ['Supply', 'r pl'], ['Progress', 'r pe pl', 'minted'], ['Deployed', 'pn']], list.map((t) => [`<b>${a(`token/${e1(t.ticker)}`, esc(t.ticker))}</b>${t.self_mint ? ` ${tag('self mint')}` : ''}`, group(t.holders), amount(t.minted), amount(t.max), percent(t.minted, t.max), blk(t.block)]), 'tokens');
 
 /** Das Bild eines Blocks (.litemap / .bitmap), aus den Betraegen seiner Transaktionen */
 async function mapPicture(el, h, still) {
@@ -223,7 +224,7 @@ const pages = {
           ['Delegate', d.delegate ? `<span class="mono brk">${a(`inscription/${d.delegate}`, esc(d.delegate))}</span>` : ''],
           ['Content type', esc(i.content_type || i.effective_content_type)], ['Encoding', esc(d.content_encoding)], ['Size', size(i.content_length)],
           ['Inscribed', `${fullTime(i.timestamp)} · block ${blk(i.height)}`], ['Network fee', coins(i.fee)],
-          ['ID', `<span class="mono brk">${esc(i.id)}</span>`], ['Reveal transaction', txl(txid)], ['Output', /^0{64}/.test(output) ? 'Not on any output' : out(output)], ['Offset', at > 0 ? group(i.satpoint.slice(at + 1)) : '']])}</div></div>`)}
+          ['ID', `<span class="mono brk">${esc(i.id)}</span>`], ['Reveal transaction', txl(txid)], ['Output', /^0{64}/.test(output) ? 'Not on any output' : out(output)], ['Offset', at > 0 ? group(i.satpoint.slice(at + 1)) : '']])}</div></div>`, X.wallet(net, 'ord-insc', i.id))}
       ${group4('Parents', v.parents, null, `parents/${i.id}`)}${group4('Children', v.children, i.child_count, `children/${i.id}`)}${group4('Gallery', v.gallery, v.gallery_total, `gallery/${i.id}`)}`,
     ready(still) {
       main.onclick = (e) => { const b = e.target.closest('[data-start]'); if (b) begin($('#stage'), b.dataset.start, v, still); };
@@ -250,7 +251,7 @@ const pages = {
       ['Mint from', n.start != null ? `Block ${group(n.start)}` : ''], ['Mint until', n.end != null ? `Block ${group(n.end)}` : ''],
       ['Premine', `${runeAmount(e.premine, e)}${n.supply ? ` <small>(${percent(e.premine, n.supply)})</small>` : ''}`], ['Burned', runeAmount(e.burned, e)]])}</div><div>${kv([
       ['ID', esc(v.rune.id)], ['Symbol', esc(e.symbol || '¤')], ['Decimals', esc(e.divisibility)], ['Turbo', e.turbo ? 'Yes' : 'No'], ['Etched', `${fullTime(e.timestamp)}${e.timestamp ? ' · ' : ''}block ${blk(e.block)}`], ['Etching', /^0+$/.test(e.etching) ? 'Built into the protocol' : txl(e.etching)]])}
-      ${v.parent ? `<h3>Picture</h3>${cards([v.parent], '', true)}` : ''}</div></div>`) };
+      ${v.parent ? `<h3>Picture</h3>${cards([v.parent], '', true)}` : ''}</div></div>`, X.wallet(net, 'ord-rune', e.spaced_rune)) };
   },
 
   async tokens(_, q) {
@@ -260,18 +261,18 @@ const pages = {
 
   async token(tick, q) {
     const v = await get(paged(`token/${e1(tick)}`, q)), t = v.token, first = (v.page - 1) * v.size;
-    return { title: t.ticker, html: `${box(`${esc(t.ticker)} <small>${NETS[net].token}</small>`, kv([['Minted', `<b>${amount(t.minted)}</b> of ${amount(t.max)} <small>(${percent(t.minted, t.max)})</small><div class="bar"><i data-w="${Number(t.max) ? (100 * Number(t.minted)) / Number(t.max) : 0}"></i></div>`], ['Limit per mint', amount(t.limit)], ['Burned', Number(t.burned) ? amount(t.burned) : ''], ['Mint', t.self_mint ? 'Only the deployer' : ''], ['Holders', group(t.holders)], ['Deployed', `Block ${blk(t.block)}`], ['Inscription', t.deploy ? `<span class="mono brk">${a(`inscription/${t.deploy}`, esc(t.deploy))}</span>` : '']]))}
-      ${box(`Holders <small>${group(v.total)}</small>`, (v.holders.length ? table([['Rank', 'num'], ['Address'], ['Balance', 'r'], ['Share', 'r']], v.holders.map((h, i) => [group(first + i + 1), h.address ? addr(h.address, true) : `<span class="mono brk">${esc(h.script)}</span>`, amount(h.balance), percent(h.balance, t.minted)]), 'holders') : none('Nobody holds this token.')) + pager(v))}` };
+    return { title: t.ticker, html: `${box(`${esc(t.ticker)} <small>${NETS[net].token}</small>`, kv([['Minted', `<b>${amount(t.minted)}</b> of ${amount(t.max)} <small>(${percent(t.minted, t.max)})</small><div class="bar"><i data-w="${Number(t.max) ? (100 * Number(t.minted)) / Number(t.max) : 0}"></i></div>`], ['Limit per mint', amount(t.limit)], ['Burned', Number(t.burned) ? amount(t.burned) : ''], ['Mint', t.self_mint ? 'Only the deployer' : ''], ['Holders', group(t.holders)], ['Deployed', `Block ${blk(t.block)}`], ['Inscription', t.deploy ? `<span class="mono brk">${a(`inscription/${t.deploy}`, esc(t.deploy))}</span>` : '']]), X.wallet(net, 'ord-tok', t.ticker))}
+      ${box(`Holders <small>${group(v.total)}</small>`, (v.holders.length ? table([['Rank', 'num pl'], ['Address', 'p1'], ['Balance', 'r pl'], ['Share', 'r pe']], v.holders.map((h, i) => [group(first + i + 1), h.address ? addr(h.address, true) : `<span class="mono brk">${esc(h.script)}</span>`, amount(h.balance), percent(h.balance, t.minted)]), 'holders') : none('Nobody holds this token.')) + pager(v))}` };
   },
 
   async names(_, q) {
     const v = await get(search('names', q));
-    return { title: 'Names', html: box(NETS[net].names, `${finder(q.q, 'Start of the name')}${v.found.length ? table([['Name'], ['Inscription'], ['Registered']], v.found.map((n) => [`<b class="brk">${a(`inscription/${n.id}`, esc(n.name))}</b>`, insc(n.id, n.number), blk(n.block)])) : none('No name starts like that.')}${more(v, q)}`), ready: () => findReady() };
+    return { title: 'Names', html: box(NETS[net].names, `${finder(q.q, 'Start of the name')}${v.found.length ? table([['Name', 'p1'], ['Inscription'], ['Registered', 'pe pl', 'block']], v.found.map((n) => [`<b class="brk">${a(`inscription/${n.id}`, esc(n.name))}</b>`, insc(n.id, n.number), blk(n.block)])) : none('No name starts like that.')}${more(v, q)}`), ready: () => findReady() };
   },
 
   async maps(_, q) {
     const v = await get(search('maps', q)), m = NETS[net].map;
-    return { title: m === 'litemap' ? 'Litemaps' : 'Bitmaps', html: box(m === 'litemap' ? 'Litemaps' : 'Bitmaps', `${none(`Whoever inscribes “840000.${m}” first owns that block. Look one up by its number.`)}${finder(q.q, 'Block number', 10)}${v.found.length ? table([['Map'], ['Inscription'], ['Inscribed']], v.found.map((n) => [`<b>${a(`map/${n.map}`, `${esc(n.map)}.${m}`)}</b>`, insc(n.id, n.number), blk(n.block)])) : q.q ? none(`Nobody owns such a ${m} yet.${/^\d+$/.test(q.q) ? ` ${a(`map/${q.q}`, 'Show the block')}` : ''}`) : ''}${more(v, q)}`), ready: () => findReady() };
+    return { title: m === 'litemap' ? 'Litemaps' : 'Bitmaps', html: box(m === 'litemap' ? 'Litemaps' : 'Bitmaps', `${none(`Whoever inscribes “840000.${m}” first owns that block. Look one up by its number.`)}${finder(q.q, 'Block number', 10)}${v.found.length ? table([['Map', 'p1'], ['Inscription'], ['Inscribed', 'pe pl', 'block']], v.found.map((n) => [`<b>${a(`map/${n.map}`, `${esc(n.map)}.${m}`)}</b>`, insc(n.id, n.number), blk(n.block)])) : q.q ? none(`Nobody owns such a ${m} yet.${/^\d+$/.test(q.q) ? ` ${a(`map/${q.q}`, 'Show the block')}` : ''}`) : ''}${more(v, q)}`), ready() { $('#find').onsubmit = (e) => { e.preventDefault(); go(here({ q: X.clean(e.target.q.value) })); }; } };
   },
 
   async map(h) {
@@ -282,9 +283,9 @@ const pages = {
   async address(s, q) {
     const v = await get(search(`address/${e1(s)}`, q)), names = [].concat(v.names?.names || v.names?.results || v.names || []).filter((n) => n?.name);
     const f = { after: q.after }, all = v.next || v.after ? '' : ` <small>${group(v.total)}</small>`;
-    return { title: `Address ${short(s)}`, html: `${box('Address', `<p class="mono big brk">${esc(v.address)}</p>`)}
-      ${v.runes?.length ? box('Runes', table([['Rune'], ['Balance', 'r']], v.runes.map((r) => [`<b>${ofRune(r.name)}</b>`, runeAmount(r.amount, r)])) + (v.runes_more ? none('Only the first 1,000 outputs with runes are counted here.') : '')) : ''}
-      ${v.tokens?.length ? box(NETS[net].token, table([['Ticker'], ['Balance', 'r'], ['Available', 'r']], v.tokens.map((t) => [`<b>${a(`token/${e1(t.ticker)}`, esc(t.ticker))}</b>`, amount(t.balance), amount(t.available)]))) : ''}
+    return { title: `Address ${short(s)}`, html: `${box('Address', `<p class="mono big brk">${esc(v.address)}</p>${X.sameAddress('ord', net, v.address)}`)}
+      ${v.runes?.length ? box('Runes', table([['Rune', 'p1'], ['Balance', 'r p3']], v.runes.map((r) => [`<b>${ofRune(r.name)}</b>`, runeAmount(r.amount, r)])) + (v.runes_more ? none('Only the first 1,000 outputs with runes are counted here.') : '')) : ''}
+      ${v.tokens?.length ? box(NETS[net].token, table([['Ticker', 'p1'], ['Balance', 'r p3'], ['Available', 'r pl']], v.tokens.map((t) => [`<b>${a(`token/${e1(t.ticker)}`, esc(t.ticker))}</b>`, amount(t.balance), amount(t.available)]))) : ''}
       ${names.length ? box('Names', `<div class="toks">${names.map((n) => a(`inscription/${n.inscription_id}`, esc(n.name))).join('')}</div>`) : ''}
       ${box(`Inscriptions${all}`, `${v.next || v.after ? none('This address holds very many inscriptions. They are shown in parts of 1,000 outputs.') : ''}${cards(v.items, 'No inscriptions on this address.')}${pager(v, f)}${v.next ? `<div class="pager"><a class="pg" href="${esc(here({ after: v.next }))}">Next 1,000 outputs</a></div>` : ''}`)}` };
   },
@@ -310,9 +311,9 @@ const pages = {
   async search(_, q) {
     const s = (q.q || '').trim(), v = await get(search('search', { q: s }));
     const path = (h) => ({ inscription: () => `inscription/${h.item.id}`, name: () => `inscription/${h.id}`, block: () => `block/${h.block}`, output: () => `output/${h.output}`, address: () => `address/${h.address}`, rune: () => `rune/${e1(h.rune)}`, token: () => `token/${e1(h.token.ticker)}`, map: () => `map/${h.map}` }[h.kind]());
-    if (v.hits.length === 1) { go(url(path(v.hits[0])), true); return null; }
+    if (v.hits.length === 1) { go(url(path(v.hits[0])), true, s); return null; }
     const line = { inscription: (h) => `Inscription ${num(h.item.number)} <span class="muted">${esc(what(h.item))}</span>`, name: (h) => esc(h.name), block: (h) => `Block ${group(h.block)}`, output: (h) => `Output ${esc(h.output)}`, address: (h) => esc(h.address), rune: (h) => `Rune ${esc(h.rune)}`, token: (h) => `${NETS[net].token} ${esc(h.token.ticker)} <span class="muted">${group(h.token.holders)} holders</span>`, map: (h) => `${h.map}.${NETS[net].map}` };
-    return { title: 'Search', html: box(`Search <small>${esc(s)}</small>`, v.hits.length ? `<ul class="hits">${v.hits.map((h) => `<li>${a(path(h), line[h.kind](h))}</li>`).join('')}</ul>` : none(`Nothing found on ${NETS[net].name}. You can search for an inscription ID or number, an address, a rune, a token, a name, a block, a transaction or an output.`)) };
+    return { title: 'Search', html: box(`Search <small>${esc(s)}</small>`, v.hits.length ? `<ul class="hits">${v.hits.map((h) => `<li>${a(path(h), line[h.kind](h))}</li>`).join('')}</ul>` : await X.nothing('ord', net, s, `Nothing found on ${NETS[net].name}. You can search for an inscription ID or number, an address, a rune, a token, a name, a block, a transaction or an output.`)) };
   },
 };
 const ofParent = (v) => (v.of ? `<p>of ${a(`inscription/${v.of.id}`, v.of.title ? esc(v.of.title) : `inscription ${num(v.of.number)}`)}</p>` : '');
@@ -325,21 +326,24 @@ function where() {
   if (n) seg.shift();
   return { net: n || 'ltc', page: seg[0] || 'home', arg: seg[1] || '', q: Object.fromEntries(new URLSearchParams(location.search)) };
 }
-function go(to, replace) {
-  history[replace ? 'replaceState' : 'pushState'](null, '', to);
+/** Von jeder Einzelseite gibt es auf der anderen Kette nur ihre Liste (common.js sameOn) */
+const LIST_OF = { inscription: 'inscriptions', children: 'inscriptions', parents: 'inscriptions', gallery: 'galleries', rune: 'runes', token: 'tokens', map: 'maps', block: 'inscriptions', output: 'inscriptions' };
+/** `seek`: die Suche, die geradewegs hierher gefuehrt hat; sie steht weiter im Feld und kommt beim Wechsel der Kette mit */
+function go(to, replace, seek) {
+  history[replace ? 'replaceState' : 'pushState'](seek ? { seek } : null, '', to);
   draw();
 }
 const NAV = [['home', '', () => 'Overview'], ['inscriptions', 'inscriptions', () => 'Inscriptions', ['inscription', 'children', 'parents', 'gallery']], ['collections', 'collections', () => 'Collections', ['galleries']], ['runes', 'runes', () => 'Runes', ['rune']], ['tokens', 'tokens', () => NETS[net].token, ['token']], ['names', 'names', () => 'Names'], ['maps', 'maps', () => (NETS[net].map === 'litemap' ? 'Litemaps' : 'Bitmaps'), ['map']]];
 async function draw(quiet) {
-  const at = where(), my = ++turn, still = () => my === turn;
+  const at = where(), my = ++turn, still = () => my === turn, seek = history.state?.seek || '';
   net = at.net;
   if (!quiet) {
     $('#chainname').textContent = NETS[net].name;
     $('.brand').href = url('');
-    $('#statuslink').href = url('status');
-    $('#nets').innerHTML = Object.entries(NETS).map(([k, n]) => `<a class="${k === net ? 'on' : ''}" href="${BASE}${n.path}/"${k === net ? ' aria-current="true"' : ''}>${n.unit}</a>`).join('');
+    X.foot('ord', net);
+    $('#nets').innerHTML = Object.entries(NETS).map(([k, n]) => `<a class="${k === net ? 'on' : ''}" href="${BASE}${n.path}/${k === net ? '' : esc(X.sameOn(k, at, LIST_OF, seek))}"${k === net ? ' aria-current="true"' : ''}>${n.unit}</a>`).join('');
     $('#nav').innerHTML = NAV.map(([k, p, t, sub]) => a(p, t(), k === at.page || sub?.includes(at.page) ? 'on' : '')).join('');
-    $('#q').value = at.page === 'search' ? at.q.q || '' : '';
+    $('#q').value = at.page === 'search' ? at.q.q || '' : seek;
     main.classList.add('busy');
   }
   let v;
@@ -359,7 +363,7 @@ async function draw(quiet) {
     return;
   }
   document.title = v.title ? `${v.title} · Ordinals Explorer` : 'Ordinals Explorer';
-  $('#tip').textContent = tip ? `${NETS[net].name} block ${group(tip)}` : '';
+  $('#tip').innerHTML = tip ? `<a href="${esc(url('status'))}" title="Status of this index">${esc(NETS[net].name)} block ${group(tip)}</a>` : '';
   main.onclick = null;
   // einzeln gezeigte Bilder bleiben beim stillen Auffrischen stehen
   const shown = quiet ? [...main.querySelectorAll('[data-shown]')].map((x) => x.dataset.shown) : [];
@@ -408,6 +412,6 @@ document.addEventListener('click', (e) => {
   go(u.pathname + u.search);
 });
 window.addEventListener('popstate', () => draw());
-$('#search').onsubmit = (e) => { e.preventDefault(); const s = $('#q').value.trim(); if (s) { $('#q').blur(); go(url(search('search', { q: s }))); } };
+$('#search').onsubmit = (e) => { e.preventDefault(); const s = X.clean($('#q').value, true); if (s) { $('#q').blur(); go(url(search('search', { q: s }))); } };
 back($('#arcade'));
 draw();

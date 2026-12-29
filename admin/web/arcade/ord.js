@@ -7,14 +7,14 @@
 // Was die Seite selbst rechnet, prueft und unterschreibt, steht in ordsign.js.
 //
 // Vorschau: Text als Text, Bilder nur als <img> (dort laufen keine Skripte), eine Seite erst auf Knopfdruck im Sandkasten.
-import * as W from './wallet.js?v=17';
-import * as T from './ordtx.js?v=3';
+import * as W from './wallet.js?v=18';
+import * as T from './ordtx.js?v=4';
 import * as M from './blockmap.js?v=1';
-import * as MB from './moonbrix.js?v=9';
-import * as KIT from './kit.js?v=5';
-import * as S from './ordsign.js?v=1';
-import * as ST from './steps.js?v=2';
-import * as PT from './parts.js?v=2';
+import * as MB from './moonbrix.js?v=10';
+import * as KIT from './kit.js?v=6';
+import * as S from './ordsign.js?v=2';
+import * as ST from './steps.js?v=3';
+import * as PT from './parts.js?v=3';
 
 // Helfer aus app.js: {api, esc, msg, toast, note, unlock, loadParams, chainParams, chain, acct, pot, all, panel, txLink, openAccount, fate, flying, going}
 let X = null, revealTimer = null;
@@ -80,7 +80,7 @@ function load(me, old = 3000) {
 const spot = (k) => PT.spot(`ord ${here()?.key || ''} ${k}`);
 const F = PT.frame({ id: 'dsub', subs: SUBS, fn: () => ({ insc, tok: tokens, runes, names }), key: (k) => `${here()?.key || ''} ${k}`, who: () => `${X.chain()} ${X.pot()?.n || 0}`, spot,
   stand: () => { const me = here(); return load(me, 1000).then(() => me.ver); }, ready: () => !!here() });
-export const { news } = F, refresh = () => F.tick();
+export const { news, choose } = F, refresh = () => F.tick();
 /** Beim Abmelden: nichts von diesem Konto bleibt */
 export function forget() { F.forget(); places.clear(); texts.clear(); says.clear(); pre.clear(); want = null; }
 
@@ -193,8 +193,19 @@ async function insc(v, a) {
   PT.more(v, s, 24, () => F.again());
   PT.dropOn(at(v, '.new'), (f) => { if (!f.length) return; Object.assign(PT.draft(s, 'new'), { file: null, fileMore: f, text: '' }); go(''); });
   PT.thumbs(v, `ord ${me.chain}`, thumbOf(me));
-  const go = await PT.picks(v, a, s, (id) => (id ? one(a, s, me, d, id) : newInsc(a, s, me)));
+  const go = await PT.picks(v, a, s, (id, x) => (id ? one(a, s, me, d, id) || theirs(a, s, me, id, x, all.length) : newInsc(a, s, me)),
+    (id) => (s.asked === id && !all.some((i) => i.id === id) ? X.api(`/ord-explorer/api/${{ ltc: 'ltc', ltctest: 'tltc', btctest: 'tbtc' }[me.chain]}/inscription/${id}`).catch((err) => { if (KIT.later(err)) throw err; return null; }) : null));
   return go;
+}
+/** Aus dem Explorer (LW6): eine Inschrift, die jemand anderem gehoert (oder hier nicht unter den neuesten steht). Ansehen geht, verschicken nicht */
+function theirs(a, s, me, id, x, n) {
+  const i = x?.inscription, c = me.chain, mine = i?.address === me.addr;
+  if (s.asked !== id || !i) return PT.lost(a, s, id, 'Inscription', `There is no such inscription on ${ST.nameOf(c)}.`);
+  a.innerHTML = `${PT.head(no(i))}<div class="shot" data-keep="${e(`insc ${c} ${id}`)}"></div><p class="cap muted small">${e(kindOf(i.effective_content_type || i.content_type))} · block ${xa(`block/${i.height}`, e(KIT.fmt(i.height)))} · ${xa(`inscription/${id}`, 'Explorer')}</p>
+    ${i.address ? `<div class="kv"><b>Belongs to</b><span class="brk">${xa(`address/${i.address}`, e(X.nameOf(i.address) || PT.short(i.address)))}</span></div>` : ''}
+    <p class="muted small">${mine ? `It is not among the newest ${KIT.fmt(n)} inscriptions of this address, so it cannot be sent from here yet.` : i.address ? 'Only the address that holds it can send it.' : 'It lies on no address any more.'}</p>`;
+  big(at(a, '.shot'), me, { id, number: i.number, content_type: i.effective_content_type || i.content_type, content_length: i.content_length }, { t: '' }).catch((err) => { const y = at(a, '.shot'); if (y && !y.firstChild) y.innerHTML = `<div class="dbig"><p class="muted">${e(KIT.say(err.message))}</p></div>`; });
+  return true;
 }
 /** Rechts: eine Inschrift. false: sie liegt nicht mehr hier */
 function one(a, s, me, d, id) {
@@ -282,11 +293,12 @@ async function tokens(v, a) {
     if (!k) return newTicker(a, s, me);
     if (k.startsWith('transfer ')) return one(a, s, me, d, k.slice(9));
     const t = own.find((x) => same(x.tick, k)), f = fate(me, `o20 ${k}`);
-    if (!t && !info) return PT.gone(a, me.chain, f, k);
+    if (!t && !info) return PT.gone(a, me.chain, f, k) || PT.lost(a, s, k, k, `There is no token ${k} on ${ST.nameOf(me.chain)}.`);
     const n = t ? left(t) : 0n, m = info ? mintable(me, info) : null, dec = decOf(t || info), prog = t?.prog_balance && t.prog_balance !== '0' ? t.prog_balance : '';
     a.innerHTML = `${PT.head(t?.tick || k, name)}<p class="much"><b>${e(text18(n))}</b> <span class="muted">to use${t && wait(t) > 0n ? ` · ${e(text18(wait(t)))} ready to send` : ''}${prog ? ` · ${e(text18(prog))} in BRC2.0` : ''}</span></p>${f?.busy ? PT.fateLine(me.chain, f) : ''}<div class="dd"></div>
       ${info ? PT.extra(`<div class="kv"><b>Left to mint</b><span>${e(text18(m.left))}</span><b>Per mint</b><span>${m.limit === null ? 'no limit' : `at most ${e(text18(m.limit))}`}</span><b>Decimals</b><span>${dec}</span>${m.parent ? '<b>Who mints</b><span>only whoever holds its first inscription</span>' : ''}</div><p class="small">${xa(`token/${encodeURIComponent(k)}`, 'Look at it in the explorer')}</p>`, false, 'Details') : ''}`;
     PT.deeds(at(a, '.dd'), s, [n > 0n && { k: 'send', t: 'Send', draw: (el) => sendTok(el, s, me, t, n, dec) }, m && !m.why && { k: 'mint', t: 'Mint', draw: (el) => mintTok(el, s, me, info, m) }]);
+    if (!t && m?.why) at(a, '.dd').innerHTML = `<p class="muted small">You have none of it. ${e(m.why)}</p>`;
     return true;
   }, (k) => (k.startsWith('transfer ') ? Promise.resolve(null) : tickInfo(me, k)));
 }
@@ -405,12 +417,13 @@ async function runes(v, a) {
     if (!k) return newRune(a, s, me, etchings.map((x) => x.form?.rune).filter(Boolean));
     if (k.startsWith('etch ')) { const x = etchings.find((y) => key(y) === k); return x ? finishEtch(a, s, me, x, et.needed) : false; }
     const r = own.find((x) => x.name === k), f = fate(me, `rune ${k}`);
-    if (!info || (!r && f?.goes)) return PT.gone(a, c, f, k);
+    if (!info || (!r && f?.goes)) return PT.gone(a, c, f, k) || PT.lost(a, s, k, k, `There is no rune ${k} on ${ST.nameOf(c)}.`);
     const div = divOf(info), n = r ? freeOf(me, r, div) : 0n, p = portion(info), y = info.entry || {}, sym = symbolOf(y.symbol);
     a.innerHTML = `${PT.head(k, sym)}${r?.pic ? '<div class="shot sm"></div>' : ''}<p class="much"><b>${e(PT.fmt(n, div))}</b> <span class="muted">${e(k)}</span></p>${f?.busy ? PT.fateLine(c, f) : ''}<div class="dd"></div>
       ${PT.extra(`<div class="kv"><b>In all so far</b><span>${e(PT.fmt(BigInt(y.premine || 0) + (p ? p.n * BigInt(y.mints || 0) : 0n) - BigInt(y.burned || 0), div))}</span><b>Minting</b><span>${p ? `${e(PT.fmt(p.n, div))} each, ${e(KIT.fmt(p.left))} left` : 'closed: there will be no more'}</span><b>Decimals</b><span>${div}</span><b>Since</b><span>block ${e(KIT.fmt(y.block))}</span><b>ID</b><span>${e(info.id)}</span></div><p class="small">${xa(`rune/${encodeURIComponent(k)}`, 'Look at it in the explorer')}</p>`, false, 'Details')}`;
     if (r?.pic) { const i = d.inscriptions?.find((x) => x.id === r.pic); showPic(at(a, '.shot'), me, r.pic, i).catch(() => {}); }
     PT.deeds(at(a, '.dd'), s, [n > 0n && { k: 'send', t: 'Send', draw: (el) => sendRune(el, s, me, k, info, n) }, info.mintable && { k: 'mint', t: 'Mint', draw: (el) => { mintRune(el, s, me, k, info); } }]);
+    if (!r && !info.mintable) at(a, '.dd').innerHTML = '<p class="muted small">You have none of it, and it cannot be minted right now.</p>';
     return true;
   }, (k) => (k.startsWith('etch ') ? Promise.resolve(null) : runeInfo(me, k).then((x) => { digits.set(`${c} ${k}`, divOf(x)); return x; })));
 }

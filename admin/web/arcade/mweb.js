@@ -12,11 +12,11 @@
 // Bloecke; stimmt der Block-Hash des gespeicherten Stands nicht mehr (Reorg), alles weg und der ganze Index neu. Der
 // erste Scan nimmt immer den ganzen Index ab Block 0, die Box gibt jedem dasselbe. Er dauert, darum startet ihn nur der Nutzer
 // ("Scan now"); was danach dazukommt, liest die Seite von selbst, auf jeder Kette (Paket 5).
-import * as M from './mwebcore.js?v=4';
-import * as C from './crypto.js?v=17';
-import * as T from './mwebtx.js?v=3';
+import * as M from './mwebcore.js?v=5';
+import * as C from './crypto.js?v=18';
+import * as T from './mwebtx.js?v=4';
 import * as Z from './mwebzkp.js?v=1';
-import * as K from './kit.js?v=5';
+import * as K from './kit.js?v=6';
 
 let X = null;
 /** helpers: {api, esc, acct, top, changed, found, settled, came} – acct(): der offene Account; top(): die hoechste Nummer dieses
@@ -140,7 +140,7 @@ function pool(a, subs) {
   let job = 0;
   const wait = new Map();
   for (let i = 0; i < n; i++) {
-    const w = new Worker(new URL('./mwebscan.js?v=4', import.meta.url), { type: 'module' });
+    const w = new Worker(new URL('./mwebscan.js?v=5', import.meta.url), { type: 'module' });
     w.onmessage = (ev) => { const m = ev.data; if (m.job !== undefined) { wait.get(m.job)?.(m); wait.delete(m.job); } };
     w.postMessage({ init: true, a: a.toString(16).padStart(64, '0'), subs });
     ws.push(w);
@@ -320,7 +320,8 @@ export function summary(chain) {
   const free = freeCoins(s);
   const ready = s.height > 0, needs = !ready && s.restored === false && !s.wanted;
   const n = (x) => x.toLocaleString('en-US');
-  const building = s.tip && s.height + 6 < s.tip ? ` The box is still building its MWEB index (block ${n(s.height)} of ${n(s.tip)}); the balance may still change.` : '';
+  // warum der Index der Box zurueckliegt, weiss die Seite nicht (er wird gebaut, holt auf oder steht): sie sagt, bis wohin das Guthaben gilt (H9)
+  const behind = s.tip && s.height + 6 < s.tip ? ` The box's MWEB index is at block ${n(s.height)} of ${n(s.tip)}: your balance is right up to there, newer payments are still missing.` : '';
   // Balken: beim ersten Scan immer, danach nur, wenn die neuen Ausgaenge mehr als ein Paket sind (sonst flackert er nur)
   const total = s.run?.total || 0, done = s.run ? Math.min(total, s.scanned - s.run.base) : 0;
   const progress = total && (!s.height || total > PART) ? { done, total, pct: Math.floor((100 * done) / total) } : null;
@@ -328,7 +329,7 @@ export function summary(chain) {
     : needs ? 'Your MWEB coins have not been read in this browser yet.'
     : progress ? `${s.height ? 'Reading new MWEB outputs' : 'Reading the MWEB index'} here in this browser … ${n(done)} of ${n(total)} outputs · ${progress.pct}%`
     : !ready ? (s.scanned ? `Reading the MWEB index here in this browser … ${n(s.scanned)} outputs checked` : 'Loading …')
-      : `Read ${n(s.scanned)} MWEB outputs up to block ${n(s.height)} here in this browser, with your scan key.${s.saved ? ' The result is kept encrypted in this browser; next time only new blocks.' : ''}${building}`;
+      : `Read ${n(s.scanned)} MWEB outputs up to block ${n(s.height)} here in this browser, with your scan key.${s.saved ? ' The result is kept encrypted in this browser; next time only new blocks.' : ''}${behind}`;
   return { ready, balance: free.reduce((x, c) => x + c.value, 0n), waits: waiting(s), coins: free.length, status, progress, error: !!s.error, needs, asleep: !ready && s.restored === null };
 }
 
@@ -371,13 +372,13 @@ export async function release(chain, txid) {
 export function coinsHtml(chain, unit) {
   const s = state(chain);
   const e = X.esc;
-  if (!s) return '<p class="muted">Unlock first (in the wallet on the left).</p>';
+  if (!s) return '<p class="muted">Your wallet is locked. Unlock it to see your MWEB coins.</p>';
   if (!s.height) return `<p class="muted">${e(summary(chain).status)}</p>`;
   const coins = [...s.coins.values()].filter(at(nNow()));
   const free = coins.filter((c) => !c.spent).sort((x, y) => y.height - x.height);
   const list = free.length ? `<div class="list log">${free.map((c) => `<div class="li"><div><b>Coin</b><div class="muted small"><span class="mono">Block ${e(c.height.toLocaleString('en-US'))}</span> · <span class="mono">${e(c.id.slice(0, 16))}…</span></div></div>
     <div class="amt pos">${amount(c.value)} <small>${e(unit)}</small></div></div>`).join('')}</div>`
-    : '<div class="empty"><p>No MWEB coins yet.</p><p class="muted">Share your MWEB address (right, Receive).</p></div>';
+    : '<div class="empty"><p>No MWEB coins yet.</p><div class="row"><button type="button" class="alt sm" id="mwrecv">Show my MWEB address</button></div></div>';
   const by = new Map();
   const block = (h) => { if (!by.has(h)) by.set(h, { h, inV: 0n, outV: 0n, ins: 0, outs: 0, pegin: false }); return by.get(h); };
   for (const c of coins) {
