@@ -3,9 +3,9 @@
 // Von hier geht nie etwas los: auch "Open in my wallet" waehlt im Wallet nur aus, gesendet wird dort erst mit der gewohnten Bestaetigung.
 const esc = (v) => String(v ?? '').replace(/[&<>"'`]/g, (c) => `&#${c.charCodeAt(0)};`), e1 = encodeURIComponent;
 
-/** Die Ketten, wie die Explorer sie nennen. `arc`: ihr Name in der Arcade. Dahinter das erste Byte ihrer Adressen (Legacy, Nested, dessen alte Form) und der Anfang von SegWit, aus arcade-chain/src/params.rs */
+/** Die Ketten, wie die Explorer sie nennen. `arc`: ihr Name in der Arcade. Dahinter das erste Byte ihrer Adressen (Legacy, Nested, dessen alte Form; pq: Kotias Quantum Q) und der Anfang von SegWit, aus arcade-chain/src/params.rs */
 const CHAIN = {
-  kot: { arc: 'kot', name: 'Kotia', unit: 'KOT', legacy: 46, nested: 45 },
+  kot: { arc: 'kot', name: 'Kotia', unit: 'KOT', legacy: 46, nested: 45, pq: 58 },
   ltc: { arc: 'ltc', name: 'Litecoin', unit: 'LTC', legacy: 48, nested: 50, old: 5, hrp: 'ltc' },
   btc: { arc: 'btc', name: 'Bitcoin', unit: 'BTC', legacy: 0, nested: 5, hrp: 'bc' },
   tltc: { arc: 'ltctest', name: 'Litecoin testnet', unit: 'tLTC', legacy: 111, nested: 58, old: 196, hrp: 'tltc' },
@@ -85,8 +85,9 @@ export async function nothing(me, net, text, usual) {
       const n = ex !== me && canBe(ex, a.kind) && nets.find((x) => EX[ex].at[x] !== undefined);
       if (n) l.push(link(to(ex, n), `In the ${EX[ex].name} Explorer`, !l.length));
     }
-    // diesen Anfang gibt es nicht nur auf Litecoin testnet: auf Kotia sagt die Seite darum nicht, wessen Adresse es ist
-    const what = mine || (net === 'kot' && a.first === CHAIN.tltc.nested) ? `Nothing found on ${here} for this address.` : `This is a ${or(a.nets.map((n) => CHAIN[n].name))} address, and you are looking at ${here}.`;
+    // Kotias Q-Adressen und Nested auf Litecoin testnet haben dasselbe erste Byte
+    const what = net === 'kot' && a.first === CHAIN.kot.pq ? 'On Kotia this is a Quantum Q address. Names, tokens and NFTs are only on Classic addresses there (they begin with K), so there is nothing to show. Some addresses of Litecoin testnet look the same.'
+      : mine ? `Nothing found on ${here} for this address.` : `This is a ${or([...(a.first === CHAIN.kot.pq ? ['Kotia (Quantum Q)'] : []), ...a.nets.map((n) => CHAIN[n].name)])} address, and you are looking at ${here}.`;
     return says(`${what}${canBe(me, a.kind) ? '' : ` ${OMNI_ONLY}`}`, l);
   }
   if (TXID.test(text)) return says(`This explorer knows nothing about such a transaction on ${here}: it may be an ordinary one.`, [link(txPage(net, text), `Look it up on ${CHAIN[net].unit} ↗`, true, true)]);
