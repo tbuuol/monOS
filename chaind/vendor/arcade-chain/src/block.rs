@@ -50,6 +50,12 @@ pub enum BlockError {
     NullPrevout(Hash256),
     #[error("transaction {0} spends the same coin twice (bad-txns-inputs-duplicate)")]
     DuplicateInput(Hash256),
+    /// this copy lost or gained something its hash does not cover ([`Block::check_uncovered`])
+    #[error("{0}")]
+    NotWhole(&'static str),
+    /// what the chain asks of a block besides (`BlockRules::block_check`)
+    #[error("{0}")]
+    Chain(String),
 }
 
 impl BlockError {
@@ -196,23 +202,22 @@ impl Block {
         self.check_witness_commitment()
     }
 
-    /// Core's witness rules once SegWit is active (ContextualCheckBlock): a commitment, where the
-    /// coinbase has one, must match even in a block without witness data; without one, no
-    /// transaction may carry a witness.
-    pub fn check_witness_commitment(&self) -> Result<(), BlockError> {
-        let cb = &self.txs[0];
-        if !cb.outputs.iter().any(|o| o.script_pubkey.len() >= 38 && o.script_pubkey.starts_with(&WITNESS_COMMITMENT)) {
-            return if self.txs.iter().any(|t| t.has_witness()) { Err(BlockError::UnexpectedWitness) } else { Ok(()) };
+    /// The 32 bytes a block commits to its witnesses with, None when it has none (BIP141): in an output of the
+    /// coinbase, the last one that looks like it, as in Core's GetWitnessCommitmentIndex. A staked block of Kotia has
+    /// it in another place: its coinbase has exactly one output, an empty one, so there it is a push of 36 bytes at the
+    /// end of the coinbase script (Kotia Core 28 GetWitnessCommitment).
+    pub fn witness_commitment(&self) -> Option<&[u8]> {
+        let cb = self.txs.first()?;
+        if cb.time.is_some() && self.is_proof_of_stake() {
+            let script = &cb.inputs.first()?.script_sig;
+            return script[script.len().checked_sub(37)?..].strip_prefix(&WITNESS_COMMITMENT[1..]);
         }
-        // The last matching output counts, as in Core's GetWitnessCommitmentIndex.
-        let Some(commit) = cb.outputs.iter().rev().find(|o| o.script_pubkey.len() >= 38 && o.script_pubkey.starts_with(&WITNESS_COMMITMENT))
-        else {
-            return Err(BlockError::UnexpectedWitness);
-        };
-        let nonce = match cb.inputs[0].witness.as_slice() {
-            [n] if n.len() == 32 => n,
-            _ => return Err(BlockError::WitnessNonce),
-        };
+        let out = cb.outputs.iter().rev().find(|o| o.script_pubkey.len() >= 38 && o.script_pubkey.starts_with(&WITNESS_COMMITMENT))?;
+        Some(&out.script_pubkey[6..38])
+    }
+
+    /// What the block has to commit to its witnesses with, given the 32 bytes in the witness of its coinbase.
+    pub fn commitment_for(&self, nonce: &[u8]) -> Hash256 {
         let leaves: Vec<Hash256> = self
             .txs
             .iter()
@@ -221,14 +226,86 @@ impl Block {
             .collect();
         let mut buf = merkle_root(&leaves).0.to_vec();
         buf.extend_from_slice(nonce);
-        if sha256d(&buf).0[..] != commit.script_pubkey[6..38] {
+        sha256d(&buf)
+    }
+
+    /// Core's witness rules once SegWit is active (ContextualCheckBlock): a commitment, where the
+    /// block has one, must match even in a block without witness data; without one, no
+    /// transaction may carry a witness.
+    pub fn check_witness_commitment(&self) -> Result<(), BlockError> {
+        let Some(commit) = self.witness_commitment() else {
+            return if self.txs.iter().any(|t| t.has_witness()) { Err(BlockError::UnexpectedWitness) } else { Ok(()) };
+        };
+        let nonce = match self.txs[0].inputs.first().map(|i| i.witness.as_slice()) {
+            Some([n]) if n.len() == 32 => n,
+            _ => return Err(BlockError::WitnessNonce),
+        };
+        if self.commitment_for(nonce).0[..] != *commit {
             return Err(BlockError::WitnessMismatch);
         }
         Ok(())
     }
 
+    /// The height the coinbase script starts with (BIP34); None: it starts with no number. The block hash covers it, and
+    /// from the chain's BIP34 height on it is the block's height; older coinbases may start with any number.
+    pub fn coinbase_height(&self) -> Option<u32> {
+        let s = &self.txs.first()?.inputs.first()?.script_sig;
+        match *s.first()? {
+            n @ 1..=4 => {
+                let b = s.get(1..1 + n as usize)?;
+                if b[b.len() - 1] & 0x80 != 0 {
+                    return None; // a negative number
+                }
+                Some(b.iter().rev().fold(0u32, |x, y| x << 8 | *y as u32))
+            }
+            0 => Some(0),
+            op @ 0x51..=0x60 => Some(op as u32 - 0x50), // OP_1 to OP_16
+            _ => None,
+        }
+    }
+
+    /// What a peer can take from a block or add to it without changing its hash: the hash covers the transactions without
+    /// their witnesses and without Litecoin's HogEx marker, and nothing that follows them. Litecoin Core looks at the
+    /// same when a block arrives (IsBlockMutated). A block that fails is a wrong copy: another one may be fine.
+    /// - `segwit`: SegWit is on at this height, so the witnesses must be the ones the coinbase commits to, also when
+    ///   the copy has none at all
+    /// - `mweb`: from this height on every block ends with the HogEx (known by its first output, which the hash covers),
+    ///   that one alone carries the marker, and the extension block follows it. Everywhere else there is no marker,
+    ///   and nothing after the transactions. None: not known on this chain, nothing is looked at.
+    pub fn check_uncovered(&self, segwit: bool, mweb: Option<u32>) -> Result<(), BlockError> {
+        if segwit {
+            self.check_witness_commitment()?;
+        }
+        let Some(from) = mweb else { return Ok(()) };
+        let Some((last, before)) = self.txs.split_last() else { return Err(BlockError::Empty) };
+        let hogaddr = last.outputs.first().is_some_and(|o| o.script_pubkey.len() == 34 && o.script_pubkey.starts_with(&[0x58, 0x20]));
+        // both: a coinbase from before BIP34 may start with any number
+        let on = hogaddr && self.coinbase_height().is_some_and(|h| h >= from);
+        if before.iter().any(|t| t.hogex) {
+            return Err(BlockError::NotWhole(if on { "a HogEx marker in the wrong place (bad-hogex-position)" } else { "a HogEx marker where there is no MWEB (unexpected-mweb-data)" }));
+        }
+        match (on, last.hogex, self.extra.first()) {
+            (true, false, _) => Err(BlockError::NotWhole("the HogEx is not marked (hogex-missing)")),
+            (true, true, Some(1)) => Ok(()),
+            (true, true, _) => Err(BlockError::NotWhole("the MWEB part is missing (mweb-missing)")),
+            (false, false, None) => Ok(()),
+            (false, true, _) => Err(BlockError::NotWhole("a HogEx marker where there is no MWEB (unexpected-mweb-data)")),
+            (false, false, _) => Err(BlockError::NotWhole("bytes after the last transaction where there is no MWEB (unexpected-mweb-data)")),
+        }
+    }
+
+    /// The wire bytes for a peer that did not ask for witnesses (MSG_BLOCK), as Core sends them: every transaction
+    /// without its witness. Header, txids and merkle root are unchanged.
+    pub fn encode_without_witness(&self) -> Vec<u8> {
+        self.encode_txs(|t| t.raw_without_witness())
+    }
+
     /// Rebuild the exact wire bytes from parts (header, auxpow, txs, extra).
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_txs(|t| (&t.raw[..]).into())
+    }
+
+    fn encode_txs<'a>(&'a self, bytes: impl Fn(&'a Tx) -> std::borrow::Cow<'a, [u8]>) -> Vec<u8> {
         let mut o = Vec::new();
         o.extend_from_slice(&self.header.encode());
         if let Some(a) = &self.auxpow {
@@ -236,7 +313,7 @@ impl Block {
         }
         write_varint(&mut o, self.txs.len() as u64);
         for t in &self.txs {
-            o.extend_from_slice(&t.raw);
+            o.extend_from_slice(&bytes(t));
         }
         if let Some(sig) = &self.sig {
             write_varint(&mut o, sig.len() as u64);
@@ -423,6 +500,103 @@ mod tests {
         assert!(matches!(bare.check(), Err(BlockError::UnexpectedWitness)));
     }
 
+    /// Kotia Core 28's `witness_commitment_of_a_staked_block` with its block, 1,515,664: the coinbase of a staked block has
+    /// one output, an empty one, so the commitment is the end of its script.
+    #[test]
+    fn witness_commitment_of_a_staked_kotia_block() {
+        use crate::tx::TxOut;
+        const KOTIA: Format = Format { segwit: true, ..Format::POS_TIMED };
+        let raw = hex::decode(include_str!("../testdata/kotia-1515664.hex").trim()).unwrap();
+        let before = Block::parse_with(&raw, &KOTIA).unwrap();
+        before.check().unwrap();
+        assert!(before.is_proof_of_stake() && before.witness_commitment().is_none());
+        assert_eq!((before.encode(), before.encode_without_witness()), (raw.clone(), raw));
+
+        // a transaction with something changed, read back from its bytes
+        let changed = |t: &Tx, change: &dyn Fn(&mut Tx)| {
+            let mut t = t.clone();
+            change(&mut t);
+            let mut o = t.encode_legacy();
+            if t.has_witness() {
+                let lock_time = o.split_off(o.len() - 4);
+                o.splice(8..8, [0, 1]);
+                for i in &t.inputs {
+                    write_varint(&mut o, i.witness.len() as u64);
+                    for item in &i.witness {
+                        write_varint(&mut o, item.len() as u64);
+                        o.extend(item);
+                    }
+                }
+                o.extend(lock_time);
+            }
+            Tx::parse_with(&o, &KOTIA).unwrap()
+        };
+        // the block with these transactions, its merkle root the right one
+        let block = |txs: &[Tx]| {
+            let mut b = before.clone();
+            b.header.merkle_root = merkle_root(&txs.iter().map(|t| t.txid).collect::<Vec<_>>());
+            b.txs = txs.to_vec();
+            Block::parse_with(&b.encode(), &KOTIA).unwrap()
+        };
+        let (coinbase, coinstake) = (&before.txs[0], &before.txs[1]);
+        // the coinbase that commits to the witnesses of this coinstake (it counts as zero there itself)
+        let committed = |coinstake: &Tx| {
+            let commitment = block(&[coinbase.clone(), coinstake.clone()]).commitment_for(&[0; 32]);
+            let push = [&WITNESS_COMMITMENT[1..], &commitment.0].concat();
+            let cb = changed(coinbase, &|t| {
+                t.inputs[0].script_sig.extend(&push);
+                t.inputs[0].witness = vec![vec![0; 32]];
+            });
+            (block(&[cb, coinstake.clone()]), push)
+        };
+        let (good, push) = committed(coinstake);
+        good.check().unwrap();
+        assert_eq!((push.len(), good.witness_commitment()), (37, Some(&push[5..])));
+        assert_eq!(good.txs[0].outputs, coinbase.outputs);
+        assert!(good.txs[0].inputs[0].script_sig.len() <= 100);
+
+        // every witness counts, also that of the coinstake: the block's id is the same, it is another copy
+        let other = changed(coinstake, &|t| t.inputs[0].witness = vec![vec![1]]);
+        let b = block(&[good.txs[0].clone(), other.clone()]);
+        assert_eq!(b.id, good.id);
+        assert!(matches!(b.check(), Err(BlockError::WitnessMismatch)));
+        let (with_other, _) = committed(&other);
+        with_other.check().unwrap();
+        assert_ne!(with_other.witness_commitment(), good.witness_commitment());
+        // the coinbase's own witness: one item of 32 bytes
+        for w in [vec![], vec![vec![0; 31]], vec![vec![0; 32]; 2]] {
+            let cb = changed(&good.txs[0], &|t| t.inputs[0].witness = w.clone());
+            assert!(matches!(block(&[cb, coinstake.clone()]).check_witness_commitment(), Err(BlockError::WitnessNonce)));
+        }
+
+        // only the last 37 bytes of the script are looked at
+        let script = |s: &[u8]| block(&[changed(&good.txs[0], &|t| t.inputs[0].script_sig = s.to_vec()), coinstake.clone()]);
+        let whole = &good.txs[0].inputs[0].script_sig;
+        assert_eq!(script(&push).witness_commitment(), good.witness_commitment());
+        for s in [&push[1..], &[&whole[..], &[0]].concat(), &whole[..whole.len() - 1], &whole[whole.len() - 32..]] {
+            let b = script(s);
+            assert!(b.witness_commitment().is_none());
+            assert!(matches!(b.check(), Err(BlockError::UnexpectedWitness)));
+        }
+        // an output does not count in a staked block, and the script does not in a mined one
+        let out = TxOut { value: 0, script_pubkey: [&[0x6a], &push[..]].concat() };
+        let cb = changed(&good.txs[0], &|t| {
+            t.inputs[0].script_sig = push[1..].to_vec();
+            t.outputs.push(out.clone());
+        });
+        assert!(block(&[cb.clone(), coinstake.clone()]).witness_commitment().is_none());
+        assert_eq!(block(&[cb]).witness_commitment(), good.witness_commitment());
+        assert!(block(&[good.txs[0].clone()]).witness_commitment().is_none());
+
+        // for a node from before SegWit: the same block without them, which it reads as ever
+        let plain = with_other.encode_without_witness();
+        let b = Block::parse_with(&plain, &Format::POS_TIMED).unwrap();
+        let ids = |b: &Block| b.txs.iter().map(|t| t.txid).collect::<Vec<_>>();
+        assert_eq!((b.id, ids(&b), &b.sig, b.encode()), (with_other.id, ids(&with_other), &with_other.sig, plain.clone()));
+        // gone: 36 bytes of the coinbase, and of the coinstake the marker, an item of one byte and a count for each input
+        assert_eq!(with_other.encode().len() - plain.len(), 36 + 2 + 2 + coinstake.inputs.len());
+    }
+
     /// CheckBlock / CheckTransaction rules, and the mutated-merkle check (CVE-2012-2459).
     #[test]
     fn structural_rules_and_mutation() {
@@ -474,6 +648,107 @@ mod tests {
         assert!(make(&real, &real).check().is_ok());
         let e = make(&[cb(b"ok"), a, b.clone(), b], &real).check().unwrap_err();
         assert!(matches!(e, BlockError::Mutated) && !e.breaks_rules());
+    }
+
+    /// Litecoin testnet4 block 2,215,584 passes as it is; every copy that lost or gained something its hash does not
+    /// cover (all of them keep the hash) is told apart.
+    #[test]
+    fn a_copy_changed_where_the_hash_does_not_look_is_refused() {
+        use crate::params::{check_block_body, LITECOIN_TEST};
+        let raw = hex::decode(include_str!("../testdata/ltctest-2215584.hex").trim()).unwrap();
+        let fmt = Format::LITECOIN;
+        let real = Block::parse_with(&raw, &fmt).unwrap();
+        assert_eq!(real.coinbase_height(), Some(2_215_584));
+        check_block_body(&LITECOIN_TEST, &real).unwrap();
+        let copy = |txs: &[Vec<u8>], extra: &[u8]| {
+            let mut o = real.header.encode().to_vec();
+            write_varint(&mut o, txs.len() as u64);
+            o.extend(txs.iter().flatten());
+            o.extend_from_slice(extra);
+            Block::parse_with(&o, &fmt).unwrap()
+        };
+        let why = |b: Block| {
+            assert_eq!(b.hash(), real.hash());
+            assert_eq!(b.computed_merkle_root(), real.header.merkle_root);
+            let e = check_block_body(&LITECOIN_TEST, &b).unwrap_err();
+            assert!(!e.breaks_rules(), "another copy may be fine");
+            e.to_string()
+        };
+        let txs: Vec<Vec<u8>> = real.txs.iter().map(|t| t.raw.clone()).collect();
+        assert_eq!(copy(&txs, &real.extra).encode(), raw);
+        // the extension block gone, or only its "there is none" byte
+        assert!(why(copy(&txs, &[])).contains("mweb-missing"));
+        assert!(why(copy(&txs, &[0])).contains("mweb-missing"));
+        // the HogEx without its marker, as a node without MWEB gives the block
+        let mut t = txs.clone();
+        t[4] = real.txs[4].raw_without_mweb(&fmt).into_owned();
+        assert!(why(copy(&t, &[])).contains("hogex-missing"));
+        assert!(why(copy(&t, &real.extra)).contains("hogex-missing"));
+        // the marker on another transaction as well
+        let i = (1..4).find(|i| !real.txs[*i].has_witness()).map(|i| (i, true)).unwrap_or((1, false));
+        let r = real.txs[i.0].encode_legacy();
+        let mut t = txs.clone();
+        t[i.0] = [&r[..4], &[0, 8], &r[4..r.len() - 4], &[0], &r[r.len() - 4..]].concat();
+        let b = copy(&t, &real.extra);
+        assert!(b.txs[i.0].hogex);
+        assert!(b.check_uncovered(false, Some(2_215_584)).unwrap_err().to_string().contains("bad-hogex-position"));
+        // not one witness, the coinbase's nonce neither: before 2026-12-27 this copy passed
+        let mut t: Vec<Vec<u8>> = real.txs.iter().map(|t| t.encode_legacy()).collect();
+        t[4] = txs[4].clone();
+        let b = copy(&t, &real.extra);
+        assert!(!b.txs.iter().any(|t| t.has_witness()));
+        b.check().unwrap();
+        assert!(why(b).contains("bad-witness-nonce-size"));
+    }
+
+    /// Before MWEB and on every other chain: no marker, and nothing after the transactions. The height comes from the
+    /// coinbase; one from before BIP34 that happens to start with a high number is no MWEB block.
+    #[test]
+    fn where_there_is_no_mweb_nothing_of_it_may_be_there() {
+        const FROM: u32 = 2_265_984;
+        let tx = |script_sig: &[u8], to: &[u8], hogex: bool, null: bool| Tx {
+            version: 2,
+            time: None,
+            inputs: vec![crate::tx::TxIn { prevout: crate::tx::OutPoint { txid: Hash256([if null { 0 } else { 7 }; 32]), vout: if null { u32::MAX } else { 0 } }, script_sig: script_sig.to_vec(), sequence: 0, witness: vec![] }],
+            outputs: vec![crate::tx::TxOut { value: 1, script_pubkey: to.to_vec() }],
+            lock_time: 0,
+            txid: Hash256([9; 32]),
+            raw: vec![],
+            hogex,
+        };
+        let hogaddr = [&[0x58, 0x20][..], &[3; 32]].concat();
+        let block = |h: u32, to: &[u8], hogex: bool, extra: &[u8]| Block {
+            id: Hash256::ZERO,
+            header: Header { version: 2, prev: Hash256::ZERO, merkle_root: Hash256::ZERO, time: 1, bits: 0x207fffff, nonce: 0 },
+            auxpow: None,
+            txs: vec![tx(&crate::sigops::height_push(h), &[0x51], false, true), tx(&[], to, hogex, false)],
+            sig: None,
+            extra: extra.to_vec(),
+        };
+        let is = |b: Block, from: Option<u32>| b.check_uncovered(false, from).map_err(|e| e.to_string());
+        for from in [Some(FROM), Some(u32::MAX)] {
+            let h = if from == Some(FROM) { FROM - 1 } else { 5_000_000 };
+            assert!(is(block(h, &hogaddr, false, &[]), from).is_ok());
+            assert!(is(block(h, &[0x51], false, &[]), from).is_ok());
+            assert!(is(block(h, &hogaddr, true, &[]), from).unwrap_err().contains("unexpected-mweb-data"));
+            assert!(is(block(h, &hogaddr, false, &[1, 2, 3]), from).unwrap_err().contains("unexpected-mweb-data"));
+            assert!(is(block(h, &hogaddr, true, &[1, 2, 3]), from).unwrap_err().contains("unexpected-mweb-data"));
+        }
+        assert!(is(block(FROM, &hogaddr, true, &[1, 2, 3]), Some(FROM)).is_ok());
+        assert!(is(block(FROM, &hogaddr, true, &[]), Some(FROM)).unwrap_err().contains("mweb-missing"));
+        // an old coinbase that reads as a height after the start: its last transaction is no HogEx
+        assert!(is(block(3_000_000, &[0x51], false, &[]), Some(FROM)).is_ok());
+        assert!(is(block(3_000_000, &[0x51], false, &[1]), Some(FROM)).is_err());
+        // a chain whose start is not known: not looked at
+        assert!(is(block(3_000_000, &hogaddr, true, &[]), None).is_ok());
+        // the height in a coinbase as Core writes it, and what is none
+        let at = |s: &[u8]| Block { txs: vec![tx(s, &[0x51], false, true)], ..block(1, &[], false, &[]) }.coinbase_height();
+        for h in [1, 16, 17, 127, 128, 255, 256, 32_767, 32_768, 65_535, 65_536, 2_215_584, 8_388_607, 8_388_608, 16_777_216] {
+            assert_eq!(at(&crate::sigops::height_push(h)), Some(h));
+        }
+        for s in [&[][..], &[3, 1, 2], &[1, 0x81], &[4, 1, 2, 3, 0x90], &[5, 1, 2, 3, 4, 5], &[0x4d, 1, 0, 9]] {
+            assert_eq!(at(s), None, "{s:?}");
+        }
     }
 
     #[test]

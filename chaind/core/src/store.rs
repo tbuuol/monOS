@@ -25,6 +25,8 @@ pub struct ChainStore {
     /// block id (first 8 bytes) -> height on the best chain; rebuilt from headers.dat at start
     ids: RwLock<HashMap<u64, u32>>,
     state: Mutex<()>,
+    /// one block is put in its place at a time
+    put: Mutex<()>,
 }
 
 fn open(dir: &Path, name: &str) -> std::io::Result<File> {
@@ -49,6 +51,7 @@ impl ChainStore {
             blocks_len: len.into(),
             ids: RwLock::new(HashMap::new()),
             state: Mutex::new(()),
+            put: Mutex::new(()),
         })
     }
 
@@ -136,18 +139,54 @@ impl ChainStore {
         (self.id_at(h).as_ref() == Some(id)).then_some(h)
     }
 
+    /// The heights of all block ids up to `htip`, from headers.dat in big pieces (one id at a time took 33 of the 50 seconds
+    /// a start of six chains took, 2026-12-26)
     pub fn load_ids(&self, htip: u32) {
-        let mut m = self.ids.write().unwrap();
-        m.clear();
-        for h in 0..=htip {
-            if let Some(id) = self.id_at(h) {
-                m.insert(key8(&id), h);
+        const PIECE: usize = 65_536 * HREC as usize;
+        let all = htip as usize + 1;
+        // room for the blocks to come, so that it need not grow soon
+        let mut m = HashMap::with_capacity(all + all / 16);
+        let mut buf = vec![0u8; PIECE.min(all * HREC as usize)];
+        let mut h = 0;
+        while h < all {
+            let want = buf.len().min((all - h) * HREC as usize);
+            let mut got = 0;
+            while got < want {
+                match self.headers.read_at(&mut buf[got..want], h as u64 * HREC + got as u64) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            for rec in buf[..got].chunks_exact(HREC as usize) {
+                m.insert(u64::from_le_bytes(rec[..8].try_into().unwrap()), h as u32);
+                h += 1;
+            }
+            if got < want {
+                break;
             }
         }
+        *self.ids.write().unwrap() = m;
     }
 
     // ---- blocks.dat ----
     pub fn put_block(&self, height: u32, raw: &[u8]) -> Result<(), String> {
+        let _g = self.put.lock().unwrap();
+        self.put_block_locked(height, raw)
+    }
+
+    /// Another copy of the block at `height` in place of the one there (net/again.rs); only while the best chain has that
+    /// block there. A reorg puts its own block there later, never before: the headers change first.
+    pub fn replace_block(&self, height: u32, id: &Hash256, raw: &[u8]) -> Result<(), String> {
+        let _g = self.put.lock().unwrap();
+        if self.id_at(height).as_ref() != Some(id) {
+            return Err("the block is not on the best chain any more".into());
+        }
+        self.put_block_locked(height, raw)
+    }
+
+    fn put_block_locked(&self, height: u32, raw: &[u8]) -> Result<(), String> {
         let off = self.blocks_len.fetch_add(raw.len() as u64, Ordering::SeqCst);
         self.blocks.write_all_at(raw, off).map_err(|e| format!("blocks.dat: {e}"))?;
         let mut p = [0u8; 12];
@@ -251,6 +290,50 @@ mod tests {
         s.put_block(3, b"again").unwrap(); // appends after what was there
         assert_eq!(s.block(3).unwrap(), b"again");
         assert_eq!(s.block(1).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_block_is_replaced_only_while_it_is_on_the_best_chain() {
+        let d = tmp("c");
+        let s = ChainStore::open(&d).unwrap();
+        let (a, b) = (Hash256([1u8; 32]), Hash256([2u8; 32]));
+        s.put_header(3, &a, &Header::parse(&[0u8; 80])).unwrap();
+        s.put_block(3, b"a changed copy").unwrap();
+        s.put_block(4, b"next").unwrap();
+        let old = s.block_pos(3).unwrap();
+        s.replace_block(3, &a, b"whole").unwrap();
+        assert_eq!((s.block(3).unwrap(), s.block(4).unwrap()), (b"whole".to_vec(), b"next".to_vec()));
+        assert_eq!(s.block_at(old.0, old.1).unwrap(), b"a changed copy", "the old one stays readable at its place");
+        // a reorg came in between
+        s.put_header(3, &b, &Header::parse(&[0u8; 80])).unwrap();
+        assert!(s.replace_block(3, &a, b"late").is_err());
+        assert_eq!(s.block(3).unwrap(), b"whole");
+        assert!(s.replace_block(9, &a, b"x").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Read in pieces: every id of every height, also where a piece ends, up to the height asked for or the end of the file
+    #[test]
+    fn all_ids_are_found_again_after_a_start() {
+        let d = tmp("ids");
+        let s = ChainStore::open(&d).unwrap();
+        let id = |h: u32| Hash256(arcade_chain::hash::sha256(&h.to_le_bytes()));
+        let n = 65_536 * 2 + 10;
+        let all: Vec<u8> = (0..n).flat_map(|h| [&id(h).0[..], &[0; 80]].concat()).collect();
+        s.headers.write_all_at(&all, 0).unwrap();
+        for (htip, last) in [(n - 1, n - 1), (65_535, 65_535), (65_536, 65_536), (7, 7), (n + 1000, n - 1), (0, 0)] {
+            s.load_ids(htip);
+            assert_eq!(s.ids.read().unwrap().len() as u32, last + 1);
+            for h in (0..=last).step_by(if last > 1000 { 101 } else { 1 }).chain([last]) {
+                assert_eq!(s.height_of(&id(h)), Some(h));
+            }
+            assert_eq!(s.height_of(&id(last + 1)), None);
+        }
+        // a last one cut short does not count
+        s.headers.set_len(5 * HREC + 40).unwrap();
+        s.load_ids(20);
+        assert_eq!((s.height_of(&id(4)), s.height_of(&id(5)), s.ids.read().unwrap().len()), (Some(4), None, 5));
         let _ = std::fs::remove_dir_all(&d);
     }
 

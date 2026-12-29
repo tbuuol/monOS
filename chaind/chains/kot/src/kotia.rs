@@ -9,20 +9,19 @@
 //! EVERY block, also the history under the height at which the chain went Live; `check` is the rules, done from Live
 //! on (as the scripts: the history's proof is trusted, as with assume-valid).
 
+use crate::switch;
+use crate::values::{HRP, NETWORK, POS_LIMIT_BITS, Q_VERSION, RETARGET};
 use arcade_chain::kotia_pos::{self, check_kernel, next_modifier, STAKE_TIMESTAMP_MASK};
-use arcade_chain::params::ChainParams;
-use arcade_chain::pow::bits_from_target;
-use arcade_chain::{Block, Hash256};
+use arcade_chain::params::{BlockRules, ChainParams, PqAddresses, ValueRules, KOTIA_BLOCK_RULES, KOTIA_VALUE_RULES, SCRIPT_P2SH, SCRIPT_TAPROOT, SCRIPT_WITNESS};
+use arcade_chain::{Block, Format, Hash256};
+use bitcoinconsensus::{VERIFY_KOTIA_CHECKPQ, VERIFY_KOTIA_P2MR};
 use k256::ecdsa::signature::hazmat::PrehashVerifier;
 use k256::ecdsa::{Signature, VerifyingKey};
 
 /// nProtocolV2Time / nProtocolV3Time of Kotia mainnet
 pub const V2_TIME: u32 = 1_635_954_625;
 pub const V3_TIME: u32 = 1_635_954_626;
-pub const LAST_POW_BLOCK: u32 = 1_000_000;
-/// Kotia 1.1.0 (powpos2027): Scrypt proof of work is back above LAST_POW_BLOCK once the median time past of the
-/// parent reaches this (nScryptReactivationTime, 2027-01-01 00:01:00 UTC); proof of work and stake then mix again.
-pub const SCRYPT_REACTIVATION_TIME: u32 = 1_798_761_660;
+pub use crate::values::{LAST_POW_BLOCK, SCRYPT_REACTIVATION_TIME, STAKE_MIN_DEPTH};
 /// From the reactivation a proof-of-work block carries this version bit and a staked one does not
 /// (SCRYPT_POW_VERSION_BIT, bad-proof-type).
 pub const SCRYPT_POW_VERSION_BIT: i32 = 1 << 27;
@@ -33,17 +32,102 @@ pub fn scrypt_reactivated(height: u32, prev_mtp: u32) -> bool {
 }
 /// FutureDrift: a coinbase may be at most 15 s younger than its block
 const FUTURE_DRIFT: u32 = 15;
-/// a staked coin must be this deep
-pub const STAKE_MIN_DEPTH: u32 = 20;
 
-/// Script flags of a Kotia block (ConnectBlock): P2SH, DERSIG, Kotia's DERKEY, LOW_S, and from protocol v3
-/// CHECKLOCKTIMEVERIFY and NULLDUMMY.
-pub fn script_flags(block_time: u32) -> u32 {
-    let mut f = 1 | (1 << 2) | (1 << 3) | (1 << 29);
+/// Script flags of a Kotia block (Kotia Core 28 GetBlockScriptFlags): P2SH, DERSIG, Kotia's DERKEY, LOW_S and the rule of
+/// the Q addresses, and from protocol v3 CHECKLOCKTIMEVERIFY and NULLDUMMY. Kotia's DERKEY is bit 10, the bit of
+/// CHECKSEQUENCEVERIFY: both hold in every block (the opcode only; BIP68's relative lock times are not on). Our verifier
+/// has DERKEY as bit 29. From the height the stakers decide on (`switch.rs`) SegWit, Taproot and `qkot1z...`.
+pub fn script_flags(block_time: u32, height: u32) -> u32 {
+    // whoever runs scripts with these flags needs the check of the Q signatures; without it the verifier refuses them all
+    let _ = crate::mldsa::ready();
+    let mut f = 1 | (1 << 2) | (1 << 3) | (1 << 10) | (1 << 29) | VERIFY_KOTIA_CHECKPQ;
     if block_time >= V3_TIME {
         f |= (1 << 9) | (1 << 4);
     }
+    if switch::on(height) {
+        f |= SCRIPT_WITNESS | SCRIPT_TAPROOT | VERIFY_KOTIA_P2MR;
+    }
     f
+}
+
+/// The parameters the node runs Kotia with: those of the library, and what it leaves to whoever can verify signatures. A
+/// block is stored only with its own signature, and the mempool runs the scripts, with today's flags. Blocks and
+/// transactions may have witnesses here, and the new addresses are known. The library's own `KOTIA_MAIN` knows nothing of
+/// both: MoonBrix and the wallet of the box, which offer what they find there, stay as they are.
+pub static PARAMS: ChainParams = ChainParams {
+    format: Format { segwit: true, ..Format::POS_TIMED },
+    bech32_hrp: Some(HRP.0),
+    pq_addresses: Some(PqAddresses { version: Q_VERSION, hrp: HRP.1 }),
+    block_rules: Some(BlockRules { block_check: Some(block_check), script_flags: |h| script_flags(V3_TIME, h), scripts: true, ..KOTIA_BLOCK_RULES }),
+    ..NETWORK
+};
+
+/// The coin and block rules Kotia's nodes check on every block (CheckBlock, ContextualCheckBlock, ConnectBlock), for
+/// `consensus::check`: those of the params, except that a block may spend a reward of any age (only the pool and the
+/// wallet wait for the 20 blocks, a block's inputs are not asked) and that the signature operations of P2SH inputs
+/// count, 100 for each input from a Q address, and with SegWit those of the witnesses. The scripts sign the
+/// transaction's time and go through `consensus::tx_scripts` with [`script_flags`].
+pub fn rules() -> ChainParams {
+    let mut p = PARAMS.clone();
+    p.value_rules = Some(ValueRules { maturity: |_| 0, ..KOTIA_VALUE_RULES });
+    p.block_rules = Some(BlockRules {
+        script_flags: |h| SCRIPT_P2SH | VERIFY_KOTIA_CHECKPQ | if switch::on(h) { SCRIPT_WITNESS } else { 0 },
+        ..KOTIA_BLOCK_RULES
+    });
+    p
+}
+
+/// What a block needs besides before it is stored: no witness before SegWit is on (nobody committed to it, so somebody
+/// has put it there: another copy may be fine), and its signature.
+fn block_check(b: &Block) -> Result<(), String> {
+    if !switch::on(b.coinbase_height().unwrap_or(0)) && b.txs.iter().any(|t| t.has_witness()) {
+        return Err("witness data before SegWit is on (unexpected-witness)".into());
+    }
+    block_signature(b)
+}
+
+/// A public key as secp256k1 reads it: the hybrid form (06 or 07, then both halves) is an uncompressed key whose first
+/// byte must say whether Y is odd.
+fn verifying_key(key: &[u8]) -> Option<VerifyingKey> {
+    if key.len() == 65 && matches!(key[0], 6 | 7) {
+        if key[64] & 1 != key[0] & 1 {
+            return None;
+        }
+        let mut plain = key.to_vec();
+        plain[0] = 4;
+        return VerifyingKey::from_sec1_bytes(&plain).ok();
+    }
+    VerifyingKey::from_sec1_bytes(key).ok()
+}
+
+/// A block's signature (CheckBlockSignature, IsCanonicalBlockSignature): none on a proof-of-work block; on a staked one
+/// the staker's over the block's id, by the key in the coinstake's output 1, in DER with a low S. The block ends with it.
+fn block_signature(b: &Block) -> Result<(), String> {
+    let sig = b.sig.as_deref().unwrap_or(&[]);
+    if !b.extra.is_empty() {
+        return Err(format!("{} bytes after the block signature (bad-block-signature)", b.extra.len()));
+    }
+    if !b.is_proof_of_stake() {
+        return if sig.is_empty() { Ok(()) } else { Err("proof-of-work block with a block signature (bad-block-signature)".into()) };
+    }
+    let out1 = b.txs[1].outputs.get(1).ok_or("coinstake has no output 1 (bad-block-signature)")?;
+    let key = kotia_pos::block_signing_key(&out1.script_pubkey).ok_or("no block signing key in coinstake output 1 (bad-block-signature)")?;
+    let vk = verifying_key(key).ok_or("bad block signing key (bad-block-signature)")?;
+    let s = Signature::from_der(sig).map_err(|_| "block signature not DER (bad-block-signature)")?;
+    if s.normalize_s().is_some() {
+        return Err("block signature with a high S (bad-block-signature)".into());
+    }
+    vk.verify_prehash(&b.id.0, &s).map_err(|_| "bad proof-of-stake block signature (bad-block-signature)".into())
+}
+
+/// All outputs of a block together are at most the coins it spends and the reward of its kind.
+pub fn no_more_than_the_reward(b: &Block, spent: u128, height: u32) -> Result<(), String> {
+    let made: u128 = b.txs.iter().flat_map(|t| &t.outputs).map(|o| o.value as u128).sum();
+    let reward = if b.is_proof_of_stake() { kotia_pos::STAKE_SUBSIDY } else { (KOTIA_VALUE_RULES.subsidy)(height, &b.header.prev) };
+    if made > spent + reward as u128 {
+        return Err(format!("the block makes {made}, but spends {spent} and may add {reward} (bad-blk-amount)"));
+    }
+    Ok(())
 }
 
 /// A block as the difficulty rule remembers it.
@@ -51,6 +135,11 @@ pub fn script_flags(block_time: u32) -> u32 {
 pub struct Seen {
     pub bits: u32,
     pub time: u32,
+}
+
+/// The bits the next block of a kind must carry, after the last two of that kind (CalculateNextTargetRequired).
+pub fn bits_after(last: Seen, before: Seen) -> u32 {
+    if RETARGET { kotia_pos::next_bits(last.bits, last.time, before.time) } else { last.bits }
 }
 
 /// What the next block needs from the chain before it: the stake modifier after the tip, and the last two blocks of
@@ -100,10 +189,9 @@ impl PosState {
     /// The bits a block of this kind must carry (GetNextTargetRequired; genesis counts as the block of either kind
     /// that is found when there is none).
     pub fn expected_bits(&self, is_pos: bool) -> u32 {
-        let limit = bits_from_target(kotia_pos::pos_limit());
-        let (a, b) = if is_pos { (self.pos[0], self.pos[1]) } else { (self.pow[0], self.pow[1]) };
-        let (Some(a), Some(b)) = (a, b) else { return limit };
-        kotia_pos::next_bits(a.bits, a.time, b.time)
+        let (limit, last) = if is_pos { (POS_LIMIT_BITS, self.pos) } else { (NETWORK.pow_limit_bits, self.pow) };
+        let [Some(a), Some(b)] = last else { return limit };
+        bits_after(a, b)
     }
 
     /// Kotia's rules for block `b` at `height` on top of this state (before its coins move; `kernel` for a staked
@@ -118,6 +206,10 @@ impl PosState {
         let marked_pow = b.header.version & SCRYPT_POW_VERSION_BIT != 0;
         if reactivated && marked_pow == is_pos {
             return Err(format!("version {:08x} does not match the {} block (bad-proof-type)", b.header.version, if is_pos { "staked" } else { "proof-of-work" }));
+        }
+        // after its parent, which is the last block of one kind (ContextualCheckBlockHeader)
+        if [self.pos[0], self.pow[0]].into_iter().flatten().any(|last| time <= last.time) {
+            return Err("block's timestamp is too early (time-too-old)".into());
         }
         // time stamps (CheckBlock)
         if let Some(cbt) = b.txs[0].time {
@@ -140,9 +232,14 @@ impl PosState {
             if cb.outputs.len() != 1 || cb.outputs[0].value != 0 || !cb.outputs[0].script_pubkey.is_empty() {
                 return Err("coinbase output not empty for proof-of-stake block (bad-cb-not-empty)".into());
             }
-            if b.txs.iter().skip(2).any(|t| t.is_coinstake()) {
-                return Err("more than one coinstake (bad-cs-multiple)".into());
-            }
+        }
+        // a coinstake is transaction 1 or none, in either kind of block
+        if b.txs.iter().skip(2).any(|t| t.is_coinstake()) {
+            return Err("a coinstake after transaction 1 (bad-cs-multiple)".into());
+        }
+        // only the coinbase and the coinstake have empty outputs (CheckTransaction)
+        if let Some(t) = b.txs.iter().find(|t| !t.is_coinbase() && !t.is_coinstake() && t.outputs.iter().any(|o| o.is_empty())) {
+            return Err(format!("tx {}: an empty output (bad-txns-vout-empty)", t.txid.to_hex()));
         }
         // the header's time on a block its header calls staked (ContextualCheckBlockHeader: above the last PoW height,
         // and once reactivated only without the PoW bit)
@@ -150,7 +247,7 @@ impl PosState {
         if header_pos && time & STAKE_TIMESTAMP_MASK != 0 && time >= V2_TIME {
             return Err("incorrect pos block timestamp (bad-pos-time)".into());
         }
-        // the work: proof of work meets its target; the signature: none on a PoW block, the staker's on a PoS block
+        // the work of a proof-of-work block meets its target; then the block signature
         if !is_pos {
             if height > LAST_POW_BLOCK {
                 // the params know no algorithm above the last PoW height: Scrypt, as before it (CheckProofOfWork)
@@ -161,18 +258,8 @@ impl PosState {
             } else {
                 arcade_chain::params::check_block_work(p, b, height).map_err(|e| e.to_string())?;
             }
-            if b.sig.as_ref().is_some_and(|s| !s.is_empty()) {
-                return Err("proof-of-work block with a block signature (bad-block-signature)".into());
-            }
-        } else {
-            let sig = b.sig.as_deref().unwrap_or(&[]);
-            let out1 = b.txs[1].outputs.get(1).ok_or("coinstake has no output 1 (bad-block-signature)")?;
-            let key = kotia_pos::block_signing_key(&out1.script_pubkey).ok_or("no block signing key in coinstake output 1 (bad-block-signature)")?;
-            let vk = VerifyingKey::from_sec1_bytes(key).map_err(|_| "bad block signing key (bad-block-signature)")?;
-            let s = Signature::from_der(sig).map_err(|_| "block signature not DER (bad-block-signature)")?;
-            let s = s.normalize_s().unwrap_or(s);
-            vk.verify_prehash(&b.id.0, &s).map_err(|_| "bad proof-of-stake block signature (bad-block-signature)")?;
         }
+        block_signature(b)?;
         // difficulty (ConnectBlock: bad-diffbits)
         let want = self.expected_bits(is_pos);
         if b.header.bits != want {
@@ -209,10 +296,33 @@ impl PosState {
 mod tests {
     use super::*;
 
+    use arcade_chain::params::KOTIA_MAIN;
+
     #[test]
-    fn script_flags_follow_protocol_v3() {
-        assert_eq!(script_flags(V3_TIME - 1) & ((1 << 9) | (1 << 4)), 0);
-        assert_eq!(script_flags(V3_TIME) & ((1 << 9) | (1 << 4)), (1 << 9) | (1 << 4));
+    fn script_flags_follow_protocol_v3_and_the_start_of_segwit() {
+        // in every block: P2SH, DERSIG, LOW_S, CHECKSEQUENCEVERIFY, DERKEY, and the rule of the Q addresses
+        let always = 1 | (1 << 2) | (1 << 3) | (1 << 10) | (1 << 29) | VERIFY_KOTIA_CHECKPQ;
+        let v3 = (1 << 9) | (1 << 4);
+        for h in [1, LAST_POW_BLOCK, u32::MAX - 1] {
+            assert_eq!((script_flags(V3_TIME - 1, h), script_flags(V3_TIME, h)), (always, always | v3));
+        }
+        switch::tests::with_start(1_581_000, || {
+            assert_eq!(script_flags(V3_TIME, 1_580_999), always | v3);
+            assert_eq!(script_flags(V3_TIME, 1_581_000), always | v3 | SCRIPT_WITNESS | SCRIPT_TAPROOT | VERIFY_KOTIA_P2MR);
+        });
+    }
+
+    /// What the node adds to the library's parameters, and that those stay as they are for the wallet and the others
+    #[test]
+    fn only_the_node_knows_of_segwit() {
+        assert!(PARAMS.format.segwit && !KOTIA_MAIN.format.segwit);
+        assert!(KOTIA_MAIN.bech32_hrp.is_none() && KOTIA_MAIN.pq_addresses.is_none(), "MoonBrix and the wallet ask for it");
+        assert_eq!((PARAMS.magic, PARAMS.p2p_port, PARAMS.genesis_hash()), (KOTIA_MAIN.magic, KOTIA_MAIN.p2p_port, KOTIA_MAIN.genesis_hash()));
+        for (h, _) in KOTIA_MAIN.checkpoints {
+            assert_eq!(PARAMS.checkpoint_at(*h), KOTIA_MAIN.checkpoint_at(*h));
+        }
+        assert_eq!(PARAMS.last_checkpoint(u32::MAX), Some(1_567_000));
+        assert_eq!(POS_LIMIT_BITS, arcade_chain::pow::bits_from_target(kotia_pos::pos_limit()));
     }
 
     #[test]
@@ -231,7 +341,6 @@ mod tests {
     }
 
     use arcade_chain::hash::{merkle_root, sha256d};
-    use arcade_chain::params::KOTIA_MAIN;
     use arcade_chain::Header;
 
     const H: u32 = LAST_POW_BLOCK + 551_000;
@@ -241,7 +350,7 @@ mod tests {
     /// A proof-of-work block (coinbase only, no signature); with `easy` its nonce is searched until Scrypt meets
     /// `bits`.
     fn pow_block(version: i32, time: u32, bits: u32, easy: bool) -> Block {
-        let cb = crate::stake::coinbase(H, time);
+        let cb = crate::stake::coinbase(H, time, None).0;
         let mut header = Header { version, prev: Hash256([7; 32]), merkle_root: merkle_root(&[sha256d(&cb)]), time, bits, nonce: 0 };
         while easy && !arcade_chain::pow::meets_target(&arcade_chain::pow::try_pow_hash(arcade_chain::pow::PowAlgo::Scrypt, &header.encode()).unwrap(), bits) {
             header.nonce += 1;
@@ -265,6 +374,51 @@ mod tests {
 
     fn why(r: Result<(), String>) -> String {
         r.unwrap_err()
+    }
+
+    #[test]
+    fn a_block_is_stored_only_with_its_own_signature() {
+        use k256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey};
+        let store = |b: &Block, sig: &[u8], after: &[u8]| {
+            let raw = Block { sig: Some(sig.to_vec()), extra: after.to_vec(), ..b.clone() }.encode();
+            chaind_core::sync::check_raw(&PARAMS, b.id, &raw)
+        };
+        let b = pos_block(0x2000_0000);
+        let sig = b.sig.clone().unwrap();
+        store(&b, &sig, &[]).unwrap();
+        // by another key; the other S; not DER: a zero before R, a byte too many, a byte too few; none at all
+        let s = Signature::from_der(&sig).unwrap();
+        let theirs: Signature = SigningKey::from_slice(&[0x22; 32]).unwrap().sign_prehash(&b.id.0).unwrap();
+        let theirs = theirs.normalize_s().unwrap_or(theirs).to_der().as_bytes().to_vec();
+        let high = Signature::from_scalars(s.r().to_bytes(), (-*s.s()).to_bytes()).unwrap().to_der().as_bytes().to_vec();
+        let padded = [&[0x30, sig[1] + 1, 0x02, sig[3] + 1, 0][..], &sig[4..]].concat();
+        let long = [&sig[..], &[0]].concat();
+        for other in [&theirs[..], &high, &padded, &long, &sig[..sig.len() - 1], &[]] {
+            assert!(why(store(&b, other, &[])).contains("bad-block-signature"), "{other:02x?}");
+        }
+        // something after the block: Block::check_uncovered already refuses it
+        assert!(why(store(&b, &sig, &[0])).contains("bytes after"));
+        // a proof-of-work block has none
+        let w = pow_block(0x2800_0000, T, 0x1e0f_ffff, false);
+        store(&w, &[], &[]).unwrap();
+        assert!(why(store(&w, &sig, &[])).contains("bad-block-signature"));
+        assert!(why(store(&w, &[], &[0])).contains("bytes after"));
+    }
+
+    #[test]
+    fn a_block_is_later_than_its_parent() {
+        let b = pos_block(0x2000_0000);
+        let after = |pos: u32, pow: u32| {
+            let mut s = PosState::genesis();
+            s.pos[0] = Some(Seen { bits: 0x1e0f_ffff, time: pos });
+            s.pow[0] = Some(Seen { bits: 0x1e0f_ffff, time: pow });
+            why(s.check(&KOTIA_MAIN, &b, H, None, true))
+        };
+        for (pos, pow) in [(T, T - 16), (T - 16, T), (T + 16, T - 16), (T - 16, T + 1)] {
+            assert!(after(pos, pow).contains("time-too-old"), "{pos} {pow}");
+        }
+        // a second later is enough: on to the kernel, which is missing here
+        assert!(after(T - 1, T - 1).contains("bad-cs-kernel"));
     }
 
     #[test]

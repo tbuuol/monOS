@@ -9,6 +9,7 @@
 mod index;
 pub use index::{run, Index, BUFFER_MAX, UNDO_KEEP};
 mod owner;
+mod rules;
 mod swapwatch;
 /// the transaction index lives in the core since 2026-12-11 (Kotia has one too); here under its old name
 pub use chaind_core::txindex;
@@ -17,6 +18,7 @@ pub use swapwatch::SwapWatch;
 
 use arcade_chain::params::{ChainParams, BITCOIN_MAIN, BITCOIN_TEST4, LITECOIN_MAIN, LITECOIN_TEST, PEPECOIN_TEST};
 use chaind_core::config::ChainConf;
+use chaind_core::mempool::Moment;
 use chaind_core::module::{ChainRpc, ModuleRun, RpcError};
 use chaind_core::{ChainModule, ChainView};
 use serde_json::{json, Value};
@@ -24,6 +26,7 @@ use chaind_omni::list::OmniList;
 use chaind_omni::state::OmniSink;
 use chaind_ord::index::OrdSink;
 use chaind_protocols::sink::ProtocolsSink;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
@@ -80,7 +83,7 @@ impl ChainModule for Ltc {
         let mb = chaind_moonbrix::hook::wanted(&view, conf)?;
         // MWEB (user 2026-12-21, chain.conf mweb=on): every public MWEB datum, wallets scan it themselves
         let mw = chaind_mweb::wanted(&view, conf)?;
-        start_index_with(view, sinks, sink, parts, swap, mb, mw)
+        start_index_with(view, sinks, sink, parts, swap, mb, mw, rules::Mode::from_conf(conf.get("rules"))?)
     }
 }
 
@@ -165,7 +168,7 @@ impl ChainModule for Btc {
         let parts = (chain == "btctest").then(|| ord_parts(&view, conf, chaind_ord::index::BTC_TESTNET4, chaind_ord::runes::Network::Testnet4, chaind_protocols::BTC_TESTNET4));
         let swap = swapwatch_for(chain, &view, &mut sinks)?;
         let mb = chaind_moonbrix::hook::wanted(&view, conf)?;
-        start_index_with(view, sinks, sink, parts, swap, mb, false)
+        start_index_with(view, sinks, sink, parts, swap, mb, false, rules::Mode::from_conf(conf.get("rules"))?)
     }
 }
 
@@ -192,7 +195,7 @@ impl ChainModule for Pep {
     }
 
     fn start(&self, _chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
-        start_index_with(view, Vec::new(), None, None, None, None, false)
+        start_index_with(view, Vec::new(), None, None, None, None, false, None)
     }
 }
 
@@ -225,6 +228,7 @@ fn start_index_with(
     swap: Option<Arc<SwapWatch>>,
     mb: Option<(&'static chaind_moonbrix::Net, chaind_moonbrix::hook::Build)>,
     mw: bool,
+    rules: Option<rules::Mode>,
 ) -> Result<ModuleRun, String> {
     // every database is opened before any thread starts: when one fails to open (2026-12-12: brc20prog at boot), no
     // thread of this attempt keeps running and holding the others, and the next attempt finds them free
@@ -280,7 +284,7 @@ fn start_index_with(
     let idx_for_coins = idx.clone();
     let (tx_view, tx_idx) = (view.clone(), idx.clone());
     let t = std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || txindex::run(tx_view, tx, index::UNDO_KEEP, move || tx_idx.indexed())).map_err(|e| e.to_string())?;
-    let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
+    let h = std::thread::Builder::new().name(name).spawn(move || index::run_with(view, idx, rules)).map_err(|e| e.to_string())?;
     handles.extend([h, t]);
     Ok(ModuleRun { handles, rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))), txindex: Some(txindex) })
 }
@@ -537,6 +541,11 @@ impl chaind_ord::rpc::OrdChain for OrdView<'_> {
     }
 }
 
+/// An outpoint as the index and the mempool have it: txid (hex) and output number
+fn outpoint_of(op: &chaind_core::mempool::OutKey) -> (String, u32) {
+    (arcade_chain::Hash256(op[..32].try_into().unwrap()).to_hex(), u32::from_be_bytes(op[32..].try_into().unwrap()))
+}
+
 impl LtcRpc {
     /// Whether the index may answer: the chain is Live and the index at most MAX_LAG blocks behind the headers (as the
     /// relay's check, core/src/net.rs). Before that it is empty or a partial state (a rebuild runs for days): an error,
@@ -569,38 +578,42 @@ impl LtcRpc {
         // with the mempool (unless the second parameter is false): a coin an unconfirmed transaction spends is left out,
         // one it pays is in with 0 confirmations, as chaind 0.1 answered
         let with_mempool = p.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
-        let at = self.idx.indexed();
-        let mp = self.view.mempool.lock().unwrap();
-        let mut out = Vec::new();
+        let mut asked = Vec::with_capacity(addrs.len());
         for a in &addrs {
             let script = chaind_core::addr::script_of(self.view.params, a).ok_or_else(|| (-5, format!("Invalid address {a}")))?;
             let owner = owner::owner_of(&script).ok_or_else(|| (-5, format!("Invalid address {a}")))?;
+            asked.push((a.as_str(), script, owner));
+        }
+        let at = self.idx.indexed();
+        // the mempool first and only for a moment: an address may have very many coins, and reading them from the index
+        // takes its time (user 2026-12-26)
+        let nr: HashMap<&[u8], usize> = asked.iter().enumerate().map(|(i, x)| (&x.1[..], i)).collect();
+        let seen = if with_mempool { self.view.mempool.lock().unwrap().moment(&|s| nr.get(s).copied()) } else { Moment::default() };
+        Ok(json!({"height": at, "coins": self.coins_seen(&asked, at, seen)}))
+    }
+
+    /// The coins of these (address, script, owner): those of the index, without what a waiting transaction spends, and what
+    /// waiting ones pay, both as `seen` has it from before the index is read
+    fn coins_seen(&self, asked: &[(&str, Vec<u8>, owner::Owner)], at: u32, seen: Moment) -> Vec<Value> {
+        let index: Vec<_> = asked.iter().map(|x| self.idx.utxos_of(&x.2)).collect();
+        let (spent, paid) = seen.with(index.iter().flatten().map(|c| c.0));
+        let mut out = Vec::new();
+        for ((a, script, _), coins) in asked.iter().zip(index) {
             let script_hex: String = script.iter().map(|x| format!("{x:02x}")).collect();
             // pegout (user 2026-12-22, plan /state/log/mweb-pegout-reife-plan-2026-12-22.md): an MWEB peg-out, spendable
             // only after pegout_maturity blocks (6), like Litecoin; the arcade shows "Peg-out · n/6 confirmations"
-            for (op, sats, height, coinbase, pegout) in self.idx.utxos_of(&owner) {
-                if with_mempool && mp.spends(&op).is_some() {
-                    continue;
-                }
-                let txid = arcade_chain::Hash256(op[..32].try_into().unwrap());
-                let vout = u32::from_be_bytes(op[32..].try_into().unwrap());
-                out.push(json!({"address": a, "txid": txid.to_hex(), "vout": vout, "sats": sats, "height": height,
+            for (op, sats, height, coinbase, pegout) in coins.into_iter().filter(|c| !spent.contains(&c.0)) {
+                let (txid, vout) = outpoint_of(&op);
+                out.push(json!({"address": a, "txid": txid, "vout": vout, "sats": sats, "height": height,
                     "confirmations": at.saturating_sub(height) + 1, "coinbase": coinbase, "pegout": pegout, "scriptPubKey": script_hex}));
             }
-            if with_mempool {
-                for id in &mp.order {
-                    let t = &mp.txs[id];
-                    for (v, o) in t.tx.outputs.iter().enumerate() {
-                        let k = chaind_core::mempool::outkey(id, v as u32);
-                        if owner::owner_of(&o.script_pubkey) == Some(owner) && mp.spends(&k).is_none() {
-                            out.push(json!({"address": a, "txid": id.to_hex(), "vout": v, "sats": o.value, "height": null,
-                                "confirmations": 0, "coinbase": false, "pegout": false, "scriptPubKey": script_hex}));
-                        }
-                    }
-                }
+            for (_, op, sats) in paid.iter().filter(|p| asked[p.0].1 == *script) {
+                let (txid, vout) = outpoint_of(op);
+                out.push(json!({"address": a, "txid": txid, "vout": vout, "sats": sats, "height": null,
+                    "confirmations": 0, "coinbase": false, "pegout": false, "scriptPubKey": script_hex}));
             }
         }
-        Ok(json!({"height": at, "coins": out}))
+        out
     }
 
     /// watchaddress / unwatchaddress <address>: its owner joins or leaves the watch set (persisted); true
@@ -682,6 +695,94 @@ mod tests {
         }
         v.extend(0u32.to_le_bytes());
         Tx::parse(&v).unwrap()
+    }
+
+    /// A Live tLTC with an empty index: the module's interface, the index, the mempool, the directory, an address anybody may
+    /// spend from (behind it is the script "true") and its script
+    fn live(name: &str) -> (LtcRpc, Arc<index::Index>, Arc<std::sync::Mutex<chaind_core::mempool::Mempool>>, std::path::PathBuf, String, Vec<u8>) {
+        let d = std::env::temp_dir().join(format!("chaind-ltc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let progress = Arc::new(Progress::default());
+        progress.live.store(true, Ordering::SeqCst);
+        let pool = Arc::new(Pool::new(1 << 20));
+        let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("ltctest", pool.clone(), 1000)));
+        let view = ChainView { chain: "ltctest".into(), params: &LITECOIN_TEST, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress, mem: pool, mempool: mempool.clone(), blocks_out: Default::default() };
+        let idx = Arc::new(index::Index::open(&d).unwrap());
+        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, protos: Vec::new(), swap: None, mb: None, mw: None, tx: None, started: SystemTime::now() };
+        let script = [&[0xa9, 20][..], &arcade_chain::hash::hash160(&[0x51]), &[0x87]].concat();
+        let addr = chaind_core::addr::address_of(&LITECOIN_TEST, &script).unwrap().1;
+        (rpc, idx, mempool, d, addr, script)
+    }
+
+    /// What waiting transactions do to an address, and the moment in which the index has a block the mempool does not know
+    /// of yet: a coin counts once, whatever comes first
+    #[test]
+    fn waiting_transactions_count_once_for_an_address() {
+        let (rpc, idx, mempool, d, addr, script) = live("waiting");
+        let index = |t: &Tx, h: u32| {
+            let mut w = idx.env.write_txn().unwrap();
+            idx.apply_tx(&mut w, t, h, &mut index::Undo::default()).unwrap();
+            idx.set_indexed(&mut w, h.max(1000)).unwrap();
+            w.commit().unwrap();
+        };
+        let spend = |on: &Tx, outputs: &[(u64, Vec<u8>)]| {
+            let mut t = spending(on, outputs);
+            t.inputs[0].script_sig = vec![1, 0x51];
+            Tx::parse(&t.encode_legacy()).unwrap()
+        };
+        // per coin: txid, vout, value, height
+        let coins = |p: &[Value]| -> Vec<(String, u64, u64, Option<u64>)> {
+            let v = rpc.call("getaddresscoins", p).unwrap().unwrap();
+            v["coins"].as_array().unwrap().iter().map(|c| (c["txid"].as_str().unwrap().into(), c["vout"].as_u64().unwrap(), c["sats"].as_u64().unwrap(), c["height"].as_u64())).collect()
+        };
+        let cb = coinbase(&[(10_000, script.clone())]);
+        let other = coinbase(&[(500, script.clone())]);
+        index(&cb, 5);
+        index(&other, 6);
+        // `a` spends the coin of 10,000 and pays the address twice, `b` spends one of those and pays it again
+        let a = spend(&cb, &[(5_000, script.clone()), (4_000, script.clone())]);
+        let b = spend(&a, &[(4_500, script.clone())]);
+        for t in [&a, &b] {
+            mempool.lock().unwrap().accept(&LITECOIN_TEST, &t.raw, &index::Coins(idx.clone())).unwrap();
+        }
+        let (t_cb, t_other, t_a, t_b) = (cb.txid.to_hex(), other.txid.to_hex(), a.txid.to_hex(), b.txid.to_hex());
+        let (free, a1, b0) = ((t_other, 0, 500, Some(6)), (t_a.clone(), 1, 4_000, None), (t_b, 0, 4_500, None));
+        assert_eq!(coins(&[json!(addr)]), [free.clone(), a1, b0.clone()], "the block's, then the waiting ones in their order");
+        assert_eq!(coins(&[json!([addr.clone(), addr.clone()])]).len(), 6, "asked for twice, answered twice");
+        // without the mempool: what the blocks have
+        let mut c = coins(&[json!(addr), json!(false)]);
+        c.sort_by_key(|c| c.3);
+        assert_eq!(c, [(t_cb, 0, 10_000, Some(5)), free.clone()]);
+        // `a` is in a block, the mempool has not heard of it yet
+        index(&a, 1001);
+        let mut c = coins(&[json!(addr)]);
+        c.sort_by_key(|c| (c.3.is_none(), c.3));
+        assert_eq!(c, [free, (t_a, 1, 4_000, Some(1001)), b0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An address of very many coins takes its time; the mempool is free meanwhile (user 2026-12-26)
+    #[test]
+    fn a_long_address_query_leaves_the_mempool_free() {
+        let (rpc, idx, mempool, d, addr, script) = live("long");
+        let mut w = idx.env.write_txn().unwrap();
+        for n in 0..200u32 {
+            let t = coinbase(&vec![(1_000 + n as u64, script.clone()); 200]);
+            idx.apply_tx(&mut w, &t, n + 1, &mut index::Undo::default()).unwrap();
+        }
+        w.commit().unwrap();
+        let (mut free, mut held) = (0, 0);
+        let n = std::thread::scope(|s| {
+            let asked = s.spawn(|| rpc.call("getaddresscoins", &[json!(addr)]).unwrap().unwrap()["coins"].as_array().unwrap().len());
+            while !asked.is_finished() {
+                *(if mempool.try_lock().is_ok() { &mut free } else { &mut held }) += 1;
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            asked.join().unwrap()
+        });
+        assert_eq!(n, 40_000);
+        assert!(free > 10 * held, "free {free}, held {held}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

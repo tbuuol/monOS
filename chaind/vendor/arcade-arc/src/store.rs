@@ -52,6 +52,7 @@ pub fn chain_params(net: &Net, genesis: &Hash256) -> &'static ChainParams {
         value_rules: None,
         block_rules: None,
         bech32_hrp: None,
+        pq_addresses: None,
         p2pkh_version: net.p2pkh_version,
         p2sh_version: net.p2sh_version,
         wif_version: net.wif_version,

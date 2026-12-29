@@ -153,7 +153,7 @@ mod tests {
         for h in 1..=12u32 {
             if h == 10 {
                 let o = Output { id: [1; 32], commitment: [8; 33], sender: [2; 33], ko: [3; 33], std: None };
-                let b = MwBlock { height: 10, output_mmr: 0, kernel_mmr: 0, inputs: vec![], outputs: vec![o], kernels: vec![] };
+                let b = MwBlock { height: 10, inputs: vec![], outputs: vec![o], kernels: vec![], ..Default::default() };
                 s.connect(&mut w, 10, 100, &b).unwrap();
             }
             s.set_done(&mut w, h, [h as u8; 32]).unwrap();

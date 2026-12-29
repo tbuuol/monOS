@@ -15,6 +15,7 @@
 
 use crate::hash::sha256d;
 use crate::pow::{bits_from_target, target_from_bits, U256};
+use crate::sigops::get_op;
 use crate::Hash256;
 
 pub const STAKE_TIMESTAMP_MASK: u32 = 0xf;
@@ -102,24 +103,28 @@ pub fn next_bits(last_bits: u32, last_time: u32, prev_time: u32) -> u32 {
     if n.is_zero() || n > limit { bits_from_target(limit) } else { bits_from_target(n) }
 }
 
-/// The pubkey a staked block is signed with: coinstake output 1 as P2PK, or OP_RETURN <pubkey>.
+/// The pubkey a staked block is signed with (CheckBlockSignature): coinstake output 1 as P2PK, or OP_RETURN <pubkey>.
+/// Read as Kotia's Solver and GetOp read a script: the key may come in any push form (length byte, PUSHDATA1, 2, 4). A
+/// P2PK is the key and OP_CHECKSIG and nothing else, its key as CPubKey takes it (the first byte fits the length; 06 and
+/// 07 are the hybrid form). Behind OP_RETURN only pushes may stand, the key first, compressed or uncompressed.
 pub fn block_signing_key(out1_script: &[u8]) -> Option<&[u8]> {
+    const OP_16: u8 = 0x60;
+    const OP_RETURN: u8 = 0x6a;
+    const OP_CHECKSIG: u8 = 0xac;
     let s = out1_script;
-    let push = |at: usize| -> Option<&[u8]> {
-        let n = *s.get(at)? as usize;
-        (n == 33 || n == 65).then(|| s.get(at + 1..at + 1 + n)).flatten()
-    };
-    // P2PK: <push pubkey> OP_CHECKSIG
-    if let Some(pk) = push(0) {
-        if s.len() == pk.len() + 2 && s[s.len() - 1] == 0xac {
-            return Some(pk);
+    let mut pc = 0;
+    let (op, key) = get_op(s, &mut pc)?;
+    if op != OP_RETURN {
+        let fits = matches!((key.first(), key.len()), (Some(2 | 3), 33) | (Some(4 | 6 | 7), 65));
+        return (fits && s.get(pc..) == Some(&[OP_CHECKSIG][..])).then_some(key);
+    }
+    let (_, key) = get_op(s, &mut pc)?;
+    while pc < s.len() {
+        if get_op(s, &mut pc)?.0 > OP_16 {
+            return None;
         }
     }
-    // OP_RETURN <push pubkey> (anything after is ignored by GetOp-based parsing)
-    if s.first() == Some(&0x6a) {
-        return push(1);
-    }
-    None
+    matches!((key.first(), key.len()), (Some(2 | 3), 33) | (Some(4), 65)).then_some(key)
 }
 
 #[cfg(test)]
@@ -151,6 +156,25 @@ mod tests {
         ret.extend_from_slice(&pk);
         assert_eq!(block_signing_key(&ret), Some(&pk[..]));
         assert_eq!(block_signing_key(&[0x76, 0xa9]), None);
+        assert_eq!(block_signing_key(&[]), None);
+        // any push form
+        for head in [&[0x4c, 33][..], &[0x4d, 33, 0], &[0x4e, 33, 0, 0, 0]] {
+            assert_eq!(block_signing_key(&[head, &pk, &[0xac]].concat()), Some(&pk[..]));
+            assert_eq!(block_signing_key(&[&[0x6a], head, &pk].concat()), Some(&pk[..]));
+        }
+        // OP_RETURN: more pushes behind the key are fine, an opcode or a push that runs out is not
+        assert_eq!(block_signing_key(&[&ret[..], &[2, 1, 1, 0x60, 0]].concat()), Some(&pk[..]));
+        assert_eq!(block_signing_key(&[&ret[..], &[0x61]].concat()), None);
+        assert_eq!(block_signing_key(&[&ret[..], &[5, 1]].concat()), None);
+        // the first byte fits the length; the hybrid form only in a P2PK
+        let form = |first: u8, len: usize| {
+            let mut k = vec![1u8; len];
+            k[0] = first;
+            (block_signing_key(&[&[len as u8][..], &k, &[0xac]].concat()).is_some(), block_signing_key(&[&[0x6a, len as u8][..], &k].concat()).is_some())
+        };
+        assert_eq!([2, 3, 4, 5, 6, 7].map(|f| form(f, 33)), [(true, true), (true, true), (false, false), (false, false), (false, false), (false, false)]);
+        assert_eq!([2, 3, 4, 5, 6, 7].map(|f| form(f, 65)), [(false, false), (false, false), (true, true), (false, false), (true, false), (true, false)]);
+        assert_eq!(form(2, 34), (false, false));
     }
 
     #[test]

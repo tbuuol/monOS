@@ -31,6 +31,13 @@ pub struct TxOut {
     pub script_pubkey: Vec<u8>,
 }
 
+impl TxOut {
+    /// PPCoin's empty output (CTxOut::IsEmpty): no value and no script.
+    pub fn is_empty(&self) -> bool {
+        self.value == 0 && self.script_pubkey.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tx {
     pub version: i32,
@@ -59,8 +66,7 @@ impl Tx {
         !self.inputs.is_empty()
             && !self.inputs[0].prevout.is_null()
             && self.outputs.len() >= 2
-            && self.outputs[0].value == 0
-            && self.outputs[0].script_pubkey.is_empty()
+            && self.outputs[0].is_empty()
     }
 
     /// Whether serialized transaction bytes are a Litecoin HogEx (the MWEB flag in the extended
@@ -93,6 +99,11 @@ impl Tx {
 
     pub fn has_witness(&self) -> bool {
         self.inputs.iter().any(|i| !i.witness.is_empty())
+    }
+
+    /// The bytes without any witness (Core's TX_NO_WITNESS), whose hash is the txid: as stored when there is none.
+    pub fn raw_without_witness(&self) -> std::borrow::Cow<'_, [u8]> {
+        if self.has_witness() { self.encode_legacy().into() } else { (&self.raw[..]).into() }
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Tx, DecodeError> {
@@ -158,7 +169,8 @@ impl Tx {
         } else {
             0
         };
-        if flags & !(FLAG_WITNESS | FLAG_MWEB) != 0 {
+        // Kotia knows only the witness
+        if flags & !(FLAG_WITNESS | FLAG_MWEB) != 0 || fmt.tx_time && flags & FLAG_MWEB != 0 {
             return Err(DecodeError::Invalid("unknown transaction flags"));
         }
         let segwit = flags != 0;
@@ -192,6 +204,10 @@ impl Tx {
                     inp.witness.push(r.var_bytes()?.to_vec());
                 }
             }
+            // Kotia Core refuses the marker when there is no witness behind it: a transaction has one form only
+            if fmt.tx_time && inputs.iter().all(|i| i.witness.is_empty()) {
+                return Err(DecodeError::Invalid("superfluous witness record"));
+            }
         }
         // MWEB: one optional part; 00 = none (the HogEx). A real MWEB part is not read
         // (the arcade treats such a tx as unreadable too).
@@ -207,11 +223,12 @@ impl Tx {
         let raw = r.since(start).to_vec();
 
         // txid is over the serialization without marker, flag and witness
-        // (nTime, where present, is part of it).
+        // (nTime, where present, is part of it; the marker follows it).
         let txid = if segwit {
+            let marker = if fmt.tx_time { 8 } else { 4 };
             let mut s = Vec::with_capacity(raw.len());
-            s.extend_from_slice(&raw[..4]);
-            s.extend_from_slice(&raw[6..after_outputs - start]);
+            s.extend_from_slice(&raw[..marker]);
+            s.extend_from_slice(&raw[marker + 2..after_outputs - start]);
             s.extend_from_slice(&raw[witness_end - start..]);
             sha256d(&s)
         } else {
@@ -300,6 +317,35 @@ mod tests {
         assert_eq!(tx.encode_legacy(), raw);
         // Read as a Bitcoin tx it must not silently succeed with the same id.
         assert!(Tx::parse(&raw).map(|t| t.txid != tx.txid).unwrap_or(true));
+    }
+
+    /// Kotia with SegWit (Kotia Core 28 UnserializeTransaction): the marker comes behind the time, and the id is that of
+    /// the transaction without its witness. A marker with no witness behind it, or with another flag, is no transaction.
+    #[test]
+    fn kotia_tx_with_a_witness() {
+        const KOTIA: Format = Format { segwit: true, ..Format::POS_TIMED };
+        let plain = hex::decode("01000000f0cddb6a01d17aa9770e9acc1951c5c0baa937d79ed1ef1ca2a4d682a5a38a59caf9b35a0b0100000000ffffffff03005a6202000000001976a914ecc6eedb31bc622d1f8dd722cacab2852113bfb888ac0000000000000000166a14617263616465206b6f7469612066697874757265f05f9303000000001976a914f627f2a55c5fd2f86c15d14c28dada92e7b8ccc088ac00000000").unwrap();
+        let end = plain.len() - 4;
+        let with = |flag: u8, witness: &[u8]| [&plain[..8], &[0, flag], &plain[8..end], witness, &plain[end..]].concat();
+        // without a witness it is what it was
+        let old = Tx::parse_with(&plain, &Format::POS_TIMED).unwrap();
+        let t = Tx::parse_with(&plain, &KOTIA).unwrap();
+        assert_eq!((t.txid, &t.raw, t.has_witness()), (old.txid, &plain, false));
+        assert_eq!(&t.raw_without_witness()[..], &plain[..]);
+        // the one input has two items, one of them empty
+        let raw = with(1, &[2, 1, 7, 0]);
+        let t = Tx::parse_with(&raw, &KOTIA).unwrap();
+        assert_eq!((t.txid, &t.raw, t.time, &t.outputs), (old.txid, &raw, old.time, &old.outputs));
+        assert_eq!(t.inputs[0].witness, [vec![7], vec![]]);
+        assert_eq!(&t.raw_without_witness()[..], &plain[..]);
+        for i in 0..4 {
+            assert_eq!(Tx::output_at(&raw, &KOTIA, i).unwrap(), Tx::output_at(&plain, &Format::POS_TIMED, i).unwrap());
+        }
+        let why = |raw: Vec<u8>| Tx::parse_with(&raw, &KOTIA).unwrap_err().to_string();
+        assert!(why(with(1, &[0])).contains("superfluous witness record"));
+        for (flag, rest) in [(8, &[0][..]), (9, &[1, 1, 7, 0]), (2, &[]), (3, &[1, 1, 7]), (0x81, &[1, 1, 7])] {
+            assert!(why(with(flag, rest)).contains("unknown transaction flags"), "{flag}");
+        }
     }
 
     #[test]

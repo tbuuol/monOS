@@ -267,7 +267,7 @@ impl Server {
             .zip(&values)
             .map(|(s, v)| chaind_core::consensus::Spent { value: *v, script: s, height: 1, coinbase: false, pegout: false })
             .collect();
-        chaind_core::consensus::tx_scripts(self.p, &t, &sp, 1, crate::kotia::script_flags(t.time.unwrap_or(0))).map_err(|e| format!("own check: {}", e.why))?;
+        chaind_core::consensus::tx_scripts(self.p, &t, &sp, 1, crate::kotia::script_flags(t.time.unwrap_or(0), 1)).map_err(|e| format!("own check: {}", e.why))?;
         self.set_used(day, used + amount)?;
         Ok(raw)
     }

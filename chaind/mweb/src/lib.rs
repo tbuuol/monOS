@@ -2,6 +2,7 @@
 //! (outputs with what a wallet needs to scan them, the outputs spent, the kernels) per block; a wallet gets all of it
 //! and scans it itself with its scan key; no key ever reaches the box. Testnet first (ltctest, chain.conf mweb=on).
 
+pub mod mmr;
 pub mod parse;
 pub mod rpc;
 pub mod run;
@@ -42,6 +43,9 @@ pub fn open(view: &ChainView) -> Result<Arc<Mw>, String> {
 /// The mempool's MWEB coins: unspent outputs as the index has them. On the store alone, never on `Mw`: `Mw` holds the chain
 /// and with it the mempool, and in that circle a chain switched off kept its databases open (2026-12-24)
 impl chaind_core::mempool::MwebCoins for store::Store {
+    fn height(&self) -> u32 {
+        self.env.read_txn().ok().and_then(|r| self.done(&r).ok()).map_or(0, |d| d.0)
+    }
     fn mweb_coin(&self, id: &[u8; 32]) -> Option<([u8; 33], [u8; 33])> {
         let r = self.env.read_txn().ok()?;
         self.coin(&r, id).ok().flatten()
@@ -83,6 +87,12 @@ impl run::Chain for On {
     }
     fn confirmed(&self, kernels: &[[u8; 32]], spent: &[[u8; 32]]) {
         self.view.mempool.lock().unwrap().mweb_confirmed(kernels, spent);
+    }
+    fn mweb_from(&self) -> Option<u32> {
+        self.view.params.block_rules.and_then(|r| r.mweb_from)
+    }
+    fn again(&self, h: u32, id: arcade_chain::Hash256, good: &dyn Fn(&arcade_chain::Block) -> Result<(), String>) -> Result<(), String> {
+        self.view.blocks_out.again(h, id, good)
     }
     fn status(&self, done: u32, error: Option<String>) {
         if error.is_none() {

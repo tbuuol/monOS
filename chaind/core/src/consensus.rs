@@ -65,6 +65,33 @@ pub fn check(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<Spent>
     check_info(params, blk, height, spent, scripts, mtp).map(|_| ())
 }
 
+/// Every rule of a block: [`check`] without the scripts, then the scripts of each transaction, on so many threads. Of
+/// several broken scripts the first one in the block is named.
+pub fn check_all(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<Spent>], mtp: Mtp, threads: usize) -> Result<(), Broken> {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    check(params, blk, height, spent, None, mtp)?;
+    let Some(flags) = script_flags(params, height, true) else { return Ok(()) };
+    let (next, broken) = (AtomicUsize::new(1), std::sync::Mutex::new(None::<(usize, Broken)>));
+    let work = || loop {
+        let i = next.fetch_add(1, SeqCst);
+        let (Some(tx), Some(sp)) = (blk.txs.get(i), spent.get(i)) else { return };
+        if let Err(e) = tx_scripts(params, tx, sp, height, flags) {
+            next.fetch_max(blk.txs.len(), SeqCst);
+            let mut b = broken.lock().unwrap();
+            if b.as_ref().is_none_or(|x| i < x.0) {
+                *b = Some((i, e));
+            }
+            return;
+        }
+    };
+    if threads > 1 {
+        std::thread::scope(|s| (0..threads).for_each(|_| drop(s.spawn(&work))));
+    } else {
+        work();
+    }
+    broken.into_inner().unwrap().map_or(Ok(()), |b| Err(b.1))
+}
+
 /// The bytes a transaction is checked from: as on the wire, except Litecoin's HogEx, whose MWEB
 /// flag libbitcoinconsensus can't read (its inputs carry no witness, so it is the same check).
 fn script_bytes(tx: &Tx) -> std::borrow::Cow<'_, [u8]> {
@@ -201,6 +228,10 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
                 if witness_on {
                     cost += sigops::witness_sig_op_count(&inp.script_sig, s.script, &inp.witness, p2sh) as u64;
                 }
+                // Kotia: a signature of a Q address takes longer to check than an ECDSA one
+                if on & bitcoinconsensus::VERIFY_KOTIA_CHECKPQ != 0 && sigops::is_kotia_q(s.script) {
+                    cost += sigops::KOTIA_Q_COST;
+                }
             }
             if cost > 4 * br.max_sigops as u64 {
                 return Err(broke(&tx.txid, format!("signature-operation cost {cost}, over {} (bad-blk-sigops)", 4 * br.max_sigops as u64)));
@@ -234,7 +265,7 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
                 coinbase_out = out;
             } else if pos && i == 1 {
                 (stake_in, stake_out) = (value_in, out);
-            } else if !tx.is_coinstake() {
+            } else if !(vr.stake_reward.is_some() && tx.is_coinstake()) {
                 // Litecoin's HogEx too: MWEB fees leave the extension block through it (what
                 // it spends, the pool and the peg-ins, less what it pays, the new pool and the
                 // peg-outs), and the coinbase may claim them.
@@ -285,10 +316,9 @@ pub fn tx_scripts(params: &ChainParams, tx: &Tx, sp: &[Spent], height: u32, flag
     let fail = |(i, e): (usize, bitcoinconsensus::Error)| Broken { tx: tx.txid, why: format!("input {i}: script check failed ({e:?}) (mandatory-script-verify-flag-failed)") };
     // PPCoin-style (Kotia): the verifier reads Bitcoin's layout; the time goes into the signature hash separately
     if let Some(time) = tx.time {
-        let mut plain = tx.clone();
-        plain.time = None;
-        let bytes = plain.encode_legacy();
-        return bitcoinconsensus::verify_tx(&utxos, &bytes, false, flags, None, Some(time)).map_err(fail);
+        // the bytes without the time behind the version: Bitcoin's own form, with the witness if there is one
+        let bytes = [&tx.raw[..4], &tx.raw[8..]].concat();
+        return bitcoinconsensus::verify_tx(&utxos, &bytes, flags & SCRIPT_TAPROOT != 0, flags, None, Some(time)).map_err(fail);
     }
     let Some(br) = params.block_rules else { return Ok(()) };
     let prefix = (br.sighash_prefix)(height);
@@ -301,9 +331,7 @@ pub fn tx_scripts(params: &ChainParams, tx: &Tx, sp: &[Spent], height: u32, flag
 pub fn tx_scripts_per_input(params: &ChainParams, tx: &Tx, sp: &[Spent], height: u32, flags: u32) -> Result<(), Broken> {
     // PPCoin-style (Kotia): the verifier reads Bitcoin's layout; the time goes into the signature hash separately
     if let Some(time) = tx.time {
-        let mut plain = tx.clone();
-        plain.time = None;
-        let bytes = plain.encode_legacy();
+        let bytes = [&tx.raw[..4], &tx.raw[8..]].concat();
         for (i, s) in sp.iter().enumerate() {
             if let Err(e) = bitcoinconsensus::verify_with_flags_and_tx_time(s.script, s.value, &bytes, i, flags, time) {
                 return Err(Broken { tx: tx.txid, why: format!("input {i}: script check failed ({e:?}) (mandatory-script-verify-flag-failed)") });
@@ -326,4 +354,85 @@ pub fn tx_scripts_per_input(params: &ChainParams, tx: &Tx, sp: &[Spent], height:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcade_chain::hash::merkle_root;
+    use arcade_chain::params::{KOTIA_MAIN, PEPECOIN_REGTEST};
+    use arcade_chain::{Header, OutPoint, TxIn, TxOut};
+
+    /// A block at height 1 whose coinbase pays `reward` and whose second transaction has an empty first output and pays
+    /// `out`; the coin it spends is worth 1,000.
+    fn shaped_like_a_coinstake(p: &ChainParams, reward: u64, out: u64) -> Result<(), Broken> {
+        let time = p.format.tx_time.then_some(1_700_000_000);
+        let tx = |prevout, script_sig, outputs| {
+            let t = Tx { version: 1, time, inputs: vec![TxIn { prevout, script_sig, sequence: u32::MAX, witness: vec![] }], outputs, lock_time: 0, txid: Hash256::ZERO, raw: vec![], hogex: false };
+            Tx::parse_with(&t.encode_legacy(), &p.format).unwrap()
+        };
+        let o = |value, script_pubkey| TxOut { value, script_pubkey };
+        let cb = tx(OutPoint { txid: Hash256::ZERO, vout: u32::MAX }, vec![0x51, 0x51], vec![o(reward, if reward == 0 { vec![] } else { vec![0x51] })]);
+        let second = tx(OutPoint { txid: Hash256([9; 32]), vout: 0 }, vec![], vec![o(0, vec![]), o(out, vec![0x51])]);
+        assert!(second.is_coinstake());
+        let header = Header { version: 7, prev: Hash256::ZERO, merkle_root: merkle_root(&[cb.txid, second.txid]), time: 1_700_000_000, bits: 0x207f_ffff, nonce: 0 };
+        let mut raw = header.encode().to_vec();
+        raw.push(2);
+        raw.extend(&cb.raw);
+        raw.extend(&second.raw);
+        if p.format.block_sig {
+            raw.push(0);
+        }
+        let b = Block::parse_with(&raw, &p.format).unwrap();
+        let coin = Spent { value: 1_000, script: &[0x51], height: 0, coinbase: false, pegout: false };
+        check(p, &b, 1, &[vec![], vec![coin]], None, &|_| None)
+    }
+
+    #[test]
+    fn only_a_proof_of_stake_chain_knows_a_coinstake() {
+        let why = |r: Result<(), Broken>| r.unwrap_err().why;
+        let subsidy = (PEPECOIN_REGTEST.value_rules.unwrap().subsidy)(1, &Hash256::ZERO);
+        // a transaction like any other: it pays out at most what it spends, and what is left is the miner's
+        shaped_like_a_coinstake(&PEPECOIN_REGTEST, subsidy + 10, 990).unwrap();
+        assert!(why(shaped_like_a_coinstake(&PEPECOIN_REGTEST, subsidy + 11, 990)).contains("bad-cb-amount"));
+        assert!(why(shaped_like_a_coinstake(&PEPECOIN_REGTEST, subsidy, 1_001)).contains("bad-txns-in-belowout"));
+        // Kotia: the staker's, with the reward
+        let reward = (KOTIA_MAIN.value_rules.unwrap().stake_reward.unwrap())(1);
+        shaped_like_a_coinstake(&KOTIA_MAIN, 0, 1_000 + reward).unwrap();
+        assert!(why(shaped_like_a_coinstake(&KOTIA_MAIN, 0, 1_001 + reward)).contains("bad-cs-amount"));
+    }
+
+    /// Every rule and every script, on one thread and on several: of two broken scripts the first in the block is named, and
+    /// rules without scripts (a chain that has none, one that enforces none) say what `check` says
+    #[test]
+    fn all_rules_and_scripts_on_several_threads() {
+        let p = &PEPECOIN_REGTEST;
+        let tx = |prevout, script_sig: Vec<u8>, value| {
+            let t = Tx { version: 1, time: None, inputs: vec![TxIn { prevout, script_sig, sequence: u32::MAX, witness: vec![] }], outputs: vec![TxOut { value, script_pubkey: vec![0x51] }], lock_time: 0, txid: Hash256::ZERO, raw: vec![], hogex: false };
+            Tx::parse_with(&t.encode_legacy(), &p.format).unwrap()
+        };
+        let mut txs = vec![tx(OutPoint { txid: Hash256::ZERO, vout: u32::MAX }, vec![0x51, 0x51], 1)];
+        txs.extend((1..=40u8).map(|k| tx(OutPoint { txid: Hash256([k; 32]), vout: 0 }, vec![], 990)));
+        let b = |txs: &[Tx]| {
+            let header = Header { version: 7, prev: Hash256::ZERO, merkle_root: Hash256::ZERO, time: 1_700_000_000, bits: 0x207f_ffff, nonce: 0 };
+            Block { id: Hash256::ZERO, header, auxpow: None, txs: txs.to_vec(), sig: None, extra: vec![] }
+        };
+        let coins = |broken: &[usize]| -> Vec<Vec<Spent<'static>>> {
+            (0..=40).map(|i| if i == 0 { vec![] } else { vec![Spent { value: 1_000, script: if broken.contains(&i) { &[0x00] } else { &[0x51] }, height: 0, coinbase: false, pegout: false }] }).collect()
+        };
+        for threads in [1, 3] {
+            check_all(p, &b(&txs), 1, &coins(&[]), &|_| None, threads).unwrap();
+            for _ in 0..20 {
+                let e = check_all(p, &b(&txs), 1, &coins(&[31, 17, 38]), &|_| None, threads).unwrap_err();
+                assert!(e.tx == txs[17].txid && e.why.contains("script check failed"), "{}", e.why);
+            }
+            let mut much = txs.clone();
+            much[20] = tx(OutPoint { txid: Hash256([20; 32]), vout: 0 }, vec![], 1_001);
+            let e = check_all(p, &b(&much), 1, &coins(&[17]), &|_| None, threads).unwrap_err();
+            assert!(e.tx == much[20].txid && e.why.contains("bad-txns-in-belowout"), "amounts come before scripts: {}", e.why);
+        }
+        let mut none = p.clone();
+        (none.value_rules, none.block_rules) = (None, None);
+        check_all(&none, &b(&txs), 1, &coins(&[17]), &|_| None, 3).unwrap();
+    }
 }

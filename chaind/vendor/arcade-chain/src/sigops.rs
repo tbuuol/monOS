@@ -24,7 +24,7 @@ pub const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 
 /// CScript::GetOp: the next opcode at `*pc` and its pushed bytes (empty for non-push opcodes);
 /// None at the end or when a push runs past it.
-fn get_op<'a>(s: &'a [u8], pc: &mut usize) -> Option<(u8, &'a [u8])> {
+pub(crate) fn get_op<'a>(s: &'a [u8], pc: &mut usize) -> Option<(u8, &'a [u8])> {
     let op = *s.get(*pc)?;
     *pc += 1;
     if op > OP_PUSHDATA4 {
@@ -75,6 +75,16 @@ pub fn sig_op_count(s: &[u8], accurate: bool) -> u32 {
 pub fn is_p2sh(s: &[u8]) -> bool {
     s.len() == 23 && s[0] == 0xa9 && s[1] == 0x14 && s[22] == 0x87
 }
+
+/// The output of a Q address of Kotia (Kotia Core 28 CScript::IsPayToPQKeyHash): <20 bytes> OP_NOP4, where the 20 bytes
+/// are the HASH160 of an ML-DSA-44 key.
+pub fn is_kotia_q(s: &[u8]) -> bool {
+    s.len() == 22 && s[0] == 0x14 && s[21] == 0xb3
+}
+
+/// What each input that spends such an output counts in the signature-operation cost of a block (PQ_SIGOP_COST, 100,
+/// times the 4 that every legacy signature operation counts).
+pub const KOTIA_Q_COST: u64 = 400;
 
 /// CScript::GetSigOpCount(scriptSig) for a P2SH script: the accurate count of the redeem
 /// script (the scriptSig's last push), or 0 if the scriptSig isn't push-only.
@@ -149,7 +159,7 @@ pub fn witness_program(s: &[u8]) -> Option<(u8, &[u8])> {
 }
 
 /// The last item a push-only script pushes (P2SH's redeem script), or None when it isn't push only.
-fn last_push(script_sig: &[u8]) -> Option<&[u8]> {
+pub fn last_push(script_sig: &[u8]) -> Option<&[u8]> {
     let (mut pc, mut last): (usize, &[u8]) = (0, &[]);
     while pc < script_sig.len() {
         let (op, data) = get_op(script_sig, &mut pc)?;

@@ -711,7 +711,7 @@ mod tests {
         assert!(fee >= 10 * t.raw.len() as u64 && fee <= 20_000, "fee {fee} for {} bytes", t.raw.len());
         // the scripts pass chaind's own check
         let sp = [chaind_core::consensus::Spent { value: 20 * COIN, script: &f.script, height: 1, coinbase: false, pegout: false }];
-        chaind_core::consensus::tx_scripts(&KOTIA_MAIN, &t, &sp, 1, crate::kotia::script_flags(T as u32)).map_err(|e| e.why).unwrap();
+        chaind_core::consensus::tx_scripts(&KOTIA_MAIN, &t, &sp, 1, crate::kotia::script_flags(T as u32, 1)).map_err(|e| e.why).unwrap();
         // the next one spends the change before a block comes
         assert!(f.answer(&req("claim", &addr(3), "1.2.3.5", T), T)["txid"].is_string());
         assert_eq!(n.sent.lock().unwrap()[1].inputs[0].prevout, OutPoint { txid: t.txid, vout: 1 });

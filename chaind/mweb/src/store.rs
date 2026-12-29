@@ -233,11 +233,11 @@ mod tests {
         let p = std::env::temp_dir().join(format!("mweb-store-{}", std::process::id()));
         let s = Store::open(&p).unwrap();
         let mut w = s.env.write_txn().unwrap();
-        let b1 = MwBlock { height: 10, output_mmr: 0, kernel_mmr: 0, inputs: vec![], outputs: vec![out(1)], kernels: vec![] };
+        let b1 = MwBlock { height: 10, inputs: vec![], outputs: vec![out(1)], kernels: vec![], ..Default::default() };
         s.connect(&mut w, 10, 100, &b1).unwrap();
         s.set_done(&mut w, 10, [10; 32]).unwrap();
         // block 11: spends 1 (earlier block) and 2 (this block), and 9 nobody has seen
-        let b2 = MwBlock { height: 11, output_mmr: 0, kernel_mmr: 0, inputs: vec![Input { output_id: [1; 32] }, Input { output_id: [2; 32] }, Input { output_id: [9; 32] }], outputs: vec![out(2), out(3)], kernels: vec![] };
+        let b2 = MwBlock { height: 11, inputs: vec![Input { output_id: [1; 32] }, Input { output_id: [2; 32] }, Input { output_id: [9; 32] }], outputs: vec![out(2), out(3)], kernels: vec![], ..Default::default() };
         s.connect(&mut w, 11, 200, &b2).unwrap();
         s.set_done(&mut w, 11, [11; 32]).unwrap();
         w.commit().unwrap();
