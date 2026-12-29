@@ -6,7 +6,7 @@
 // sind und an wen wir schreiben, weiss nur dieser Tab. Gesendetes steht als eigene Kopie auf der Chain, an den eigenen
 // Schluessel (wie arcade-v1). Gespeichert wird nichts, weder hier noch auf der Box.
 import * as C from './crypto.js?v=18';
-import * as W from './wallet.js?v=18';
+import * as W from './wallet.js?v=19';
 import * as M from './arcmsg.js?v=4';
 import * as G from './arcgroups.js?v=4';
 import * as K from './kit.js?v=6';

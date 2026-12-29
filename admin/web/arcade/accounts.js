@@ -5,7 +5,7 @@
 // (die letzte Zahl im Ableitungspfad: …/0/1, …/0/2). Wie viele es gibt, steht nur in diesem Browser, verschluesselt mit einem
 // Schluessel aus den 12 Woertern (kit.js marks, "accounts:top"). Die Box erfaehrt weder das noch, welche Wallets hier liegen.
 import * as V from './vault.js?v=2';
-import * as W from './wallet.js?v=18';
+import * as W from './wallet.js?v=19';
 import * as K from './kit.js?v=6';
 
 let X = null;   // Helfer aus app.js
@@ -59,7 +59,7 @@ async function askSum(w, c, n) {
   if (had && Date.now() - had.at < 30000) return;
   try {
     const p = (await X.loadParams()).chains.find((x) => x.chain === chain), a = W.addressesOf({ words: w.words, n }, [p], [n])[0][chain];
-    const r = await X.api('/api/wallets', { addrs: { [chain]: { legacy: a.legacy, nested: a.nested, native: a.native } } });
+    const r = await X.api('/api/wallets', { addrs: { [chain]: { legacy: a.legacy, nested: a.nested, native: a.native, pq: a.pq } } });
     c.sums.set(k, { v: r.wallets?.find((x) => x.chain === chain)?.total ?? null, at: Date.now() });
   } catch { if (!had) c.sums.set(k, { v: null, at: 0 }); }
 }
@@ -282,7 +282,7 @@ export function own(el, input, chain, type = '') {
   if (!list(chain, type, show)) el.replaceChildren();
 }
 /** Die anderen eigenen Accounts auf dieser Kette, erst die des offenen Wallets, dann die der anderen: `show([{address, t}])` nach jedem
- *  Schritt. `type`: legacy, nested, native oder mweb (sonst der, der im Wallet gewaehlt ist). false: es gibt keine */
+ *  Schritt. `type`: legacy, nested, native, pq oder mweb (sonst der, der im Wallet gewaehlt ist). false: es gibt keine */
 export function list(chain, type, show) {
   const who = X.pot(), l = V.wallets(), to = [];
   if (!who || (l.length < 2 && !top())) return false;
@@ -362,7 +362,7 @@ async function search() {
 /** Liegt auf Account `n` etwas? -> {hit, seen: die Ketten, die eine Antwort gaben} */
 async function onAccount(who, n, cs) {
   const all = W.addressesOf(who, cs, [n])[0], seen = new Set();
-  const r = await X.api('/api/wallets', { addrs: Object.fromEntries(cs.map(({ chain: c }) => [c, { legacy: all[c].legacy, nested: all[c].nested, native: all[c].native }])) });
+  const r = await X.api('/api/wallets', { addrs: Object.fromEntries(cs.map(({ chain: c }) => [c, { legacy: all[c].legacy, nested: all[c].nested, native: all[c].native, pq: all[c].pq }])) });
   let hit = false;
   for (const { chain } of cs) {
     const l = r.wallets?.find((x) => x.chain === chain)?.addresses || [];

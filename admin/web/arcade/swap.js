@@ -13,9 +13,9 @@
 // Seit 2026-12-26 (Website-Plan, Paket 2): vor dem Sperren wird alles geprueft, auch das KOT fuer die Annahme; eine Karte nennt beide
 // Gebuehren (vorbelegt mit dem Vorschlag fuer den naechsten Block, aenderbar). Der letzte Stand bleibt stehen, bis der neue da ist.
 import * as C from './crypto.js?v=18';
-import * as W from './wallet.js?v=18';
+import * as W from './wallet.js?v=19';
 import * as K from './kit.js?v=6';
-import * as PT from './parts.js?v=3';
+import * as PT from './parts.js?v=4';
 
 // Hilfen aus app.js (setup); fuer den Tausch besonders: mine() (mb_owner des Kontos), loadMine(), name() (der eigene Name), names() (einen holen), link(Kasten)
 // ("Link now"), linking() (es wartet auf seinen Block), freeCoins() (Faucet -> "0.1 KOT"), typeName
@@ -164,11 +164,11 @@ function payTo(net) {
   const script = type === 'native' ? cat(Uint8Array.of(0x00, 0x14), key.h160) : cat(Uint8Array.of(0x76, 0xa9, 0x14), key.h160, Uint8Array.of(0x88, 0xac));
   return { address, script: hex(script) };
 }
-// Woher eine Sperre bezahlt wird: die eigene Adresse auf der Kette mit dem meisten bestaetigten Guthaben
+// Woher eine Sperre bezahlt wird: die eigene Adresse auf der Kette mit dem meisten bestaetigten Guthaben (Kotia: nur Classic)
 function payFrom(net, need) {
   const w = (X.wallets()?.wallets || []).find((x) => x.chain === net);
   const c = params(net);
-  const list = (w?.addresses || []).filter((a) => W.typesOf(c).includes(a.type) && a.confirmed != null).sort((a, b) => b.confirmed - a.confirmed);
+  const list = (w?.addresses || []).filter((a) => W.typesOf(c).includes(a.type) && a.type !== 'pq' && a.confirmed != null).sort((a, b) => b.confirmed - a.confirmed);
   const a = list[0];
   if (!a) throw new Error(`Your coins on ${chainOf(net).name} cannot be read right now. Nothing was locked, please try again in a minute.`);
   if (a.confirmed < need) throw new Error(`Not enough confirmed coins on ${chainOf(net).name}: you need ${coins(need)} ${chainOf(net).unit} plus the fee on one address.`);
@@ -853,7 +853,7 @@ function giveNow() {
  *  -> {sats, type, more: anderswo liegt mehr} oder null */
 function funds(net) {
   const w = (X.wallets()?.wallets || []).find((x) => x.chain === net), at = net === ACC ? '' : linkedOn(net), type = segwit(net) ? 'native' : 'legacy';
-  const l = (w?.addresses || []).filter((a) => a.confirmed != null), a = l.find((x) => (at ? x.address === at : x.type === type));
+  const l = (w?.addresses || []).filter((a) => a.confirmed != null && a.type !== 'pq'), a = l.find((x) => (at ? x.address === at : x.type === type));
   return a ? { sats: Number(a.confirmed), type: a.type, more: l.some((x) => x !== a && Number(x.confirmed) > Number(a.confirmed)) } : null;
 }
 /** Das Formular wird je Coin einmal gebaut und bleibt; nur was darueber und darunter steht, zieht mit */
@@ -897,7 +897,7 @@ function drawNew(el) {
     const paint = () => {
       let each = '', a = 0n;
       try { a = K.sats(n.value); const b = K.sats(m.value); if (a > 0n && b > 0n) each = `${PT.each(b, a, 8, U(d.y))} for each ${U(give)}`; } catch { /* noch keine Zahl */ }
-      const f = funds(give), of = q('#nwof'), over = f && a > BigInt(f.sats), text = !f ? '' : `${over ? 'More than you have there:' : 'of'} ${coins(f.sats)} ${U(give)}${f.more ? ` on your ${X.typeName(f.type)} address, the one linked to your name` : ''}`;
+      const f = funds(give), of = q('#nwof'), over = f && a > BigInt(f.sats), text = !f ? '' : `${over ? 'More than you have there:' : 'of'} ${coins(f.sats)} ${U(give)}${f.more ? ` on your ${X.typeName(f.type, give)} address, the one linked to your name` : ''}`;
       if (of.textContent !== text) of.textContent = text;
       of.classList.toggle('bad', !!over); of.classList.toggle('muted', !over);
       q('#nweach').textContent = each;

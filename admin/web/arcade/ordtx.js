@@ -291,6 +291,7 @@ export function scriptOf(c, addr) {
   if (b && b.length === 21) {
     if (b[0] === c.pkh) return hex(cat(Uint8Array.of(0x76, 0xa9, 0x14), b.subarray(1), Uint8Array.of(0x88, 0xac)));
     if (b[0] === c.p2sh) return hex(cat(Uint8Array.of(0xa9, 0x14), b.subarray(1), Uint8Array.of(0x87)));
+    if (b[0] === c.pq) return hex(cat(Uint8Array.of(0x14), b.subarray(1), Uint8Array.of(0xb3)));   // Kotias Quantum Q: <20 Bytes> OP_NOP4
   }
   throw new Error('This is not an address of this chain.');
 }

@@ -3,7 +3,7 @@
 // Herkunft wie die Arcade: was von der Kette kommt, geht nur durch esc() in die Seite, nie als HTML.
 import * as TD from '/tokdata.js?v=2';
 import { back } from '/back.js?v=1';
-import * as X from '/omni-explorer/common.js?v=1';
+import * as X from '/omni-explorer/common.js?v=2';
 
 const BASE = '/omni-explorer';
 const NETS = {

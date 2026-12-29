@@ -2,8 +2,8 @@
 // dieselbe Adresse zurueck, je Transaktion bleibt ein Coin. Die Box baut die Pakete (/api/chainmerge), diese Seite prueft
 // jedes gegen die eigene Adresse, signiert, misst die Groesse und rechnet daraus die Gebuehr; gesendet wird erst nach EINER
 // Bestaetigung fuer alle zusammen, ueber /api/chainsend. Coins mit Inscription oder Runes und unreife bleiben liegen.
-import * as W from './wallet.js?v=18';
-import * as T from './ordtx.js?v=4';
+import * as W from './wallet.js?v=19';
+import * as T from './ordtx.js?v=5';
 import * as K from './kit.js?v=6';
 
 let X = null;   // Helfer aus app.js (api, esc, pep, msg, toast, confirmCard, unlock, acct, many, chainParams, setBusy, changed)
@@ -28,7 +28,7 @@ export function toggle(el, at) {
 export function leave(el, id = '') { if (el && !el.dataset.busy && el.dataset.id !== id) { el.replaceChildren(); el.dataset.id = ''; } }
 
 function form(el, at) {
-  el.innerHTML = `<div id="mgin"><p class="muted small">All free coins of this address become one coin on the same address (very many: one per transaction). Your balance only drops by the fee. It is not urgent, so a lower fee is fine too.</p>
+  el.innerHTML = `<div id="mgin"><p class="muted small">All free coins of this address become one coin on the same address (${at.type === 'pq' ? 'one per transaction, and at most 26 coins fit into each' : 'very many: one per transaction'}). Your balance only drops by the fee. It is not urgent, so a lower fee is fine too.</p>
     <div id="mgfeel"></div><div class="row"><button type="button" id="mggo">Next</button><button type="button" class="link" id="mgno">Cancel</button></div></div>`;
   const box = el.firstElementChild, q = (s) => box.querySelector(s), go = q('#mggo');
   const f = K.feeLine(q('#mgfeel'), { id: 'mgfee', chain: at.chain });
@@ -64,7 +64,7 @@ export function check(packs, script, held) {
 const breathe = () => new Promise((r) => setTimeout(r, 0));
 /** Gebuehr fuer die gemessene Groesse. Eine Signatur ist mal ein Byte laenger, mal kuerzer: bei Hunderten Eingaengen braucht
  *  es einen kleinen Rand, sonst liegt die naechste Signatur knapp unter dem Satz (unter dem Mindestsatz nimmt sie keiner) */
-export const feeOf = (vsize, inputs, rate, kind) => Math.ceil((vsize + Math.ceil(3 * Math.sqrt(inputs)) / (kind === 'legacy' ? 1 : 4)) * rate) + 1;
+export const feeOf = (vsize, inputs, rate, kind) => Math.ceil((vsize + Math.ceil(3 * Math.sqrt(inputs)) / (kind === 'legacy' || kind === 'pq' ? 1 : 4)) * rate) + 1;
 
 /** `fee`: {rate, level}; `took(rate)`: die Gebuehr wurde in der Karte geaendert -> true, wenn alles gesendet ist */
 async function merge(box, at, fee, took) {

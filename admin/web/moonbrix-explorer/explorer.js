@@ -5,7 +5,7 @@
 // Herkunft, immer einzeln gestartet.
 import * as TD from '/tokdata.js?v=2';
 import { back } from '/back.js?v=1';
-import * as X from '/omni-explorer/common.js?v=1';
+import * as X from '/omni-explorer/common.js?v=2';
 
 const BASE = '/moonbrix-explorer';
 // Eine Kette erscheint erst, wenn MoonBrix dort aktiviert ist: welche das sind, sagt der Dienst (/api/status)

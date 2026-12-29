@@ -630,13 +630,16 @@ fn spends(x: &Ctx, t: &Tx) -> Vec<Value> {
     }
 }
 
-/// Adresse eines Ausgabe-Skripts (P2PKH, P2SH; SegWit auf Ketten mit bech32)
+/// Adresse eines Ausgabe-Skripts (P2PKH, P2SH; SegWit auf Ketten mit bech32; Quantum Q auf Kotia)
 pub(crate) fn address_of(p: &ChainParams, s: &[u8]) -> Option<String> {
     if s.len() == 25 && s[0] == 0x76 && s[1] == 0xa9 && s[2] == 20 && s[23] == 0x88 && s[24] == 0xac {
         return Some(crate::b58check(p.p2pkh_version, &s[3..23]));
     }
     if s.len() == 23 && s[0] == 0xa9 && s[1] == 20 && s[22] == 0x87 {
         return Some(crate::b58check(p.p2sh_version, &s[2..22]));
+    }
+    if let (Some("pq"), Some(v)) = (crate::wallets::kind_of(s), crate::wallets::pq_version(p)) {
+        return Some(crate::b58check(v, &s[1..21]));
     }
     let hrp = p.bech32_hrp?;
     if s.len() >= 4 && s.len() <= 42 && (s[0] == 0 || (0x51..=0x60).contains(&s[0])) && s[1] as usize == s.len() - 2 {
@@ -701,8 +704,27 @@ fn last_push(s: &[u8]) -> Option<&[u8]> {
     last
 }
 
-/// Wer eine Eingabe ausgibt, aus ihr selbst (ohne die Vor-Transaktion): P2PKH, P2WPKH, P2SH (auch P2SH-P2WPKH)
+/// Eine Eingabe von Kotias Quantum Q: acht Stuecke, vorn der Schluessel in dreien, dahinter die Unterschrift in fuenfen -> der Schluessel
+fn pq_key(s: &[u8]) -> Option<Vec<u8>> {
+    let (mut key, mut at) = (Vec::with_capacity(1312), 0);
+    for (n, len) in [520usize, 520, 272, 520, 520, 520, 520, 340].into_iter().enumerate() {
+        if s.get(at..at + 3)? != [77, (len & 255) as u8, (len >> 8) as u8] {
+            return None;
+        }
+        let part = s.get(at + 3..at + 3 + len)?;
+        if n < 3 {
+            key.extend_from_slice(part);
+        }
+        at += 3 + len;
+    }
+    (at == s.len()).then_some(key)
+}
+
+/// Wer eine Eingabe ausgibt, aus ihr selbst (ohne die Vor-Transaktion): P2PKH, P2WPKH, P2SH (auch P2SH-P2WPKH), Quantum Q
 pub(crate) fn input_address(p: &ChainParams, i: &arcade_chain::tx::TxIn) -> Option<String> {
+    if let Some((v, key)) = crate::wallets::pq_version(p).zip(pq_key(&i.script_sig)) {
+        return Some(crate::b58check(v, &crate::hash160(&key)));
+    }
     if i.script_sig.is_empty() && i.witness.len() == 2 && i.witness[1].len() == 33 {
         return p.bech32_hrp.map(|hrp| segwit_encode(hrp, 0, &crate::hash160(&i.witness[1])));
     }
@@ -950,6 +972,35 @@ mod tests {
         assert_eq!(pct_decode("%7B%22chain%22%3A%22peptest%22%2C%22id%22%3A%221567902%22%7D"), r#"{"chain":"peptest","id":"1567902"}"#);
         assert_eq!(pct_decode("a%2"), "a%2");
         assert_eq!(pct_decode("%"), "%");
+    }
+
+    /// Quantum Q auf Kotia: die Adresse steht im Ausgang und laesst sich aus der Eingabe lesen (Schluessel in drei Stuecken, Unterschrift in fuenf)
+    #[test]
+    fn quantum_q_is_read_from_both_sides() {
+        let p = crate::wallets::params("kot").unwrap();
+        let key: Vec<u8> = (0..1312u32).map(|n| (n * 7 % 251) as u8).collect();
+        let a = crate::b58check(58, &crate::hash160(&key));
+        assert!(a.starts_with('Q'), "{a}");
+        let out = hex::decode(crate::wallets::script_to(p, &a).unwrap()).unwrap();
+        assert_eq!((address_of(p, &out), shown_address(p, &out)), (Some(a.clone()), Some(a.clone())));
+        let push = |d: &[u8]| [&[77, (d.len() & 255) as u8, (d.len() >> 8) as u8][..], d].concat();
+        let script: Vec<u8> = key.chunks(520).chain(vec![9u8; 2420].chunks(520)).flat_map(push).collect();
+        assert_eq!(script.len() as u64 + 32 + 4 + 3 + 4, crate::wallets::PQ_IN);
+        let txin = |s: &[u8]| arcade_chain::tx::TxIn { script_sig: s.to_vec(), ..blank_in() };
+        assert_eq!(input_address(p, &txin(&script)), Some(a.clone()));
+        // ein Byte weniger, eins mehr oder ein anderes erstes Stueck: keine solche Eingabe
+        for s in [&script[..script.len() - 1], &[&script[..], &[0]].concat(), &script[523..]] {
+            assert_ne!(input_address(p, &txin(s)), Some(a.clone()));
+        }
+        // auf anderen Ketten bedeutet beides nichts
+        let ltc = crate::wallets::params("ltctest").unwrap();
+        assert_eq!(address_of(ltc, &out), None);
+        assert_ne!(input_address(ltc, &txin(&script)), Some(a));
+    }
+
+    fn blank_in() -> arcade_chain::tx::TxIn {
+        let raw = hex::decode(format!("0100000001{}00000000000000000001{}00000000", "11".repeat(32), "000000000000000000")).unwrap();
+        arcade_chain::Tx::parse_with(&raw, &crate::wallets::params("ltctest").unwrap().format).unwrap().inputs.remove(0)
     }
 
     #[test]

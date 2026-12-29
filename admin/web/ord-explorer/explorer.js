@@ -5,7 +5,7 @@
 // Herkunft und wird, wie Video, Ton und 3D, immer einzeln gestartet.
 import * as BM from '/blockmap.js';
 import { back } from '/back.js?v=1';
-import * as X from '/omni-explorer/common.js?v=1';
+import * as X from '/omni-explorer/common.js?v=2';
 
 const BASE = '/ord-explorer';
 const NETS = {

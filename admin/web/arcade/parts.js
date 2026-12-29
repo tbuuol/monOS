@@ -3,11 +3,11 @@
 // In der Mitte steht, was man hat, als Kacheln oder Zeilen; rechts das Angeklickte mit seinen Knoepfen, alles schon ausgefuellt. Ist nichts
 // angeklickt, steht dort "New …". Halb Ausgefuelltes bleibt je Stelle liegen (Entwurf, nur in diesem Tab). Jedes Formular hat denselben Fuss:
 // eine Gebuehrenzeile mit der Summe des ganzen Vorhabens, einen Knopf und eine Karte (steps.js).
-import * as T from './ordtx.js?v=4';
+import * as T from './ordtx.js?v=5';
 import * as MB from './moonbrix.js?v=10';
 import * as K from './kit.js?v=6';
-import * as PY from './pay.js?v=6';
-import * as ST from './steps.js?v=3';
+import * as PY from './pay.js?v=7';
+import * as ST from './steps.js?v=4';
 
 // Helfer aus app.js: {api, esc, msg, toast, panel, unlock, loadParams, chainParams, acct, mb, splitName, p2pkhScript, txLink, nameOf(Adresse) -> "Account 2"}
 let X = null;
@@ -342,7 +342,8 @@ const bad = (why) => ({ why, bad: true });
 function plain(net, r, { types, only, fits, odd } = {}) {
   const f = r.fits.find((x) => x.chain === net && !x.mweb);
   if (!f) return bad(r.fits.some((x) => x.mweb) ? 'This is an MWEB address: only coins can go there.' : `This is a ${r.fits.map((x) => x.name).join(' or ')} address. Here it must be one on ${ST.nameOf(net)}.`);
-  const type = net === 'kot' ? 'legacy' : typeOf(cpOf(net), f.addr), mine = X.nameOf(f.addr);
+  const type = typeOf(cpOf(net), f.addr), mine = X.nameOf(f.addr);
+  if (net === 'kot' && type !== 'legacy') return bad('MoonBrix things can only be on Classic addresses of Kotia (they begin with K). On this one nobody could use them.');
   if (types && !types.includes(type)) return bad(only);
   return { address: f.addr, type, say: mine ? `Your ${mine} ✓` : `Valid ${ST.nameOf(net)} address ✓`, fine: true, ...(net !== 'kot' && fits && !fits.includes(type) ? { warn: odd(mine) } : {}) };
 }

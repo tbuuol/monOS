@@ -9,14 +9,14 @@
 // Was hinausgeht, steht vorher in der Activity (activity.js).
 import * as K from './kit.js?v=6';
 import * as C from './crypto.js?v=18';
-import * as W from './wallet.js?v=18';
-import * as OT from './ordtx.js?v=4';
+import * as W from './wallet.js?v=19';
+import * as OT from './ordtx.js?v=5';
 import * as MW from './mweb.js?v=17';
 import * as H from './activity.js?v=5';
 import { parseAddress } from './mwebtx.js?v=4';
 
-// Helfer aus app.js: {api, esc, pep, putHtml, msg, toast, busy, unlock, loadParams, dustFor, mb, splitName, typeName,
-// pot, chain, type, chains() -> /api/chainparams, row(Kette) -> ihre Zeile aus /api/wallets, addrs(Kette) -> {legacy, nested, native},
+// Helfer aus app.js: {api, esc, pep, putHtml, msg, toast, busy, unlock, loadParams, dustFor, mb, splitName, typeName(Typ, Kette), setType(Typ),
+// pot, chain, type, chains() -> /api/chainparams, row(Kette) -> ihre Zeile aus /api/wallets, addrs(Kette) -> {legacy, nested, native, pq},
 // nameOf(Adresse) -> "Account 2", accounts(Kette, Typ, zeigen), many() -> hat das Wallet mehrere Accounts, whose(Kette, Adresse) -> Nummer
 // des eigenen Accounts oder null, people(Kette) -> [{t, to}], go({chain, to, amount}), write(Name) -> Funktion oder null, copy, isArc,
 // setBusy, working, sent}
@@ -101,6 +101,14 @@ export function lookup(chain, name) {
   return run;
 }
 const names = (l) => (l.length < 2 ? l.join('') : `${l.slice(0, -1).join(', ')} or ${l.at(-1)}`);
+/** Kotias Q-Adressen und Nested auf Litecoin testnet fangen gleich an. Eine eigene von dort erkennt die Seite, bei einer fremden sieht es niemand.
+ *  -> Satz, wenn sie auf der anderen Kette einem selbst gehoert und hier nicht, sonst '' */
+async function alike(chain, fits) {
+  const pair = [HOME, 'ltctest'], there = pair.includes(chain) && fits.find((x) => x.chain !== chain && pair.includes(x.chain) && !x.mweb && !x.old);
+  if (!there || await X.whose(there.chain, there.addr) === null || await X.whose(chain, there.addr) !== null) return '';
+  return chain === HOME ? `This is your own Nested SegWit address on ${called('ltctest')}. It only looks like a Quantum Q address: on ${called(HOME)} nobody could use coins sent to it.`
+    : `This is your own Quantum Q address on ${called(HOME)}. It only looks like an address of ${called(chain)}: nobody could use coins sent to it there.`;
+}
 /** Wohin geht es auf dieser Kette? -> {address, name, on: wo der Name wohnt, mweb, old, say, warn}, oder ohne Adresse {why, bad, to: andere
  *  Ketten, auf die es passt, ask: dieser Name hat hier noch keine Adresse} */
 export async function find(chain, type, r) {
@@ -108,6 +116,8 @@ export async function find(chain, type, r) {
   if (r.kind === 'addr') {
     const f = r.fits.find((x) => x.chain === chain), mine = f && X.nameOf(f.addr);
     if (!f) return { why: `This is a ${names(r.fits.map((x) => x.name))} address.`, to: r.fits.map((x) => x.chain) };
+    const lost = await alike(chain, r.fits);
+    if (lost) return { why: lost, bad: true };
     const say = f.old ? `Same address in the usual form: ${short(f.addr)}. An address with ${r.t[0]}… can also be meant for Bitcoin.`
       : f.mweb ? (type === 'mweb' ? 'Stays on MWEB: amount and addresses are private.' : 'Goes to MWEB: from there on it is private.')
       : type === 'mweb' ? `Leaves MWEB: visible to everyone, and spendable there after ${K.blocks(6, chain)}.` : mine ? `Your ${mine} ✓` : `Valid ${called(chain)} address ✓`;
@@ -138,9 +148,13 @@ export async function twins(chain, name) {
 }
 
 // ------------------------------------------------------------------ Wie viel ist da
-/** {known, own, more, can, why}: own auf der gewaehlten Adresse, more auf den anderen dieses Accounts (nie MWEB); beide mit eigenem Wechselgeld */
+/** Hilft `other` aus, wenn auf `type` zu wenig liegt? Auf Kotia zahlt Quantum Q nie fuer Classic, sein Geld bleibt auf Q (Nutzer 2026-12-29); Classic hilft Q */
+const helps = (type, other) => other !== type && other !== 'pq';
+/** {known, own, more, can, why, pq}: own auf der gewaehlten Adresse, more auf den anderen dieses Accounts, die aushelfen (nie MWEB); beide mit eigenem
+ *  Wechselgeld. pq: was auf Quantum Q liegt und hier nicht mitzaehlt */
 export function room(chain, type) {
-  const no = (why, known = false) => ({ known, own: 0n, more: 0n, full: 0n, waits: 0n, can: false, why });
+  let pq = 0n;
+  const no = (why, known = false) => ({ known, own: 0n, more: 0n, full: 0n, waits: 0n, can: false, why, pq });
   if (type === 'mweb') {
     const s = MW.summary(chain);
     if (!s?.ready) return no(s?.needs ? 'Read your MWEB coins first: “Scan now” in the wallet.' : 'Reading your MWEB coins …');
@@ -150,8 +164,10 @@ export function room(chain, type) {
   if (!a) return no('Loading your balance …');
   // `change`: eigenes Wechselgeld, das schon vor seinem Block wieder hinaus darf (sagt die Box), nur nicht mit "All"; `wait`: der Rest wartet auf den Block
   const way = H.onWay(chain, a.address), change = a.change || 0, wait = Math.max(0, (a.unconfirmed || 0) - change - way);
-  const own = BigInt((a.confirmed || 0) + change), more = BigInt(list.filter((x) => x !== a && x.ready).reduce((s, x) => s + (x.confirmed || 0) + (x.change || 0), 0));
-  if (a.ready && own + more > 0n) return { known: true, own, more, full: BigInt(a.confirmed || 0), waits: BigInt(change), can: true, why: '' };
+  const sum = (is) => BigInt(list.filter((x) => x !== a && x.ready && is(x)).reduce((s, x) => s + (x.confirmed || 0) + (x.change || 0), 0));
+  const own = BigInt((a.confirmed || 0) + change), more = sum((x) => helps(type, x.type));
+  pq = sum((x) => x.type === 'pq');
+  if (a.ready && own + more > 0n) return { known: true, own, more, full: BigInt(a.confirmed || 0), waits: BigInt(change), can: true, why: '', pq };
   // der Grund, warum gerade nichts geht (K2: antwortet der Knoten nicht, steht hier sein Satz und nicht "no balance")
   const why = a.error || (!a.ready && a.confirmed ? 'Sending works again once the index is at most 6 blocks behind.' : !a.ready && a.status)
     || (way ? `${amt(way)} ${u} on the way. You can send them after the ${K.nextBlock(chain)}.`
@@ -162,7 +178,7 @@ export function room(chain, type) {
   return no(why, a.confirmed != null);
 }
 /** Die anderen eigenen Adressen dieses Accounts, die billigste Form zuerst; auch leere, denn ihr Wechselgeld darf mit */
-const others = (chain, type) => ['native', 'nested', 'legacy'].filter((t) => t !== type).map((t) => (X.row(chain)?.addresses || []).find((x) => x.type === t && x.ready)?.address).filter(Boolean);
+const others = (chain, type) => ['native', 'nested', 'legacy'].filter((t) => helps(type, t)).map((t) => (X.row(chain)?.addresses || []).find((x) => x.type === t && x.ready)?.address).filter(Boolean);
 
 // ------------------------------------------------------------------ Bauen
 const wrong = (text) => Object.assign(new Error(text), { input: true });   // gehoert ans Feld, nicht in die Meldungen
@@ -195,7 +211,7 @@ async function fromCoins(o, note, light) {
   if (!keys[from]) throw new Error('This address does not match your words – nothing sent.');
   const one = (tx) => tx.inputs.every((i) => !i.address || i.address === from);
   const sign = (x) => {
-    if (light && x.tx.inputs.length > MANY) throw Object.assign(new Error('Too many coins to build this on the side.'), { heavy: true });
+    if (light && x.tx.inputs.reduce((n, i) => n + (i.kind === 'pq' ? 10 : 1), 0) > MANY) throw Object.assign(new Error('Too many coins to build this on the side.'), { heavy: true });
     return one(x.tx) ? W.signMeasured(x.tx, keys[from].key, x.kind) : W.signInputs(x.tx, keys);
   };
   const offerOf = (q) => X.api('/api/chainpay', { chain, from, ...q }).catch((err) => { throw err.status === 400 ? wrong(err.message) : err; });
@@ -306,15 +322,20 @@ export function toField(el, o) {
   if (o.type) X.accounts(chain, o.type, (l) => { if (!here()) return; mine = l; chips(); if (target?.fine && !target.name) check(0); });
   return { input, target: () => target, found, check, typed, missing(why) { if (!input.value.trim()) tell({ why, bad: true }); input.focus(); } };
 }
-/** `k`: Vorsilbe der Felder; `d`: der Entwurf; `box`: wo die Karte erscheint; `fixed`: der Empfaenger steht fest ({address, mweb, label}: man selbst, nach
- *  MWEB oder zurueck; mit `person` jemand, dessen Karte offen ist, wie `find` ihn nennt); `done(gesendet)`: danach */
-function form(el, { k, chain, type, d, box, fixed = null, done }) {
+/** `k`: Vorsilbe der Felder; `d`: der Entwurf; `box`: wo die Karte erscheint; `fixed`: der Empfaenger steht fest ({address, mweb, label, way}: man selbst auf
+ *  einem anderen Adresstyp, `way` sagt wohin, z. B. "to MWEB", mit `alone` nur mit dem, was hier liegt; mit `person` jemand, dessen Karte offen ist, wie
+ *  `find` ihn nennt); `fromQ()`: von Quantum Q bezahlen, wenn das Geld dort liegt; `done(gesendet)`: danach */
+function form(el, { k, chain, type, d, box, fixed = null, fromQ = null, done }) {
+  const nameOf = (t) => X.typeName(t, chain);
+  /** Was hier zaehlt (room) */
+  const space = () => { const r = room(chain, type); return fixed?.alone ? { ...r, more: 0n, can: r.can && r.own > 0n } : r; };
   const who = X.pot(), u = unit(chain), at = `${who?.n || 0} ${type}`, q = (s) => el.querySelector(`#${k}${s}`), move = !!fixed && !fixed.person;
-  const several = W.typesOf(info(chain) || {}).length > 1, on = several || type === 'mweb' ? ` on ${X.typeName(type)}` : '';
+  const several = W.typesOf(info(chain) || {}).length > 1, on = several || type === 'mweb' ? ` on ${nameOf(type)}` : '';
+  const rest = type === 'pq' ? `your ${nameOf('legacy')} address` : 'your other addresses';
   if (d.all && d.allAt !== at) d.all = false;   // "All" meint die Coins dieser Adresse, nicht die der naechsten
   el.innerHTML = `${fixed ? '' : `<div id="${k}tof"></div>`}
     <label for="${k}am">Amount${u ? ` (${e(u)})` : ''}</label><div class="inrow"><input id="${k}am" inputmode="decimal" autocomplete="off" enterkeyhint="go"><button type="button" class="alt sm" id="${k}all" aria-pressed="false">All</button></div>
-    <p class="muted small amof" id="${k}of" aria-live="polite"></p>
+    <p class="muted small amof" id="${k}of" aria-live="polite"></p><p class="hidden" id="${k}fromq"><button type="button" class="link"></button></p>
     <div id="${k}feel"></div>
     <div class="row"><button type="button" id="${k}send">Next</button>${fixed ? `<button type="button" class="link" id="${k}no">Cancel</button>` : ''}</div>
     <p class="muted small hidden" id="${k}why"></p>`;
@@ -323,7 +344,7 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
   let to = null;                  // das Feld fuer den Empfaenger; steht er fest, keins
   const target = () => (fixed?.person ? fixed : to?.target() || null);
   let bad = '', badAt = '', fee = null;   // was am Betrag nicht stimmt, und bei welchem Guthaben
-  const have = () => { const r = room(chain, type); return `${r.own} ${r.more}`; };
+  const have = () => { const r = space(); return `${r.own} ${r.more}`; };
   const self = {}, here = () => el.isConnected && forms.get(el) === self;
   forms.set(el, self);
   fee = K.feeLine(q('feel'), { id: `${k}fee`, chain, value: d.fee, changed: (v) => { d.fee = v; soon(); } });
@@ -338,7 +359,7 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
   }
   const amount = () => {
     if (d.all) {
-      const r = room(chain, type);
+      const r = space();
       if (r.full <= 0n && r.waits > 0n) throw new Error(`${amt(r.waits)} ${u} wait for the ${K.nextBlock(chain)}. “All” takes them after it.`);
       return 0n;
     }
@@ -348,32 +369,35 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
   /** Unter dem Betrag: wie viel da ist; rot, wenn es nicht reicht oder etwas nicht stimmt (`bad`) */
   function line(why = '') {
     if (why) { bad = why; badAt = have(); }
-    const r = room(chain, type), n = K.num(am.value);
+    const r = space(), n = K.num(am.value);
     let v = null, t = bad;
     if (!d.all && n.v) try { v = K.sats(n.v); } catch { /* zu viele Stellen: das sagt "Next" */ }
     const over = !bad && r.known && v !== null && v > r.own + r.more;
-    if (over) t = `More than you have: ${amt(r.own + r.more)} ${u}`;
-    else if (!t && r.known) t = d.all ? [r.full > 0n ? `all ${amt(r.full)} ${u}${on}, minus the fee` : '', r.waits > 0n ? `${amt(r.waits)} ${u} wait for the ${K.nextBlock(chain)}` : ''].filter(Boolean).join(' · ') : v !== null && v > r.own ? r.own > 0n ? `${amt(r.own)} ${u}${on}, the rest comes from your other addresses` : `nothing${on}: it comes from your other addresses` : `of ${amt(r.own)} ${u}${on}`;
+    if (over) t = `More than you have${r.pq > 0n || fixed?.alone ? on : ''}: ${amt(r.own + r.more)} ${u}`;
+    else if (!t && r.known) t = d.all ? [r.full > 0n ? `all ${amt(r.full)} ${u}${on}, minus the fee` : '', r.waits > 0n ? `${amt(r.waits)} ${u} wait for the ${K.nextBlock(chain)}` : ''].filter(Boolean).join(' · ') : v !== null && v > r.own ? r.own > 0n ? `${amt(r.own)} ${u}${on}, the rest comes from ${rest}` : `nothing${on}: it comes from ${rest}` : `of ${amt(r.own)} ${u}${on}`;
     const p = q('of');
     p.textContent = t; p.classList.toggle('bad', !!bad || over); p.classList.toggle('muted', !bad && !over);
+    // Classic reicht nicht, und auf Quantum Q liegt etwas: von dort zahlt man nur, wenn man es selbst waehlt
+    const h = q('fromq'), s = fromQ && r.pq > 0n && (!r.can || over || /^Not enough /.test(bad)) ? `${amt(r.pq)} ${u} on ${nameOf('pq')} – pay from there` : '';
+    h.classList.toggle('hidden', !s); if (h.firstChild.textContent !== s) h.firstChild.textContent = s;
   }
 
   // ---- bauen
   function order() {
     const whom = fixed || target();
-    return { chain, type, who, to: whom.address, mweb: !!whom.mweb, all: d.all, want: amount(), rate: fee.rate(), from: X.addrs(chain)?.[type] || '', also: d.all || type === 'mweb' ? [] : others(chain, type) };
+    return { chain, type, who, to: whom.address, mweb: !!whom.mweb, all: d.all, want: amount(), rate: fee.rate(), from: X.addrs(chain)?.[type] || '', also: d.all || type === 'mweb' || fixed?.alone ? [] : others(chain, type) };
   }
-  const keyOf = (o) => { const r = room(chain, type); return JSON.stringify([o.to, o.all, String(o.want), o.rate, o.from, o.also, String(r.own), String(r.more)]); };
+  const keyOf = (o) => { const r = space(); return JSON.stringify([o.to, o.all, String(o.want), o.rate, o.from, o.also, String(r.own), String(r.more)]); };
   function soon() {
     clearTimeout(timer);
     if (!(fixed || target()?.address) || (!d.all && !am.value.trim())) fee?.quote('');
     timer = setTimeout(quote, 700);
   }
   async function quote() {
-    if (!here() || X.working() || !(fixed || target()?.address) || !room(chain, type).can) return;
+    if (!here() || X.working() || !(fixed || target()?.address) || !space().can) return;
     let o;
     try { o = order(); } catch { return fee.quote(''); }
-    const key = keyOf(o), r = room(chain, type);
+    const key = keyOf(o), r = space();
     if (!o.all && r.known && o.want > r.own + r.more) return fee.quote('');   // mehr als da ist: das steht schon am Feld
     if (job?.key === key && Date.now() - job.at < 50e3) return;
     const j = job = { key, at: Date.now(), run: build(o, { light: true }) };
@@ -387,17 +411,17 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
 
   // ---- fragen und senden
   function ask(p, level) {
-    const t = target(), all = p.all ? 'all: ' : '', from = p.used?.length ? p.used : [], names = from.map((x) => `${X.typeName(x.kind)} ${amt(x.sats)} ${u}`);
+    const t = target(), all = p.all ? 'all: ' : '', from = p.used?.length ? p.used : [], names = from.map((x) => `${nameOf(x.kind)} ${amt(x.sats)} ${u}`);
     const whom = fixed ? fixed.label : t.name || X.nameOf(p.to) || short(p.to);
-    const late = room(chain, type).waits, stay = [p.all && late > 0n ? `${amt(late)} ${u} that wait for the ${K.nextBlock(chain)}` : '', p.left ? `${p.left} small coins (too many for one transaction)` : '', p.heldCoins ? `${amt(p.held)} ${u} in ${p.heldCoins} coin${p.heldCoins === 1 ? '' : 's'} with ${p.heldWhat || 'an inscription'}` : '', p.unchecked ? `${p.unchecked} coin${p.unchecked === 1 ? '' : 's'} not checked for inscriptions yet` : ''].filter(Boolean).join(', ');
-    return K.card(box, move ? `Move ${all}${amt(p.amount)} ${u} ${fixed.mweb ? 'to MWEB' : 'out of MWEB'}?` : `Send ${all}${amt(p.amount)} ${u} to ${whom}?`,
+    const late = space().waits, stay = [p.all && late > 0n ? `${amt(late)} ${u} that wait for the ${K.nextBlock(chain)}` : '', p.left ? `${p.left} small coins (too many for one transaction)` : '', p.heldCoins ? `${amt(p.held)} ${u} in ${p.heldCoins} coin${p.heldCoins === 1 ? '' : 's'} with ${p.heldWhat || 'an inscription'}` : '', p.unchecked ? `${p.unchecked} coin${p.unchecked === 1 ? '' : 's'} not checked for inscriptions yet` : ''].filter(Boolean).join(', ');
+    return K.card(box, move ? `Move ${all}${amt(p.amount)} ${u} ${fixed.way}?` : `Send ${all}${amt(p.amount)} ${u} to ${whom}?`,
       [['To', move ? fixed.label : t.name ? `${t.name} (name on ${t.on})` : p.to], ['Amount', `${amt(p.amount)} ${u}`], ['Fee', `${amt(p.fee)} ${u}`], ['Total', `${amt(p.total)} ${u}`], ['Chain', called(chain)],
         ...(X.many() ? [['From', `Account ${who.n + 1}`]] : []), ...(p.pegout ? [['Can be spent', `after ${K.blocks(6, chain)}`]] : []), ...(p.all && stay ? [['Stays here', stay]] : [])],
       'Sign and send', { chain, fee: { rate: p.rate, level },
-        warn: [t?.warn || '', from.length > 1 ? `This takes coins from ${from.length === 2 ? 'two' : from.length} of your addresses (${names.join(', ')}). Everyone can then see that they belong together.`
-          : from.length && from[0].address !== p.from ? `There is nothing to spend on ${X.typeName(type)}, so the coins come from your ${X.typeName(from[0].kind)} address.${p.rest ? ` The change goes to ${X.typeName(type)}: others can then see that both belong together.` : ''}` : ''].filter(Boolean),
+        warn: [t?.warn || '', from.length > 1 ? `This takes coins from ${from.length === 2 ? 'two' : from.length} of your addresses (${names.join(', ')}). Everyone can then see that they belong together.${type === 'pq' && p.rest ? ` The change, ${amt(BigInt(from.reduce((n, x) => n + x.sats, 0)) - p.total)} ${u}, goes to ${nameOf(type)}.` : ''}`
+          : from.length && from[0].address !== p.from ? `There is nothing to spend on ${nameOf(type)}, so the coins come from your ${nameOf(from[0].kind)} address.${p.rest ? ` The change goes to ${nameOf(type)}: others can then see that both belong together.` : ''}` : ''].filter(Boolean),
         details: [...(t?.name || fixed ? [['Address', p.to]] : []), ...(t?.old ? [['You entered', t.old]] : []),
-          ...(type === 'mweb' ? [['From', 'your MWEB coins']] : from.map((x) => [`From${from.length > 1 ? ` (${X.typeName(x.kind)})` : ''}`, `${x.address}${from.length > 1 ? '' : on && ` (${X.typeName(x.kind)})`}`])),
+          ...(type === 'mweb' ? [['From', 'your MWEB coins']] : from.map((x) => [`From${from.length > 1 ? ` (${nameOf(x.kind)})` : ''}`, `${x.address}${from.length > 1 ? '' : on && ` (${nameOf(x.kind)})`}`])),
           ...(p.part ? [['Of the fee', `${amt(p.part.fee)} ${u} for MWEB`]] : []), ...(p.vsize ? [['Size', `${p.vsize} vByte at ${p.rate} sat/vByte`]] : [['Fee rate', `${p.rate} sat/vByte`]]),
           ...(p.keeps?.length ? [['Goes back', p.keeps.map((x) => `${amt(x.sats)} ${u} to ${x.address}`).join(', ')]] : []), ...(!p.all && p.heldCoins ? [['Held back', stay]] : [])] });
   }
@@ -405,7 +429,7 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
   async function entry(p) {
     const n = await X.whose(chain, p.to).catch(() => null), same = n === who.n, name = target()?.name;
     const kind = same ? (p.mweb && type !== 'mweb' ? 'mweb' : type === 'mweb' && !p.mweb ? 'mwebout' : 'self') : 'out';
-    return { kind, n: who.n, to: name || p.to, name: name || (n !== null && !same ? `Account ${n + 1}` : X.nameOf(p.to)), addr: p.to, from: p.from || '', sats: Number(p.amount), fee: Number(p.fee) };
+    return { kind, n: who.n, to: name || p.to, name: name || (n !== null && !same ? `Account ${n + 1}` : X.nameOf(p.to)), addr: p.to, from: p.from || '', sats: Number(p.amount), fee: Number(p.fee), ...(kind === 'self' && move ? { text: `Moved ${fixed.way}` } : {}) };
   }
   async function pay() {
     const say = (t, c = 'err') => X.msg(box, t, c);
@@ -439,7 +463,7 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
         job = null; sending = true;
         const whom = target()?.name || fixed?.label || X.nameOf(p.to) || short(p.to), log = await entry(p), r = await p.send(say, log);
         say('', 'muted');
-        X.toast(`${r.found ? 'It went out' : move ? 'Moving' : 'Sent'}: ${amt(p.amount)} ${u} ${move ? (fixed.mweb ? 'to MWEB' : 'out of MWEB') : `to ${whom}`}. ${K.arrival(p.rate, fee.level())}`);
+        X.toast(`${r.found ? 'It went out' : move ? 'Moving' : 'Sent'}: ${amt(p.amount)} ${u} ${move ? fixed.way : `to ${whom}`}. ${K.arrival(p.rate, fee.level())}`);
         Object.assign(d, { to: '', amount: '', all: false, fee: '' });
         if (!fixed) someone = '';
         X.sent();
@@ -454,7 +478,7 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
     } finally { X.setBusy(false); X.busy(next, false); if (here()) state(); }
   }
   function state() {
-    const r = room(chain, type), w = q('why');
+    const r = space(), w = q('why');
     allB.disabled = !(r.own > 0n); next.disabled = !r.can;
     w.textContent = r.why; w.classList.toggle('hidden', r.can);
   }
@@ -462,6 +486,7 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
   am.oninput = () => { bad = ''; d.all = false; d.amount = am.value; allB.classList.remove('on'); allB.setAttribute('aria-pressed', 'false'); am.placeholder = 'e.g. 0.5'; line(); soon(); };
   allB.onclick = () => { bad = ''; d.all = !d.all; d.allAt = at; d.amount = ''; showAmount(); soon(); };
   next.onclick = pay;
+  q('fromq').firstChild.onclick = () => fromQ();
   enter(am, pay);
   showAmount(); state();
   if (fixed) q('no').onclick = () => done(false);
@@ -473,12 +498,13 @@ const gifts = {};    // "Kette Person" -> Entwurf
 /** Geld an jemanden, dessen Karte offen ist (Paket 7, E9). `to`: @name, name.tld oder Adresse, aufgeloest wie im Feld "To"; `owner`: die Adresse, die
  *  auf der Karte steht, wo es dieselbe sein muss */
 export async function personForm(el, { chain, to, owner = '', label, box, done }) {
-  const types = W.typesOf(info(chain) || {}), type = types.includes('native') ? 'native' : types[0] || 'legacy', r = await find(chain, type, read(to, [chain]));
+  const types = W.typesOf(info(chain) || {}), type = types.includes('native') ? 'native' : types.includes('pq') && !room(chain, 'legacy').can && room(chain, 'pq').own > 0n ? 'pq' : types[0] || 'legacy', r = await find(chain, type, read(to, [chain]));
   if (!r.address) throw new Error(r.why || r.say || 'This person cannot be paid on this chain.');
   if (owner && r.address !== owner) throw new Error(`${to} belongs to someone else now.`);
   if (!el.isConnected) return;
   const k = `${chain} ${to}`;
-  form(el, { k: 'p', chain, type, d: (gifts[k] ??= { amount: '', all: false, fee: '' }), box, fixed: { ...r, person: true, label }, done: (sent) => { if (sent) delete gifts[k]; done(sent); } });
+  const show = (t) => form(el, { k: 'p', chain, type: t, d: (gifts[k] ??= { amount: '', all: false, fee: '' }), box, fixed: { ...r, person: true, label }, fromQ: () => show('pq'), done: (sent) => { if (sent) delete gifts[k]; done(sent); } });
+  show(type);
 }
 /** Rechts unter "Send"; neu gezeichnet wird nur, wenn es um eine andere Adresse geht */
 export function sendForm(el, again = false) {
@@ -486,28 +512,38 @@ export function sendForm(el, again = false) {
   const chain = X.chain(), type = X.type(), at = JSON.stringify([chain, type, X.pot()?.n || 0, unit(chain), called(chain)]);
   if (!again && el.dataset.at === at && el.firstElementChild) return fresh();
   el.dataset.at = at;
-  form(el, { k: 'c', chain, type, d: draft(chain), box: el.closest('.box'), done: () => { if (el.isConnected) sendForm(el, true); } });
+  form(el, { k: 'c', chain, type, d: draft(chain), box: el.closest('.box'), fromQ: () => X.setType('pq'), done: () => { if (el.isConnected) sendForm(el, true); } });
 }
 
-// ------------------------------------------------------------------ Hinein nach MWEB und heraus, am Guthaben
+// ------------------------------------------------------------------ Umziehen, am Guthaben: nach MWEB und heraus, auf Kotia zwischen Classic und Quantum Q
 const moves = {};    // "Kette Richtung" -> Entwurf
 let moving = '';     // welches Formular offen ist
-/** Unter dem Guthaben der Litecoin-Ketten ein Knopf, dahinter ein Feld: der Empfaenger ist man selbst */
+/** Wohin es von diesem Adresstyp aus geht -> {button, head, text, to: der Empfaenger, wie form() ihn nimmt} oder null */
+function wayOf(chain, type, n) {
+  const own = X.addrs(chain) || {};
+  if (MW.CHAINS.includes(chain)) return type === 'mweb'
+    ? { button: 'Move out', head: 'Move out of MWEB', text: `To your Native SegWit address. There everyone can see the coins again, and they can be spent after ${K.blocks(6, chain)}.`, to: { address: own.native, mweb: false, label: 'your Native SegWit address', way: 'out of MWEB' } }
+    : { button: 'Move to MWEB', head: 'Move to MWEB', text: 'On MWEB, amounts and addresses are private. You can move them back at any time.', to: { address: MW.address(chain, n), mweb: true, label: 'your MWEB address', way: 'to MWEB' } };
+  if (!own.pq) return null;
+  const to = type === 'pq' ? 'legacy' : 'pq', name = X.typeName(to, chain), head = `Move to ${name}`;
+  return { button: head, head, text: to === 'pq' ? `${name} is protected by ML-DSA-44, a post-quantum signature. Names, messages and swaps are paid from ${X.typeName('legacy', chain)}, so leave a little there. You can move the coins back at any time.`
+    : `Names, messages and swaps are paid from your ${name} address.`, to: { address: own[to], mweb: false, alone: true, label: `your ${name} address`, way: `to ${name}` } };
+}
+/** Unter dem Guthaben dieser Ketten ein Knopf, dahinter ein Feld: der Empfaenger ist man selbst */
 export function moveBox(el) {
   if (!el) return;
-  const chain = X.chain(), type = X.type(), who = X.pot(), out = type === 'mweb', at = `${chain} ${type} ${who?.n || 0}`;
-  if (!who || !MW.CHAINS.includes(chain) || !(room(chain, type).own > 0n)) { if (el.dataset.at !== at || !el.querySelector('.movef')) { el.replaceChildren(); el.dataset.at = ''; } return; }
+  const chain = X.chain(), type = X.type(), who = X.pot(), at = `${chain} ${type} ${who?.n || 0}`, w = who && wayOf(chain, type, who.n);
+  if (!w || !(room(chain, type).own > 0n)) { if (el.dataset.at !== at || !el.querySelector('.movef')) { el.replaceChildren(); el.dataset.at = ''; } return; }
   const open = moving === at;
   if (el.dataset.at === at && !!el.querySelector('.movef') === open && el.firstElementChild) return;
   el.dataset.at = at;
   if (!open) {
-    el.innerHTML = `<div class="row tight"><button type="button" class="alt sm" id="mvopen">${out ? 'Move out' : 'Move to MWEB'}</button></div>`;
+    el.innerHTML = `<div class="row tight"><button type="button" class="alt sm" id="mvopen">${e(w.button)}</button></div>`;
     el.querySelector('#mvopen').onclick = () => { moving = at; moveBox(el); el.querySelector('#vam')?.focus(); };
     return;
   }
-  el.innerHTML = `<div class="movef"><h3>${out ? 'Move out of MWEB' : 'Move to MWEB'}</h3><p class="muted small">${out ? `To your Native SegWit address. There everyone can see the coins again, and they can be spent after ${e(K.blocks(6, chain))}.` : 'On MWEB, amounts and addresses are private. You can move them back at any time.'}</p><div></div></div>`;
-  form(el.querySelector('.movef > div'), { k: 'v', chain, type, d: (moves[at] ??= { amount: '', all: false, fee: '' }), box: el.closest('.box'),
-    fixed: out ? { address: X.addrs(chain)?.native, mweb: false, label: 'your Native SegWit address' } : { address: MW.address(chain, who.n), mweb: true, label: 'your MWEB address' },
+  el.innerHTML = `<div class="movef"><h3>${e(w.head)}</h3><p class="muted small">${e(w.text)}</p><div></div></div>`;
+  form(el.querySelector('.movef > div'), { k: 'v', chain, type, d: (moves[at] ??= { amount: '', all: false, fee: '' }), box: el.closest('.box'), fixed: w.to,
     done: () => { if (moving === at) moving = ''; delete moves[at]; if (el.isConnected) { el.dataset.at = ''; moveBox(el); } } });
 }
 

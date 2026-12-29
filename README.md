@@ -229,6 +229,9 @@ mit einem Passwort verschlüsselt, abgelegt. Das Gerät kennt nur öffentlichen 
 - Browser-Kryptografie: `admin/web/static/crypto.js`, gebündelt aus `@noble/*` und `@scure/*` (MIT, Quelle
   `admin/web/src/crypto.js`); geprüft gegen BIP44-Testvektoren und Pepecoin Core (`verifymessage`,
   `signrawtransaction` byte-gleich).
+- Q-Adressen von Kotia (Post-Quantum, ML-DSA-44) im Wallet der Arcade-Seite: `admin/web/arcade/mldsa.js`, gebündelt
+  aus `@noble/post-quantum` (MIT, Quelle `admin/web/src/mldsa.js`). Dieselben 12 Wörter ergeben dieselbe Adresse wie in
+  qKotia (`m/204'/10'/0'/0'/n'`); geprüft gegen dessen Testwerte und auf einer Testkette gegen Kotia Core 28.4.0.
 
 ## Monitoring-Seite
 

@@ -4,7 +4,7 @@
 // Eine Person: {address, tag, name (@x oder x.tld, sonst ''), label (wie man sie hier nennt), key, self, no (warum man ihr nicht schreiben kann)}
 import * as K from './kit.js?v=6';
 import * as T from './talk.js?v=2';
-import * as PY from './pay.js?v=6';
+import * as PY from './pay.js?v=7';
 
 let X = null;   // aus app.js: esc, msg, toast, putHtml, copy, setBusy, isArc, arc() (arc.js), kot (mbmsg.js), message(person), apps() -> Liste oder null, showApps(name), chains(person) -> wo sie bezahlbar ist, unit(chain), why()
 export function setup(x) { X = x; }

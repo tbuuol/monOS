@@ -9,9 +9,9 @@
 // nach dem naechsten Block gehen kann, merkt sich die Seite verschluesselt in den Meldungen (notify.js, Typ "steps") und macht dort allein
 // weiter, auch nach dem Neuladen: Kette, Nummern, Betraege; nie eine Datei, nie eine fertig unterschriebene Zahlung an andere.
 import * as C from './crypto.js?v=18';
-import * as W from './wallet.js?v=18';
-import * as T from './ordtx.js?v=4';
-import * as S from './ordsign.js?v=2';
+import * as W from './wallet.js?v=19';
+import * as T from './ordtx.js?v=5';
+import * as S from './ordsign.js?v=3';
 import * as MB from './moonbrix.js?v=10';
 import * as K from './kit.js?v=6';
 

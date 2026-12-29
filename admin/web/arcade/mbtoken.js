@@ -8,10 +8,10 @@
 import * as MB from './moonbrix.js?v=10';
 import * as TD from './tokdata.js?v=2';
 import * as KIT from './kit.js?v=6';
-import * as ST from './steps.js?v=3';
-import * as PT from './parts.js?v=3';
-import * as MF from './mbfiles.js?v=3';
-import * as BUY from './buy.js?v=3';
+import * as ST from './steps.js?v=4';
+import * as PT from './parts.js?v=4';
+import * as MF from './mbfiles.js?v=4';
+import * as BUY from './buy.js?v=4';
 
 let X = null, H = null;
 /** `h`: die Helfer aus mbtools.js (Kette, Lesen, Auswaehlen) */
