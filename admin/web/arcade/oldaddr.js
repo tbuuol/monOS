@@ -5,9 +5,9 @@
 // Klick, Schritt fuer Schritt: die Box baut, die Seite prueft und signiert. Gespeichert wird nichts, Schluessel bleiben hier.
 //   Reihenfolge (LTC): Omni-NFTs, Omni-Guthaben (brauchen einen Coin der alten Adresse), freie LTC-20 (als Transfer
 //   eingeschrieben), dann die Coins: mit Runen einzeln, mit Inschrift 1:1, das Geld zuletzt.
-import * as W from './wallet.js?v=18';
-import * as T from './ordtx.js?v=4';
-import * as D from './ordsign.js?v=2';
+import * as W from './wallet.js?v=19';
+import * as T from './ordtx.js?v=5';
+import * as D from './ordsign.js?v=3';
 import * as K from './kit.js?v=6';
 
 /** Dogecoins Coin-Type, mit dem frueher alles abgeleitet wurde, und die Plaetze /0/i, die v1 benutzte */
@@ -22,7 +22,8 @@ const e = (s) => X.esc(s);
 
 /** Ketten, deren Adressen heute anders sind als frueher */
 export const affected = (c) => !c.testnet && c.chain !== 'btc' && W.coinType(c) !== OLD;
-const typesOf = (c) => [...W.typesOf(c), ...(W.typesOf(c).length > 1 ? ['taproot'] : [])];
+const known = (c) => W.typesOf(c).filter((t) => t !== 'pq');   // Quantum Q gibt es hier erst seit 2026-12-29: von frueher liegt dort nichts
+const typesOf = (c) => [...known(c), ...(known(c).length > 1 ? ['taproot'] : [])];
 const cpOf = (chain) => (X.chainParams()?.chains || []).find((c) => c.chain === chain);
 
 // ------------------------------------------------------------------ Finden
@@ -212,7 +213,7 @@ export function checkOmni(o, from, to, keys) {
 /** Die heutigen Adressen des Kontos auf der Kette */
 function ownKeys(a, c) {
   const out = {}, by = {};
-  for (const type of W.typesOf(c)) {
+  for (const type of known(c)) {
     const key = W.keyFor(a, c, type), address = W.addressOf(c, type, key);
     out[address] = { key, type, script: T.scriptOf(c, address) };
     by[type] = address;

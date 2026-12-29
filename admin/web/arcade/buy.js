@@ -6,7 +6,7 @@
 // wartenden Transaktionen nach, und dieser Browser merkt sich seine eigene (LW1). Eine Reservierung, die nicht hier bestaetigt wurde, bezahlt
 // nur ein Klick. Wer verkauft, erfaehrt hier, dass jemand reserviert hat und dass bezahlt ist.
 import * as K from './kit.js?v=6';
-import * as ST from './steps.js?v=3';
+import * as ST from './steps.js?v=4';
 
 // Helfer aus app.js: {api, esc, toast, note (notify.js), unlock, acct, all() -> Accounts des offenen Wallets, loadParams, verdict(Kette, Protokoll, txid), news(Protokoll)}
 let X = null, clock = null;

@@ -4,9 +4,9 @@
 // Eine Datei auf der Kette aendert sich nie. In einem Ordner liegt nur ein Eintrag, der auf sie zeigt: den kann man umbenennen, verschieben und
 // loeschen. Auch NFTs und Apps nehmen ihre Bilder von hier.
 import * as KIT from './kit.js?v=6';
-import * as ST from './steps.js?v=3';
-import * as BF from './bigfile.js?v=3';
-import * as PT from './parts.js?v=3';
+import * as ST from './steps.js?v=4';
+import * as BF from './bigfile.js?v=4';
+import * as PT from './parts.js?v=4';
 
 let X = null, H = null;   // Helfer aus app.js und mbtools.js
 export function setup(x, h) { X = x; H = h; }

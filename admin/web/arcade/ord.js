@@ -7,14 +7,14 @@
 // Was die Seite selbst rechnet, prueft und unterschreibt, steht in ordsign.js.
 //
 // Vorschau: Text als Text, Bilder nur als <img> (dort laufen keine Skripte), eine Seite erst auf Knopfdruck im Sandkasten.
-import * as W from './wallet.js?v=18';
-import * as T from './ordtx.js?v=4';
+import * as W from './wallet.js?v=19';
+import * as T from './ordtx.js?v=5';
 import * as M from './blockmap.js?v=1';
 import * as MB from './moonbrix.js?v=10';
 import * as KIT from './kit.js?v=6';
-import * as S from './ordsign.js?v=2';
-import * as ST from './steps.js?v=3';
-import * as PT from './parts.js?v=3';
+import * as S from './ordsign.js?v=3';
+import * as ST from './steps.js?v=4';
+import * as PT from './parts.js?v=4';
 
 // Helfer aus app.js: {api, esc, msg, toast, note, unlock, loadParams, chainParams, chain, acct, pot, all, panel, txLink, openAccount, fate, flying, going}
 let X = null, revealTimer = null;

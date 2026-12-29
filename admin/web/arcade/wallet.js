@@ -4,6 +4,7 @@
 //   Nested SegWit (P2SH-P2WPKH)  m/49'/coin'/0'/0/0   (BIP49)
 //   Native SegWit (P2WPKH)       m/84'/coin'/0'/0/0   (BIP84)
 //   Taproot (P2TR, nur Litecoin, im Hintergrund fuer spaetere Inschriften, nicht waehlbar)  m/86'/coin'/0'/0/0 (BIP86)
+//   Quantum Q (ML-DSA-44, nur Kotia, Nutzer 2026-12-29)  m/204'/10'/0'/0'/0': alle Stufen gehaertet, dieselben Adressen wie in qKotia
 // Coin-Type nach SLIP-44 (satoshilabs/slips slip-0044.md, Nutzer 2026-12-01): Testnetze 1, Bitcoin 0, Litecoin 2,
 // Dogecoin 3, DigiByte 20, Pepecoin 3434 (von den Pepecoin-Entwicklern angemeldet), Luckycoin 790 (Nutzer: 790, nicht 743),
 // Bellscoin 762, Wojakcoin 20760, Shibacoin 4474, Junkcoin 2013. Ohne Eintrag (Kotia, Flopcoin): 3. Die frueheren Adressen
@@ -17,11 +18,14 @@
 // (Serialisierung mit Witness). Die Box prueft danach, dass es die angebotene Transaktion ist; ungueltige Signaturen nimmt
 // der Knoten nicht an (es geht also nichts verloren, es kommt nur ein Fehler).
 import * as C from './crypto.js?v=18';
-import * as T from './ordtx.js?v=4';
+import * as T from './ordtx.js?v=5';
+import * as PQ from './mldsa.js?v=1';
 
 export const TYPES = ['legacy', 'nested', 'native'];
-export const TYPE_NAMES = { legacy: 'Legacy', nested: 'Nested SegWit', native: 'Native SegWit', taproot: 'Taproot' };
-const PURPOSE = { legacy: 44, nested: 49, native: 84, taproot: 86 };
+export const TYPE_NAMES = { legacy: 'Legacy', nested: 'Nested SegWit', native: 'Native SegWit', taproot: 'Taproot', pq: 'Quantum Q' };
+/** Wie ein Typ auf einer Kette heisst: auf Kotia so wie in qKotia */
+export const typeName = (chain, t) => (chain === 'kot' && t === 'legacy' ? 'Classic' : TYPE_NAMES[t]);
+const PURPOSE = { legacy: 44, nested: 49, native: 84, taproot: 86, pq: 204 };
 // Schluessel = Kettenname wie in /api/chainparams ("main" = Pepecoin)
 // kot 10: wie Electrum-Kotia (BIP39-Vorgabe m/44'/10'/0', erste Adresse /0/0; die 10 stammt von Blackcoin), Nutzer 2026-12-01
 const SLIP44 = { btc: 0, ltc: 2, doge: 3, dgb: 20, main: 3434, lky: 790, bel: 762, wjk: 20760, shic: 4474, jkc: 2013, kot: 10 };
@@ -30,10 +34,10 @@ export function coinType(c) { return c.coin ?? (c.testnet ? 1 : SLIP44[c.chain] 
 /** Der Ableitungspfad eines Typs auf einer Kette; `n`: der Account, ab 0 */
 export function pathOf(c, type, n) {
   if (!Number.isInteger(n) || n < 0 || n > 0x7fffffff) throw new Error('Internal error: no account number.');
-  return `m/${PURPOSE[type]}'/${coinType(c)}'/0'/0/${n}`;
+  return type === 'pq' ? `m/${PURPOSE.pq}'/${coinType(c)}'/0'/0'/${n}'` : `m/${PURPOSE[type]}'/${coinType(c)}'/0'/0/${n}`;
 }
-/** Welche Typen eine Kette hat (c: {chain, segwit, hrp, ...} von /api/chainparams) */
-export function typesOf(c) { return c.segwit && c.hrp ? TYPES : ['legacy']; }
+/** Welche Typen eine Kette hat (c: {chain, segwit, hrp, pq, ...} von /api/chainparams; pq: das erste Byte der Q-Adressen) */
+export function typesOf(c) { return c.segwit && c.hrp ? TYPES : c.pq != null ? ['legacy', 'pq'] : ['legacy']; }
 
 // ------------------------------------------------------------------ bech32 / bech32m (BIP173 / BIP350)
 const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
@@ -85,9 +89,14 @@ function rootOf(a) {
   if (typeof a?.words !== 'string' || !Number.isInteger(a.n)) throw new Error('Internal error: no account given.');
   return C.HDKey.fromMasterSeed(C.mnemonicToSeed(C.normalizeWords(a.words)));
 }
-const keyOf = (k) => ({ priv: k.privateKey, pub: C.bytesToHex(k.publicKey), h160: C.hash160(k.publicKey), pubBytes: k.publicKey });
-/** Der Schluessel des Accounts `a` ({words, n}) fuer einen Typ auf einer Kette: {priv, pub (hex), h160 (bytes)} */
-export function keyFor(a, c, type) { return keyOf(rootOf(a).derive(pathOf(c, type, a.n))); }
+/** `k`: der Knoten am Ende des Pfads. Bei Quantum Q ist sein privater Schluessel der Samen des eigentlichen Schluesselpaars (secret) */
+const keyOf = (k, type) => {
+  if (type !== 'pq') return { priv: k.privateKey, pub: C.bytesToHex(k.publicKey), h160: C.hash160(k.publicKey), pubBytes: k.publicKey };
+  const q = PQ.keys(k.privateKey);
+  return { secret: q.secret, pub: C.bytesToHex(q.pub), h160: C.hash160(q.pub), pubBytes: q.pub };
+};
+/** Der Schluessel des Accounts `a` ({words, n}) fuer einen Typ auf einer Kette: {priv (Quantum Q: secret), pub (hex), h160 (bytes)} */
+export function keyFor(a, c, type) { return keyOf(rootOf(a).derive(pathOf(c, type, a.n)), type); }
 
 /** Alle Schluessel eines Wallets unter einem anderen Coin-Type auf den Plaetzen 0..slots-1 (alte Arcade-Adressen, oldaddr.js), in
  *  einem Durchgang: [{type, path, address, key}] */
@@ -96,7 +105,7 @@ export function keysAt(a, c, coin, slots, types) {
   for (const type of types) {
     const base = `m/${PURPOSE[type]}'/${coin}'/0'/0`, node = root.derive(base);
     for (let i = 0; i < slots; i++) {
-      const key = keyOf(node.deriveChild(i));
+      const key = keyOf(node.deriveChild(i), type);
       out.push({ type, path: `${base}/${i}`, address: addressOf(c, type, key), key });
     }
   }
@@ -122,17 +131,19 @@ export function addressOf(c, type, key) {
   if (type === 'nested') return b58(c.p2sh, C.hash160(C.concatBytes(Uint8Array.of(0, 20), key.h160)));
   if (type === 'native') return segwitAddress(c.hrp, 0, key.h160);
   if (type === 'taproot') return segwitAddress(c.hrp, 1, taprootOutputKey(key.pubBytes));
+  if (type === 'pq') return b58(c.pq, key.h160);
   throw new Error(`unknown address type ${type}`);
 }
 
-/** Ausgabe-Skript (hex) einer eigenen Legacy- oder Nested-Adresse (Omni: Pruefung der Class-B-Rueckholung) */
+/** Ausgabe-Skript (hex) einer eigenen Legacy-, Nested- oder Q-Adresse (Omni: Pruefung der Class-B-Rueckholung) */
 export function scriptOf(type, key) {
   if (type === 'legacy') return C.bytesToHex(C.concatBytes(Uint8Array.of(0x76, 0xa9, 0x14), key.h160, Uint8Array.of(0x88, 0xac)));
   if (type === 'nested') return C.bytesToHex(C.concatBytes(Uint8Array.of(0xa9, 0x14), C.hash160(C.concatBytes(Uint8Array.of(0, 20), key.h160)), Uint8Array.of(0x87)));
+  if (type === 'pq') return C.bytesToHex(C.concatBytes(Uint8Array.of(0x14), key.h160, Uint8Array.of(0xb3)));   // <20 Bytes> OP_NOP4
   throw new Error(`no script for address type ${type}`);
 }
 
-/** Alle Adressen des Accounts `a`: {chain: {legacy, nested?, native?, taproot?}} (nur oeffentliche Teile). Jede Stufe eines Pfads
+/** Alle Adressen des Accounts `a`: {chain: {legacy, nested?, native?, taproot?, pq?}} (nur oeffentliche Teile). Jede Stufe eines Pfads
  *  wird nur einmal gerechnet (Ladezeiten, Nutzer 2026-12-26): die Test-Ketten haben denselben Pfad, m/44' alle zusammen */
 export function allAddresses(a, chains) { return addressesOf(a, chains, [a.n])[0]; }
 /** Dasselbe fuer mehrere Accounts eines Wallets (Namensmenue, Wiederfinden auf einem neuen Geraet), die Stufen zusammen */
@@ -147,7 +158,7 @@ export function addressesOf(a, chains, numbers) {
   };
   const at = (c, t, n) => {
     const path = pathOf(c, t, n);
-    if (!keys.has(path)) keys.set(path, keyOf(node(path)));
+    if (!keys.has(path)) keys.set(path, keyOf(node(path), t));
     return addressOf(c, t, keys.get(path));
   };
   return numbers.map((n) => {
@@ -187,6 +198,7 @@ export { bip143 as _bip143 };
  *  Muenzen der gewaehlten Adresse). Gibt das Hex der fertigen Transaktion. */
 export function signFor(tx, key, type) {
   if (type === 'legacy') return C.signTx(tx, { priv: key.priv, pub: key.pub });
+  if (type === 'pq') return signInputs({ ...tx, inputs: tx.inputs.map((i) => ({ ...i, kind: 'pq', address: '' })) }, { '': { key, type } }).hex;
   const h = key.h160;
   // scriptSig: Laenge 0x17, darin EIN Push (0x16) des Redeem-Scripts 0014{h160} (BIP49/BIP141 P2SH-P2WPKH). Bis 2026-12-01 fehlte
   // das Laengenbyte: das Script war dann OP_0 <h160> statt des Pushes -> "mandatory-script-verify-flag-failed".
@@ -205,7 +217,7 @@ export function signFor(tx, key, type) {
 export function signMeasured(tx, key, type) {
   const hex = signFor(tx, key, type);
   const total = hex.length / 2;
-  if (type === 'legacy') return { hex, vsize: total };
+  if (type === 'legacy' || type === 'pq') return { hex, vsize: total };
   // Witness-Bytes: vorwaerts bis hinter die Ausgaenge lesen, dann jede Witness (Anzahl, je Element Laenge + Bytes)
   const b = C.hexToBytes(hex);
   let witness = 0;
@@ -231,7 +243,11 @@ export function signMeasured(tx, key, type) {
  *  scriptSig OP_0 <sig>.
  *  Taproot (kind 'taproot', alte Arcade-Adressen, Nutzer 2026-12-25): Schluesselpfad nach BIP86/BIP341. tx.time: das
  *  Zeitfeld von Kotia hinter der Version (wie signTx).
+ *  Quantum Q (kind 'pq', nur Kotia, Nutzer 2026-12-29): derselbe Signatur-Hash wie Legacy, scriptCode = das ausgegebene Skript, darueber
+ *  ML-DSA-44. scriptSig: der oeffentliche Schluessel in 3, die Unterschrift in 5 Stuecken, ohne Hash-Typ dahinter (qKotia doc/p2mr.md).
  *  -> {hex, vsize} (vsize wie BIP141). */
+/** Lange Daten im Skript: Stuecke von hoechstens 520 Bytes, jedes mit OP_PUSHDATA2 und seiner Laenge davor */
+const pieces = (b) => C.concatBytes(...Array.from({ length: Math.ceil(b.length / 520) }, (_, i) => { const x = b.subarray(i * 520, (i + 1) * 520); return C.concatBytes(Uint8Array.of(0x4d, x.length & 255, x.length >> 8), x); }));
 export function signInputs(tx, keys) {
   const who = tx.inputs.map((inp) => {
     const k = keys[inp.address];
@@ -255,14 +271,17 @@ export function signInputs(tx, keys) {
       const sig = C.secp256k1.sign(dsha(pre), key.priv, { prehash: false, format: 'der' });
       scripts.push(C.concatBytes(Uint8Array.of(0), push(C.concatBytes(sig, Uint8Array.of(1)))));
       witnesses.push(Uint8Array.of(0));
-    } else if (type === 'legacy') {
-      const want = C.bytesToHex(C.concatBytes(Uint8Array.of(0x76, 0xa9, 0x14), key.h160, Uint8Array.of(0x88, 0xac)));
+    } else if (type === 'legacy' || type === 'pq') {
+      const want = scriptOf(type, key);
       if (inp.script !== want) throw new Error('An input does not belong to this key – nothing signed.');
       const pre = C.concatBytes(head, varint(tx.inputs.length),
         ...tx.inputs.map((x, j) => C.concatBytes(outpoint(x), j === i ? push(C.hexToBytes(x.script)) : Uint8Array.of(0), seqOf(x))),
         outs, u32(tx.locktime || 0), u32(1));
-      const sig = C.secp256k1.sign(dsha(pre), key.priv, { prehash: false, format: 'der' });
-      scripts.push(C.concatBytes(push(C.concatBytes(sig, Uint8Array.of(1))), push(key.pubBytes)));
+      if (type === 'pq') scripts.push(C.concatBytes(pieces(key.pubBytes), pieces(PQ.sign(dsha(pre), { pub: key.pubBytes, secret: key.secret }))));
+      else {
+        const sig = C.secp256k1.sign(dsha(pre), key.priv, { prehash: false, format: 'der' });
+        scripts.push(C.concatBytes(push(C.concatBytes(sig, Uint8Array.of(1))), push(key.pubBytes)));
+      }
       witnesses.push(Uint8Array.of(0));
     } else if (type === 'taproot') {
       const full = { version: tx.version, locktime: tx.locktime || 0, inputs: tx.inputs.map((x) => ({ txid: x.txid, vout: x.vout, sequence: x.sequence ?? 0xffffffff })), outputs: tx.outputs.map((o) => ({ value: o.value, script: C.hexToBytes(o.script) })) };

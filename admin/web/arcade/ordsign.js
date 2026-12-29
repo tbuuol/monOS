@@ -1,8 +1,8 @@
 // Ordinals, Inschriften, LTC-20 und Runes: was die Seite selbst rechnet, prueft und unterschreibt (aus ord.js herausgeloest, Paket 6).
 // Keine Oberflaeche, keine Fragen an die Box: hinein geht ein Angebot der Box, heraus die unterschriebene Transaktion oder ein
 // Fehler mit Satz ("nothing signed"). Benutzt von ord.js, oldaddr.js und den Vorhaben (steps.js).
-import * as W from './wallet.js?v=18';
-import * as T from './ordtx.js?v=4';
+import * as W from './wallet.js?v=19';
+import * as T from './ordtx.js?v=5';
 import * as C from './crypto.js?v=18';
 
 // ------------------------------------------------------------------ Commit und Reveal

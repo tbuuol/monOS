@@ -7,34 +7,34 @@
 // das Wichtigste in die Mitte; eigene Bestaetigungs-Karte, Meldungen oben rechts, Werteleiste ueberall, Statuslaempchen,
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
 import * as C from './crypto.js?v=18';
-import * as W from './wallet.js?v=18';
-import * as O from './omni.js?v=27';
-import * as S from './swap.js?v=13';
-import * as D from './ord.js?v=25';
-import * as U from './upload.js?v=25';
-import * as MT from './mbtools.js?v=30';
+import * as W from './wallet.js?v=19';
+import * as O from './omni.js?v=28';
+import * as S from './swap.js?v=14';
+import * as D from './ord.js?v=26';
+import * as U from './upload.js?v=26';
+import * as MT from './mbtools.js?v=31';
 import { qrSvg } from './qr.js?v=1';
 import * as MB from './moonbrix.js?v=10';
 import * as N from './notify.js?v=9';
-import * as MBL from './mbltc.js?v=28';
+import * as MBL from './mbltc.js?v=29';
 import * as MW from './mweb.js?v=17';
-import * as OT from './ordtx.js?v=4';
+import * as OT from './ordtx.js?v=5';
 import * as RI from './rings.js?v=2';
-import * as OA from './oldaddr.js?v=9';
-import * as MG from './merge.js?v=8';
+import * as OA from './oldaddr.js?v=10';
+import * as MG from './merge.js?v=9';
 import * as K from './kit.js?v=6';
 import * as V from './vault.js?v=2';
 import * as SI from './signin.js?v=2';
-import * as AC from './accounts.js?v=5';
+import * as AC from './accounts.js?v=6';
 import * as H from './activity.js?v=5';
-import * as PY from './pay.js?v=6';
-import * as ST from './steps.js?v=3';
-import * as BF from './bigfile.js?v=3';
-import * as PT from './parts.js?v=3';
-import * as BUY from './buy.js?v=3';
+import * as PY from './pay.js?v=7';
+import * as ST from './steps.js?v=4';
+import * as BF from './bigfile.js?v=4';
+import * as PT from './parts.js?v=4';
+import * as BUY from './buy.js?v=4';
 import * as T from './talk.js?v=2';
 import * as MM from './mbmsg.js?v=2';
-import * as PS from './person.js?v=2';
+import * as PS from './person.js?v=3';
 // die Fassung dieser Seite, wie sie in index.html steht: daran merkt ein offener Tab, dass es eine neuere gibt (LW7)
 const VERSION = Number(new URL(import.meta.url).searchParams.get('v') || 0);
 // Die Heimat ist Kotia (Plan MoonBrix S4): Konto-Adressen in Kotia-Form (/api/home). Gefragt wird beim Laden, gebraucht erst beim
@@ -314,7 +314,7 @@ function layerWire(fresh = false) {
   show();
 }
 /** Was die Arcade-Ebene braucht: ihre Datei und den Stand auf der ARCADE-Chain (me.arc) */
-const arcFile = () => import('./arc.js?v=15');
+const arcFile = () => import('./arc.js?v=16');
 async function loadArc(m) {
   if (!isArc()) { N.live('arc-late', null); return m; }   // was arc.js load() dort gemeldet hat, sagt in der Kotia-Ebene niemandem etwas
   if (!A) {
@@ -1163,7 +1163,7 @@ function typesHere() {
   const types = c ? W.typesOf(c) : ['legacy'];
   return MW.CHAINS.includes(curChain) ? [...types, 'mweb'] : types;
 }
-const typeName = (t) => (t === 'mweb' ? 'MWEB' : W.TYPE_NAMES[t]);
+const typeName = (t, chain = curChain) => (t === 'mweb' ? 'MWEB' : W.typeName(chain, t));   // auf Kotia: Classic und Quantum Q (Nutzer 2026-12-29)
 const isMw = () => curType() === 'mweb';
 /** Mit welcher Adresse gerade gearbeitet wird. Im Reiter Coins waehlt sie der Nutzer, die anderen bringen ihre mit (Paket 5): Ordinals und
  *  MoonBrix Native SegWit, wo es das gibt, Omnilayer die, auf der die Tokens liegen (omni.js) */
@@ -1413,15 +1413,15 @@ const totalOf = (w) => (w.total || 0) + (w.addresses || []).reduce((s, a) => s +
   + Number((MW.balance(w.chain) ?? 0n) + MW.waits(w.chain));
 /** Kurz und abgerundet, fuer die Knoepfe der Adresstypen: 4.94620924 -> 4.946 */
 const brief = (sats) => { const v = Number(sats), cut = v >= 1e11 ? 1e8 : v >= 1e8 ? 1e5 : v >= 1e5 ? 1e3 : 1; return pep(Math.floor(v / cut) * cut); };
-const CHIPS = [['native', 'Native SegWit'], ['mweb', 'MWEB'], ['nested', 'Nested'], ['legacy', 'Legacy']];
-// Adresstyp (nur bei Ketten mit SegWit, nur im Reiter Coins), jeder mit dem, was darauf liegt (B5)
+const CHIPS = [['native', 'Native SegWit'], ['mweb', 'MWEB'], ['nested', 'Nested'], ['legacy', ''], ['pq', '']];   // '': so, wie der Typ auf dieser Kette heisst
+// Adresstyp (nur bei Ketten mit SegWit und auf Kotia, nur im Reiter Coins), jeder mit dem, was darauf liegt (B5)
 function drawTypes() {
   const el = $('#types');
   if (!el) return;
   const types = typesHere(), list = cw()?.addresses || [];
   el.classList.toggle('hidden', types.length < 2 || tabNow() !== 'coins');
   const sum = (t) => { const a = list.find((x) => x.type === t), v = t === 'mweb' ? MW.balance(curChain) : a?.confirmed != null ? spendable(a) : null; return v == null ? '' : ` <small>· ${brief(v)}</small>`; };
-  const html = CHIPS.filter(([t]) => types.includes(t)).map(([t, name]) => `<button type="button" data-t="${t}" class="${t === curType() ? 'on' : ''}" aria-pressed="${t === curType()}">${name}${sum(t)}</button>`).join('');
+  const html = CHIPS.filter(([t]) => types.includes(t)).map(([t, name]) => `<button type="button" data-t="${t}" class="${t === curType() ? 'on' : ''}" aria-pressed="${t === curType()}">${name || typeName(t)}${sum(t)}</button>`).join('');
   if (el._html === html) return;
   const at = el.contains(document.activeElement) ? document.activeElement.dataset.t : null;
   putHtml(el, html);
@@ -1463,7 +1463,7 @@ function readyBody(w, a, big) {
   const have = spendable(a), wait = Math.max(0, (a.unconfirmed || 0) - (a.change || 0)), way = w.source === 'borrowed' ? a.announced || 0 : Math.min(wait, H.onWay(curChain, a.address));
   const rest = w.source === 'borrowed' ? wait : wait - way, unit = esc(w.unit), n = a.tip ? a.tip - a.height : 0;
   // hier liegt nichts, aber auf einem anderen Adresstyp: ein Satz fuehrt dorthin (B5)
-  const there = have || tabNow() !== 'coins' ? [] : CHIPS.map(([t, name]) => ({ t, name, v: t === 'mweb' ? Number(MW.CHAINS.includes(curChain) ? MW.balance(curChain) ?? 0n : 0n) : spendable((w.addresses || []).find((x) => x.type === t)) })).filter((x) => x.v > 0);
+  const there = have || tabNow() !== 'coins' ? [] : CHIPS.map(([t, name]) => ({ t, name: name || typeName(t), v: t === 'mweb' ? Number(MW.CHAINS.includes(curChain) ? MW.balance(curChain) ?? 0n : 0n) : spendable((w.addresses || []).find((x) => x.type === t)) })).filter((x) => x.v > 0);
   const line = (t) => `<p class="muted small">${t}</p>`;
   return `${big(pep(have))}${way ? `<p class="way">+${pep(way)} on the way</p>` : ''}${rest > 0 ? line(`+${pep(rest)} waits for the next block`) : ''}${n > 0 ? line(`Reading the newest ${n > 1 ? `${n} blocks` : 'block'} …`) : ''}${
     there.map((x) => `<p><button type="button" class="link" data-type="${x.t}">${pep(x.v)} ${unit} is on ${x.name} – show</button></p>`).join('')}${
@@ -1549,7 +1549,7 @@ function drawRecv(again = false) {
     <p class="addr" id="myaddr">${esc(addr)}</p>
     <div class="row tight"><button type="button" class="alt sm" id="copy">Copy address</button>${n.name ? `<button type="button" class="alt sm" id="copytag">Copy ${esc(n.name)}</button>` : ''}<button type="button" class="alt sm" id="qrgo" aria-expanded="${qrOpen}">${qrOpen ? 'Hide QR' : 'Show QR'}</button>${navigator.share ? '<button type="button" class="alt sm onlymob" id="shr">Share</button>' : ''}</div>
     <div class="qrbox${qrOpen ? '' : ' hidden'}" id="qr"></div>${more}
-    ${mw ? '<p class="muted small">Only wallets with MWEB can pay to it. It is made here from your 12 words and never sent to the box.</p>' : ''}<div id="rq"></div>`;
+    ${mw ? '<p class="muted small">Only wallets with MWEB can pay to it. It is made here from your 12 words and never sent to the box.</p>' : ''}${curType() === 'pq' ? `<p class="muted small">A post-quantum address, protected by ML-DSA-44. Your 12 words restore it, here and in qKotia. Its coins take more space to spend: about 0.0004 ${esc(curUnit())} for each.</p>` : ''}<div id="rq"></div>`;
   const code = (t) => { try { $('#qr').innerHTML = qrSvg(t, `QR code of ${t}`); } catch { $('#qr').textContent = 'This is too long for a QR code.'; } };
   code(addr);
   $('#copy').onclick = (e) => copy(addr, e.target);
@@ -1684,7 +1684,7 @@ async function myAddrs(who = pot) {
   const have = mine();
   // nur die waehlbaren Typen gehen an die Box (Taproot bleibt im Browser, fuer spaeter)
   const send = {};
-  for (const [k, v] of Object.entries(have)) send[k] = { legacy: v.legacy, nested: v.nested, native: v.native };
+  for (const [k, v] of Object.entries(have)) send[k] = { legacy: v.legacy, nested: v.nested, native: v.native, pq: v.pq };
   return send;
 }
 // walletsRun: wie viele Fragen laufen; walletsTurn/Done: eine alte Antwort ueberholt keine neue
@@ -2637,7 +2637,7 @@ OA.setup({ api, esc, pep, msg, toast, note: N, confirmCard, unlock, txLink, acct
 H.setup({ api, esc, pep, putHtml, note: N, pot: () => pot, chain: () => curChain, unit: (chain) => chainInfo(chain)?.unit || UNITS[chain] || '', txLink, ours: AC.ours, whoIs, via: (address) => S.via(address), tag: (address) => A?.contactOf(address)?.name || '',
   pay: sendTo, message: writeTo, talks: canWrite, show: showMoney, who: () => acct?.login.pubkey, changed: moneyNews, full: N.full });
 H.notices();
-PY.setup({ api, esc, pep, putHtml, msg, toast, busy, unlock, loadParams, dustFor, mb, splitName, typeName, pot: () => pot, chain: () => curChain, type: curType, chains: () => chainParams?.chains || [],
+PY.setup({ api, esc, pep, putHtml, msg, toast, busy, unlock, loadParams, dustFor, mb, splitName, typeName, setType, pot: () => pot, chain: () => curChain, type: curType, chains: () => chainParams?.chains || [],
   row: (chain) => (wallets?.wallets || []).find((w) => w.chain === chain) || null, addrs: (chain) => memAddrs.get(pot?.address)?.[chain] || null, nameOf: AC.nameOf, accounts: AC.list, many: () => AC.top() > 0,
   whose: (chain, address) => AC.ours(chain).then((m) => m.get(address) ?? null), people, go: sendTo, write: (name) => (canWrite(name) ? (text) => writeTo(name, text) : null), copy, isArc, setBusy, working: () => busyNow,
   sent: () => { [1000, 5000].forEach((ms) => setTimeout(() => { if (me && !busyNow && !walletsRun) loadWallets(); }, ms)); } });

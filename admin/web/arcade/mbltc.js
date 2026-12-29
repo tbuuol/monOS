@@ -7,7 +7,7 @@
 // Gesendet wird erst, wenn MoonBrix die Kette bis zur Spitze gelesen hat: vorher ist nicht sicher, dass noch keine
 // andere Aktivierung steht.
 import * as K from './kit.js?v=6';
-import * as ST from './steps.js?v=3';
+import * as ST from './steps.js?v=4';
 
 let X = null;   // Helfer aus app.js: {esc, msg, toast, unlock, acct, chain, loadMine, loadParams, mb, checkDust}
 export function setup(ctx) { X = ctx; }

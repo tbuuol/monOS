@@ -4,10 +4,10 @@
 // neue Version, die alte verschwindet. Name und Beschreibung stehen meist schon in der Datei.
 import * as MB from './moonbrix.js?v=10';
 import * as K from './kit.js?v=6';
-import * as ST from './steps.js?v=3';
-import * as BF from './bigfile.js?v=3';
-import * as PT from './parts.js?v=3';
-import * as MF from './mbfiles.js?v=3';
+import * as ST from './steps.js?v=4';
+import * as BF from './bigfile.js?v=4';
+import * as PT from './parts.js?v=4';
+import * as MF from './mbfiles.js?v=4';
 
 let X = null;   // Helfer aus app.js: {esc, acct, unlock, loadParams, names(Kette): dort einen Namen holen}
 export function setup(ctx) { X = ctx; }

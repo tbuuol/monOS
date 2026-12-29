@@ -829,7 +829,7 @@ const pep = (s) => (s / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
 async function unlockWith(pw, note) {
   if (acct) return acct;
   C = C || await loadC();
-  const V = await import('../vault.js?v=2'), W = await import('../wallet.js?v=18');
+  const V = await import('../vault.js?v=2'), W = await import('../wallet.js?v=19');
   const me = await get('/api/me'), blob = await sealedBlob(V, note), id = await localId();
   if (!blob) throw new Error('Open the Arcade page in this browser and sign in with your 12 words first (or unlock it there).');
   // im Block koennen mehrere Wallets liegen: gemeint ist das angemeldete, sein Account 1 (wallet.js homeAccount, Electrum-Pfad 44'/10')
@@ -1138,7 +1138,7 @@ async function allowed(kind) {
 async function arcMod() {
   if (!AR) {
     AR = (async () => {
-      const m = await import('../arc.js?v=15');
+      const m = await import('../arc.js?v=16');
       arcMe = await get('/api/arc/me');
       let params = null;
       m.setup({ api: call, esc, pep, me: () => ({ arc: arcMe }), acct: () => acct, loadParams: async () => (params ??= await get('/api/chainparams')), msg() {}, toast() {}, setBusy() {},
@@ -1636,7 +1636,7 @@ const doors = makeDoors({
   /** Der ARCADE-Schluessel des Spielers (m/44'/1'/0'/0/0), nach dem Ja der Karte schon offen */
   async arcadeKey() {
     if (!acct && !await this.one(() => keyCard('Unlock your words', [`${appInfo.name || 'This app'} asks a service in your name.`], 'Unlock', 'No'))) throw new Error('Cancelled.');
-    const W = await import('../wallet.js?v=18');
+    const W = await import('../wallet.js?v=19');
     me ??= await get('/api/arc/me');
     return { C, key: W.keyFor(acct, { chain: 'arctest', testnet: true }, 'legacy'), address: me.address };
   },

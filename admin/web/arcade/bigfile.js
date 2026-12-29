@@ -4,11 +4,11 @@
 // zusammenbindet. Dauert es, bis alle Teile im Block stehen, zeigt die Meldung des Vorhabens den Stand. Ab dem Kopf braucht es die Datei
 // nicht mehr: der Rest des Vorhabens (Ordner, Eintrag, App) geht dann wie jedes andere in einem Block, auch nach dem Neuladen.
 import * as C from './crypto.js?v=18';
-import * as W from './wallet.js?v=18';
-import * as T from './ordtx.js?v=4';
+import * as W from './wallet.js?v=19';
+import * as T from './ordtx.js?v=5';
 import * as MB from './moonbrix.js?v=10';
 import * as K from './kit.js?v=6';
-import * as ST from './steps.js?v=3';
+import * as ST from './steps.js?v=4';
 
 let X = null;
 export function setup(x) { X = x; ST.setBig(big, rough); }

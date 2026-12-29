@@ -8,14 +8,14 @@
 //   Litecoin main ist genau wie OmniLite 0.18.1 (Nutzer 2026-12-22): mit Exodus, echtem Geld und nur Warnungen, wo OmniLite dort anders ist
 //     als auf den Testnetzen, keine eigenen Sperren.
 import * as C from './crypto.js?v=18';
-import * as W from './wallet.js?v=18';
-import * as T from './ordtx.js?v=4';
+import * as W from './wallet.js?v=19';
+import * as T from './ordtx.js?v=5';
 import * as MB from './moonbrix.js?v=10';
 import * as TD from './tokdata.js?v=2';
 import * as KIT from './kit.js?v=6';
-import * as PT from './parts.js?v=3';
-import * as ST from './steps.js?v=3';
-import * as BUY from './buy.js?v=3';
+import * as PT from './parts.js?v=4';
+import * as ST from './steps.js?v=4';
+import * as BUY from './buy.js?v=4';
 
 // Helfer aus app.js: {api, esc, msg, toast, note (notify.js), panel, unlock, loadParams, chain, chainParams, acct, pot, all, nameOf, cw() -> Zeile der offenen
 // Kette mit ihren Guthaben, moved(): der Reiter steht jetzt auf einer anderen Adresse, fate, flying, going (activity.js)}
