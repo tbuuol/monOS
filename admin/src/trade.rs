@@ -37,7 +37,7 @@ fn most_fee() -> u64 {
 }
 const SEQ: u32 = 0xffff_ffff;
 /// Tausch zwischen Spielern: zu, bis ein eigener Plan ihn auf ARCADE oeffnet (Plan arcade-heimat D4)
-const TRADES_OPEN: bool = false;
+pub(crate) const TRADES_OPEN: bool = false;
 
 /// Die Absprache aus Sicht der Chain: A signiert zuerst und steht vorn
 #[derive(Clone, Debug, PartialEq, Eq)]

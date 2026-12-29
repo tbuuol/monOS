@@ -175,6 +175,12 @@ fn record(s: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// Der @name des Betreibers, wie ihn auch das Mesh nennt (main.rs write_about); None, wenn er keinen hat
+fn operator(about: &std::path::Path) -> Option<String> {
+    let v: Value = serde_json::from_slice(&std::fs::read(about).ok()?).ok()?;
+    v["tag"].as_str().filter(|t| !t.is_empty()).map(str::to_string)
+}
+
 pub(crate) fn me(app: &App, addr: &str) -> Out {
     let (mut conf, mut wait, mut error) = (0, 0, Value::Null);
     match crate::wallets::coins_on(app, NET, addr) {
@@ -187,7 +193,7 @@ pub(crate) fn me(app: &App, addr: &str) -> Out {
     let tag = ledger::holder(NET, "address", addr).map_err(down)?.map(|h| h.0);
     let claiming = if tag.is_none() { arcpay::claim_of(addr) } else { None };
     let until = tag.as_deref().and_then(tag_until);
-    Ok(json!({"address": addr, "tag": tag, "tag_until": until, "claiming": claiming, "confirmed": conf, "unconfirmed": wait, "error": error,
+    Ok(json!({"address": addr, "tag": tag, "tag_until": until, "operator": operator(&app.cfg.state.join("about.json")), "claiming": claiming, "confirmed": conf, "unconfirmed": wait, "error": error,
         "unit": crate::home::arcade().unit, "msgkey": own_key(addr).map_err(down)?, "height": ledger::height(NET)}))
 }
 

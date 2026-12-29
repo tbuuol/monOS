@@ -231,7 +231,7 @@ pub fn chain_params() -> Value {
         if net.is_empty() || nets.contains(&net) || !c["sharers"].as_array().is_some_and(|s| !s.is_empty()) {
             continue;
         }
-        let why = if params(net).is_some() { "offered in the mesh – borrowing is off in the admin" } else { "offered in the mesh – this arcade cannot check this chain yet" };
+        let why = if params(net).is_some() { "offered in the mesh – not usable on this arcade yet" } else { "offered in the mesh – this arcade cannot check this chain yet" };
         offered.push(json!({"chain": net, "name": c["name"], "why": why}));
     }
     json!({"chains": list, "offered": offered})

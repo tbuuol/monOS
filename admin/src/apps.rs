@@ -36,8 +36,17 @@ pub const BUILTIN: &[BuiltIn] = &[
         image: "",
         name: "Atomic Swaps",
         url: "",
-        about: "HTLC swaps between tARC, tLTC, tBTC, Kotia (own nodes) and Pepecoin (borrowed). KOT and PEP are real coins. The box never holds keys or coins.",
+        about: "HTLC swaps: tLTC against tBTC, and KOT against PEP (real coins, Pepecoin is borrowed) once “KOT in Atomic Swaps” is on. The box never holds keys or coins.",
         default_on: true,
+    },
+    // auch nur ein Schalter: swaps.rs trading() (Nutzer 2026-12-29)
+    BuiltIn {
+        id: "swaps-kot",
+        image: "",
+        name: "KOT in Atomic Swaps",
+        url: "",
+        about: "Lets people start swaps of KOT, and with it of PEP, which is only swapped against KOT. Off: both are missing there, swaps that already run go on.",
+        default_on: false,
     },
 ];
 
@@ -206,7 +215,7 @@ pub fn public_list(app: &App) -> Value {
         let owner = a["owner"].as_str().unwrap_or("");
         list.push(json!({"id": id, "name": a["name"], "about": a["about"], "card": card, "page": page, "url": format!("/app/?app={id}"),
             "by": names.get(owner), "creator": owner, "chain": net, "chain_name": chain_name_mb(net), "wallet": has(&a, "wallet"), "media": has(&a, "media"), "multiplayer": has(&a, "multiplayer"),
-            "rights": a["rights"], "version": a["version"], "cover": mb_image(&a, "cover"), "icon": mb_image(&a, "icon")}));
+            "genre": a["genre"], "players": a["players"], "rights": a["rights"], "version": a["version"], "cover": mb_image(&a, "cover"), "icon": mb_image(&a, "icon")}));
     }
     for (net, c, id) in inscribed() {
         let g = &c.game;
@@ -216,15 +225,18 @@ pub fn public_list(app: &App) -> Value {
         let page = g["play"].as_str().filter(|p| insc_any(p).is_some_and(|i| i.1 == c.creator)).unwrap_or(&c.txid).to_string();
         let (cover, icon) = card_images(&c.txid);
         list.push(json!({"id": id, "name": g["name"], "about": g["description"], "card": c.txid, "page": page, "url": format!("/app/?app={id}"),
-            "creator": c.creator, "chain": net, "chain_name": chain_name(net), "wallet": g["wallet"], "media": g["media"], "version": g["version"], "cover": cover, "icon": icon}));
+            "creator": c.creator, "chain": net, "chain_name": chain_name(net), "wallet": g["wallet"], "media": g["media"], "multiplayer": g["multiplayer"],
+            "genre": g["genre"], "players": g["players"], "version": g["version"], "cover": cover, "icon": icon}));
     }
     json!({"apps": list})
 }
 
 /// GET /api/apps: dieselbe Liste, dazu wer die Apps gemacht hat (E1): bei tARC und tPEP der @name aus dem ARCADE-Ledger,
 /// bei MoonBrix der Name des IP-Besitzers. Nur hier, denn `public_list` baut auch jede Anfrage einer App.
+/// `trades`: ob Spieler hier miteinander tauschen koennen; das App-Fenster sagt es dann sofort (E27)
 pub fn listed(app: &App) -> Value {
     let mut v = public_list(app);
+    v["trades"] = json!(crate::trade::TRADES_OPEN);
     for a in v["apps"].as_array_mut().into_iter().flatten() {
         let (Some(net), Some(who)) = (a["chain"].as_str(), a["creator"].as_str()) else { continue };
         if SOURCES.contains(&net) {

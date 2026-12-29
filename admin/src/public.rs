@@ -78,13 +78,15 @@ impl Pub {
             host: conf(app, "PUBLIC_HOST", "arcade.liteworlds.quest"),
         }
     }
-    /// Hoechstens `n` Anfragen je `secs` Sekunden fuer diesen Schluessel
+    /// Hoechstens `n` Anfragen je `secs` Sekunden fuer diesen Schluessel. Bei einem Nein steht in WAIT, wann wieder etwas geht
     fn limit(&self, key: &str, n: usize, secs: u64) -> bool {
         let mut h = self.hits.lock().unwrap();
         let t = now();
         let v = h.entry(key.to_string()).or_default();
         v.retain(|x| t - *x < secs);
         if v.len() >= n {
+            // nicht nur fuer eine Anfrage: bis ein Zwanzigstel der Grenze wieder frei ist
+            WAIT.set(v.get((n / 20).min(v.len().saturating_sub(1))).map_or(secs, |x| (x + secs).saturating_sub(t)));
             return false;
         }
         v.push(t);
@@ -183,6 +185,26 @@ struct Req<'a> {
 
 type Out = (u16, Value, Option<String>); // Status, Antwort, Set-Cookie
 
+thread_local! {
+    /// Sekunden bis wieder etwas geht, nach dem letzten Nein von `limit` in diesem Faden
+    static WAIT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// "in a minute" oder "in 4 minutes", nach einem Nein von `limit` (G13)
+fn in_time() -> String {
+    match WAIT.get().div_ceil(60) {
+        0 | 1 => "in a minute".into(),
+        m => format!("in {m} minutes"),
+    }
+}
+/// Der Satz nach einem Nein von `limit`
+pub fn too_many() -> String {
+    format!("Too many requests. Please try again {}.", in_time())
+}
+/// Mehr als `limit` Bytes: der Satz mit der Grenze, die hier wirklich gilt
+fn too_large(limit: u64) -> String {
+    format!("This is too large: at most {}.", if limit >= 1 << 20 { format!("{} MB", limit >> 20) } else { format!("{} KB", limit >> 10) })
+}
+
 /// Eine Absage. "unsure": der Knoten schwieg - beim Senden weiss dann niemand, ob die Zahlung hinausging, und die Seite sieht
 /// nach (/api/txstate), statt "try again" zu sagen (Website-Plan 2026-12-26, G9)
 fn bad(code: u16, msg: impl Into<String>) -> Out {
@@ -220,10 +242,10 @@ fn take_nonce(app: &App, nonce: &str) -> bool {
 /// speichert nichts: Sitzung, Adresse und die mitgegebenen App-Zustimmungen liegen nur im RAM.
 fn login(app: &App, p: &Pub, r: &Req) -> Out {
     if !p.limit(&format!("login:{}", r.ip), 30, 300) {
-        return bad(429, "too many sign-ins from here, please wait a moment");
+        return bad(429, format!("Too many sign-ins from here. Please try again {}.", in_time()));
     }
     if !p.limit("login:all", LOGINS_PER_MINUTE, 60) {
-        return bad(429, "many sign-ins right now, please try again in a minute");
+        return bad(429, "Many people are signing in right now. Please try again in a minute.");
     }
     let b = r.body;
     let (Some(pk), Some(addr), Some(coinpub), Some(nonce), Some(sig), Some(coinsig)) = (
@@ -387,7 +409,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
     match (r.method, r.path) {
         ("GET", "/api/challenge") => {
             if !p.limit(&format!("challenge:{}", r.ip), 60, 300) {
-                return bad(429, "too many requests");
+                return bad(429, too_many());
             }
             let (c, v) = challenge(app);
             if c != 200 {
@@ -411,7 +433,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
         // der oeffentliche Feed (social.rs): jeder darf lesen; angemeldet steht dabei, was von einem selbst ist
         ("GET", x) if x.starts_with("/api/social/") => {
             if !p.limit(&format!("feed:{}", r.ip), 1200, 3600) {
-                return bad(429, "too many requests");
+                return bad(429, too_many());
             }
             let me = me_pk.as_deref().and_then(|pk| address_on(&p.accounts.lock().unwrap()[pk], crate::arc::NET));
             let args = r.query.split('&').find_map(|kv| kv.strip_prefix("args=")).map_or(Ok(json!({})), |a| serde_json::from_str(&crate::explorer::pct_decode(a)));
@@ -429,7 +451,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
         // angemeldet", nie das Cookie des Browsers.
         ("GET", "/api/lwq-ticket") => {
             if !p.limit(&format!("ticket:{}", r.ip), 120, 60) {
-                return bad(429, "too many requests");
+                return bad(429, too_many());
             }
             let t = me_pk.as_deref().map(|pk| p.new_ticket(pk)).unwrap_or_else(|| "arcade=none".into());
             ok(json!({"ticket": t}))
@@ -445,7 +467,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
         // Web Push (swaps.rs): der Service Worker quittiert eine Zustellung (ohne Anmeldung; nur die zufaellige id zaehlt)
         ("POST", "/api/push/ack") => {
             if !p.limit(&format!("pushack:{}", r.ip), 600, 3600) {
-                return bad(429, "too many requests");
+                return bad(429, too_many());
             }
             ok(crate::swaps::ack(r.body))
         }
@@ -466,7 +488,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             // Atomic Swaps (Testnet, swaps.rs): Markt, Angebot, Annehmen, Sperren, vorsignierte Ausgaben, Push-Abo
             if path == "/api/swaps" || path.starts_with("/api/swaps/") {
                 if !p.limit(&format!("swaps:{pk}"), 1200, 3600) {
-                    return bad(429, "too many requests");
+                    return bad(429, too_many());
                 }
                 let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
                 if addr.is_empty() {
@@ -553,7 +575,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             // Spielstand je Gegenstand (arcade.state): die Seite fragt ihr Fenster, das Fenster stellt die Bitte (sendreq.rs)
             if path == "/api/state" && r.method == "POST" {
                 if !p.limit(&format!("state:{pk}"), 60, 3600) {
-                    return bad(429, "too many requests");
+                    return bad(429, too_many());
                 }
                 let card = r.body["card"].as_str().unwrap_or("").to_ascii_lowercase();
                 let Some((_, page)) = crate::viewer::enabled_app(app, &card) else { return bad(404, "this app is not enabled here") };
@@ -576,7 +598,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     return bad(405, "POST");
                 }
                 if !p.limit(&format!("claim:{pk}"), 120, 3600) {
-                    return bad(429, "too many requests");
+                    return bad(429, too_many());
                 }
                 let card = r.body["card"].as_str().unwrap_or("").to_ascii_lowercase();
                 let Some((_, page)) = crate::viewer::enabled_app(app, &card) else { return bad(404, "this app is not enabled here") };
@@ -599,7 +621,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     return bad(405, "POST");
                 }
                 if !p.limit(&format!("trade:{pk}"), 120, 3600) {
-                    return bad(429, "too many requests");
+                    return bad(429, too_many());
                 }
                 let (addr, tag) = {
                     let a = p.accounts.lock().unwrap();
@@ -616,7 +638,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             }
             if path == "/api/viewer" && r.method == "POST" {
                 if !p.limit(&format!("viewer:{pk}"), 120, 3600) {
-                    return bad(429, "too many requests");
+                    return bad(429, too_many());
                 }
                 let card = r.body["card"].as_str().unwrap_or("").to_ascii_lowercase();
                 let Some((_, page)) = crate::viewer::enabled_app(app, &card) else { return bad(404, "this app is not enabled here") };
@@ -633,7 +655,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             // den der Dienst nennt; gesendet wird erst nach der Karte (sendreq.rs)
             if let Some(op) = path.strip_prefix("/api/social/").or((path == "/api/svcpay").then_some("")).filter(|_| r.method == "POST") {
                 if !p.limit(&format!("social:{pk}"), 120, 3600) {
-                    return bad(429, "too many requests");
+                    return bad(429, too_many());
                 }
                 let card = r.body["card"].as_str().unwrap_or("").to_ascii_lowercase();
                 let Some((_, page)) = crate::viewer::enabled_app(app, &card) else { return bad(404, "this app is not enabled here") };
@@ -650,7 +672,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             // Die Arcade-Ebene (arclayer.rs, Nutzer 2026-12-23): @name und Messenger von arcade-v1 auf tARC
             if let Some(op) = path.strip_prefix("/api/arc/") {
                 if !p.limit(&format!("arc:{pk}"), 2400, 3600) {
-                    return bad(429, "too many requests");
+                    return bad(429, too_many());
                 }
                 let Some(addr) = address_on(&p.accounts.lock().unwrap()[pk.as_str()], crate::arc::NET) else {
                     return bad(409, "reload the page and sign in again: the Arcade layer needs your tARC address");
@@ -663,7 +685,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             // Ordinals on tLTC and tBTC (ord.rs, user 2026-12-11): what the tab shows, previews; offers follow
             if let Some(op) = path.strip_prefix("/api/ord/") {
                 if !p.limit(&format!("ord:{pk}"), 1200, 3600) {
-                    return bad(429, "too many requests");
+                    return bad(429, too_many());
                 }
                 let pk = pk.to_string();
                 return match crate::ord::api(app, &pk, r.method, op, r.body) {
@@ -674,7 +696,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             // Coins von den alten Arcade-Adressen umziehen (oldaddr.rs, Nutzer 2026-12-25); gesendet wird ueber /api/chainsend
             if let ("POST", Some(op)) = (r.method, path.strip_prefix("/api/old/")) {
                 if !p.limit(&format!("old:{pk}"), 600, 3600) {
-                    return bad(429, "too many requests");
+                    return bad(429, too_many());
                 }
                 let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
                 return match match op {
@@ -690,7 +712,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             // gesendet wird ueber /api/chainsend (dieselbe Pruefung: genau das Angebot)
             if let Some(op) = path.strip_prefix("/api/omni/") {
                 if !p.limit(&format!("omni:{pk}"), 1200, 3600) {
-                    return bad(429, "too many requests");
+                    return bad(429, too_many());
                 }
                 let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
                 return match crate::omni::api(app, &addr, r.method, op, r.body) {
@@ -759,7 +781,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 // MWEB -> MWEB und Peg-out (mweb.rs, Nutzer 2026-12-21): im Browser gebaut und signiert, nur weitergegeben
                 ("POST", "/api/mwebsend") => {
                     if !p.limit(&format!("mwebsend:{pk}"), 60, 3600) {
-                        return bad(429, "too many requests");
+                        return bad(429, too_many());
                     }
                     match crate::mweb::send(r.body["chain"].as_str().unwrap_or(""), r.body["hex"].as_str().unwrap_or("")) {
                         Ok(v) => ok(v),
@@ -771,7 +793,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     let claim = r.method == "POST";
                     let (key, n) = if claim { (format!("faucet-claim:{pk}"), 20) } else { (format!("faucet:{pk}"), 1200) };
                     if !p.limit(&key, n, 3600) {
-                        return bad(429, "too many requests");
+                        return bad(429, too_many());
                     }
                     let addr = crate::home::norm(p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or(""));
                     if addr.is_empty() || r.ip == "lokal" {
@@ -787,7 +809,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 // MWEB (mweb.rs, Nutzer 2026-12-21): der ganze Index fuer jeden gleich, die Seite scannt selbst
                 ("GET", "/api/mweb") => {
                     if !p.limit(&format!("mweb:{pk}"), 6000, 3600) {
-                        return bad(429, "too many requests");
+                        return bad(429, too_many());
                     }
                     match crate::mweb::api(&r.query) {
                         Ok(v) => ok(v),
@@ -820,7 +842,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 ("GET", "/api/txstate") => {
                     let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or("");
                     if !p.limit(&format!("txstate:{pk}"), 1200, 3600) {
-                        return bad(429, "too many requests");
+                        return bad(429, too_many());
                     }
                     match crate::waiting::state(q("chain="), q("txid=")) {
                         Ok(v) => ok(v),
@@ -830,14 +852,14 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 // dasselbe fuer viele auf einmal (Activity der Seite): {"list": [[Kette, txid], ...]}, hoechstens 50
                 ("POST", "/api/txstate") => {
                     if !p.limit(&format!("txstate:{pk}"), 1200, 3600) {
-                        return bad(429, "too many requests");
+                        return bad(429, too_many());
                     }
                     ok(crate::waiting::states(&r.body["list"]))
                 }
                 // wartet diese Zahlung schon auf ihren Block? (waiting.rs, LW1)
                 ("POST", "/api/paying") => {
                     if !p.limit(&format!("paying:{pk}"), 1200, 3600) {
-                        return bad(429, "too many requests");
+                        return bad(429, too_many());
                     }
                     match crate::waiting::api(r.body) {
                         Ok(v) => ok(v),
@@ -848,7 +870,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 // Teile einer grossen Datei (mbx::split)
                 ("POST", "/api/mbtx" | "/api/mbsplit") => {
                     if !p.limit(&format!("mbtx:{pk}"), 600, 3600) {
-                        return bad(429, "too many requests");
+                        return bad(429, too_many());
                     }
                     let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
                     match if path == "/api/mbtx" { crate::mbx::offer(app, &addr, r.body) } else { crate::mbx::split(app, &addr, r.body) } {
@@ -940,8 +962,9 @@ fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http:
         // up to 90,000 bytes (hex) and its transaction too (2026-12-25: files over 80,000 bytes failed); everything else 160 KiB
         let big = ["/api/ord/", "/api/mbtx", "/api/chainsend"].iter().any(|p| req.url().starts_with(p));
         let limit = if big { 1024 * 1024 } else { 160 * 1024 };
-        let _ = req.as_reader().take(limit).read_to_string(&mut body);
-        let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let _ = req.as_reader().take(limit + 1).read_to_string(&mut body);
+        let large = body.len() as u64 > limit;
+        let body: Value = if large { Value::Null } else { serde_json::from_str(&body).unwrap_or(Value::Null) };
         let hdr = |name: &'static str| {
             req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string()).unwrap_or_default()
         };
@@ -951,7 +974,9 @@ fn one(app: &Arc<App>, p: &Arc<Pub>, route_lock: &Mutex<()>, mut req: tiny_http:
         let url = req.url().to_string();
         let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
         let r = Req { method: req.method().as_str(), path, query, body: &body, ip: if ip.is_empty() { "lokal".into() } else { ip }, cookie, wallet: hdr("X-Wallet") };
-        let (code, v, set) = {
+        let (code, v, set) = if large {
+            bad(413, too_large(limit))
+        } else {
             let _one_at_a_time = (!only_reads(r.method, r.path) && !waits_for_others(app, &r)).then(|| route_lock.lock().unwrap_or_else(|e| e.into_inner()));
             route(app, p, &r)
         };
@@ -1069,6 +1094,31 @@ mod login_tests {
             ("POST", "/api/storage/x"), ("GET", "/api/access"), ("DELETE", "/api/me"), ("GET", "/api/coins/"), ("GET", "/")] {
             assert!(!only_reads(m, p), "{m} {p} wartet");
         }
+    }
+
+    /// Wer zu oft fragt, liest, wann es weitergeht; nach dieser Zeit geht es dann auch wirklich (G13)
+    #[test]
+    fn a_limit_says_when_it_ends() {
+        let p = pub_for_test();
+        assert!((0..40).all(|_| p.limit("a", 40, 3600)));
+        assert!(!p.limit("a", 40, 3600));
+        assert_eq!(too_many(), "Too many requests. Please try again in 60 minutes.");
+        // die ersten drei sind fast eine Stunde alt: gleich geht wieder mehr als eine
+        for x in &mut p.hits.lock().unwrap().get_mut("a").unwrap()[..3] {
+            *x -= 3410;
+        }
+        assert!(!p.limit("a", 40, 3600));
+        assert_eq!(too_many(), "Too many requests. Please try again in 4 minutes.");
+        for x in &mut p.hits.lock().unwrap().get_mut("a").unwrap()[..3] {
+            *x -= 150;
+        }
+        assert!(!p.limit("a", 40, 3600));
+        assert_eq!(too_many(), "Too many requests. Please try again in a minute.");
+        for x in &mut p.hits.lock().unwrap().get_mut("a").unwrap()[..3] {
+            *x -= 60;
+        }
+        assert!(p.limit("a", 40, 3600) && p.limit("a", 40, 3600));
+        assert_eq!((too_large(160 << 10).as_str(), too_large(1 << 20).as_str()), ("This is too large: at most 160 KB.", "This is too large: at most 1 MB."));
     }
 
     /// A-08: ein Spiel-Ticket ist keine Sitzung, ein Sitzungs-Token kein Ticket; abgelaufen gilt es nicht

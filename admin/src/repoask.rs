@@ -276,7 +276,7 @@ pub fn file(_app: &App, t: &Ticket, op: &str, b: &Value) -> (u16, Value) {
             return no(429, format!("{MAX_WAITING} requests are already waiting"));
         }
         if m.values().flat_map(|x| &x.blobs).map(|b| b.0.len()).sum::<usize>() + size > MAX_HELD || m.len() >= 2000 {
-            return no(503, "too many requests on this arcade, try again later".into());
+            return no(503, "This arcade is very busy right now. Please try again in a few minutes.".into());
         }
         let v = told(&j);
         m.insert(j.id.clone(), j);

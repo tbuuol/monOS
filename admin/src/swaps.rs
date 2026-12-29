@@ -213,6 +213,27 @@ fn open(net: &str) -> bool {
     crate::wallets::own_port(net).is_some() || crate::wallets::borrow_on(net)
 }
 
+/// Die Ketten, auf denen hier gerade neue Swaps beginnen (Nutzer 2026-12-29). KOT hat einen eigenen Schalter (Reiter Apps,
+/// "swaps-kot"). Laufende Swaps und das Schreiben der Angebote, das immer auf Kotia geschieht, haengen nicht daran.
+fn trading() -> Vec<&'static str> {
+    let on: Vec<&'static str> = CHAINS.iter().map(|c| c.net).filter(|n| open(n) && (*n != "kot" || crate::apps::builtin_on("swaps-kot"))).collect();
+    paired(&on)
+}
+
+/// Echte Coins tauscht man gegen echte und Test-Coins gegen Test-Coins: eine Kette zaehlt nur, wenn es eine zweite ihrer Art gibt
+fn paired(on: &[&'static str]) -> Vec<&'static str> {
+    on.iter().copied().filter(|n| on.iter().any(|o| o != n && real(o) == real(n))).collect()
+}
+
+/// Beide Seiten eines Angebots tauschbar? Sonst der Satz, welche fehlt
+fn both_trade(x: &str, y: &str) -> Result<(), (u16, String)> {
+    let on = trading();
+    match [x, y].into_iter().find(|n| !on.contains(n)) {
+        Some(n) => Err((409, format!("{} is not open for swaps on this arcade right now", unit(n)))),
+        None => Ok(()),
+    }
+}
+
 /// Das Ausgabe-Skript eines HTLC: P2SH (ARCADE) bzw. P2WSH
 pub fn out_script(net: &str, script: &[u8]) -> Vec<u8> {
     if segwit(net) {
@@ -644,8 +665,9 @@ fn subject() -> String {
     S.get_or_init(|| format!("https://{}", std::env::var("ADMIN_PUBLIC_HOST").unwrap_or_else(|_| "liteworlds.quest".into()))).clone()
 }
 
-/// Eine Benachrichtigung an alle Geraete einer ARCADE-Adresse; Anzahl angenommener
-fn notify(addr: &str, kind: &str, title: &str, body: &str, offer: &str, ttl: u32) -> (usize, String) {
+/// Eine Benachrichtigung an alle Geraete einer ARCADE-Adresse; Anzahl angenommener. Ein Klick darauf oeffnet genau diesen Swap.
+/// `until`: bis wann etwas zu tun ist (Unixzeit); die Uhrzeit setzt erst der Browser ein, in seiner Zeitzone (sw.js)
+fn notify(addr: &str, kind: &str, title: &str, body: &str, offer: &str, until: Option<u64>, ttl: u32) -> (usize, String) {
     let Some(v) = vapid() else { return (0, String::new()) };
     let subs = st().push.get(addr).and_then(|x| x.as_array().cloned()).unwrap_or_default();
     let id = rnd();
@@ -656,7 +678,7 @@ fn notify(addr: &str, kind: &str, title: &str, body: &str, offer: &str, ttl: u32
         g.probes.retain(|_, p| t.saturating_sub(p["at"].as_u64().unwrap_or(0)) <= 86_400);
         g.probes.insert(id.clone(), json!({"maker": addr, "kind": kind, "offer": offer, "at": t, "acked": Value::Null}));
     }
-    let payload = json!({"t": kind, "id": id, "title": title, "body": body, "offer": offer, "url": "/#wallet"}).to_string();
+    let payload = json!({"t": kind, "id": id, "title": title, "body": body, "offer": offer, "until": until, "url": format!("/#swap/{offer}")}).to_string();
     let mut ok = 0;
     let mut gone = Vec::new();
     for s in &subs {
@@ -788,6 +810,25 @@ fn fmt(s: u64) -> String {
     crate::fmt_pep(s)
 }
 
+/// Bis wann (Unixzeit) der Maker sperren muss: LOCK_A_WITHIN nach der Annahme, und solange danach noch genug Abstand zum Ende von
+/// Sperre b bleibt (`a_may_lock`). `left`: Bloecke bis dahin
+fn lock_until(cy: Ch, cx: Ch, left: u64, d: u16, taken: u64, now: u64) -> u64 {
+    let need = blocks_for(cx, t_a_secs(d)) * cx.spacing + margin(d);
+    (taken + LOCK_A_WITHIN).min(now + (left * cy.spacing).saturating_sub(need))
+}
+
+/// Was der Maker tun kann, solange nur Sperre b steht. Deren Ende zaehlt in Bloecken: kommen viele auf einmal, ist seine Zeit vorbei, auch
+/// ehe b sicher ist (`time`: `a_may_lock`; `sure`: b hat genug Bestaetigungen)
+fn maker_turn(waited: u64, time: bool, sure: bool) -> &'static str {
+    if waited > LOCK_A_WITHIN || !time {
+        "too_late"
+    } else if sure {
+        "lock"
+    } else {
+        "wait_b"
+    }
+}
+
 fn row_net(row: &Value, k: &str) -> &'static str {
     ch_id(row[k].as_u64().unwrap_or(0) as u8).map_or("?", |c| c.net)
 }
@@ -803,6 +844,7 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
     let role = if maker == me { "maker" } else if taker == me || loc["b"]["taker"].as_str() == Some(me) { "taker" } else { "viewer" };
     let (x, y) = (row_net(row, "x"), row_net(row, "y"));
     let (n, m) = (row["n"].as_u64().unwrap_or(0), row["m"].as_u64().unwrap_or(0));
+    let t_now = now();
     let side = |s: &str| -> Value {
         let l = &loc["locks"][s];
         if l.is_null() {
@@ -813,10 +855,12 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
         let c = ch(net);
         let h = obs["h"][net].as_u64().unwrap_or(0);
         let t = l["t"].as_u64().unwrap_or(0);
+        let (left, need) = (c.map_or(0, |c| t.saturating_sub(h) * c.spacing), c.map_or(0, |c| c.confs));
         json!({"chain": net, "name": chain_name(net), "unit": unit(net), "address": l["address"], "value": l["value"], "amount": fmt(l["value"].as_u64().unwrap_or(0)),
                "txid": l["txid"], "vout": l["vout"], "t": t, "height": h, "blocks_left": t.saturating_sub(h),
-               "secs_left": c.map_or(0, |c| t.saturating_sub(h) * c.spacing), "confs": o["confs"], "state": o["state"].as_str().unwrap_or("pending"),
-               "spent_by": o["spent_by"], "need_confs": c.map_or(0, |c| c.confs), "unsure": l["unsure"] == true})
+               "secs_left": left, "until": t_now + left, "wait_secs": need.saturating_sub(o["confs"].as_u64().unwrap_or(0)) * c.map_or(0, |c| c.spacing),
+               "confs": o["confs"], "state": o["state"].as_str().unwrap_or("pending"), "spent_by": o["spent_by"], "spent_height": o["spent_height"],
+               "need_confs": need, "unsure": l["unsure"] == true})
     };
     let (a, b) = (side("a"), side("b"));
     let state = row["state"].as_str().unwrap_or("open");
@@ -840,10 +884,9 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
         next = json!("cancel");
     }
     if role == "maker" && state == "taken" && a.is_null() && b["state"] == "locked" {
-        let late = now().saturating_sub(row["take"]["t"].as_u64().unwrap_or(0)) > LOCK_A_WITHIN;
-        let ok = b["confs"].as_u64().unwrap_or(0) >= b["need_confs"].as_u64().unwrap_or(99)
-            && ch(y).zip(ch(x)).is_some_and(|(cy, cx)| a_may_lock(cy, cx, b["t"].as_u64().unwrap_or(0), b["height"].as_u64().unwrap_or(u64::MAX), take["d"].as_u64().unwrap_or(0) as u16));
-        next = if late { json!("too_late") } else if ok { json!("lock") } else { json!("wait_b") };
+        let time = ch(y).zip(ch(x)).is_some_and(|(cy, cx)| a_may_lock(cy, cx, b["t"].as_u64().unwrap_or(0), b["height"].as_u64().unwrap_or(u64::MAX), take["d"].as_u64().unwrap_or(0) as u16));
+        let sure = b["confs"].as_u64().unwrap_or(0) >= b["need_confs"].as_u64().unwrap_or(99);
+        next = json!(maker_turn(now().saturating_sub(row["take"]["t"].as_u64().unwrap_or(0)), time, sure));
     }
     if role == "taker" && !a.is_null() && !secret && a["state"] == "locked" {
         let ok = a["confs"].as_u64().unwrap_or(0) >= a["need_confs"].as_u64().unwrap_or(99) && a["secs_left"].as_u64().unwrap_or(0) >= REDEEM_MARGIN;
@@ -853,6 +896,8 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
     if role == "taker" && state == "open" && !b.is_null() && exp > arc_h {
         next = json!("take");
     }
+    // wer dran ist, auch wenn die Seite davor noch etwas nachzuholen hat: danach richten sich die Meldungen (`news`)
+    let turn = next.clone();
     // fehlt eine vorab signierte Transaktion zu einer eigenen Sperre, ist sie nachzuholen
     let pre = &loc["pre"];
     if role == "maker" && !a.is_null() && (pre["refund_a"].is_null() || (!b.is_null() && pre["redeem_a"].is_null())) && !secret {
@@ -866,17 +911,23 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
         next = json!("unsure");
     }
     let done = refunded(&a) || refunded(&b) || (secret && !locked(&b) && !locked(&a));
+    // bis wann der Maker sperren und der Taker abholen muss
+    let lock_by = (state == "taken" && a.is_null() && !b.is_null()).then(|| ch(y).zip(ch(x))).flatten().map(|(cy, cx)| {
+        lock_until(cy, cx, b["blocks_left"].as_u64().unwrap_or(0), take["d"].as_u64().unwrap_or(0) as u16, take["t"].as_u64().unwrap_or(0), t_now)
+    });
+    let collect_by = (locked(&a) && !secret).then(|| (t_now + a["secs_left"].as_u64().unwrap_or(0)).saturating_sub(REDEEM_MARGIN));
     let other = if role == "maker" { taker } else { maker };
     let (give, get) = if role == "taker" { ((y, m), (x, n)) } else { ((x, n), (y, m)) };
     let leg = |(net, v): (&str, u64)| json!({"chain": net, "name": chain_name(net), "unit": unit(net), "value": v, "amount": fmt(v)});
     json!({
-        "id": id, "role": role, "state": state, "step": step, "next": next, "done": done,
+        "id": id, "role": role, "state": state, "step": step, "next": next, "turn": turn, "done": done,
         "with": the_name(other).unwrap_or_else(|| other.to_string()),
         "maker_tag": the_name(maker), "give": leg(give), "get": leg(get), "x": x, "y": y, "n": n, "m": m,
         "pub_maker": row["pub"], "pub_taker": take["pub"].as_str().or(loc["b"]["pub"].as_str()), "H": take["H"].as_str().or(loc["b"]["h"].as_str()),
         "dmin": row["dmin"], "d": take["d"], "exp": exp, "exp_secs": exp.saturating_sub(arc_h) * KOT_PACE.load(Ordering::Relaxed),
         "locks": {"a": a, "b": b}, "secret_known": secret, "sent": loc["sent"], "presigned": {"refund_a": !pre["refund_a"].is_null(), "refund_b": !pre["refund_b"].is_null(), "redeem_a": !pre["redeem_a"].is_null()},
-        "active": locked(&a) || locked(&b),
+        "active": locked(&a) || locked(&b), "refunded": refunded(&a) || refunded(&b), "lock_by": lock_by, "collect_by": collect_by,
+        "began": loc["locks"]["b"]["at"].as_u64().or(loc["locks"]["a"]["at"].as_u64()), "ended": loc["ended"], "at": row["time"],
     })
 }
 
@@ -885,6 +936,7 @@ fn overview(account: &str) -> Result<Value, (u16, String)> {
     let me = crate::home::home_address(account).unwrap_or_default();
     let rows = if enabled() { rows().map_err(|e| (503, e))? } else { swap_rows() };
     let arc_h = kot_height() as u64;
+    let on = trading();
     let g = st();
     let t = now();
     let mut offers = Vec::new();
@@ -908,6 +960,9 @@ fn overview(account: &str) -> Result<Value, (u16, String)> {
                 continue;
             }
             let (x, y) = (row_net(row, "x"), row_net(row, "y"));
+            if maker != me && !(on.contains(&x) && on.contains(&y)) {
+                continue;
+            }
             let (n, m) = (row["n"].as_u64().unwrap_or(0), row["m"].as_u64().unwrap_or(0));
             offers.push(json!({"id": id, "maker": the_name(maker).unwrap_or_default(), "mine": maker == me, "pub": row["pub"],
                 "give": {"chain": x, "name": chain_name(x), "unit": unit(x), "value": n, "amount": fmt(n)},
@@ -917,12 +972,12 @@ fn overview(account: &str) -> Result<Value, (u16, String)> {
         }
     }
     mine.sort_by_key(|s| std::cmp::Reverse((s["active"] == true, s["done"] == false)));
-    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(paced).map(|c| json!({"chain": c.net, "real": real(c.net), "borrowed": crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": rate(c.net) as f64 / 1000.0, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
+    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(paced).map(|c| json!({"chain": c.net, "real": real(c.net), "trade": on.contains(&c.net), "borrowed": crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": rate(c.net) as f64 / 1000.0, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
         "height": g.obs.get("_h").and_then(|h| h[c.net].as_u64()), "fee": spend_fee(c.net), "dust": dust(c.net)})).collect();
     Ok(json!({
         "enabled": enabled(), "chains": chains, "vapid": drop_then(g, vapid_public), "kot_height": arc_h,
         "offers": offers, "mine": mine, "open_offer": open_mine,
-        "push": has_push(&st(), &me), "limits": {"dmin": D_MIN, "dmax": D_MAX, "valid_hours_max": 7 * 24, "valid_blocks_max": VALID_MAX_BLOCKS, "reach_secs": REACH},
+        "push": has_push(&st(), &me), "limits": {"dmin": D_MIN, "dmax": D_MAX, "valid_hours_max": 7 * 24, "valid_blocks_max": VALID_MAX_BLOCKS, "reach_secs": REACH, "lock_within": LOCK_A_WITHIN},
     }))
 }
 
@@ -1030,6 +1085,7 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
                 return bad(409, "you already have an open swap offer (one at a time for now): withdraw it first");
             }
             let (x, y) = (ch(b["give"]["chain"].as_str().unwrap_or("")).ok_or((400, "the chain you give is not open for swaps".to_string()))?, ch(b["get"]["chain"].as_str().unwrap_or("")).ok_or((400, "the chain you get is not open for swaps".to_string()))?);
+            both_trade(x.net, y.net)?;
             let (n, m) = (amount(&b["give"]["amount"]).ok_or((400, "the amount you give is unreadable".to_string()))?, amount(&b["get"]["amount"]).ok_or((400, "the amount you get is unreadable".to_string()))?);
             for (c, v) in [(x, n), (y, m)] {
                 height(c.net).map_err(|e| (503, format!("{}: {e}", chain_name(c.net))))?;
@@ -1069,8 +1125,9 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
             if maker == me || row["state"] != "open" {
                 return bad(409, "this offer cannot be taken");
             }
+            both_trade(row_net(&row, "x"), row_net(&row, "y"))?;
             let online = now().saturating_sub(last_seen(&st(), &maker)) <= ONLINE;
-            let (sent, pid) = notify(&maker, "probe", "Swap request", "Someone wants to take your swap offer. Open the Arcade to follow it.", &id, 0);
+            let (sent, pid) = notify(&maker, "probe", "Swap request", "Someone wants to take your swap offer. Open the Arcade to follow it.", &id, None, 0);
             if let Some(p) = st().probes.get_mut(&pid) {
                 p["by"] = json!(me);
                 p["online"] = json!(online);
@@ -1132,6 +1189,7 @@ fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Res
             if row["state"] != "open" || row["exp"].as_u64().unwrap_or(0) <= arc_h {
                 return bad(409, "this offer is no longer open");
             }
+            both_trade(x.net, y.net)?;
             if st().local.get(&id).is_some_and(|l| !l["b"].is_null() && l["b"]["taker"].as_str() != Some(me)) {
                 return bad(409, "someone else is taking this offer right now");
             }
@@ -1602,38 +1660,113 @@ fn tick() {
                     crate::log(&format!("Swap {}: Refund {side} gesendet ({net}): {txid}", &id[..12]));
                     let who = if side == "a" { row["maker"].as_str() } else { row["take"]["taker"].as_str().or(rec["b"]["taker"].as_str()) };
                     if let Some(w) = who {
-                        notify(w, "refund", "Swap refunded", "Your locked coins went back to you.", id, 3600);
+                        notify(w, "refund", "Swap refunded", "Your locked coins went back to you.", id, None, 3600);
                     }
                 }
                 Err(e) => crate::log(&format!("Swap {}: Refund {side} abgelehnt: {e}", &id[..12])),
             }
         }
-        // Benachrichtigungen bei Wechseln
-        let pushed = |k: &str| st().local.get(id).is_some_and(|r| r["pushed"][k] == true);
-        let mark = |k: &str| {
-            let mut g = st();
-            if let Some(r) = g.local.get_mut(id) {
-                r["pushed"][k] = json!(true);
-            }
-            save_local(&g);
-        };
-        if row["state"] == "taken" && rec["locks"]["a"].is_null() && o["b"]["state"] == "locked" && !pushed("taken") {
-            if let Some(m) = row["maker"].as_str() {
-                notify(m, "taken", "Swap offer taken", "Your swap offer was taken. Lock your side now - you have up to 2 hours.", id, 2 * 3600);
-            }
-            mark("taken");
-        }
-        if !rec["locks"]["a"].is_null() && o["a"]["state"] == "locked" && rec["secret"].is_null() && !pushed("alocked") {
-            let need = ch(rec["locks"]["a"]["net"].as_str().unwrap_or("")).map_or(1, |c| c.confs);
-            if o["a"]["confs"].as_u64().unwrap_or(0) >= need {
-                if let Some(t) = row["take"]["taker"].as_str() {
-                    notify(t, "collect", "Collect your swap", "The other side has locked. Collect your coins now.", id, 6 * 3600);
-                }
-                mark("alocked");
-            }
-        }
     }
     st().obs = new_obs;
+    tell(&rows, &local);
+}
+
+/// so lange vor dem Ende einer Frist erinnert die Box, wenn die erste Meldung laenger als REMIND_AFTER her ist
+const REMIND_LOCK: u64 = 45 * 60;
+const REMIND_COLLECT: u64 = 3600;
+const REMIND_AFTER: u64 = 900;
+
+/// Eine Meldung: unter `key` merkt sich der Swap, dass sie draussen ist
+#[derive(Debug, PartialEq)]
+struct News {
+    key: &'static str,
+    kind: &'static str,
+    title: &'static str,
+    body: &'static str,
+    until: Option<u64>,
+}
+
+/// Was einer Seite gerade zu sagen ist, aus ihrer Ansicht des Swaps (`describe`): erst wenn der Knopf auf der Seite wirklich geht
+/// (E16). Ohne Betraege, Adressen und Namen (Swap-Plan 2026-12-08)
+fn news(s: &Value, pushed: &Value, t: u64) -> Option<News> {
+    // vor 2026-12-29 stand dort true statt der Zeit
+    let told = |k: &str| pushed[k].as_u64().or((pushed[k] == true).then_some(0));
+    let turn = |key: &'static str, again: &'static str, kind: &'static str, by: &Value, ahead: u64, first: (&'static str, &'static str), then: &'static str| {
+        let until = by.as_u64()?;
+        match told(key) {
+            None => Some(News { key, kind, title: first.0, body: first.1, until: Some(until) }),
+            Some(at) if told(again).is_none() && t >= at + REMIND_AFTER && until > t && until - t <= ahead => {
+                Some(News { key: again, kind, title: "Swap: time is running out", body: then, until: Some(until) })
+            }
+            _ => None,
+        }
+    };
+    let maker = s["role"] == "maker";
+    match s["turn"].as_str() {
+        Some("lock") if maker => turn("taken", "remind_a", "taken", &s["lock_by"], REMIND_LOCK,
+            ("Lock your side of the swap", "Your swap offer was taken and the other side is locked. It is your turn."),
+            "Lock your side soon. After that the swap is off and the coins go back."),
+        Some("redeem") if !maker => turn("alocked", "remind_b", "collect", &s["collect_by"], REMIND_COLLECT,
+            ("Collect your swap", "The other side has locked. Collect your coins now."),
+            "Collect your coins soon. After that the swap is off and the coins go back."),
+        _ => {
+            // fertig, sobald die Coins dieser Seite in einem Block stehen: beim Maker aus Sperre b, beim Taker aus Sperre a
+            let (key, side) = if maker { ("done_a", "b") } else { ("done_b", "a") };
+            let there = !s["locks"][side]["spent_height"].is_null();
+            (s["done"] == true && s["refunded"] != true && there && told(key).is_none())
+                .then_some(News { key, kind: "done", title: "Swap finished", body: "Your coins have arrived.", until: None })
+        }
+    }
+}
+
+/// Alle Sperren dieses Swaps sind endgueltig ausgegeben: dazu gibt es nichts mehr zu sagen
+fn over(rec: &Value) -> bool {
+    ["a", "b"].iter().all(|s| rec["locks"][s].is_null() || !rec["end"][s].is_null())
+}
+
+/// Nach jedem Blick des Waechters: wer etwas wissen muss, bekommt genau eine Meldung dazu. `before`: der Stand vor diesem Blick
+fn tell(rows: &[Value], before: &serde_json::Map<String, Value>) {
+    let alive: Vec<&Value> = rows.iter().filter(|r| r["id"].as_str().and_then(|id| before.get(id)).is_some_and(|rec| !over(rec))).collect();
+    if alive.is_empty() {
+        return;
+    }
+    let (h, t) = (kot_height() as u64, now());
+    let mut out: Vec<(String, String, News)> = Vec::new();
+    {
+        let mut g = st();
+        let mut ended = Vec::new();
+        for row in alive {
+            let id = row["id"].as_str().unwrap_or("");
+            let pushed = g.local.get(id).map_or(Value::Null, |r| r["pushed"].clone());
+            for who in [row["maker"].as_str(), row["take"]["taker"].as_str()].into_iter().flatten() {
+                let s = describe(&g, row, who, h);
+                if s["done"] == true && s["ended"].is_null() {
+                    ended.push(id.to_string());
+                }
+                if let Some(n) = news(&s, &pushed, t) {
+                    out.push((id.to_string(), who.to_string(), n));
+                }
+            }
+        }
+        // erst merken, dann senden: lieber einmal keine Meldung als dieselbe immer wieder
+        for id in &ended {
+            if let Some(r) = g.local.get_mut(id) {
+                r["ended"] = json!(t);
+            }
+        }
+        for (id, _, n) in &out {
+            if let Some(r) = g.local.get_mut(id) {
+                r["pushed"][n.key] = json!(t);
+            }
+        }
+        if !ended.is_empty() || !out.is_empty() {
+            save_local(&g);
+        }
+    }
+    for (id, who, n) in out {
+        let ttl = n.until.map_or(86_400, |u| u.saturating_sub(t)).clamp(60, 86_400) as u32;
+        notify(&who, n.kind, n.title, n.body, &id, n.until, ttl);
+    }
 }
 
 /// Der Waechter: alle 20 Sekunden
@@ -1782,6 +1915,74 @@ mod tests {
         assert!(a_may_lock(k, l, 1000 + blocks_for(k, t_b_secs(6)), 1000, 6));
         assert!(!a_may_lock(fast, l, 1000 + blocks_for(k, t_b_secs(6)), 1000, 6));
         assert!(a_may_lock(fast, l, 1000 + blocks_for(fast, t_b_secs(6)), 1000, 6));
+    }
+
+    /// Echte Coins nur gegen echte: PEP wartet mit KOT, und ohne geliehenes PEP tauscht auch KOT nicht
+    #[test]
+    fn coins_are_swapped_for_their_own_kind() {
+        assert_eq!(paired(&["ltctest", "btctest", "main"]), ["ltctest", "btctest"]);
+        assert_eq!(paired(&["ltctest", "btctest", "main", "kot"]), ["ltctest", "btctest", "main", "kot"]);
+        assert_eq!(paired(&["ltctest", "btctest", "kot"]), ["ltctest", "btctest"]);
+        assert!(paired(&["ltctest", "kot"]).is_empty() && paired(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_maker_has_two_hours_unless_the_other_lock_ends_sooner() {
+        let (l, b) = (ch("ltctest").unwrap(), ch("btctest").unwrap());
+        let (t, full) = (1_800_000_000, blocks_for(l, t_b_secs(6)));
+        assert_eq!(lock_until(l, b, full, 6, t, t + 600), t + LOCK_A_WITHIN);
+        // auf den Block genau dort, wo auch a_may_lock nein sagt
+        let last = (0..=full).rev().take_while(|left| a_may_lock(l, b, *left, 0, 6)).last().unwrap();
+        assert_eq!(lock_until(l, b, last, 6, t, t), t);
+        assert_eq!(lock_until(l, b, last + 4, 6, t, t), t + 600);
+        assert_eq!(lock_until(l, b, 0, 6, t, t), t);
+        // neun Bloecke auf einmal (Bitcoin-Testnetz, 2026-12-29): acht Bestaetigungen, und die Zeit reicht nicht mehr
+        let (n, t_b) = (blocks_for(b, t_b_secs(2)), 1000 + blocks_for(b, t_b_secs(2)));
+        assert_eq!((n, a_may_lock(b, l, t_b, 1001, 2), a_may_lock(b, l, t_b, 1010, 2)), (45, true, false));
+        assert_eq!([maker_turn(60, true, false), maker_turn(60, true, true), maker_turn(60, false, true), maker_turn(60, false, false)], ["wait_b", "lock", "too_late", "too_late"]);
+        assert_eq!((maker_turn(LOCK_A_WITHIN, true, true), maker_turn(LOCK_A_WITHIN + 1, true, true)), ("lock", "too_late"));
+    }
+
+    /// Jede Meldung einmal, zur richtigen Seite, und erst, wenn auf der Seite der Knopf da ist
+    #[test]
+    fn notices_come_when_there_is_something_to_do() {
+        let t = 1_800_000_000u64;
+        let s = |role: &str, next: &str, by: u64| json!({"role": role, "turn": next, "lock_by": by, "collect_by": by, "done": false, "refunded": false, "locks": {"a": {}, "b": {}}});
+        let none = json!({});
+        // die Annahme ist da, die Bestaetigungen fehlen noch: keine Meldung
+        assert_eq!(news(&s("maker", "wait_b", t + 7000), &none, t), None);
+        let n = news(&s("maker", "lock", t + 7000), &none, t).unwrap();
+        assert_eq!((n.key, n.kind, n.until), ("taken", "taken", Some(t + 7000)));
+        assert_eq!(news(&s("taker", "lock", t + 7000), &none, t), None);
+        assert_eq!(news(&s("taker", "redeem", t + 9000), &none, t).unwrap().key, "alocked");
+        assert_eq!(news(&s("maker", "redeem", t + 9000), &none, t), None);
+        // erinnern: einmal, kurz vor dem Ende, aber nicht gleich hinter der ersten Meldung her
+        let told = json!({"taken": t - 1000});
+        assert_eq!(news(&s("maker", "lock", t + REMIND_LOCK + 1), &told, t), None);
+        assert_eq!(news(&s("maker", "lock", t + REMIND_LOCK), &told, t).unwrap().key, "remind_a");
+        assert_eq!(news(&s("maker", "lock", t + 60), &json!({"taken": t - 100}), t), None);
+        assert_eq!(news(&s("maker", "lock", t + 60), &json!({"taken": t - 1000, "remind_a": t - 50}), t), None);
+        assert_eq!(news(&s("maker", "lock", t - 1), &told, t), None);
+        assert_eq!(news(&s("taker", "redeem", t + 1800), &json!({"alocked": true}), t).unwrap().key, "remind_b", "a mark from before had no time");
+        // fertig: jede Seite, wenn ihre Coins im Block stehen
+        let mut d = s("maker", "", t);
+        d["turn"] = Value::Null;
+        d["done"] = json!(true);
+        assert_eq!(news(&d, &none, t), None);
+        d["locks"]["b"]["spent_height"] = json!(5);
+        assert_eq!(news(&d, &none, t).unwrap().key, "done_a");
+        assert_eq!(news(&d, &json!({"done_a": t}), t), None);
+        d["role"] = json!("taker");
+        assert_eq!(news(&d, &none, t), None);
+        d["locks"]["a"]["spent_height"] = json!(6);
+        assert_eq!(news(&d, &none, t).unwrap().key, "done_b");
+        d["refunded"] = json!(true);
+        assert_eq!(news(&d, &none, t), None);
+        for n in [news(&s("maker", "lock", t + 7000), &none, t), news(&s("maker", "lock", t + 60), &told, t), news(&s("taker", "redeem", t + 60), &none, t)].into_iter().flatten() {
+            assert!(!n.title.contains(|c: char| c.is_ascii_digit()) && !n.body.contains(|c: char| c.is_ascii_digit() || c == '@'), "{n:?}");
+        }
+        // laengst fertig: nichts mehr
+        assert!(over(&json!({"locks": {"b": {}}, "end": {"b": {}}})) && !over(&json!({"locks": {"a": {}, "b": {}}, "end": {"b": {}}})));
     }
 
     #[test]
