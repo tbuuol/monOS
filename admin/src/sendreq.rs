@@ -185,7 +185,12 @@ pub fn transfer_data(txid: &str) -> Option<Vec<u8>> {
 /// Das Ausgabe-Skript (hex) einer Adresse auf der Kette der App
 fn script_on(net: &str, to: &str) -> Result<String, String> {
     let p = crate::wallets::params(net).ok_or("this chain is not here")?;
-    crate::wallets::script_to(p, to).map_err(|_| format!("not a {} address (other networks are refused)", p.name))
+    let s = crate::wallets::script_to(p, to).map_err(|_| format!("not a {} address (other networks are refused)", p.name))?;
+    // die Seite prueft die Bitten der Apps auf Kotia gegen Classic-Adressen
+    if hex::decode(&s).is_ok_and(|s| crate::wallets::kind_of(&s) == Some("pq")) {
+        return Err(format!("apps pay to Classic addresses of {} only (they begin with K)", p.name));
+    }
+    Ok(s)
 }
 
 /// Die Ausgaben, die eine Bitte verlangt (das Wechselgeld haengt der Bau an)

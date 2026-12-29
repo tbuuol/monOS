@@ -73,7 +73,17 @@ const UNITS: &[(&str, &str)] = &[
 ];
 const TESTNETS: &[&str] = &["test", "ltctest", "dgbtest", "btctest", "arctest"];
 /// Adresstypen, die eine Seite nennen darf (taproot: nur im Hintergrund, wird hier nicht gefuehrt)
-const TYPES: &[&str] = &["legacy", "nested", "native"];
+const TYPES: &[&str] = &["legacy", "nested", "native", "pq"];
+/// "Quantum Q" (pq; Nutzer 2026-12-29): die Adressen von Kotia, deren Schluessel fuer ML-DSA-44 gemacht sind (qKotia 28.4.0, doc/p2mr.md und
+/// doc/kotia-rules.md). Hier steht ihr erstes Byte, das Skript ist <20 Bytes> OP_NOP4. In den Parametern der Kette fehlen sie: dort nennt sie
+/// nur, wer ihre Unterschriften prueft (chaind)
+pub(crate) fn pq_version(p: &ChainParams) -> Option<u8> {
+    (p.key == arcade_chain::params::KOTIA_MAIN.key).then_some(58)
+}
+/// So gross ist eine Eingabe von Quantum Q: Schluessel und Unterschrift stehen ganz in der Transaktion
+pub(crate) const PQ_IN: u64 = 3_799;
+/// So viele davon passen in eine Transaktion (die Knoten nehmen 100.000 Bytes)
+const PQ_MOST: usize = 26;
 /// geliehen: hoechstens so viele Eingaenge je Transaktion (Standardgroesse 100 kB, und die Seite schickt sie in einem Stueck)
 const MAX_INPUTS: usize = 400;
 fn now() -> u64 {
@@ -142,7 +152,7 @@ fn segwit_decode(a: &str) -> Option<(String, u8, Vec<u8>)> {
     Some((hrp.to_string(), ver, prog))
 }
 
-/// Das Ausgabe-Skript einer Adresse auf der Kette (P2PKH, P2SH; bech32 auf SegWit-Ketten), hex
+/// Das Ausgabe-Skript einer Adresse auf der Kette (P2PKH, P2SH; bech32 auf SegWit-Ketten; Quantum Q auf Kotia), hex
 pub fn script_to(p: &ChainParams, to: &str) -> Result<String, String> {
     let to = to.trim();
     if let (Some(hrp), Some((h, ver, prog))) = (p.bech32_hrp, segwit_decode(to)) {
@@ -160,18 +170,21 @@ pub fn script_to(p: &ChainParams, to: &str) -> Result<String, String> {
         Ok(format!("76a914{h}88ac"))
     } else if v[0] == p.p2sh_version {
         Ok(format!("a914{h}87"))
+    } else if Some(v[0]) == pq_version(p) {
+        Ok(format!("14{h}b3"))
     } else {
         Err(format!("That is not a {} address.", p.name))
     }
 }
 
-/// Passt eine genannte Adresse zum Typ? (legacy = P2PKH, nested = P2SH, native = P2WPKH) -> ihr Skript
+/// Passt eine genannte Adresse zum Typ? (legacy = P2PKH, nested = P2SH, native = P2WPKH, pq = Quantum Q) -> ihr Skript
 fn own_script(p: &ChainParams, kind: &str, address: &str) -> Option<Vec<u8>> {
     let s = hex::decode(script_to(p, address).ok()?).ok()?;
     let ok = match kind {
         "legacy" => s.len() == 25 && s[0] == 0x76,
         "nested" => s.len() == 23 && s[0] == 0xa9,
         "native" => s.len() == 22 && s[0] == 0 && s[1] == 20,
+        "pq" => kind_of(&s) == Some("pq"),
         _ => false,
     };
     ok.then_some(s)
@@ -221,7 +234,7 @@ pub fn chain_params() -> Value {
         let account = *net == crate::home::home().net;
         let name = own.iter().find(|o| o.net == *net).map(|o| o.name.as_str()).unwrap_or(p.name);
         Some(json!({"chain": net, "name": name,
-            "unit": unit(net), "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
+            "unit": unit(net), "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit, "pq": pq_version(p),
             "testnet": is_testnet(net), "account": account, "source": match src { Src::Own(_) => "own", Src::Borrowed => "borrowed" },
             "send": true, "pace": crate::pace::of(net)}))
     }).collect();
@@ -435,9 +448,14 @@ pub fn waiting_change(net: &str, from: &str, more: &[&str], size: u64, pile: &mu
     crate::waiting::change(&ask, p, from, more, &|l| mark_held(net, port, l), room).map_err(|e| plain(net, &e))
 }
 
-/// Wie gross eine Zahlung mit diesen Eingaengen hoechstens wird (vByte), fuer `waiting_change`
-fn size_with(coins: usize) -> u64 {
-    400 + crate::waiting::IN_SIZE * coins as u64
+/// So viele vByte kostet ein Eingang dieser Art hoechstens
+fn in_size(kind: &str) -> u64 {
+    if kind == "pq" { PQ_IN } else { crate::waiting::IN_SIZE }
+}
+
+/// Wie gross eine Zahlung mit so vielen Eingaengen dieser Art hoechstens wird (vByte), fuer `waiting_change`
+fn size_with(coins: usize, kind: &str) -> u64 {
+    400 + in_size(kind) * coins as u64
 }
 
 /// Reicht das bestaetigte Geld in `coins` nicht fuer `need`, zaehlt danach auch dieses Wechselgeld
@@ -607,7 +625,7 @@ fn named(p: &ChainParams, given: &Value) -> Vec<(String, String, Vec<u8>)> {
     }).collect()
 }
 
-/// Je Kette: die genannten Adressen mit Guthaben (je Adresse) und das Total. `addrs`: {chain: {legacy, nested, native}}
+/// Je Kette: die genannten Adressen mit Guthaben (je Adresse) und das Total. `addrs`: {chain: {legacy, nested, native, pq}}
 /// (vom Browser). ARCADE: die Konto-Adresse, auch ohne Nennung.
 pub fn list(_app: &App, _account: &str, addrs: &Value) -> Value {
     let cp = chain_params();
@@ -655,7 +673,7 @@ fn wallet_row(c: &Value, addrs: &Value) -> Option<Value> {
                                 if unconfirmed > 0 {
                                     // davon das eigene Wechselgeld, das schon wieder ausgegeben werden darf; der Rest ist von anderen unterwegs
                                     let more: Vec<&str> = ns.iter().map(|n| n.1.as_str()).filter(|x| *x != a.as_str()).collect();
-                                    item["change"] = json!(waiting_change(&net, a, &more, size_with(1), &mut Default::default()).map_or(0, |l| sum(&l)));
+                                    item["change"] = json!(waiting_change(&net, a, &more, size_with(1, t), &mut Default::default()).map_or(0, |l| sum(&l)));
                                 }
                                 item
                             }
@@ -720,7 +738,7 @@ pub(crate) fn fee_policy(net: &str) -> (u64, u64) {
 ///   2026-12-20) -> P2PKH 546, P2SH 540, P2WPKH 294, P2WSH/P2TR 330
 /// * Kotia (github eleonoraandrea/qKotia 590534f, primitives/transaction.h GetDustThreshold, main.h
 ///   DEFAULT_MIN_RELAY_TX_FEE 10.000 sat/kB): 3 x (10 sat x (Groesse + Eingabe 148), abgerundet, mindestens 1)
-///   -> P2PKH 5.460, P2SH 5.400. Q-Adressen (ML-DSA-44) NICHT: erst nach ausgiebigen Tests (Nutzer 2026-12-20).
+///   -> P2PKH 5.460, P2SH 5.400. Quantum Q (28.4.0, policy/policy.cpp): dieselbe Rechnung mit seiner groesseren Eingabe -> 114.900
 /// * OP_RETURN: 0. Jede andere Kette: der bisherige feste Wert aus fee_policy (nicht aus Quellcode geprueft).
 pub(crate) fn dust_of(net: &str, script: &[u8]) -> u64 {
     if script.first() == Some(&0x6a) {
@@ -735,7 +753,7 @@ pub(crate) fn dust_of(net: &str, script: &[u8]) -> u64 {
     match net {
         "ltc" | "ltctest" => bitcoin(30_000),
         "btc" | "btctest" => bitcoin(3_000),
-        "kot" => 3 * (10_000 * (out + 148) / 1000).max(1),
+        "kot" => 3 * (10_000 * (out + if kind_of(script) == Some("pq") { PQ_IN } else { 148 }) / 1000).max(1),
         _ => fee_policy(net).1,
     }
 }
@@ -925,6 +943,8 @@ pub(crate) fn kind_of(s: &[u8]) -> Option<&'static str> {
         Some("nested")
     } else if s.len() == 22 && s[0] == 0 && s[1] == 20 {
         Some("native")
+    } else if s.len() == 22 && s[0] == 20 && s[21] == 0xb3 {
+        Some("pq")
     } else {
         None
     }
@@ -1096,7 +1116,8 @@ pub(crate) fn offer_is_lent(app: &App, id: &str) -> bool {
 /// `pegin` (MWEB, Nutzer 2026-12-21): an eine MWEB-Adresse der Kette (tmweb1 / ltcmweb1) - der Browser hat den MWEB-Teil schon gebaut und gibt dessen
 /// Kernel-ID; der Ausgang ist dann OP_9 <Kernel-ID> ueber `amount` (der Peg-in), der MWEB-Teil kommt beim Senden dazu.
 /// `also` (Website-Plan 2026-12-26, B5; OK 2026-12-28): weitere Adressen desselben Accounts. Reicht `from` nicht, kommt der Rest
-/// der Reihe nach von ihnen, das Wechselgeld geht an `from`. "used" sagt, was von wo kommt: die Karte nennt es vorher.
+/// der Reihe nach von ihnen, das Wechselgeld geht an `from`. "used" sagt, was von wo kommt: die Karte nennt es vorher. Quantum Q hilft
+/// anderen Adressen nie aus (`may_help`).
 #[allow(clippy::too_many_arguments)]
 pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str], to: &str, amount: u64, all: bool, fee: u64, pegin: Option<&str>) -> Result<Value, String> {
     let (p, src) = chain_of(net)?;
@@ -1108,6 +1129,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
     let to = &if mweb_to { to.trim().to_string() } else { pay_to(app, net, to)? };
     let mine_s = hex::decode(script_to(p, from)?).unwrap_or_default();
     let kind = kind_of(&mine_s).ok_or("Sending from this address type is not possible here.")?;
+    let also = &may_help(p, kind, also)[..];
     let mine = hex::encode(&mine_s);
     let to_script = match (mweb_to, pegin) {
         (true, Some(k)) => crate::mweb::pegin_script(k)?,
@@ -1134,7 +1156,10 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
     let pile = std::cell::RefCell::new(crate::waiting::Pile::new());
     if !all {
         let n = coins.len();
-        add_change(&mut coins, amount + fee, || waiting_change(net, from, also, size_with(n), &mut pile.borrow_mut()))?;
+        add_change(&mut coins, amount + fee, || waiting_change(net, from, also, size_with(n, kind), &mut pile.borrow_mut()))?;
+        if kind == "pq" {
+            coins.truncate(most);
+        }
     }
     let waits = || crate::waiting::note(&all_there, &coins, unit(net));
     let owned = |c: &Value| json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"], "address": from, "kind": kind});
@@ -1144,11 +1169,12 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
     if !all && !also.is_empty() && sum(&coins) < amount + fee {
         // liegen auf `from` Token, soll auch dort genug Wechselgeld fuer ihre Gebuehr ankommen
         let rest = if kind != "native" && tokens(from) { TOKEN_KEEP.max(dust) } else { dust };
-        let others = |change: bool| from_others(p, from, also, (amount + fee + rest).saturating_sub(sum(&coins)), most.saturating_sub(coins.len()), &|a| {
+        let space = if kind == "pq" { beside_pq(coins.len()) } else { most.saturating_sub(coins.len()) };
+        let others = |change: bool| from_others(p, from, also, (amount + fee + rest).saturating_sub(sum(&coins)), space, &|a| {
             let mut l = coins_on(app, net, a)?;
             l.retain(|c| mined(c) && !blocked(c));
             if change {
-                l.extend(waiting_change(net, a, &own, size_with(coins.len() + l.len()), &mut pile.borrow_mut())?);
+                l.extend(waiting_change(net, a, &own, size_with(coins.len(), kind) + crate::waiting::IN_SIZE * l.len() as u64, &mut pile.borrow_mut())?);
             }
             Ok(l)
         }, &tokens);
@@ -1183,16 +1209,18 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
             // die Gebuehr kennt erst die zweite Runde: davor steht sie nicht da
             let with = if fee > 0 { format!(" (with fee {})", nice(fee)) } else { " and the fee".into() };
             let (at, here) = if also.is_empty() { (from.to_string(), "") } else { ("your addresses on this chain".into(), " on the address you chose") };
-            let rest = if coins.is_empty() { String::new() } else { format!(" \"All\" sends everything that is left{here}.") };
+            let rest = if kind == "pq" && left > 0 {
+                format!(" Only {most} coins of Quantum Q fit into one transaction, and {left} more lie there: merge them first, or send less.")
+            } else if coins.is_empty() { String::new() } else { format!(" \"All\" sends everything that is left{here}.") };
             let mut there = Vec::new();
             for a in also.iter().filter(|a| **a != from) {
                 let kind = kind_of(&hex::decode(script_to(p, a)?).unwrap_or_default()).unwrap_or("");
-                let (l, change) = (coins_on(app, net, a)?, sum(&waiting_change(net, a, &own, size_with(1), &mut Default::default())?));
+                let (l, change) = (coins_on(app, net, a)?, sum(&waiting_change(net, a, &own, size_with(1, kind), &mut Default::default())?));
                 let free = l.iter().filter(|c| mined(c) && !blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>() + change;
                 let waiting = l.iter().filter(|c| !mined(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
                 there.push((kind, if kind != "native" && free > 0 && tokens(a) { free.min(TOKEN_KEEP) } else { 0 }, waiting.saturating_sub(change)));
             }
-            return Err(format!("Not enough {} on {at}: {} needed{with}.{rest}{held_note}{}{}", unit(net), nice(amount + fee), waits(), others_note(unit(net), &there)));
+            return Err(format!("Not enough {} on {at}: {} needed{with}.{rest}{held_note}{}{}", unit(net), nice(amount + fee), waits(), others_note(net, &there)));
         }
         amount
     };
@@ -1204,7 +1232,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
     }
     let fee = total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>();
     outputs.extend(back.iter().map(|(_, s, sats)| json!({"value": sats, "script": s})));
-    let mut tx = json!({"version": if kind == "legacy" { 1 } else { 2 }, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": net, "kind": kind});
+    let mut tx = json!({"version": tx_version(kind), "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": net, "kind": kind});
     if mweb_to {
         tx["pegin"] = json!(to_script[4..]);
     }
@@ -1214,6 +1242,23 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
     let id = store_offer(app, net, &tx, account);
     Ok(json!({"offer": id, "tx": tx, "used": used(&tx["inputs"]), "keeps": back.iter().map(|b| json!({"address": b.0, "sats": b.2})).collect::<Vec<_>>(), "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": is_testnet(net), "all": all, "left": left, "min_rate": min_rate(net),
         "held": held_sats, "held_coins": held_n, "held_what": crate::ordguard::what(net), "held_unchecked": unchecked_n}))
+}
+
+/// Legacy und Quantum Q wie immer schon mit 1, SegWit mit 2
+fn tx_version(kind: &str) -> u32 {
+    if matches!(kind, "legacy" | "pq") { 1 } else { 2 }
+}
+
+/// Welche der anderen eigenen Adressen aushelfen duerfen, wenn von einer Adresse dieser Art bezahlt wird: Quantum Q zahlt nie fuer eine andere,
+/// sein Geld bleibt auf Q (Nutzer 2026-12-29); Classic hilft Q
+fn may_help<'a>(p: &ChainParams, kind: &str, also: &[&'a str]) -> Vec<&'a str> {
+    let is_pq = |a: &str| script_to(p, a).is_ok_and(|s| hex::decode(s).is_ok_and(|s| kind_of(&s) == Some("pq")));
+    also.iter().copied().filter(|a| kind == "pq" || !is_pq(a)).collect()
+}
+
+/// So viele Coins anderer Adressen (Classic, je 148 Bytes) passen neben `n` von Quantum Q noch in eine Transaktion
+fn beside_pq(n: usize) -> usize {
+    (99_500usize.saturating_sub(n * PQ_IN as usize)) / 148
 }
 
 fn sum(coins: &[Value]) -> u64 {
@@ -1232,12 +1277,14 @@ fn net_of(more: &[Value], back: &[(String, String, u64)]) -> u64 {
 
 /// Was auf den anderen eigenen Adressen liegt und trotzdem nicht mitkommt, fuer eine Absage aus Geldmangel: (Art, das Geld fuer
 /// die Gebuehren ihrer Token, was noch auf seinen Block wartet und kein eigenes Wechselgeld ist)
-fn others_note(unit: &str, there: &[(&str, u64, u64)]) -> String {
-    let mut s = String::new();
+fn others_note(net: &str, there: &[(&str, u64, u64)]) -> String {
+    let (mut s, unit) = (String::new(), unit(net));
     for (kind, kept, waiting) in there {
         let at = match *kind {
+            "legacy" if net == "kot" => "Classic",
             "legacy" => "Legacy",
             "nested" => "Nested SegWit",
+            "pq" => "Quantum Q",
             _ => "Native SegWit",
         };
         if *kept > 0 {
@@ -1323,9 +1370,10 @@ pub fn spendable(app: &App, net: &str, from: &str) -> Result<Vec<Value>, String>
 // ------------------------------------------------------------------ Coins zusammenlegen (Nutzer 2026-12-26)
 
 /// So viele Coins kommen hoechstens in eine Transaktion: die Knoten nehmen 100 kvB, ein Eingang hat 148 (Legacy), 91 (Nested)
-/// oder 68 vByte (Native); geliehene Ketten wie beim Senden
+/// oder 68 vByte (Native), einer von Quantum Q 3.799; geliehene Ketten wie beim Senden
 fn merge_most(kind: &str, src: Src) -> usize {
     match kind {
+        "pq" => PQ_MOST,
         _ if src == Src::Borrowed => MAX_INPUTS,
         "legacy" => 600,
         _ => 1000,
@@ -1348,7 +1396,7 @@ fn merge_tx(net: &str, p: &ChainParams, pack: &[Value], mine: &str, kind: &str, 
         return Err(format!("These coins are worth less than the fee for merging them ({} {}).", nice(fee), unit(net)));
     }
     let inputs: Vec<Value> = pack.iter().map(|c| json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]})).collect();
-    let mut tx = json!({"version": if kind == "legacy" { 1 } else { 2 }, "locktime": 0, "inputs": inputs, "outputs": [{"value": total - fee, "script": mine}], "fee": fee, "chain": net, "kind": kind});
+    let mut tx = json!({"version": tx_version(kind), "locktime": 0, "inputs": inputs, "outputs": [{"value": total - fee, "script": mine}], "fee": fee, "chain": net, "kind": kind});
     if p.format.tx_time {
         tx["time"] = json!(now());
     }
@@ -1403,7 +1451,7 @@ pub fn fund_on(app: &App, from: &str, net: &str, mut outputs: Vec<Value>, fee: u
     let dust = dust_hex(net, &mine);
     let need = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>() + fee;
     let mut coins = spendable(app, net, from)?;
-    let size = size_with(coins.len()) + outputs.iter().map(|o| 9 + o["script"].as_str().map_or(0, str::len) as u64 / 2).sum::<u64>();
+    let size = size_with(coins.len(), "legacy") + outputs.iter().map(|o| 9 + o["script"].as_str().map_or(0, str::len) as u64 / 2).sum::<u64>();
     add_change(&mut coins, need, || waiting_change(net, from, &[], size, &mut Default::default()))?;
     let waits = || crate::waiting::note(&coins_on(app, net, from).unwrap_or_default(), &coins, unit(net));
     let (mut inputs, mut total) = (Vec::new(), 0u64);
@@ -1486,6 +1534,52 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
 
+    /// Quantum Q auf Kotia (Nutzer 2026-12-29): Adresse, Skript und Art; dieselbe Adresse meint auf Litecoin testnet etwas anderes, und sonst gibt es sie nicht
+    #[test]
+    fn quantum_q_is_an_address_of_kotia() {
+        let (kot, a) = (params("kot").unwrap(), "QRJVdHw5wrm4u4c3Ydo9pNVs7TKjhaNcCT");   // qKotia doc/mnemonic.md, m/204'/10'/0'/0'/0' der zwoelf Woerter "abandon ... about"
+        let s = script_to(kot, a).unwrap();
+        assert!(s.len() == 44 && s.starts_with("14") && s.ends_with("b3"), "{s}");
+        let raw = hex::decode(&s).unwrap();
+        assert_eq!((kind_of(&raw), crate::explorer::address_of(kot, &raw).as_deref()), (Some("pq"), Some(a)));
+        assert_eq!(own_script(kot, "pq", a), Some(raw.clone()));
+        assert!(own_script(kot, "legacy", a).is_none() && own_script(kot, "nested", a).is_none());
+        let k = "KfL5ovW2RTWdrEbquFdzVPCEDyrHgZ8ivB";
+        assert!(own_script(kot, "pq", k).is_none() && own_script(kot, "legacy", k).is_some());
+        assert_eq!(named(kot, &json!({"legacy": k, "pq": a, "native": a})).iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["legacy", "pq"]);
+        assert_eq!(script_to(params("ltctest").unwrap(), a).unwrap(), format!("a914{}87", &s[2..42]));
+        for (net, _) in UNITS.iter().filter(|u| !["kot", "ltctest"].contains(&u.0)) {
+            let Some(p) = params(net) else { continue };
+            assert!(pq_version(p).is_none() && script_to(p, a).is_err(), "{net}");
+        }
+        assert!(script_to(kot, "QRJVdHw5wrm4u4c3Ydo9pNVs7TKjhaNcCU").is_err(), "checksum");
+        // 3 x (10 sat x (31 + 3.799)) und wie bisher 3 x (10 sat x (34 + 148))
+        assert_eq!((dust_for_script("kot", &raw), dust_of("kot", &hex::decode(script_to(kot, k).unwrap()).unwrap())), (114_900, 5_460));
+    }
+
+    fn dust_for_script(net: &str, s: &[u8]) -> u64 {
+        dust_hex(net, &hex::encode(s))
+    }
+
+    /// Q zahlt nie fuer Classic, Classic hilft Q; mit 26 Coins von Q und dem, was daneben passt, bleibt die Transaktion unter 100.000 Bytes
+    #[test]
+    fn quantum_q_never_pays_for_classic() {
+        let (kot, q, k) = (params("kot").unwrap(), "QRJVdHw5wrm4u4c3Ydo9pNVs7TKjhaNcCT", "KfL5ovW2RTWdrEbquFdzVPCEDyrHgZ8ivB");
+        assert_eq!(may_help(kot, "legacy", &[q, k]), [k]);
+        assert_eq!(may_help(kot, "pq", &[k]), [k]);
+        // auf Litecoin testnet ist dieselbe Adresse Nested und hilft wie bisher
+        assert_eq!(may_help(params("ltctest").unwrap(), "native", &[q]), [q]);
+        assert_eq!((merge_most("pq", Src::Own("")), merge_most("pq", Src::Borrowed)), (PQ_MOST, PQ_MOST));
+        for n in 1..=PQ_MOST {
+            let size = 4 + 4 + 3 + n as u64 * PQ_IN + beside_pq(n) as u64 * 148 + 1 + 34 + 31 + 4;
+            assert!(size < 100_000, "{n}: {size}");
+        }
+        assert!(beside_pq(PQ_MOST) >= 4 && beside_pq(PQ_MOST + 1) == 0);
+        assert_eq!((tx_version("legacy"), tx_version("pq"), tx_version("nested"), tx_version("native")), (1, 1, 2, 2));
+        assert_eq!((size_with(26, "pq"), size_with(2, "native")), (400 + 26 * 3_799, 700));
+        assert_eq!(others_note("kot", &[("legacy", 0, 5_000)]), " 0.00005 KOT on your Classic address wait for the next block; you can use them after it.");
+    }
+
     /// Das eigene Wechselgeld wird nur geholt, wenn das bestaetigte Geld nicht reicht, und kommt dann zuletzt (D4)
     #[test]
     fn waiting_change_helps_only_when_needed() {
@@ -1528,7 +1622,7 @@ mod tests {
         assert_eq!(sats(&from_others(p, "x", &[&nested], 40, 9, &young, &|_| false).unwrap().0), [50]);
         let (l, back) = from_others(p, "x", &[&nested], 60, 9, &young, &|_| false).unwrap();
         assert_eq!((sats(&l), net_of(&l, &back)), (vec![50, 900], 950));
-        assert_eq!(others_note("tBTC", &[("nested", 0, 0), ("legacy", 49_311, 0), ("native", 0, 5_000)]),
+        assert_eq!(others_note("btctest", &[("nested", 0, 0), ("legacy", 49_311, 0), ("native", 0, 5_000)]),
             " 0.00049311 tBTC stay on your Legacy address for the fees of its tokens; choose that address to use them. 0.00005 tBTC on your Native SegWit address wait for the next block; you can use them after it.");
         let u = used(&json!([{"address": "a", "kind": "nested", "amount": 5}, {"address": "b", "kind": "legacy", "amount": 7}, {"address": "a", "kind": "nested", "amount": 1}]));
         assert_eq!(u, json!([{"address": "a", "kind": "nested", "sats": 6, "coins": 2}, {"address": "b", "kind": "legacy", "sats": 7, "coins": 1}]));

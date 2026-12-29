@@ -33,7 +33,7 @@ const DEEP: usize = 25;
 /// Transaktion, die wir nicht sehen (eine, die ihr Geld ganz an andere gab)
 pub const ROW_TXS: usize = 25;
 pub const ROW_SIZE: u64 = 100_000;
-/// So viele vByte kostet ein Eingang hoechstens (Legacy; SegWit weniger)
+/// So viele vByte kostet ein Eingang hoechstens (Legacy; SegWit weniger, Kotias Quantum Q mehr: wallets.rs PQ_IN)
 pub const IN_SIZE: u64 = 150;
 
 /// Was unbestaetigt zusammenhaengt: txid -> Groesse in vByte
@@ -186,13 +186,14 @@ pub fn change(ask: Ask, p: &ChainParams, from: &str, more: &[&str], mark: &dyn F
     list.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
     let Some(Room { n, mut size, pile }) = room else { return Ok(list) };
     let web = Web::of(&pool);
+    let each = if mine.scripts.first().is_some_and(|s| crate::wallets::kind_of(s) == Some("pq")) { crate::wallets::PQ_IN } else { IN_SIZE };
     list.retain(|c| {
         let mut all = pile.clone();
         all.extend(web.pile(c["txid"].as_str().unwrap_or("")));
-        let ok = fits(&all, n, size + IN_SIZE);
+        let ok = fits(&all, n, size + each);
         if ok {
             *pile = all;
-            size += IN_SIZE;
+            size += each;
         }
         ok
     });
