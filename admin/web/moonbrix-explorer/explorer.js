@@ -5,15 +5,16 @@
 // Herkunft, immer einzeln gestartet.
 import * as TD from '/tokdata.js?v=2';
 import { back } from '/back.js?v=1';
+import * as X from '/omni-explorer/common.js?v=1';
 
 const BASE = '/moonbrix-explorer';
 // Eine Kette erscheint erst, wenn MoonBrix dort aktiviert ist: welche das sind, sagt der Dienst (/api/status)
 const NETS = {
-  kot: { path: '', name: 'Kotia', unit: 'KOT', tx: '' },
-  ltc: { path: '/ltc', name: 'Litecoin', unit: 'LTC', tx: 'https://litecoinspace.org/tx/', ord: true },
-  btc: { path: '/btc', name: 'Bitcoin', unit: 'BTC', tx: 'https://mempool.space/tx/' },
-  tltc: { path: '/tltc', name: 'Litecoin testnet', unit: 'tLTC', tx: 'https://litecoinspace.org/testnet/tx/', ord: true },
-  tbtc: { path: '/tbtc', name: 'Bitcoin testnet4', unit: 'tBTC', tx: 'https://mempool.space/testnet4/tx/', ord: true },
+  kot: { path: '', name: 'Kotia', unit: 'KOT' },
+  ltc: { path: '/ltc', name: 'Litecoin', unit: 'LTC', ord: true },
+  btc: { path: '/btc', name: 'Bitcoin', unit: 'BTC' },
+  tltc: { path: '/tltc', name: 'Litecoin testnet', unit: 'tLTC', ord: true },
+  tbtc: { path: '/tbtc', name: 'Bitcoin testnet4', unit: 'tBTC', ord: true },
 };
 const $ = (s, el = document) => el.querySelector(s);
 const main = $('#main');
@@ -85,8 +86,8 @@ const box = (title, body, more = '') => `<section class="box"><h2>${title}${more
 const kv = (rows) => `<dl class="kv">${rows.filter(([, v]) => v !== '' && v != null).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
 const none = (t) => `<p class="muted">${t}</p>`;
 const quote = (t) => (t ? `<p class="quote">${esc(t)}</p>` : '');
-/** Tabelle; auf dem Handy wird jede Zeile eine Karte (data-l = Name der Spalte) */
-const table = (cols, rows, cls = '') => `<div class="twrap"><table class="${cls}"><thead><tr>${cols.map(([c, k]) => `<th class="${k || ''}">${c}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((v, i) => `<td class="${cols[i][1] || ''}" data-l="${cols[i][0]}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+/** Tabelle; am Handy zwei Zeilen je Eintrag. Die Klassen p1, p2, p3, pe, pl, pn der Spalten: siehe Omni-Explorer */
+const table = (cols, rows, cls = '') => `<div class="twrap"><table class="${cls}"><thead><tr>${cols.map(([c, k]) => `<th class="${k || ''}">${c}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((v, i) => `<td class="${cols[i][1] || ''}" data-l="${cols[i][2] ?? cols[i][0]}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 const here = (q) => { const s = new URLSearchParams(Object.entries(q).filter(([, v]) => v)).toString(); return `${location.pathname}${s ? `?${s}` : ''}`; };
 /** Blaettern: die Seite steht in der Adresse */
 function pager(v, q = {}) {
@@ -157,17 +158,17 @@ function about(t) {
 }
 function txTable(list, empty = 'No commands yet.') {
   if (!list.length) return none(empty);
-  return table([['Type'], ['Details'], ['From'], ['Time'], ['Transaction']], list.map((t) => [
+  return table([['Type', 'p1'], ['Details', 'p2'], ['From', 'pw'], ['Time'], ['Transaction', 'pe']], list.map((t) => [
     `${esc(kind(t))}${t.ok ? '' : ` ${tag('invalid', 'bad')}`}`, `<span>${about(t)}${t.ok ? '' : ` <small class="muted">${esc(t.why)}</small>`}</span>`, addr(t.from), when(t.time), txl(t.txid)]), 'txs');
 }
-const tokenTable = (list, supply = true) => table([['Ticker'], ['Name'], ['Kind'], ...(supply ? [['Supply', 'r']] : []), ['Created on'], ['Commands', 'r'], ['Created']], list.map((t) => [
+const tokenTable = (list, supply = true) => table([['Ticker', 'p1'], ['Name', 'p2'], ['Kind'], ...(supply ? [['Supply', 'r p3']] : []), ['Created on', 'pl', 'on'], ['Commands', 'r pn'], ['Created', 'pe']], list.map((t) => [
   token(t.ticker), `<span class="clip">${esc(t.name)}</span>`, t.nft ? tag('NFT', 'acc') : esc(KINDS[t.kind]), ...(supply ? [t.total == null ? '' : units(t.total, t.decimals)] : []), place(t, t.place), group(t.txs), when(t.time)]), 'tokens');
 const each = (o) => { const n = BigInt(o.amount || 0) || 1n, d = BigInt(10) ** BigInt(names[o.ticker]?.decimals ?? 0); const p = (BigInt(o.price) * d) / n; return p > 0n ? coins(p) : `under ${coins(1)}`; };
-const offerTable = (list) => table([['For sale'], ['Available', 'r'], ['Price each', 'r'], ['All for', 'r'], ['Seller'], ['Time to pay', 'r'], ['Offer']], list.map((o) => [
-  o.from != null ? nftLink(o.ticker, o.from, o.to) : token(o.ticker), `${amount(o.left, o.ticker)}${o.left === o.amount ? '' : ` <small class="muted">of ${amount(o.amount, o.ticker)}</small>`}`, each(o), coins(o.price), addr(o.seller), blocks(o.window), txl(o.id)]), 'offers');
-const saleTable = (list) => table([['Bought'], ['Paid', 'r'], ['Buyer'], ['Seller'], ['Time'], ['Transaction']], list.map((s) => [goods(s.ticker, s, s.amount), coins(s.price), addr(s.buyer), addr(s.seller), when(s.time), txl(s.txid)]), 'sales');
+const offerTable = (list) => table([['For sale', 'p1'], ['Available', 'r'], ['Price each', 'r pl', '×'], ['All for', 'r p3'], ['Seller', 'pn'], ['Time to pay', 'r pn'], ['Offer', 'pe'], ['', 'do']], list.map((o) => [
+  o.from != null ? nftLink(o.ticker, o.from, o.to) : token(o.ticker), `${amount(o.left, o.ticker)}${o.left === o.amount ? '' : ` <small class="muted">of ${amount(o.amount, o.ticker)}</small>`}`, each(o), coins(o.price), addr(o.seller), blocks(o.window), txl(o.id), X.wallet(net, 'mb-dex', o.id, 'Buy')]), 'offers');
+const saleTable = (list) => table([['Bought', 'p1'], ['Paid', 'r p3'], ['Buyer', 'pl pw', 'by'], ['Seller', 'pn'], ['Time'], ['Transaction', 'pe']], list.map((s) => [goods(s.ticker, s, s.amount), coins(s.price), addr(s.buyer), addr(s.seller), when(s.time), txl(s.txid)]), 'sales');
 /** Annahmen einer Adresse, die noch auf die Zahlung warten */
-const waitTable = (list, who, key) => table([['Token'], ['Price', 'r'], [who], ['Pay until block', 'r'], ['Acceptance']], list.map((t) => [goods(t.ticker, { first: t.from, last: t.to }, t.amount), coins(t.price), addr(t[key]), group(t.until), txl(t.id)]));
+const waitTable = (list, who, key) => table([['Token', 'p1'], ['Price', 'r p3'], [who, 'pl'], ['Pay until block', 'r pl', 'until block'], ['Acceptance', 'pe']], list.map((t) => [goods(t.ticker, { first: t.from, last: t.to }, t.amount), coins(t.price), addr(t[key]), group(t.until), txl(t.id)]));
 
 // ------------------------------------------------------------------ Inschriften
 const file = (id) => `/content/${id}`;
@@ -227,13 +228,13 @@ const pages = {
 
   async tlds(_, q) {
     const v = await get('tlds', { page: q.page });
-    return { title: 'TLDs', html: box(`TLDs <small>${group(v.total)}</small>`, (v.tlds.length ? table([['TLD'], ['Message'], ['IPs', 'r'], ['Owner'], ['Claimed']], v.tlds.map((t) => [tld(t.tld), `<span class="clip">${esc(t.message)}</span>`, group(t.ips), addr(t.owner), when(t.time)])) : none('No TLDs yet.')) + pager(v)) };
+    return { title: 'TLDs', html: box(`TLDs <small>${group(v.total)}</small>`, (v.tlds.length ? table([['TLD', 'p1'], ['Message', 'p2'], ['IPs', 'r pl'], ['Owner'], ['Claimed', 'pe']], v.tlds.map((t) => [tld(t.tld), `<span class="clip">${esc(t.message)}</span>`, group(t.ips), addr(t.owner), when(t.time)])) : none('No TLDs yet.')) + pager(v)) };
   },
 
   async tld(name, q) {
     const tab = q.tab === 'txs' ? 'txs' : '', v = await get(`tld/${e1(name)}`, { page: tab ? '' : q.page });
     const h = tab ? await get(`tld/${e1(name)}/txs`, { page: q.page }) : null;
-    const ips = v.ips.length ? table([['Name'], ['IP'], ['Owner'], ['Claimed in block', 'r']], v.ips.map((i) => [i.name ? place({ ip: i.ip, tld: v.tld }, i.name) : '', place({ ip: i.ip, tld: v.tld }), addr(i.owner), blk(i.h)])) + pager(v) : none('No IPs on this TLD yet.');
+    const ips = v.ips.length ? table([['Name', 'p1'], ['IP', 'p2'], ['Owner'], ['Claimed in block', 'r pe pl', 'block']], v.ips.map((i) => [i.name ? place({ ip: i.ip, tld: v.tld }, i.name) : '', place({ ip: i.ip, tld: v.tld }), addr(i.owner), blk(i.h)])) + pager(v) : none('No IPs on this TLD yet.');
     return { title: `.${v.tld}`, html: `${box(`.${esc(v.tld)} <small>TLD</small>`, `<div class="split"><div>${kv([['Owner', addr(v.owner, true)], ['Message', quote(v.message)], ['Claimed', `${v.time ? `${fullTime(v.time)} · ` : ''}block ${blk(v.block)}`], ['Claimed in', txl(v.txid)]])}</div>
         <div>${kv([['Who can claim', LISTS[v.mode]], ['Limit', Number(v.limit) ? `${many(v.limit, 'IP')} per address` : 'Closed: only the owner claims'], ['On the list', group(v.listed)]])}
         ${v.list.length ? `<details class="raw"><summary>${v.mode ? 'Blacklist' : 'Whitelist'}</summary><ul class="hits">${v.list.map((x) => `<li>${addr(x, true)}</li>`).join('')}</ul>${v.listed > v.list.length ? none(`Showing the first ${v.list.length}.`) : ''}</details>` : ''}</div></div>`)}
@@ -243,8 +244,8 @@ const pages = {
   async ip(name, q) {
     const v = await get(`ip/${e1(name)}`), h = await get(`ip/${e1(name)}/txs`, { page: q.page }), at = `${v.ip}.${v.tld}`;
     const row = (f) => { const deep = f.path.split('/').length - 1; return [`<span class="path">${'  '.repeat(deep)}${f.id ? a(`inscription/${f.id}`, esc(f.path)) : `${esc(f.path)}/`}</span>`, f.id ? esc(f.mime || '') : 'Folder', blk(f.h)]; };
-    return { title: v.name ? `${v.name}.${v.tld}` : at, html: `${box(`${esc(v.name ? `${v.name}.${v.tld}` : at)} <small>${esc(v.name ? at : 'IP')}</small>`, kv([['TLD', tld(v.tld)], ['Owner', addr(v.owner, true)], ['Message key', v.key ? `<span class="mono brk">${esc(v.key)}</span>` : ''], ['Claimed', `${v.time ? `${fullTime(v.time)} · ` : ''}block ${blk(v.block)}`], ['Claimed in', txl(v.txid)]]))}
-      ${v.files.length ? box(`Files <small>${group(v.files_total)}</small>`, table([['Path'], ['Type'], ['Block', 'r']], v.files.map(row)) + (v.files_total > v.files.length ? none(`Showing the first ${group(v.files.length)}.`) : '')) : ''}
+    return { title: v.name ? `${v.name}.${v.tld}` : at, html: `${box(`${esc(v.name ? `${v.name}.${v.tld}` : at)} <small>${esc(v.name ? at : 'IP')}</small>`, kv([['TLD', tld(v.tld)], ['Owner', addr(v.owner, true)], ['Message key', v.key ? `<span class="mono brk">${esc(v.key)}</span>` : ''], ['Claimed', `${v.time ? `${fullTime(v.time)} · ` : ''}block ${blk(v.block)}`], ['Claimed in', txl(v.txid)]]), net === 'kot' ? X.person(`${v.name || v.ip}.${v.tld}`) : X.wallet(net, 'mb-name', at))}
+      ${v.files.length ? box(`Files <small>${group(v.files_total)}</small>`, table([['Path', 'p1'], ['Type'], ['Block', 'r pe pl', 'block']], v.files.map(row)) + (v.files_total > v.files.length ? none(`Showing the first ${group(v.files.length)}.`) : '')) : ''}
       ${v.tokens.length ? box(`Tokens <small>${group(v.tokens.length)}</small>`, tokenTable(v.tokens, false)) : ''}
       ${v.apps.length ? box(`Apps <small>${group(v.apps.length)}</small>`, v.apps.map(appView).join('')) : ''}
       ${box(`Commands <small>${group(h.total)}</small>`, txTable(h.txs) + pager(h))}` };
@@ -261,14 +262,14 @@ const pages = {
     const v = await get(`token/${e1(t)}`), x = v.token, tab = ['holders', 'dex'].includes(q.tab) ? q.tab : '';
     const l = tab === 'dex' ? null : await get(`token/${e1(x.ticker)}/${tab || 'txs'}`, { page: q.page });
     let body;
-    if (tab === 'holders') body = l.holders.length ? table([['Address'], [x.nft ? 'NFTs' : 'Balance', 'r'], ['Share', 'r'], ['On the DEX', 'r'], ['Reserved by buyers', 'r']], l.holders.map((h) => [addr(h.address, true), units(h.total, x.decimals), `${esc(h.share)} %`, Number(h.offered) ? units(h.offered, x.decimals) : '', Number(h.reserved) ? units(h.reserved, x.decimals) : '']), 'holders') + (l.more ? none(`Only the first ${group(l.total)} addresses are counted here.`) : '') + pager(l, { tab }) : none('Nobody holds this token.');
+    if (tab === 'holders') body = l.holders.length ? table([['Address', 'p1'], [x.nft ? 'NFTs' : 'Balance', 'r pl'], ['Share', 'r pe'], ['On the DEX', 'r pl'], ['Reserved by buyers', 'r pl', 'Reserved']], l.holders.map((h) => [addr(h.address, true), units(h.total, x.decimals), `${esc(h.share)} %`, Number(h.offered) ? units(h.offered, x.decimals) : '', Number(h.reserved) ? units(h.reserved, x.decimals) : '']), 'holders') + (l.more ? none(`Only the first ${group(l.total)} addresses are counted here.`) : '') + pager(l, { tab }) : none('Nobody holds this token.');
     else if (tab === 'dex') body = `<h3>Open offers</h3>${v.offers.length ? offerTable(v.offers) : none('No open offers.')}<h3>Latest sales</h3>${v.sales.length ? saleTable(v.sales) : none('Never sold on the DEX.')}`;
     else body = txTable(l.txs) + pager(l);
     return { title: `${x.ticker} · ${x.name}`, html: `${box(`${esc(x.name)} <small>${esc(x.ticker)}</small>`, `<div class="split"><div>${kv([['Kind', x.nft ? tag('NFT collection', 'acc') : esc(KINDS[x.kind])], [x.nft ? 'NFTs' : 'Supply', `<b>${units(x.total, x.decimals)}</b>`], ['Divisible', x.nft ? '' : x.decimals ? 'Yes, 8 decimals' : 'No'],
           ['Created on', place(x, x.place)], ['Owner', addr(x.owner, true)], ['Created by', x.creator === x.owner ? '' : addr(x.creator, true)], ['Created', `${fullTime(x.time)} · block ${blk(x.block)}`], ['Created in', txl(x.txid)]])}</div>
-        <div>${x.nft && Number(x.total) ? `<h3>NFTs <small>#1 to #${group(x.total)}</small></h3><form class="pick" id="pick"><input inputmode="numeric" aria-label="NFT number" value="1"><button type="submit" class="alt">Show</button></form>` : ''}</div></div>`)}
+        <div>${x.nft && Number(x.total) ? `<h3>NFTs <small>#1 to #${group(x.total)}</small></h3><form class="pick" id="pick"><input inputmode="numeric" aria-label="NFT number" value="1"><button type="submit" class="alt">Show</button></form>` : ''}</div></div>`, X.wallet(net, 'mb-tok', x.ticker))}
       ${box(tabs([['', `Commands <small>${group(x.txs)}</small>`], ['holders', x.nft ? 'Owners' : 'Holders'], ['dex', 'DEX']], tab), body)}`,
-    ready() { const f = $('#pick'); if (f) f.onsubmit = (e) => { e.preventDefault(); const n = $('input', f).value.trim().replace(/^#/, ''); if (/^\d{1,18}$/.test(n)) go(url(`nft/${e1(x.ticker)}/${n}`)); }; } };
+    ready() { const f = $('#pick'); if (f) f.onsubmit = (e) => { e.preventDefault(); const n = X.clean($('input', f).value); if (/^\d{1,18}$/.test(n)) go(url(`nft/${e1(x.ticker)}/${n}`)); }; } };
   },
 
   // immer genau EINE NFT je Frage (Nutzer 2026-12-22)
@@ -278,14 +279,14 @@ const pages = {
     const st = { free: '', offered: `Offered on the DEX in ${txl(x.in)}`, reserved: `Sold on the DEX, waiting for the payment (${txl(x.in)})` }[x.state];
     return { title: `${x.ticker} #${x.id}`, html: box(`${esc(x.ticker)} #${group(x.id)} <small>${esc(k.token.name)}</small>`, `<div class="pager head">${step(x.id - 1, 'Previous')}<span>of ${group(last)}</span>${step(x.id + 1, 'Next')}</div>
       ${kv([['Collection', token(x.ticker)], ['Owner', addr(x.holder, true)], ['State', st], ['Minted in', `${txl(x.txid)} · block ${blk(x.h)}`]])}
-      <div class="fields">${[['grant', 'Grant data', 'set when it was minted, for ever'], ['issuer', 'Issuer data', 'set by the owner of the collection'], ['holder', 'Holder data', 'set by whoever holds the NFT']].map(([f, l, who]) => `<div><h3>${l} <small>${who}</small></h3><div data-f="${f}"></div></div>`).join('')}</div>`),
+      <div class="fields">${[['grant', 'Grant data', 'set when it was minted, for ever'], ['issuer', 'Issuer data', 'set by the owner of the collection'], ['holder', 'Holder data', 'set by whoever holds the NFT']].map(([f, l, who]) => `<div><h3>${l} <small>${who}</small></h3><div data-f="${f}"></div></div>`).join('')}</div>`, X.wallet(net, 'mb-nft', [x.ticker, x.id])),
     ready(still) { for (const f of ['grant', 'issuer', 'holder']) field($(`[data-f="${f}"]`), x.data[f], v.inscriptions, still); } };
   },
 
   async dex(_, q) {
     const v = await get('dex', { page: q.page });
     return { title: 'DEX', live: v.page === 1, html: `${v.page > 1 ? '' : `${box(`Open offers <small>${group(v.offers.length)}</small>`, v.offers.length ? offerTable(v.offers) : none('No open offers.'))}
-      ${v.running.length ? box(`Waiting for payment <small>${group(v.running.length)}</small>`, table([['Token'], ['Price', 'r'], ['Buyer'], ['Seller'], ['Pay until block', 'r'], ['Acceptance']], v.running.map((t) => [goods(t.of?.ticker, t.of || {}, t.d.got.amount), coins(t.d.got.price), addr(t.from), addr(t.of?.seller), group(t.d.got.until), txl(t.txid)]))) : ''}`}
+      ${v.running.length ? box(`Waiting for payment <small>${group(v.running.length)}</small>`, table([['Token', 'p1'], ['Price', 'r p3'], ['Buyer', 'pl pw', 'by'], ['Seller', 'pn'], ['Pay until block', 'r pl', 'until block'], ['Acceptance', 'pn']], v.running.map((t) => [goods(t.of?.ticker, t.of || {}, t.d.got.amount), coins(t.d.got.price), addr(t.from), addr(t.of?.seller), group(t.d.got.until), txl(t.txid)]))) : ''}`}
       ${box(`Sales <small>${group(v.total)}</small>`, (v.sales.length ? saleTable(v.sales) : none('No sales yet.')) + pager(v))}` };
   },
 
@@ -297,7 +298,7 @@ const pages = {
   async inscription(id) {
     const v = await get(`inscription/${e1(id)}`), i = v.inscription;
     return { title: i.name || 'Inscription', html: `${box(`${esc(i.name || 'Inscription')} <small>${esc(MEDIA[i.media])}</small>`, `<div class="insc"><div class="stage" id="stage">${stage(i)}</div><div>${kv([['Name', esc(i.name)], ['Content type', esc(i.mime)], ['Size', size(i.size)], ['Stored in', i.kind === 'single' ? '1 transaction' : i.lists > 1 ? many(i.lists, 'list of parts', 'lists of parts') : many(i.parts?.length, 'part')],
-        ['Sender', addr(i.sender, true)], ['Inscribed', `${v.time ? `${fullTime(v.time)} · ` : ''}block ${blk(i.h)}`], ['SHA-256', `<span class="mono brk">${esc(i.sha)}</span>`], ['ID', `<span class="mono brk">${a(`tx/${i.id}`, esc(i.id))}</span>`]])}</div></div>`)}
+        ['Sender', addr(i.sender, true)], ['Inscribed', `${v.time ? `${fullTime(v.time)} · ` : ''}block ${blk(i.h)}`], ['SHA-256', `<span class="mono brk">${esc(i.sha)}</span>`], ['ID', `<span class="mono brk">${a(`tx/${i.id}`, esc(i.id))}</span>`]])}</div></div>`, X.wallet(net, 'mb-file', i.id))}
       ${v.uses.length ? box('Used by', txTable(v.uses)) : ''}`,
     ready() { main.onclick = (e) => { if (e.target.closest('[data-start]')) begin($('#stage'), i); }; } };
   },
@@ -310,10 +311,10 @@ const pages = {
   async address(s, q) {
     const v = await get(`address/${e1(s)}`, { page: q.page }), wait = (l) => l.filter((x) => x.until > state.tip);
     const buys = wait(v.buys), sells = wait(v.sells);
-    return { title: `Address ${short(s)}`, html: `${box(`Address${v.shown ? ` <small>${esc(v.shown)}</small>` : ''}`, `<p class="mono big brk">${esc(v.address)}</p>`)}
+    return { title: `Address ${short(s)}`, html: `${box(`Address${v.shown ? ` <small>${esc(v.shown)}</small>` : ''}`, `<p class="mono big brk">${esc(v.address)}</p>${X.sameAddress('mb', net, v.address)}`)}
       ${v.tlds.length || v.ips.length ? box('Names', kv([['TLDs', v.tlds.map(tld).join(' ')], ['IPs', !v.ips.length ? '' : `<span class="toks">${v.ips.map((i) => `<span>${place(i, i.name)}${i.name ? ` <small>${esc(i.ip)}</small>` : ''}</span>`).join('')}</span>${v.ips_total > v.ips.length ? none(`Showing the first ${v.ips.length} of ${group(v.ips_total)}.`) : ''}`]])) : ''}
-      ${box('Tokens', v.balances.length ? table([['Token'], ['Name'], ['Free', 'r'], ['On the DEX', 'r'], ['Reserved by buyers', 'r']], v.balances.map((b) => [token(b.ticker), `<span class="clip">${esc(b.name)}</span>`, units(b.free, b.decimals), Number(b.offered) ? units(b.offered, b.decimals) : '', Number(b.reserved) ? units(b.reserved, b.decimals) : ''])) : none('No tokens on this address.'))}
-      ${v.nfts.length ? box('NFTs', table([['NFTs'], ['State']], v.nfts.map((n) => [nftLink(n.ticker, n.from, n.to), { free: 'free', offered: 'offered on the DEX', reserved: 'waiting for payment' }[n.state] || ''])) + (v.nfts.length >= 500 ? none('Showing the first 500 entries.') : '')) : ''}
+      ${box('Tokens', v.balances.length ? table([['Token', 'p1'], ['Name', 'p2'], ['Free', 'r p3'], ['On the DEX', 'r pl'], ['Reserved by buyers', 'r pl', 'Reserved']], v.balances.map((b) => [token(b.ticker), `<span class="clip">${esc(b.name)}</span>`, units(b.free, b.decimals), Number(b.offered) ? units(b.offered, b.decimals) : '', Number(b.reserved) ? units(b.reserved, b.decimals) : ''])) : none('No tokens on this address.'))}
+      ${v.nfts.length ? box('NFTs', table([['NFTs', 'p1'], ['State', 'p3']], v.nfts.map((n) => [nftLink(n.ticker, n.from, n.to), { free: 'free', offered: 'offered on the DEX', reserved: 'waiting for payment' }[n.state] || ''])) + (v.nfts.length >= 500 ? none('Showing the first 500 entries.') : '')) : ''}
       ${v.offers.length ? box('Open DEX offers', offerTable(v.offers)) : ''}
       ${buys.length ? box('Has to pay', waitTable(buys, 'Seller', 'seller')) : ''}${sells.length ? box('Waiting for payment', waitTable(sells, 'Buyer', 'buyer')) : ''}
       ${v.wallets?.length ? box('Linked addresses <small>proven with a signature</small>', kv(v.wallets.map(([c, x]) => [esc(c.toUpperCase()), `<span class="mono brk">${esc(x)}</span>`]))) : ''}
@@ -322,7 +323,7 @@ const pages = {
 
   async tx(id) {
     const v = await get(`tx/${e1(id)}`), t = v.tx, d = t.d || {}, g = d.got || {}, of = t.of;
-    const ext = NETS[net].tx ? `<a class="more" href="${esc(NETS[net].tx + t.txid)}" target="_blank" rel="noopener noreferrer">${esc(NETS[net].name)} transaction ↗</a>` : '';
+    const ext = `<a class="more" href="${esc(X.txPage(net, t.txid))}" target="_blank" rel="noopener">${esc(NETS[net].name)} transaction ↗</a>`;
     const o = v.offer, offer = t.op !== 31 || !t.ok ? '' : o ? `${tag('open', 'ok')} ${amount(o.left, o.ticker)} of ${amount(o.amount, o.ticker)} left${o.open ? `, ${many(o.open, 'buyer')} still to pay` : ''}` : tag('closed');
     const tic = d.ticker || of?.ticker, mb = (x, l) => (x ? insc(x, l || x) : ''), txt = (x) => (x ? `<span class="brk">${esc(x)}</span>` : '');
     const rows = [['Type', `<b>${esc(kind(t))}</b>`], ['State', t.ok ? tag('Valid', 'ok') : `${tag('Invalid', 'bad')} ${esc(t.why)}`], ['Offer', offer], ['Payment', t.state ? { paid: tag('paid', 'ok'), running: tag('waiting for payment', 'acc'), expired: tag('not paid in time') }[t.state] : ''],
@@ -352,10 +353,10 @@ const pages = {
   async search(_, q) {
     const s = (q.q || '').trim(), v = await get('search', { q: s });
     const path = (h) => (h.kind === 'token' ? `token/${e1(h.token.ticker)}` : `${h.kind}/${e1(h[h.kind])}`);
-    if (v.hits.length === 1 && !v.more) { go(url(path(v.hits[0])), true); return null; }
+    if (v.hits.length === 1 && !v.more) { go(url(path(v.hits[0])), true, s); return null; }
     const line = { token: (h) => `${token(h.token.ticker)} ${esc(h.token.name)} ${h.token.nft ? tag('NFT', 'acc') : ''}`, tld: (h) => `${tld(h.tld)} <span class="muted">TLD</span>`, ip: (h) => `${a(path(h), `<b>${esc(h.name || h.ip)}</b>`)} <span class="muted">${h.name ? esc(h.ip) : 'IP'}</span>`,
       block: (h) => `${a(path(h), `Block ${group(h.block)}`)} <span class="muted">${many(h.txs, 'MoonBrix command')}</span>`, tx: (h) => txl(h.tx, true), inscription: (h) => insc(h.inscription, h.inscription), address: (h) => addr(h.address, true) };
-    return { title: 'Search', html: box(`Search <small>${esc(s)}</small>`, v.hits.length ? `<ul class="hits">${v.hits.map((h) => `<li>${line[h.kind](h)}</li>`).join('')}</ul>${v.more ? none(`${group(v.more)} more. Please search for a longer part of the name.`) : ''}` : none(`Nothing found on ${esc(NETS[net].name)}. You can search for a name, a TLD, an IP, a token, an address, a transaction ID or a block number.`)) };
+    return { title: 'Search', html: box(`Search <small>${esc(s)}</small>`, v.hits.length ? `<ul class="hits">${v.hits.map((h) => `<li>${line[h.kind](h)}</li>`).join('')}</ul>${v.more ? none(`${group(v.more)} more. Please search for a longer part of the name.`) : ''}` : await X.nothing('mb', net, s, `Nothing found on ${NETS[net].name}. You can search for a name, a TLD, an IP, a token, an address, a transaction ID or a block number.`)) };
   },
 };
 
@@ -366,14 +367,18 @@ function where() {
   if (n) seg.shift();
   return { net: n || 'kot', page: seg[0] || 'home', arg: seg[1] || '', arg2: seg[2] || '', q: Object.fromEntries(new URLSearchParams(location.search)) };
 }
-function go(to, replace) {
-  history[replace ? 'replaceState' : 'pushState'](null, '', to);
+/** Von jeder Einzelseite gibt es auf der anderen Kette nur ihre Liste (common.js sameOn) */
+const LIST_OF = { tx: 'txs', block: 'txs', tld: 'tlds', ip: 'tlds', token: 'tokens', nft: 'tokens', inscription: 'inscriptions' };
+const seekNow = () => history.state?.seek || '';
+/** `seek`: die Suche, die geradewegs hierher gefuehrt hat; sie steht weiter im Feld und kommt beim Wechsel der Kette mit */
+function go(to, replace, seek) {
+  history[replace ? 'replaceState' : 'pushState'](seek ? { seek } : null, '', to);
   draw();
 }
 const NAV = [['home', '', 'Overview'], ['txs', 'txs', 'Commands', ['tx', 'block']], ['tlds', 'tlds', 'Names', ['tld', 'ip']], ['tokens', 'tokens', 'Tokens', ['token', 'nft']], ['dex', 'dex', 'DEX'], ['inscriptions', 'inscriptions', 'Inscriptions', ['inscription']], ['apps', 'apps', 'Apps']];
 function drawNets() {
-  const list = Object.keys(NETS).filter((k) => nets.includes(k));
-  $('#nets').innerHTML = list.map((k) => `<a class="${k === net ? 'on' : ''}" href="${BASE}${NETS[k].path}/"${k === net ? ' aria-current="true"' : ''}>${NETS[k].unit}</a>`).join('');
+  const list = Object.keys(NETS).filter((k) => nets.includes(k)), at = where();
+  $('#nets').innerHTML = list.map((k) => `<a class="${k === net ? 'on' : ''}" href="${BASE}${NETS[k].path}/${k === net ? '' : esc(X.sameOn(k, at, LIST_OF, seekNow()))}"${k === net ? ' aria-current="true"' : ''}>${NETS[k].unit}</a>`).join('');
 }
 async function draw(quiet) {
   const at = where(), my = ++turn, still = () => my === turn;
@@ -383,9 +388,10 @@ async function draw(quiet) {
     names = {};
     $('#chainname').textContent = NETS[net].name;
     $('.brand').href = url('');
+    X.foot('mb', net);
     drawNets();
     $('#nav').innerHTML = NAV.map(([k, p, t, sub]) => a(p, t, k === at.page || sub?.includes(at.page) ? 'on' : '')).join('');
-    $('#q').value = at.page === 'search' ? at.q.q || '' : '';
+    $('#q').value = at.page === 'search' ? at.q.q || '' : seekNow();
     main.classList.add('busy');
   }
   let v;
@@ -445,7 +451,7 @@ document.addEventListener('click', (e) => {
   go(u.pathname + u.search);
 });
 window.addEventListener('popstate', () => draw());
-$('#search').onsubmit = (e) => { e.preventDefault(); const s = $('#q').value.trim(); if (s) { $('#q').blur(); go(url(`search?${new URLSearchParams({ q: s })}`)); } };
+$('#search').onsubmit = (e) => { e.preventDefault(); const s = X.clean($('#q').value); if (s) { $('#q').blur(); go(url(`search?${new URLSearchParams({ q: s })}`)); } };
 load(`${BASE}/api/status`).then((l) => { nets = l.map((x) => x.id); drawNets(); }).catch(() => {});
 back($('#arcade'));
 draw();
