@@ -125,6 +125,9 @@ Bei Widerspruch gilt der Code von arcade-v1. „Martin“ in den Quellen ist der
   unverändert; nach einer Regel-Änderung dort: Dateien neu kopieren, Höhen in `ledger/src/chains.rs` nachziehen, `RULES`
   hochzählen (dann liest er neu ein, tPEP rund 6 Minuten, tARC Sekunden). Vergleichen: `/digest?net=test` gegen den
   Rahmen `ix tip` anderer Arcades (d = Blöcke bis `at`, s = Gesamtstand).
+  Startet `arcnode` neu, liest er mehrere Minuten ein und antwortet so lange nicht. Der Ledger gibt dann den letzten ganz
+  gelesenen Stand her (`whole` in `/status`, `tip` fehlt), und der Admin zeigt ihn an (`admin/src/ledger.rs`, Modul
+  `look`), mit der Blockhöhe dazu. Geschrieben, bezahlt und geprüft wird erst wieder, wenn der Knoten spricht.
 - ~~Selbst hosten der ARCADE-Chain~~: seit 2026-12-08 läuft der eigene Knoten `arcnode` (RPC 127.0.0.1:47710).
 - Unsere Blobs an andere ausliefern (`bq` beantworten): noch nicht.
 - Schreiben (Push, Fork, Issues): Stufe 3, eigener Plan nötig.
