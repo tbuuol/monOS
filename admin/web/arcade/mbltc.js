@@ -6,10 +6,10 @@
 // "Mono was here" (nur Kotia). Preise in LTC, Vorschlag 1 / 0,1 / 0,01 / 0,001 (Nutzer), im Formular aenderbar.
 // Gesendet wird erst, wenn MoonBrix die Kette bis zur Spitze gelesen hat: vorher ist nicht sicher, dass noch keine
 // andere Aktivierung steht.
-import * as U from './upload.js?v=22';
-import * as K from './kit.js?v=3';
+import * as K from './kit.js?v=4';
+import * as ST from './steps.js?v=1';
 
-let X = null;
+let X = null;   // Helfer aus app.js: {esc, msg, toast, unlock, acct, chain, loadMine, loadParams, mb, checkDust}
 export function setup(ctx) { X = ctx; }
 
 export const OWNER_NAME = 'tbuuol.lwq';
@@ -25,7 +25,8 @@ const PRICES = [[1, 100000000], [4, 10000000], [5, 1000000], [7, 100000]];
 
 const e = (s) => X.esc(s);
 const coin = (v, u) => `${(v / 1e8).toFixed(8).replace(/\.?0+$/, '')} ${u}`;
-const priceLines = (p, u) => p.map(([l, v], i) => [i + 1 < p.length ? `${l}–${p[i + 1][0] - 1} characters` : `from ${l} characters`, coin(v, u)]);
+const lettersOf = (l, next) => (!next ? `from ${l} characters` : next - 1 > l ? `${l}–${next - 1} characters` : `${l} character${l === 1 ? '' : 's'}`);
+const priceLines = (p, u) => p.map(([l, v], i) => [lettersOf(l, p[i + 1]?.[0]), coin(v, u)]);
 
 function readPrices(box) {
   const prices = box.querySelector('[data-f="pr"]').value.split('\n').map((x) => x.trim()).filter(Boolean).map((x) => {
@@ -82,12 +83,7 @@ async function card(el, n) {
 async function showSender(box, n) {
   if (!X.acct()) return;
   await X.loadParams();
-  ready();
-  box.querySelector('[data-f="from"]').textContent = U.senderOn(n.net);
-}
-
-function ready() {
-  U.setup({ api: X.api, esc: X.esc, msg: X.msg, toast: X.toast, confirmCard: X.confirmCard, unlock: X.unlock, mbSend: X.mbSend, acct: X.acct, accountRow: X.accountRow, chainParams: X.chainParams });
+  box.querySelector('[data-f="from"]').textContent = ST.senderOn(n.net);
 }
 
 function stateText(n, h, tip, caught) {
@@ -99,8 +95,7 @@ async function send(box, n, field) {
   if (!n.armed) { X.msg(box, `Activation on ${n.name} is not armed yet.`); return; }
   if (!await X.unlock(box)) return;
   await X.loadParams();
-  ready();
-  const from = U.senderOn(n.net);
+  const from = ST.senderOn(n.net);
   box.querySelector('[data-f="from"]').textContent = from;
   const feeIn = box.querySelector('[data-f="fee"]');
   if (!feeIn.value.trim()) feeIn.value = from;
@@ -113,7 +108,7 @@ async function send(box, n, field) {
   if (st?.activation) { X.msg(box, `MoonBrix is already active on ${n.name}.`); return card(box.parentElement, n); }
   if (st?.tip == null || st.height < st.tip) { X.msg(box, `MoonBrix is still reading ${n.name} (block ${st?.height} of ${st?.tip}) – try again at the tip.`); return; }
   const c = { cmd: 'activate', text: `MoonBrix on ${n.name} activated`, genesis: n.genesis, fee, prices, message };
-  const txid = await U.sendCmd(n.net, box, c, `Activate MoonBrix on ${n.name}?`,
+  const txid = await ST.sendCmd(n.net, box, c, `Activate MoonBrix on ${n.name}?`,
     [['Protocol owner', from], ['Fee address', fee], ...priceLines(prices, n.unit), ...(message ? [['Message', message]] : [])], { fee: { rate, own: true } });
   if (txid) { X.msg(box, `Activation sent (${txid}) – MoonBrix is active once it is in a block.`, 'ok'); X.toast(`MoonBrix activation on ${n.name} sent.`); }
 }

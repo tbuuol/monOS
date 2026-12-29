@@ -9,7 +9,7 @@ import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=17';
 import * as M from './arcmsg.js?v=3';
 import * as G from './arcgroups.js?v=3';
-import * as K from './kit.js?v=3';
+import * as K from './kit.js?v=4';
 
 export const NET = 'arctest';
 export const NAME = 'ARCADE';

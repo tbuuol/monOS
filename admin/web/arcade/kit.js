@@ -274,10 +274,26 @@ const SENTENCES = [
   [/\btx-size\b|bad-txns-oversize/, `This transaction is too large for the network. ${NOT_SENT}`],
   [/^non-final|bad-txns-nonfinal|\bnot_yet_valid: /, `This transaction is not valid yet. ${NOT_SENT} Please try again after the next block.`],
   [/still catching up/, `This arcade is still reading new blocks of this chain. ${NOT_SENT} Please try again in a moment.`],
+  [/\b(?:Omni|Ord) is catching up\b/, 'The newest block is still being read. That takes a moment.'],
   [/^not sent \(offer unknown|offer unknown|lock offer unknown/, 'This payment is too old. Please build it again.'],
   [/^this request is (sent|approved|already)/, 'This question is already answered. Look at your coins before you send again.'],
   [/Payment window is less than \d+ blocks/, `This offer leaves less than 10 blocks to pay. That is too risky, so nothing was sent.`],
   [/Minimum accept fee is higher/, 'The seller asks an unusually high fee for this reservation, so nothing was sent.'],
+  [/^Not enough free .*? ([\d.]+ \S+) on this address wait for the next block; you can use them after it\.$/, (m) => `${m[1]} on this address still wait for the next block. You can go on after it.`],
+  [/^Not enough free (\S+) on \w+: about ([\d.]+)(?: \S+)? needed, ([\d.]+)(?: \S+)? free/, (m) => `Not enough ${m[1]} on this address: about ${m[2]} is needed, ${m[3]} is free. Coins that carry an inscription or runes are never used for fees.`],
+  [/^Not enough free (\S+) on \w+(?: \(a mint needs| for (?:this|the fee)|: about )/, (m) => `Not enough ${m[1]} on this address for this and its fee. Coins that carry an inscription or runes are never used for fees.`],
+  [/^Error with selected inputs .* has no confirmed (\S+) to pay the fee/, (m) => `There is no confirmed ${m[1]} on this address to pay the fee.`],
+  [/^Error choosing inputs .* has no coins/, 'There is no coin on the address with the tokens. This command needs at least one there.'],
+  [/^Insufficient funds: \S+ holds ([\d.]+) (\S+), outputs and fee need ([\d.]+)/, (m) => `Not enough ${m[2]} on this address: ${m[3]} is needed, ${m[1]} is free.`],
+  [/^Insufficient funds: \S+ holds too little to pay the fee of ([\d.]+ \S+)/, (m) => `Not enough on this address to pay the fee of ${m[1]}.`],
+  [/: Sender is frozen for the property/, `The issuer has frozen this token on this address: it cannot be sent. ${NOT_SENT}`],
+  [/^.{3,20} would (?:mark this transaction invalid|not book this DEx payment): (.+?)(?: \(code -?\d+\))? – not built\.$/, (m) => `Omnilayer would refuse this: ${m[1]}. ${NOT_SENT}`],
+  [/^Sender has insufficient balance \(due to pending/, 'Some of these tokens are still on the way. Please go on after the next block.'],
+  [/^Sender has insufficient balance/, 'There are not enough of these tokens on this address.'],
+  [/^Another active sell offer from the given address/, 'This address already has an offer on the market, and Omnilayer allows one at a time. Change it or take it back first.'],
+  [/^No matching sell offer/, 'This offer is not there any more.'],
+  [/^No matching accept order/, 'There is no open reservation for this payment any more. Nothing was sent.'],
+  [/^too many requests\b/, 'That was a lot of requests within one hour. This arcade answers again in a few minutes.'],
   [/mempool is incomplete/i, 'This arcade cannot see all waiting payments right now, so it cannot suggest a fee.'],
   [/^(details missing|coinpub|coinsig|testpub|nonce)\b/, 'Sign-in did not work. Please reload the page and try again.'],
   [/^Failed to fetch$|^NetworkError|^Load failed$/, 'The arcade cannot be reached right now.'],
@@ -405,7 +421,7 @@ export async function sendTx(path, body, { chain, hex = body.hex, txid = '', sur
   if (gate) await gate;
   if (X.who?.() !== who) throw Object.assign(new Error(`${MOVED} ${NOT_SENT}`), { moved: true });   // unterschrieben hat noch das vorige Wallet
   const end = begin('Sending a payment …', true);
-  onWay += 1;
+  onWay += 1; sendN += 1;
   try {
     let id = txid;
     if (!id) try { id = txidOf(hex, chain === 'kot'); } catch { id = ''; }
@@ -424,7 +440,9 @@ export async function sendTx(path, body, { chain, hex = body.hex, txid = '', sur
     }
   } finally { end(); setTimeout(() => { onWay -= 1; }); }   // erst danach: wer sendete, hat sich bis dahin gemerkt, was daraus wurde
 }
-let onWay = 0, gate = null;
+let onWay = 0, gate = null, sendN = 0;
+/** Zaehlt, was dieser Tab absendet: was vorher gebaut wurde, nennt danach vielleicht Coins, die schon vergeben sind */
+export const sends = () => sendN;
 export const MOVED = 'Another wallet was opened in the meantime.';
 /** Ein anderes Wallet oeffnen (`f`). Was unterwegs ist, kommt erst an, und wer es sendete, merkt sich noch im alten Wallet, was daraus
  *  wurde (marks): sonst wuerde ein Teil einer grossen Datei zweimal bezahlt. Bis `f` fertig ist, geht nichts Neues hinaus */
@@ -458,8 +476,7 @@ export function safe({ prefix, label, unpack = (o) => new Map(Object.entries(o |
     localStorage.setItem(s, JSON.stringify({ iv: b64(iv), ct: b64(ct) }));
   };
   const alone = (s, f) => (navigator.locks ? navigator.locks.request(s, f) : f());
-  window.addEventListener('storage', (ev) => {
-    if (!key || ev.key !== slot) return;
+  const again = () => {
     const k = key, s = slot;
     work = work.then(async () => {
       const m = await load(k, s).catch(() => null);
@@ -468,8 +485,12 @@ export function safe({ prefix, label, unpack = (o) => new Map(Object.entries(o |
       map = m;
       changed?.();
     });
-  });
+    return work;
+  };
+  window.addEventListener('storage', (ev) => { if (key && ev.key === slot) again(); });
   return {
+    /** Was dieser Tab schrieb, ist gespeichert, und was ein anderer schrieb, ist gelesen */
+    fresh: () => (key ? again() : Promise.resolve()),
     async open(words, id) {
       const raw = await crypto.subtle.digest('SHA-256', te.encode(`${label}\u0000${words}`));
       await work;   // was noch auf dem Weg ist (kurz vor dem Sperren), zuerst
@@ -549,20 +570,23 @@ function carry(from, to) {
       if (f.tagName === 'SELECT') { if (n.value !== f.value) { n.value = f.value; tellField(n, 'change'); } continue; }
       if (!touched(f)) continue;
       if (f.type === 'file') { n.files = f.files; tellField(n, 'change'); continue; }
-      if (f.type === 'checkbox') { n.checked = f.checked; tellField(n, 'change'); continue; }
-      n.value = f.value; tellField(n, 'input');
+      if (f.type === 'checkbox') { if (n.checked !== f.checked) { n.checked = f.checked; tellField(n, 'change'); } continue; }
+      if (n.value !== f.value) { n.value = f.value; tellField(n, 'input'); }   // aus dem Entwurf steht es oft schon da: dann nicht noch einmal pruefen
     }
     if (fs.includes(on)) focus = () => { const n = twin(on); n?.focus({ preventScroll: true }); try { n?.setSelectionRange(on.selectionStart, on.selectionEnd); } catch { /* nicht jedes Feld hat eine Schreibmarke */ } };
   }
   return focus;
 }
-/** Zum Vergleichen: ohne Meldungen, ohne die Zeilen unter Zahlenfeldern und ohne, was stehen bleibt (data-keep) */
+/** Zum Vergleichen: ohne Meldungen (ausser data-fact: das ist Inhalt), ohne die Zeilen unter Zahlenfeldern und ohne, was stehen bleibt (data-keep) oder sich von selbst aendert
+ *  (data-still: Gebuehrenzeile, Pruefung beim Tippen, kleine Bilder) */
 function looks(el) {
   const c = el.cloneNode(true);
-  c.querySelectorAll('.numline, .msg').forEach((x) => x.remove());
-  c.querySelectorAll('[data-keep]').forEach((x) => { x.innerHTML = ''; });
+  c.querySelectorAll('.numline, .msg:not([data-fact])').forEach((x) => x.remove());
+  c.querySelectorAll('[data-keep], [data-still]').forEach((x) => { x.innerHTML = ''; });
   return c.innerHTML;
 }
+/** Gleich noch einmal fragen? Die Box ist gerade weg oder liest noch einen neuen Block; ein echtes Nein bleibt eins */
+export const later = (err) => !!err.lost || err.status >= 500 || /catching up/.test(err.raw || '');
 /** Die Kaesten `olds` neu zeichnen, ohne dass etwas springt: `fill(...neue)` zeichnet unsichtbar daneben. Erst wenn alles da ist
  *  und `may()` es erlaubt, tauschen sie den Platz, und nur, wenn etwas anders aussieht. Gleiche `data-keep`-Teile (ein Bild, ein
  *  Film) ziehen um statt neu zu laden. -> die Kaesten, die jetzt gelten, oder null, wenn es gerade nicht ging */

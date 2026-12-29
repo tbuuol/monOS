@@ -7,11 +7,11 @@
 // erst den Stand und aendert nur ihren Eintrag (PCD6, 2026-12-26) – vorher loeschten sie sich gegenseitig die Meldungen, und
 // darin liegt auch der zweite Schritt einer Rune.
 // Dazu Hinweise nur dieses Tabs (live): was gerade laeuft, eine neue Version. Nie gespeichert, auch gesperrt zu sehen.
-import { safe } from './kit.js?v=3';
+import { safe } from './kit.js?v=4';
 
 const MAX = 40;
 const FRESH = 10 * 60e3; // so lange steht eine einfache Meldung in der Kopfzeile, danach nur noch in der Liste (B28)
-const types = {};        // type -> { html(item) -> String, act(item, name), passes: sie veraltet wie eine einfache }
+const types = {};        // type -> { html(item) -> String, act(item, name), passes: sie veraltet wie eine einfache, hidden(item): gerade nicht zu zeigen }
 const here = new Map();  // Hinweise nur dieses Tabs
 let esc = (v) => String(v ?? ''), seen = new Set();
 const newest = (a, b) => b.t - a.t;
@@ -64,6 +64,8 @@ export function close() { kept.close(); seen = new Set(); render(); }
 export const ready = () => kept.ready();
 export const all = (type) => list().filter((i) => !type || i.type === type);
 export const get = (id) => kept.map().get(id);
+/** Alles Geschriebene liegt im Speicher, und der Stand anderer Tabs ist gelesen */
+export const fresh = () => kept.fresh();
 
 /** Laufende Vorgaenge (eigener Typ) fallen nie heraus, sonst zuerst die aelteste einfache Meldung */
 function trim(m) {
@@ -83,10 +85,10 @@ export function add(item) {
   return i;
 }
 
-/** Eine Meldung aendern (ohne neue Zeit) */
-export function update(id, patch) { if (!get(id)) return; kept.change((m) => { const i = m.get(id); if (i) m.set(id, { ...i, ...patch }); }); render(); }
+/** Eine Meldung aendern (ohne neue Zeit); fertig, sobald es gespeichert ist */
+export function update(id, patch) { if (!get(id)) return null; const p = kept.change((m) => { const i = m.get(id); if (i) m.set(id, { ...i, ...patch }); }); render(); return p; }
 
-export function remove(id) { if (get(id)) { kept.change((m) => { m.delete(id); }); render(); } }
+export function remove(id) { if (!get(id)) return null; const p = kept.change((m) => { m.delete(id); }); render(); return p; }
 
 /** Ein Hinweis nur dieses Tabs: {kind, text, foot?, button?, act?, close?}; null nimmt ihn weg */
 export function live(id, item) {
@@ -113,7 +115,7 @@ function body(i) {
 function render() {
   const n = el();
   if (!n) return;
-  const l = listEl(), stored = list(), rows = [...[...here.values()].reverse(), ...stored];
+  const l = listEl(), stored = list().filter((i) => !(i.type && types[i.type]?.hidden?.(i))), rows = [...[...here.values()].reverse(), ...stored];
   if (!rows.length) { n.classList.add('hidden'); n.innerHTML = ''; l.innerHTML = ''; hide(); return; }
   const now = rows.filter((i) => i.live || (i.type && !types[i.type]?.passes) || Date.now() - i.t < FRESH), last = now[0];
   const worst = now.some((i) => i.kind === 'err') ? 'err' : now.some((i) => i.kind === 'wait') ? 'wait' : 'ok';

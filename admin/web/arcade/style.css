@@ -564,7 +564,7 @@ button.li.conv.new .tag { color:var(--acc); border-color:var(--acc); }
 .wal .walp { flex:1 1 100%; display:flex; align-items:baseline; gap:.8em; padding:2px 0; text-align:left; color:var(--text); background:none; box-shadow:none; clip-path:none; font:500 1rem var(--body); letter-spacing:0; text-transform:none; }
 .walp b { min-width:0; overflow-wrap:anywhere; } .walp .tag { margin-left:auto; } .walp:hover { filter:none; } .walp:hover b, .wal.on .walp b { color:var(--pri); }
 /* Eigene Accounts unter "To" */
-.chips.own { align-items:center; margin:6px 0 0; } .chips.own:empty { display:none; } .chips.own button { text-transform:none; letter-spacing:.02em; }
+.chips.own { align-items:center; margin:6px 0 14px; } .chips.own:empty { display:none; } .chips.own button { text-transform:none; letter-spacing:.02em; }
 .box.slim p { margin:0; }
 
 
@@ -591,16 +591,16 @@ select option { background:var(--bg1); color:var(--text); }
 /* Kettenauswahl: eigenes Menue mit 2 Ebenen (User 2026-12-02) */
 .csel { position:relative; }
 .csel button { clip-path:none; box-shadow:none; text-transform:none; letter-spacing:0; border-radius:0; }
-.csel-btn { width:100%; display:flex; justify-content:space-between; gap:12px; align-items:center; text-align:left;
+.csel-btn { width:100%; display:flex; flex-wrap:wrap; justify-content:space-between; gap:0 12px; align-items:center; text-align:left;
   color:var(--text); background:var(--field) linear-gradient(45deg, transparent 50%, var(--pri) 50%) no-repeat calc(100% - 16px) 55% / 6px 6px;
   border:1px solid var(--edge-soft); padding:9px 2.4em 9px 11px; font:600 1rem var(--body); }
 .csel-btn:focus-visible, .csel-item:focus-visible { outline:none; border-color:var(--pri); box-shadow:0 0 0 1px var(--pri), 0 0 14px rgba(var(--pri-rgb), .35); }
-.csel-bal { font:.9rem var(--mono); color:var(--muted); white-space:nowrap; }
+.csel-bal { font:.9rem var(--mono); color:var(--muted); white-space:nowrap; margin-left:auto; }
 .csel-panel { position:absolute; z-index:30; left:0; right:0; top:calc(100% + 4px); max-height:min(60vh, 420px); overflow-y:auto;
   background:var(--bg1); border:1px solid var(--edge); box-shadow:0 8px 24px rgba(0,0,0,.5); padding:4px 0; }
 .csel-h1 { padding:10px 12px 2px; font:var(--head-weight) .78rem var(--head); text-transform:uppercase; letter-spacing:.16em; color:var(--pri); }
 .csel-h2 { padding:6px 12px 2px 20px; font:600 .8rem var(--body); color:var(--muted); }
-.csel-item { width:100%; display:flex; justify-content:space-between; gap:12px; align-items:center; text-align:left;
+.csel-item { width:100%; display:flex; flex-wrap:wrap; justify-content:space-between; gap:0 12px; align-items:center; text-align:left;
   padding:7px 12px 7px 32px; color:var(--text); background:transparent; font:600 1rem var(--body); border:1px solid transparent; }
 .csel-item:hover { background:rgba(var(--pri-rgb), .1); }
 .csel-item.on { background:rgba(var(--pri-rgb), .18); }
@@ -623,29 +623,11 @@ select option { background:var(--bg1); color:var(--text); }
 /* Betrag/Gebuehr mit Knopf daneben (2026-12-01) */
 .inrow { display:flex; gap:8px; align-items:center; } .inrow input { flex:1; min-width:0; } .inrow button { flex:none; }
 .inrow button.on { color:var(--bg0); background:var(--acc); box-shadow:0 0 10px var(--acc); }
-/* Token (OmniLite, tLTC): Reiter "Tokens" der Muenzliste (omni.js, 2026-12-06) */
-.olink { cursor:pointer; } .olink:hover { background:rgba(var(--pri-rgb), .05); }
-.oh { margin:4px 0 8px; font:var(--head-weight) 1.05rem var(--head); letter-spacing:.06em; }
-h4.oh { font-size:.85rem; margin-top:14px; color:var(--muted); text-transform:uppercase; letter-spacing:.12em; }
-.obox { margin-top:12px; }
-.ocheck { display:flex; align-items:center; gap:8px; text-transform:none; letter-spacing:0; font:inherit; color:var(--text); }
-.ocheck input { width:auto; flex:none; }
-.opre { white-space:pre-wrap; word-break:break-all; max-height:28em; overflow:auto; font:.78rem/1.45 var(--mono); background:var(--field);
-  border:1px solid var(--edge-soft); padding:8px 10px; margin:10px 0 0; }
-.opre:empty { display:none; }
-/* Token-Aktionen rechts (omni.js, Umbau 2026-12-06) */
-.otok { display:flex; justify-content:space-between; align-items:baseline; gap:4px 10px; flex-wrap:wrap; margin:0 0 4px; min-width:0; }
-.otok > span { min-width:0; overflow-wrap:anywhere; }
-.oacts { margin:6px 0 4px; }
-.omore { margin-top:12px; } .omore > summary { cursor:pointer; color:var(--muted); font-size:.85rem; }
 .li .link { font-size:.85rem; padding:0 0 0 .3em; }
 
-/* Token-Details: "Actions" springt nur dort zur rechten Spalte, wo eine Spalte allein zu sehen ist */
+/* Nur am Handy zu sehen ("Share" bei der Adresse) */
 .onlymob { display:none; }
 @media (max-width:700px), (orientation:portrait) { .onlymob { display:inline-block; } }
-.ohelp { margin:.4em 0 .8em; padding:8px 10px; background:rgba(var(--acc-rgb), .06); border-left:2px solid var(--acc); line-height:1.45; }
-.oask { position:fixed; z-index:58; left:50%; top:12vh; transform:translateX(-50%); width:min(560px, calc(100vw - 28px)); max-height:76vh; overflow-y:auto; background:var(--bg1); box-shadow:0 12px 40px rgba(0,0,0,.6); }
-.oask .kv span { overflow-wrap:anywhere; } .opname { align-self:center; }
 
 /* Atomic Swaps (swap.js): Knopf + laufende Swaps in der Account-Box, Maske ueber der ganzen Seite */
 .swapsec { margin-top:14px; padding-top:10px; border-top:1px solid var(--edge-soft); }
@@ -665,9 +647,6 @@ h4.oh { font-size:.85rem; margin-top:14px; color:var(--muted); text-transform:up
 .swapbody ul, .swapbody ol { padding-left:1.3em; margin:6px 0; }
 .timeline li { margin:0 0 8px; padding-left:4px; }
 .timeline li::marker { color:var(--acc); font-weight:700; }
-.swapoffer { padding:10px 0; border-bottom:1px solid var(--edge-soft); }
-.swapoffer p { margin:0; }
-.swapoffer .row { margin-top:8px; }
 .takecard:not(:empty) { margin-top:10px; padding:10px 12px; border-left:2px solid var(--pri); background:rgba(var(--pri-rgb), .05); }
 .swapform .row2 { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:8px; align-items:start; }
 @media (max-width:520px) { .swapform .row2 { grid-template-columns:1fr; } .swapwin { padding:12px; } }
@@ -890,45 +869,12 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 
 /* ================================================================== Ordinals-Reiter (User 2026-12-16): jede Vorschau hat eine feste
    Groesse, die Inscriptions stehen als saubere Liste (Vorschau links, Daten rechts); kein Bild belegt mehr die ganze Seite */
-.dgrid { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap:6px; }
-.dcard { display:grid; grid-template-columns:4.6rem minmax(0, 1fr); grid-template-rows:auto auto; column-gap:.8em; row-gap:.1em; padding:5px; cursor:pointer;
-  background:var(--field); box-shadow:inset 0 0 0 1px var(--edge-soft); min-width:0; }
-.dcard:hover, .dcard:focus-visible { outline:none; box-shadow:inset 0 0 0 1px var(--pri), 0 0 12px rgba(var(--pri-rgb), .3); }
-.dcard > .small { grid-column:2; grid-row:1; align-self:end; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.dcard > .muted.small { grid-row:2; align-self:start; }
-.dprev { grid-column:1; grid-row:1 / span 2; width:4.6rem; height:4.6rem; overflow:hidden; display:grid; place-items:center; text-align:center;
-  background:#01070d; box-shadow:inset 0 0 0 1px var(--edge-soft); font-size:.7rem; }
-.dprev > .muted.small { font-size:.6rem; padding:2px; overflow:hidden; word-break:break-all; }
-.dprev .dimg { width:100%; height:100%; object-fit:contain; display:block; image-rendering:auto; }
-.dprev .dtext { margin:0; padding:3px; width:100%; height:100%; overflow:hidden; text-align:left; white-space:pre-wrap; word-break:break-all; font:.55rem/1.25 var(--mono); color:var(--muted); }
 /* Einzelansicht: groesser, aber begrenzt */
 .dbig { display:grid; place-items:center; max-height:min(42vh, 26rem); overflow:hidden; margin:.4em 0 .7em; background:#01070d; box-shadow:inset 0 0 0 1px var(--edge-soft); }
 .dbig .dimg { max-width:100%; max-height:min(42vh, 26rem); object-fit:contain; display:block; }
 .dbig .dtext { margin:0; padding:.6em .8em; width:100%; max-height:min(42vh, 26rem); overflow:auto; white-space:pre-wrap; word-break:break-all; font:.8rem/1.4 var(--mono); }
 /* Collection (ARCADE): ganzes Bild statt Ausschnitt, gleiche feste Quadrate */
 #insc .card img { object-fit:contain; }
-
-/* ================================================================== Omnilayer (User 2026-12-16): Token als kompakte Kacheln statt Zeilen
-   ueber die ganze Breite; Guthaben nur einmal; Details nicht breiter als noetig */
-.otoks { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap:6px; margin-bottom:.6em; }
-.otk { padding:.5em .75em .55em; background:var(--field); box-shadow:inset 0 0 0 1px var(--edge-soft); min-width:0; }
-.otk:hover, .otk:focus-visible { outline:none; background:var(--field); box-shadow:inset 0 0 0 1px var(--pri), 0 0 12px rgba(var(--pri-rgb), .3); }
-.otn { display:flex; align-items:baseline; justify-content:space-between; gap:.6em; min-width:0; }
-.otn b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--head); letter-spacing:.04em; }
-.otk .amt { display:block; margin-top:.15em; font-size:1.15rem; overflow:hidden; text-overflow:ellipsis; }
-#tokens .kv, #tokens .list, #tokens .omore { max-width:46rem; }
-/* Etch: Bild (Delegate, tLTC) – feste Groesse, damit das Formular nicht waechst */
-.drpic { width:8rem; height:8rem; margin:.4em 0 .2em; overflow:hidden; display:grid; place-items:center; background:#01070d; box-shadow:inset 0 0 0 1px var(--edge-soft); }
-.drpic .dimg { width:100%; height:100%; object-fit:contain; display:block; }
-.drpic .dtext { margin:0; padding:4px; width:100%; height:100%; overflow:hidden; white-space:pre-wrap; word-break:break-all; font:.6rem/1.25 var(--mono); color:var(--muted); }
-.drpic > .muted.small { font-size:.65rem; padding:4px; overflow:hidden; word-break:break-all; text-align:center; }
-/* Etch: offene Etchings (aus den Commit-Notizen) mit Stand + Finish */
-.etchopen:empty { display:none; }
-.etchopen { margin:.2em 0 .8em; }
-.etchrow { display:flex; align-items:center; gap:.7em; padding:.45em .55em; margin:.3em 0; box-shadow:inset 0 0 0 1px var(--edge-soft); }
-.etchrow .etchtxt { flex:1; min-width:0; overflow-wrap:anywhere; }
-.etchrow button { flex:none; }
-.drpic.sm { width:3rem; height:3rem; margin:0; flex:none; }
 
 /* Bleibende Meldungen: Feld oben in der Mitte (nur sichtbar, solange eine offen ist), Zahl rechts, Liste beim Darueberfahren */
 .notif { flex:0 999 auto; min-width:0; max-width:30rem; margin-left:auto; z-index:70; }   /* wird es eng, gibt sie zuerst nach, nicht der Titel */
@@ -963,8 +909,6 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 @media (max-width:340px) { .top h1 { font-size:4.1vw; } }   /* die Zahl der Meldungen steht rechts daneben */
 @media (prefers-reduced-motion:reduce) { .notif.ping .nf-btn { animation:none; } }
 /* Blockbild einer .litemap / .bitmap (blockmap.js) und Runenbild in den Listen (2026-12-20): Canvas fuellt die feste Box, Bild links vom Namen */
-.drpic canvas { width:100%; height:100%; display:block; }
-.picrow { display:flex; align-items:center; gap:.6em; min-width:0; }
 
 /* Leute (arc.js people, 2026-12-23): Bild oder Anfangsbuchstabe vor dem Namen */
 .face { flex:none; display:grid; place-items:center; width:2.4rem; height:2.4rem; border-radius:50%; overflow:hidden; background:rgba(var(--pri-rgb), .16); box-shadow:inset 0 0 0 1px var(--edge-soft); color:var(--pri); font:var(--head-weight) 1.05rem/1 var(--head); }
@@ -977,19 +921,9 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 /* "Not up to date": der alte Stand bleibt stehen, bis die Box wieder antwortet */
 .ostale { margin:0 0 .7em; }
 /* Datenfeld der Omni-Token (tokdata.js): Bilder, fremde Bilder im Rahmen, Kachelbild */
-.tdview:empty { display:none; }
 .tdpics.many { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap:6px; }
-.tdview .dbig { min-height:5rem; }
 .tdext { padding:1em; text-align:center; } .tdext p { margin:.6em 0 0; }
 .tdframe { display:block; width:100%; height:min(38vh, 22rem); border:0; }
-.tdview .dbig > p { margin:0; padding:.4em .8em; }
-.otk { position:relative; }
-.otpic { float:right; width:2.8rem; height:2.8rem; margin:0 0 .2em .6em; background:#01070d; box-shadow:inset 0 0 0 1px var(--edge-soft); }
-.otpic img { width:100%; height:100%; object-fit:contain; display:block; }
-/* eigene NFTs einer Property zum Anklicken, darunter ihre Knoepfe */
-.onftown p { margin:0 0 .5em; } .onftown .link.on { color:var(--acc); font-weight:700; }
-.onftdo { margin:.2em 0 .7em; } .onftdo:empty { display:none; }
-.onft { margin-bottom:.9em; } .onft .inrow { max-width:16rem; } .onft .inrow input { text-align:center; }
 
 /* ================================================================== MoonBrix (2026-12-25): Token, NFTs, DEX, Dateien */
 .mbscroll { overflow-x:auto; margin-bottom:.6em; }
@@ -998,12 +932,70 @@ html.fr body[data-view="in"] .ctile.br { padding-right:2.6rem; }
 .tbl th { color:var(--muted); font:var(--head-weight) .7rem/1.9 var(--head); text-transform:uppercase; letter-spacing:.1em; white-space:nowrap; }
 .tbl tr + tr td { border-top:1px solid var(--edge-soft); }
 .tbl td button { padding:.25em .8em; font-size:.75rem; }
-.mbt { margin:.6em 0 0; }
 .mbframe { width:100%; height:min(42vh, 26rem); border:0; background:#fff; }
-#mbtact .row2 { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:0 8px; }
-#mbtact .row2 label { grid-row:1; } #mbtact .row2 input { grid-row:2; }
-#mbtact .box + .box, #dexbuy .box { margin-top:1.1em; } #dexbuy:not(:empty) { margin-bottom:1.1em; }
+#mbtact .box + .box { margin-top:1.1em; }
 #mbpane h3 { margin:1em 0 .3em; font-size:.95rem; }
+
+/* ================================================================== MoonBrix, Ordinals, Omnilayer (Website-Plan Paket 6, 2026-12-28; parts.js): in der
+   Mitte, was man hat, als Zeilen oder Kacheln, vorn "+ New …"; rechts das Angeklickte mit seinen Knoepfen, darunter das Formular */
+.back { display:none; }
+.plist { display:grid; gap:6px; margin:0 0 1.4em; }
+.pick { display:flex; align-items:center; gap:.8em; width:100%; min-width:0; min-height:3.1rem; padding:.45em .8em; text-align:left; cursor:pointer; color:var(--text); background:var(--field);
+  box-shadow:inset 0 0 0 1px var(--edge-soft); font:inherit; letter-spacing:0; text-transform:none; clip-path:none; }
+.pick:hover, .tile:hover { background:rgba(var(--pri-rgb), .07); filter:none; }
+.pick:focus-visible, .tile:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+.pick.on, .tile.on { box-shadow:inset 0 0 0 2px var(--pri), 0 0 14px rgba(var(--pri-rgb), .3); }
+.pick.going, .tile.going { cursor:default; opacity:.8; } .pick.going:hover, .tile.going:hover { background:var(--field); }
+.pick.fix { cursor:default; } .pick.fix:hover { background:var(--field); }
+.pick button, .pick .going { flex:none; }
+.pw { flex:1; min-width:0; display:flex; flex-direction:column; } .pw b, .pnum b { font-weight:600; overflow-wrap:anywhere; } .pw small, .pnum small, .tile small { color:var(--muted); font-size:.85rem; overflow-wrap:anywhere; }
+.pnum { flex:none; max-width:58%; display:flex; flex-direction:column; text-align:right; } .pnum b { font-family:var(--mono); font-weight:400; }
+.going { color:var(--acc); } .pick.going b, .tile.going b { color:var(--text); }
+.xa { flex:none; padding:.2em .45em; color:var(--muted); text-decoration:none; font-size:1.05rem; line-height:1; } .xa:hover { color:var(--pri); }
+/* ganz vorn: etwas Neues */
+.pick.new, .tile.new, .drop { box-shadow:none; border:1px dashed var(--acc); } .new .plus, .drop .plus { color:var(--acc); font:700 1.5rem/1 var(--head); } .new b, .drop b { color:var(--acc); }
+.pick.new.on, .tile.new.on { box-shadow:inset 0 0 0 1px var(--acc), 0 0 12px rgba(var(--acc-rgb), .25); }
+.over { background:rgba(var(--acc-rgb), .16) !important; }
+/* Kacheln: Bilder; am grossen Schirm vier nebeneinander */
+.tiles { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:12px; margin:0 0 1em; }
+.tile { display:flex; flex-direction:column; gap:.1em; min-width:0; padding:8px; cursor:pointer; background:var(--field); box-shadow:inset 0 0 0 1px var(--edge-soft); }
+.tile > b, .tile > small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .tile > b { margin-top:.35em; }
+.tile.new { justify-content:center; align-items:center; text-align:center; min-height:11rem; } .tile.new .pw { flex:none; align-items:center; gap:.3em; }
+.tp { flex:none; display:grid; place-items:center; width:2.7rem; height:2.7rem; overflow:hidden; background:#01070d; color:var(--muted); }
+.tile > .tp { width:100%; height:auto; aspect-ratio:1; }
+.tp img { width:100%; height:100%; object-fit:contain; display:block; } .tp canvas { width:100%; height:100%; display:block; }
+.tt { width:100%; height:100%; padding:.3em; overflow:hidden; text-align:left; word-break:break-all; font:.75rem/1.3 var(--mono); } .ts { font:1.1rem/1 var(--mono); } .tile .ts { font-size:2.2rem; }
+/* rechts: Bild, Zeile darunter, Knoepfe des Dings; der gewaehlte ist gefuellt */
+.shot:empty { display:none; } .shot .dbig { min-height:5rem; margin:.2em 0 .5em; } .shot:not(.sm) .dimg { height:min(34vh, 18rem); width:100%; } .shot .dbig > p { margin:0; padding:.4em .8em; } .shot.sm { max-width:9rem; } .shot.sm .dbig { min-height:0; } .cap { margin:.2em 0 .8em; text-align:center; } .much { margin:.1em 0 .8em; } .much b { font:1.5rem var(--mono); font-weight:400; overflow-wrap:anywhere; }
+.deeds { display:grid; grid-template-columns:repeat(auto-fit, minmax(6.8em, 1fr)); gap:6px; margin:.8em 0 .2em; } .deeds button { padding:.6em .5em; font-size:.76rem; letter-spacing:.1em; }
+.moreopt { margin-top:12px; } .moreopt > summary { cursor:pointer; color:var(--muted); font-size:.9rem; overflow-wrap:anywhere; } .moreopt > div { margin-top:.2em; }
+.chk { display:flex; align-items:center; gap:.6em; margin:10px 0 0; color:var(--text); font:inherit; letter-spacing:0; text-transform:none; } .chk input { flex:none; width:1.1em; height:1.1em; }
+/* ein Satz unter dem Feld hat seinen Platz schon vorher: beim Tippen springt nichts */
+.msg[data-still] { min-height:1.45em; margin:.25em 0 0; overflow-wrap:anywhere; }
+.inrow > select { flex:none; width:auto; max-width:50%; } .inrow > span { flex:none; }
+.lbl { margin:12px 0 4px; color:var(--muted); font:var(--head-weight) .72rem var(--head); text-transform:uppercase; letter-spacing:.14em; }
+/* NFTs einer Sammlung: eine Nummer vor, zurueck oder eingetippt; die eigenen zum Anklicken */
+.nav { max-width:15rem; margin:0 auto; } .nav input { text-align:center; } .onof { margin:.3em 0 .6em; text-align:center; } .link.on { color:var(--acc); font-weight:700; }
+.nope { color:var(--warn); } .icebox > .msg:empty { display:none; } .sal { max-height:14rem; overflow-y:auto; }
+/* was ein Werkzeug antwortet */
+.res.dtext { margin:10px 0 0; padding:8px 10px; max-height:28em; overflow:auto; white-space:pre-wrap; word-break:break-all; font:.8rem/1.45 var(--mono); background:var(--field); border:1px solid var(--edge-soft); }
+.resc { margin-top:1.6em; padding-top:.6em; border-top:1px solid var(--edge-soft); } .dfound { padding:.5em 0; border-bottom:1px solid var(--edge-soft); } .dfound p { margin:0; } .dfound .row { margin-top:.5em; }
+/* Bild oder Datei: hineinziehen, antippen oder eine eigene nehmen */
+.drop { display:grid; justify-items:center; gap:.25em; margin:.6em 0 0; padding:1.5em 1em; text-align:center; cursor:pointer; background:var(--field); font:inherit; letter-spacing:0; text-transform:none; } .drop small { color:var(--muted); font-size:.9rem; }
+.drop:hover { background:rgba(var(--acc-rgb), .08); } .drop:has(+ .vh:focus-visible) { outline:2px solid var(--acc); outline-offset:2px; }
+.vh { position:absolute; width:1px; height:1px; min-height:0 !important; padding:0; overflow:hidden; clip-path:inset(50%); border:0; }
+.picm:empty { display:none; } .strip { margin-top:.6em; } .strip > div { display:flex; flex-wrap:wrap; gap:6px; margin-top:.3em; }
+.strip button { width:3.2rem; height:3.2rem; min-height:0; padding:0; clip-path:none; box-shadow:inset 0 0 0 1px var(--edge-soft); } .strip button:hover { box-shadow:0 0 0 2px var(--pri); }
+.picked { margin-top:.6em; } .picked .dbig, .picked .dimg, .picked .dtext { max-height:min(30vh, 17rem); } .picked .dbig { margin:0 0 .4em; } .picked > p { margin:0; }
+/* der Fuss jedes Formulars */
+.ffoot .row { margin-top:12px; } .ffoot .go { max-width:100%; overflow-wrap:anywhere; } .ffoot > .msg:empty { display:none; } .asis, .box h2 .asis { text-transform:none; letter-spacing:.02em; }
+/* solange die Karte offen ist, stehen Gebuehr und Knopf nur in ihr */
+.ffoot:has(> .ask) > .ffee, .ffoot:has(> .ask) > .row, .movef:has(> .ask) > .row { display:none; }
+.pay { min-height:1.5em; margin:.3em 0 0; color:var(--text); font-weight:600; } .each { min-height:1.4em; margin:.3em 0 0; }
+.look { max-width:28rem; margin-top:1.2em; } .lookm:empty { display:none; } .crumbs { margin:0 0 .7em; overflow-wrap:anywhere; } .crumbs button:disabled { opacity:1; color:var(--text); text-decoration:none; }
+.slist > div { display:flex; justify-content:space-between; gap:1em; padding:.35em 0; border-bottom:1px solid var(--edge-soft); } .slist > div > :first-child { min-width:0; overflow-wrap:anywhere; }
+.people { margin:.8em 0 0; } .people:empty { display:none; } .person { display:inline-flex; align-items:center; gap:.5em; padding:.2em .7em; background:rgba(var(--pri-rgb), .08); box-shadow:inset 0 0 0 1px var(--edge-soft); } .person .link { padding:0 .2em; background:none; box-shadow:none; text-decoration:none; font-size:1.15rem; line-height:1; }
+.lim input { max-width:9rem; } #mbtact .box { margin-top:1.4em; }
 
 /* ================================================================== Wallet: Senden, Activity, Receive (Website-Plan Paket 5, 2026-12-28) */
 #acctbox .msg:empty, #sendbox .msg:empty, #recvbox .msg:empty { display:none; }
@@ -1036,10 +1028,13 @@ body[data-view="wallet"] .stats .v { font-size:1.02rem; line-height:1.45; letter
 
 /* Handy: Antippbares ist mindestens 40 px hoch, "Send" und "Receive" stehen gleich unter dem Guthaben (B16, PB8) */
 @media (max-width:700px), (orientation:portrait) {
-  button, a.btn, select, summary, .ocheck, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) { min-height:40px; }
+  button, a.btn, select, summary, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) { min-height:40px; }
   summary { padding-top:9px; }
   button.link { margin-top:-9px; margin-bottom:-9px; }   /* im Satz: die Flaeche waechst, die Zeile nicht */
-  .toast .x, .firststeps .x, .nf-item .x, .swaphead .x { min-width:40px; }
+  .toast .x, .firststeps .x, .nf-item .x, .swaphead .x, .person .link, .xa { min-width:40px; }
+  .back { display:block; margin:0 0 .6em; padding:.3em 0; font-size:1rem; } .chk { min-height:40px; } .xa { display:grid; place-items:center; min-height:40px; }
+  .tiles { grid-template-columns:repeat(auto-fill, minmax(min(100%, 8.6rem), 1fr)); gap:8px; } .tile.new { min-height:8.6rem; }
+  .pick { gap:.6em; padding:.45em .6em; } .offer { flex-wrap:wrap; } .offer .pw { flex:1 0 45%; } .offer .pnum { flex:1 1 55%; max-width:none; min-width:0; }
   a.li, .li.act { min-height:44px; }
   #quick { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:12px 0 4px; } #quick button { min-height:50px; font-size:.95rem; }
   .trouble { display:flex; align-items:center; gap:.5em; margin-top:3px; font:.72rem var(--mono); color:var(--acc); } .trouble.bad { color:var(--warn); }
@@ -1047,3 +1042,17 @@ body[data-view="wallet"] .stats .v { font-size:1.02rem; line-height:1.45; letter
   body[data-view="wallet"] .stats { grid-template-columns:1fr 1fr; } body[data-view="wallet"] .stats > div:first-child { grid-column:1 / -1; border-right:0; border-bottom:1px solid var(--edge-soft); }
   .actmore { padding-left:12px; }
 }
+
+/* MoonBrix, Ordinals, Omnilayer: keine Schrift unter 12 px (Website-Plan Paket 6, D28). Im Querformat geht die Grundschrift bis 11 px hinunter, darum hat dort
+   jede Groesse ihre Untergrenze; auf einem grossen Schirm bleibt sonst alles, wie es ist */
+:is(#mbpane, #ordpane, #tokens, #mbtact, #ordact, #tokact) :is(.chips button:not(.link), .chips small, label:not(.chk, .drop), .lbl, .hx, .kv b, th, button.sm, .tag) { font-size:max(12px, .72rem); }
+@media (min-width:701px) and (orientation:landscape) {
+  #mbpane, #ordpane, #tokens, #mbtact, #ordact, #tokact, :is(#mbpane, #ordpane, #tokens, #mbtact, #ordact, #tokact) .empty > p { font-size:max(12px, 1rem); }
+  :is(#mbpane, #ordpane, #tokens, #mbtact, #ordact, #tokact) :is(h2, button:not(.link), .tt) { font-size:max(12px, .75rem); }
+  :is(#mbpane, #ordpane, #tokens, #mbtact, #ordact, #tokact) :is(.dtext, .pw small, .pnum small, .tile small, .askd > summary) { font-size:max(12px, .85rem); }
+  :is(#mbpane, #ordpane, #tokens, #mbtact, #ordact, #tokact) :is(.small, .moreopt > summary, .drop small, button.link:not(.back, .person *)) { font-size:max(12px, .9rem); }
+  :is(#mbpane, #ordpane, #tokens, #mbtact, #ordact, #tokact) :is(input, textarea, select, .muted) { font-size:max(12px, .92rem); }
+  :is(#mbpane, #ordpane, #tokens, #mbtact, #ordact, #tokact) :is(.kv, h3) { font-size:max(12px, .95rem); }
+  :is(#mbpane, #ordpane, #tokens, #mbtact, #ordact, #tokact) .xa { font-size:max(12px, 1.05rem); }
+}
+:is(#mbpane, #ordpane, #tokens) .chips small { margin-left:.15em; opacity:.7; }

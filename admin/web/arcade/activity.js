@@ -9,9 +9,10 @@
 //   state   send (geht gleich hinaus, oder niemand weiss es), way (wartet auf seinen Block), in (im Block), no (ging nicht hinaus),
 //           gone (wartet nicht mehr und steht in keinem Block)
 //   done    genug Bloecke darueber: danach fragt niemand mehr
+//   asks    "mb txid", "omni txid": hier urteilt nach dem Block noch das Protokoll. ok: alles galt; no: warum es etwas ablehnte (D3)
 //   to, addr  was der Nutzer eingab, und die Adresse, an die es ging; bei eingehendem Geld steht in addr der Absender
 //   mine    die eigene Adresse, auf der eingehendes Geld liegt
-import * as K from './kit.js?v=3';
+import * as K from './kit.js?v=4';
 
 // Helfer aus app.js: {api, esc, pep, putHtml, note (notify.js), pot, chain, unit, txLink, ours(Kette) -> Map eigene Adresse -> Account,
 // whoIs(Kette, Adresse) -> Name, tag(ARCADE-Adresse) -> Name, pay({chain, to, amount, mweb}), message(Name), talks(Name): kann man ihm schreiben,
@@ -26,15 +27,16 @@ const tips = {};             // Kette -> Hoehe, von der letzten Nachfrage
 const quiet = new Set();     // "Kette txid" eigener Transaktionen, die nicht in der Liste stehen (Nachrichten, Beitraege)
 const missed = new Map();    // Eintrag -> seit wann ihn der Knoten nicht mehr kennt
 const tries = new Map();     // "Kette txid" -> wie oft ein Absender schon nicht zu lesen war
+const waits = new Map();     // Eintrag -> {n: Fragen ohne Urteil, at: vorher nicht wieder}
 
 export async function open(words, id) { await book.open(words, id); }
 /** Gesperrt oder ein anderes Wallet: nichts davon bleibt im Speicher; die verschluesselte Liste bleibt im Browser */
-export function close() { book.close(); [quiet, missed, tries, shown].forEach((x) => x.clear()); past = null; sel = ''; }
+export function close() { book.close(); [quiet, missed, tries, waits, shown].forEach((x) => x.clear()); past = null; sel = ''; }
 export const ready = () => book.ready();
 const rows = () => [...book.map().values()], newest = (a, b) => b.at - a.at;
 const last = (x) => x.next || x.txids?.at(-1) || '';
 /** Die Eintraege zu einer Transaktion dieser Kette (zwischen eigenen Accounts sind es zwei) */
-const about = (chain, txid) => rows().filter((x) => x.chain === chain && (x.next === txid || x.txids?.includes(txid)));
+const about = (chain, txid) => rows().filter((x) => x.chain === chain && (x.next === txid || x.txids?.includes(txid) || x.more?.includes(String(txid).slice(0, 12))));
 /** An einen Namen zahlt man wieder ueber den Namen, an alles andere (auch eigene Accounts) ueber die Adresse */
 export const isName = (t) => /^@[a-z0-9_]{2,24}$/i.test(t || '') || /^[^\s·]+\.[a-z0-9_-]+$/i.test(t || '');
 const target = (x) => (isName(x.name) ? x.name : x.addr || x.to || '');
@@ -52,24 +54,30 @@ function edit(id, patch) { const x = book.map().get(id); return x ? put({ ...x, 
 export const log = {
   /** Gleich geht diese Transaktion hinaus. `group`: mehrere gehoeren zu einem Vorhaben und stehen in einer Zeile; `sure` false: eine
    *  reine MWEB-Transaktion, nach ihrem Block kennt sie kein Knoten mehr (den findet der Scan, mweb.js); `sum`: die Gebuehr kommt zu
-   *  der bisherigen dieser Zeile dazu */
-  async start({ chain, txid = '', sure = true, group = '', sum = false, n = 0, ...o }) {
+   *  der bisherigen dieser Zeile dazu; `ask`: "mb txid" oder "omni txid", das Protokoll sagt nach dem Block, ob es galt; `mute`: eine
+   *  Ablehnung meldet jemand anderes (buy.js); `side`: sie gehoert nur dazu (Omnilayer holt kleine Betraege zurueck), gemeint ist die davor */
+  async start({ chain, txid = '', sure = true, group = '', sum = false, n = 0, ask = '', ...o }) {
     if (!book.ready()) return null;
     const id = group ? `g ${group}` : txid ? `${chain} ${txid}` : `x ${Date.now()} ${Math.random().toString(36).slice(2)}`, was = book.map().get(id);
     if (o.sats != null) o.sats = Number(o.sats);
     if (sum) o.fee = Number(o.fee || 0) + Number(was?.fee || 0);
-    await put({ ...was, kind: 'other', ...o, id, chain, n, at: Date.now(), state: 'send', next: txid, height: null, done: false, lost: false, why: '', ...(sure ? {} : { mw: true }) });
+    await put({ ...was, kind: 'other', ...o, id, chain, n, at: Date.now(), state: 'send', next: txid, height: null, done: false, lost: false, why: '', ...(sure ? {} : { mw: true }),
+      ...(ask ? { asks: [...(was?.asks || []).filter((a) => a !== ask), ask].slice(-40), ok: false } : {}) });
     return id;
   },
   sent(id, txid) {
     const x = book.map().get(id);
-    if (x) put({ ...x, state: 'way', txids: [...(x.txids || []).filter((t) => t !== txid), txid].slice(-3), count: (x.count || 0) + 1, next: '' });
+    if (!x) return;
+    // die letzten drei stehen ganz da; von allen davor und von dem, was nur dazugehoert, reicht der Anfang: so gilt ihr Wechselgeld nie als Eingang
+    const { side, ...y } = x, l = (x.txids || []).filter((t) => t !== txid), all = side ? l : [...l, txid], old = [...all.slice(0, -3), ...(side ? [txid] : [])].map((t) => t.slice(0, 12));
+    put({ ...y, state: 'way', txids: all.slice(-3), ...(old.length ? { more: [...(x.more || []), ...old] } : {}), count: (x.count || 0) + 1, next: '' });
   },
   failed(id, why) {
     const x = book.map().get(id);
     if (!x) return;
     // ein spaeterer Schritt eines Vorhabens: was davor hinausging, bleibt gesendet
-    put(x.count ? { ...x, state: 'way', next: '', why: `A later step was not sent: ${why}` } : { ...x, state: 'no', done: true, why });
+    const asks = x.asks?.filter((a) => !a.endsWith(` ${x.next}`));
+    put(x.count ? { ...x, asks, state: 'way', next: '', why: `A later step was not sent: ${why}` } : { ...x, asks, state: 'no', done: true, why });
   },
   unsure(id) { edit(id, { lost: true }); },
   /** Eine eigene Transaktion ohne Zeile: ihr Wechselgeld ist kein eingehendes Geld */
@@ -88,6 +96,7 @@ let asking = false;
  *  nach dem naechsten Entsperren aufgeklaert */
 export async function tick() {
   if (asking || !book.ready()) return;
+  verdicts();
   const open = rows().filter((x) => !x.done && x.state !== 'no' && last(x) && Date.now() - x.at < 14 * DAY).sort(newest).slice(0, 50);
   if (!open.length) return;
   const who = X.who?.();
@@ -98,7 +107,59 @@ export async function tick() {
     for (const [c, h] of Object.entries(r.tips || {})) if (h) tips[c] = h;
     for (const s of r.states || []) about(s.chain, s.txid).forEach((x) => judge(x, s));
     X.changed?.();
+    verdicts();
   } catch { /* der naechste Takt fragt wieder */ } finally { asking = false; }
+}
+// Ein Befehl an MoonBrix oder Omnilayer kann in einem Block stehen und trotzdem nicht gelten: das sagt erst das Protokoll, wenn es den
+// Block gelesen hat. -> '' (er galt), der Grund, oder null (noch nicht zu sagen)
+const PROTO = {
+  mb: ['MoonBrix', async (chain, txid, height, seen) => {
+    const ask = (method, params) => X.api('/api/mb', { method, params, net: chain }).then((r) => r.result), once = (k, f) => seen.get(k) || (seen.set(k, f()), seen.get(k));
+    if (((await once('tip', () => ask('mb_status', [])))?.height || 0) < height) return null;
+    const ev = (await once(height, () => ask('mb_events', [height]))).find((x) => x.txid === txid);
+    return !ev || ev.ok ? '' : ev.why || 'no reason given';
+  }],
+  omni: ['Omnilayer', async (chain, txid, height, seen) => {
+    const ask = (method, params) => X.api('/api/omni/q', { method, params, chain }), once = (k, f) => seen.get(k) || (seen.set(k, f()), seen.get(k));
+    if (((await once('omni', () => ask('omni_getinfo', [])))?.block || 0) < height) return null;
+    let t;
+    try { t = await ask('omni_gettransaction', [txid]); } catch (err) {
+      // er hat den Block gelesen und kennt sie nicht: dann steht nichts darin, was er versteht
+      if (err.status >= 400 && err.status < 500 && /no information|not an? /i.test(`${err.message} ${err.raw || ''}`)) return 'it holds nothing Omnilayer understands';
+      throw err;
+    }
+    if (!t.confirmations) return null;
+    if (t.purchases) return t.purchases.some((p) => p.valid !== false) ? '' : 'the payment bought nothing';
+    return t.valid === false ? t.invalidreason || 'no reason given' : '';
+  }],
+};
+let judging = false;
+async function verdicts() {
+  const l = judging ? [] : rows().filter((x) => x.asks?.length && x.state === 'in' && Date.now() - x.at < 14 * DAY && !((waits.get(x.id)?.at || 0) > Date.now())).sort(newest).slice(0, 8), who = X.who?.();
+  if (!l.length) return;
+  judging = true;
+  const seen = new Map();   // Kette -> was in dieser Runde schon gelesen ist
+  try {
+    for (const { id, chain, asks } of l) {
+      const said = new Map();
+      try {
+        const at = new Map(((await X.api('/api/txstate', { list: asks.map((a) => [chain, a.split(' ')[1]]) })).states || []).map((s) => [s.txid, s.height]));
+        if (!seen.has(chain)) seen.set(chain, new Map());
+        for (const a of asks) {
+          const [p, txid] = a.split(' '), why = at.get(txid) ? await PROTO[p][1](chain, txid, at.get(txid), seen.get(chain)) : null;
+          if (why !== null) said.set(a, why && { by: PROTO[p][0], why: K.say(why) });
+        }
+      } catch { /* was schon feststeht, gilt; der Rest beim naechsten Mal */ }
+      const x = book.ready() && X.who?.() === who && book.map().get(id);
+      if (!x) return;
+      const n = (waits.get(id)?.n || 0) + 1, bad = [...said.values()].find(Boolean), left = x.asks.filter((a) => !said.has(a));
+      if (left.length) waits.set(id, { n, at: Date.now() + Math.min(900e3, 10e3 * 2 ** n) }); else waits.delete(id);
+      if (!said.size) continue;
+      put({ ...x, asks: left, ok: !left.length && !x.no && !bad, ...(bad && !x.no ? { no: bad.why } : {}) });
+      // ein Vorhaben, das deshalb anhaelt, meldet das selbst (steps.js)
+      if (bad && !x.no && !x.mute && !X.note?.all('steps').some((i) => `g ${i.data.group}` === id)) X.note?.add({ id: `no ${id}`, kind: 'err', text: `${title(x)}: ${bad.by} refused it – ${bad.why}` });
+    }
+  } finally { judging = false; }
 }
 function judge(x, s) {
   if (s.error) return;
@@ -186,12 +247,12 @@ async function sift(chain, a, was, coins, n, news) {
     if (!t) { all = false; continue; }
     const ours = await X.ours(chain), from = (t.inputs || []).map((i) => i.address).filter(Boolean);
     if (from.some((x) => ours.has(x))) continue;   // selbst gesendet, von einem anderen Geraet aus oder frueher: Wechselgeld
-    // ein kleiner Betrag mit Datenfeld ist ein Token oder ein Eintrag, kein Geld (Omnilayer: Ausgang zum Empfaenger)
-    const data = sats <= 10000 && ['ltc', 'ltctest', 'btc', 'btctest'].includes(chain) && t.outputs?.some((o) => o.op_return);
+    // ein kleiner Betrag mit einem Befehl von Omnilayer ist ein Token oder ein Eintrag, kein Geld. Anderes mit Datenfeld ist Geld: eine Bezahlung oder eine Notiz
+    const cmd = sats <= 10000 ? t.outputs?.find((o) => o.omni != null) : null, data = cmd && (OMNI[cmd.omni] || 'tokens');
     const via = c.pegout ? 'MWEB' : X.via?.(from[0]) || '';
     const x = await arrive({ chain, n, txid, sats, mine: a.address, addr: via ? '' : from[0] || '', name: from[0] && !via ? await X.whoIs(chain, from[0]).catch(() => '') : '', height: c.height, at: (t.time || t.seen || 0) * 1000 || Date.now(),
-      ...(c.held ? { what: c.held } : data ? { what: 'tokens' } : {}), ...(via ? { via } : {}) });
-    if (x) news.push(x);
+      ...(c.held ? { what: c.held } : data ? { what: data } : {}), ...(via ? { via } : {}) });
+    if (x && x.what !== 'reserve') news.push(x);   // dass reserviert ist und bis wann, meldet buy.js nach dem Block
   }
   if (blocks.length) mined(chain, n, blocks);
   return all;
@@ -201,6 +262,7 @@ async function fromMe(chain, a, n, cs) {
   const o = about(chain, cs[0].txid).find((x) => x.kind === 'out' && (x.n || 0) !== n);
   if (o) await arrive({ chain, n, txid: cs[0].txid, sats: cs.reduce((s, x) => s + Number(x.sats), 0), mine: a.address, addr: o.from || '', name: `Account ${(o.n || 0) + 1}`, height: cs[0].height, at: o.at });
 }
+const OMNI = { 22: 'reserve', 70: 'issuer', 200: 'data' };   // Befehle von Omnilayer, die dem Empfaenger keine Token bringen
 /** Woher eine Transaktion kommt (oeffentliche Seite der Box); null: gerade nicht zu lesen; {}: auch beim dritten Mal nicht */
 async function origin(chain, txid) {
   const k = `${chain} ${txid}`;
@@ -247,9 +309,9 @@ export const onWay = (chain, address) => rows().filter((x) => x.kind === 'in' &&
 export const paying = (chain) => rows().some((x) => x.chain === chain && x.state === 'way' && !['in', 'mined'].includes(x.kind) && (x.n || 0) === (X.pot()?.n || 0));
 
 // ------------------------------------------------------------------ Meldung oben (notify.js)
-const what = (x) => ({ tokens: 'Tokens', runes: 'Runes' }[x.what] || (x.what ? 'An inscription' : ''));
+const what = (x) => ({ tokens: 'Tokens', runes: 'Runes', reserve: 'A reservation of your offer', issuer: 'The role of issuer', data: 'A note' }[x.what] || (x.what ? 'An inscription' : ''));
 const money = (x) => `${X.pep(x.sats)} ${X.unit(x.chain)}`;
-const said = (x) => `${what(x) || `+${money(x)}`}${x.name ? ` from ${x.name}` : x.via ? ` from ${x.via}` : ''} ${x.state === 'way' ? `– on the way, ${K.nextBlock(x.chain)}` : what(x) && !/^An/.test(what(x)) ? 'have arrived' : 'has arrived'}`;
+const said = (x) => `${what(x) || `+${money(x)}`}${x.name ? ` from ${x.name}` : x.via ? ` from ${x.via}` : ''} ${x.state === 'way' ? `– on the way, ${K.nextBlock(x.chain)}` : ['tokens', 'runes'].includes(x.what) ? 'have arrived' : 'has arrived'}`;
 function announce(news) {
   if (!X.note) return;
   if (news.length > 3) {
@@ -269,16 +331,37 @@ export const notices = () => X.note.register('in', { passes: true,
 });
 
 // ------------------------------------------------------------------ Was andere Teile der Seite daraus brauchen
-/** An wen auf dieser Kette zuletzt gezahlt wurde, jeder einmal: [{to, name, addr}] */
-export function recent(chain, most = 4) {
-  const seen = new Set(), out = [];
-  for (const x of rows().filter((r) => r.chain === chain && r.kind === 'out' && r.state !== 'no' && (r.to || r.addr)).sort(newest)) {
+/** An wen auf dieser Kette zuletzt gezahlt wurde, jeder einmal: [{to, name, addr}]. `fits(an wen)`: fuer Token und Inschriften zaehlt auch,
+ *  wem man solche schickte, aber nur, was dort als Empfaenger geht */
+export function recent(chain, most = 4, fits = null) {
+  const seen = new Set(), out = [], kinds = fits ? ['out', 'token', 'nft', 'insc'] : ['out'];
+  for (const x of rows().filter((r) => r.chain === chain && kinds.includes(r.kind) && r.state !== 'no' && (r.to || r.addr)).sort(newest)) {
     const k = x.name || x.addr || x.to;
-    if (seen.has(k)) continue;
+    if (seen.has(k) || (fits && !fits(target(x)))) continue;
     seen.add(k); out.push({ to: target(x), name: x.name || '', addr: x.addr || '' });
     if (out.length >= most) break;
   }
   return out;
+}
+/** Was mit einem Ding zuletzt geschah. `item`: seine Kennung, `span`: von bis (NFTs); beides gab sein Formular der Zeile mit, dazu `goes`: es geht
+ *  damit weg, `qty`: so viel davon. -> {busy: steht noch in keinem Block oder das Protokoll hat noch nicht geurteilt, height, txid, to, text, goes, fresh: damit entstand es} oder null */
+export function fate(chain, item, { n = X.pot()?.n || 0, at = null } = {}) {
+  const x = rows().filter((r) => r.item === item && r.chain === chain && (r.n || 0) === n && r.state !== 'no' && !r.no && (at === null || !r.span || (r.span[0] <= at && at <= r.span[1]))).sort(newest)[0];
+  return x ? { busy: onTheWay(x), height: x.height, txid: last(x), to: whom(x), text: x.text || '', goes: !!x.goes, fresh: !!x.fresh, at: x.at } : null;
+}
+const onTheWay = (x) => x.state === 'send' || x.state === 'way' || (x.state === 'in' && !!x.asks?.length && !x.ok && !x.no);
+/** So viel davon ist gerade unterwegs (kleinste Einheit) */
+export const flying = (chain, item, n = X.pot()?.n || 0) => rows().filter((r) => r.item === item && r.chain === chain && (r.n || 0) === n && r.qty && onTheWay(r)).reduce((s, r) => s + BigInt(r.qty), 0n);
+/** Neues, das noch in keinem Block steht: Zeilen mit `fresh` (so heisst es) und einer Kennung, die mit `prefix` anfaengt -> [{item, title, span, txid, text}]. Mit einem anderen
+ *  Feld `f` die Zeilen, die es haben, und sein Inhalt dazu: 'sale' {what, price, addr} (ein Angebot auf dem Weg an eine Boerse); bei Omnilayer 'pend' {addr, burn | back: Menge},
+ *  'once' (was man bis zu seinem Block nicht noch einmal anbietet), 'into' (der Verkauf, in den man einkauft) */
+export const going = (chain, prefix, n = X.pot()?.n || 0, f = 'fresh') => rows().filter((r) => r[f] && r.chain === chain && (r.n || 0) === n && r.item?.startsWith(prefix) && onTheWay(r)).sort(newest)
+  .map((r) => ({ item: r.item, title: r.fresh, span: r.span, txid: last(r), text: r.text || '', [f]: r[f] }));
+/** Was das Protokoll zu einem Befehl sagt -> {height: 0 = noch in keinem Block, gone: er wartet nirgends mehr, why: '' = er gilt, sonst der Grund, null = noch kein Urteil} */
+export async function verdict(chain, proto, txid) {
+  const s = (await X.api('/api/txstate', { list: [[chain, txid]] })).states?.[0];
+  if (!s?.height) return { height: 0, gone: !!s && !s.known && !!s.sure, why: null };
+  return { height: s.height, gone: false, why: await PROTO[proto][1](chain, txid, s.height, new Map()) };
 }
 /** Wohin die letzte Zahlung an diesen Namen auf dieser Kette ging */
 export const paidTo = (chain, name) => rows().filter((x) => x.chain === chain && x.kind === 'out' && x.name === name && x.state !== 'no' && x.addr).sort(newest)[0]?.addr || '';
@@ -287,7 +370,7 @@ export const nameOf = (chain, address) => rows().filter((x) => x.chain === chain
 /** Die juengste eigene Zahlung dieses Tages, fuer die Leiste unten: {text, state} */
 export function latest() {
   const x = rows().filter((r) => !['in', 'mined'].includes(r.kind) && Date.now() - r.at < DAY).sort(newest)[0];
-  return x ? { text: title(x), state: x.state === 'send' ? (x.lost ? 'not sure whether it went out' : 'sending') : x.state === 'way' ? 'on the way' : x.state === 'in' ? 'in a block' : 'not sent' } : null;
+  return x ? { text: title(x), state: x.state === 'send' ? (x.lost ? 'not sure whether it went out' : 'sending') : x.state === 'way' ? 'on the way' : x.no ? 'refused' : x.ok ? 'done' : x.state === 'in' ? 'in a block' : 'not sent' } : null;
 }
 
 // ------------------------------------------------------------------ tARC: der ganze Verlauf aus der Chain
@@ -371,7 +454,8 @@ function tag(x) {
   if (x.state === 'way') return '<span class="tag wait">on the way</span>';
   if (x.state === 'no') return '<span class="tag warnt">not sent</span>';
   if (x.state === 'gone') return '<span class="tag warnt">not confirmed</span>';
-  return x.done ? '' : `<span class="tag ok">${PAID.includes(x.kind) ? 'arrived' : 'in a block'}</span>`;
+  if (x.no) return '<span class="tag warnt">refused</span>';
+  return x.done ? '' : `<span class="tag ok">${PAID.includes(x.kind) ? 'arrived' : x.ok ? 'done' : 'in a block'}</span>`;
 }
 function under(x) {
   const t = ago(x.at), n = deep(x);
@@ -379,6 +463,7 @@ function under(x) {
   if (x.state === 'way') return `${t} · ${x.why || (x.mw || !K.pace(x.chain) ? 'waits for its block' : `waits for the ${K.nextBlock(x.chain)}`)}`;
   if (x.state === 'no') return `${t} · ${x.why || 'nothing went out'}`;
   if (x.state === 'gone') return `${t} · no longer waiting and in no block: the coins are where they were`;
+  if (x.no) return `${t} · ${x.no}`;
   return x.done || !n ? `${t}${x.why ? ` · ${x.why}` : ''}` : `${t} · ${n} confirmation${n === 1 ? '' : 's'}`;
 }
 const LOOK = { out: ['↑', 'out'], in: ['↓', 'inc'], mined: ['↓', 'inc'], self: ['⇄', ''], merge: ['⇄', ''], mweb: ['⇄', ''], mwebout: ['⇄', ''], swap: ['⇄', ''], record: ['✎', ''] };

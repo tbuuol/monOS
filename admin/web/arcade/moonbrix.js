@@ -5,7 +5,7 @@
 //
 // Field forms: str = varint length + UTF-8, var = LEB128 (7 bits, low first), ip = 4 bytes, id = 32 bytes in the order a
 // txid is shown, key = 33 bytes (compressed), addr = kind of address + its hash (Addr in wire.rs).
-import { read } from './kit.js?v=3';
+import { read } from './kit.js?v=4';
 
 const te = new TextEncoder();
 export const MARKER = te.encode('MB');
