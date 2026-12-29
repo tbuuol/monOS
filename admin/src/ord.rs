@@ -8,6 +8,8 @@
 
 use serde_json::{json, Value};
 
+use crate::waiting::{Choice, Need, Picked, Row};
+
 /// One chain with Ordinals (its protocols' RPC prefixes on chaind)
 pub struct Net {
     pub net: &'static str,
@@ -90,13 +92,12 @@ fn waits_but(node: &dyn Node, n: &Net, address: &str, counted: &[Value]) -> Stri
 }
 
 /// The change of own transactions that still wait for their block, as inputs (waiting.rs change: never money from others,
-/// never from a coin with an inscription or runes)
-fn waiting_change(node: &dyn Node, n: &Net, address: &str, mine: &str) -> Result<Vec<Value>, String> {
+/// never from a coin with an inscription or runes, and no more than may wait in a row)
+fn waiting_change(node: &dyn Node, n: &Net, address: &str, mine: &str, room: crate::waiting::Room) -> Result<Vec<Value>, String> {
     let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
     let ask = |m: &str, q: Value| node.call(m, q);
     let mark = |l: &mut Vec<Value>| crate::ordguard::mark(n.net, l, &|calls| Ok(calls.iter().map(|(m, q)| node.call(m, q.clone())).collect()));
-    let mut l = crate::waiting::change(&ask, p, address, &[], &mark)?;
-    l.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
+    let l = crate::waiting::change(&ask, p, address, &[], &mark, Some(room))?;
     Ok(l.iter().map(|c| json!({"txid": c["txid"], "vout": c["vout"], "amount": c["sats"], "script": mine, "sequence": SEQ})).collect())
 }
 
@@ -121,13 +122,32 @@ fn ord_recipient(n: &Net, to: &str) -> Result<String, String> {
     Ok(script)
 }
 
-/// Everything the tab shows for one address
+/// How long each inscription of an address lies there (confirmations of its coin). The index names them in no order of time
+/// (chaind ord_address: by the id of the coin). Only the first 1,000 coins are read; an address with more keeps that order
+fn since(node: &dyn Node, address: &str, count: usize) -> std::collections::HashMap<String, u64> {
+    let mut at = std::collections::HashMap::new();
+    if !(2..=1000).contains(&count) {
+        return at;
+    }
+    let r = node.call("ord_outputs_address", json!([address, "inscribed", Value::Null])).unwrap_or_default();
+    for o in r["outputs"].as_array().into_iter().flatten() {
+        for id in o["inscriptions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            at.insert(id.to_string(), o["confirmations"].as_u64().unwrap_or(0));
+        }
+    }
+    at
+}
+
+/// Everything the tab shows for one address, the newest inscription first
 pub fn view(node: &dyn Node, n: &Net, address: &str) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
     let status = node.call("ord_status", json!([]))?;
     let a = node.call("ord_address", json!([address]))?;
-    let ids: Vec<String> = a["inscriptions"].as_array().map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let mut ids: Vec<String> = a["inscriptions"].as_array().map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let total = ids.len();
+    let at = since(node, &address, total);
+    let age = |id: &str| at.get(id).copied().unwrap_or(u64::MAX);
+    ids.sort_by_key(|id| age(id));
     // names of this chain's name system, in one call
     let mut names = std::collections::HashMap::new();
     for chunk in ids.chunks(500) {
@@ -158,6 +178,10 @@ pub fn view(node: &dyn Node, n: &Net, address: &str) -> Result<Value, String> {
         list.push(json!({"id": id, "number": i["number"], "height": i["height"], "content_type": ct, "delegate": delegate, "rune": i["rune"],
             "content_length": i["content_length"], "satpoint": i["satpoint"], "value": i["value"], "charms": i["charms"],
             "name": names.get(id), "map": map.is_some()}));
+    }
+    if !at.is_empty() {
+        // several from one block: the higher number is the younger one
+        list.sort_by_key(|i| (age(i["id"].as_str().unwrap_or("")), std::cmp::Reverse(i["number"].as_i64().unwrap_or(i64::MIN))));
     }
     let tokens = node.call(&format!("{}address_balances", n.tokens), json!([{"address": address}])).map(|r| r["balances"].clone()).unwrap_or(json!([]));
     // transfer inscriptions that are still good for one sending (Website-Plan 2026-12-26, C9); a used one stays in the wallet
@@ -417,8 +441,9 @@ fn fee_at(vbytes: u64, rate: f64) -> u64 {
 /// `parent`: id of an inscription on the same SegWit address that becomes the parent (tag 3; LTC-20 self-mint, user
 /// 2026-12-20): the reveal also spends its coin and gives it back unchanged (see `parent_coin`).
 /// `dest`: the reveal goes to this address instead (one of the account's old arcade addresses, see `old_transfer`).
+/// `row`: what stands before it in the same undertaking (waiting.rs).
 #[allow(clippy::too_many_arguments)]
-pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_type: &str, body: &[u8], parent: Option<&str>, dest: Option<&str>, rate: f64) -> Result<Value, String> {
+pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_type: &str, body: &[u8], parent: Option<&str>, dest: Option<&str>, rate: f64, row: &Row) -> Result<Value, String> {
     let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
     if content_type.is_empty() || content_type.len() > 255 || content_type.chars().any(|c| c.is_control()) {
         return Err("Content type missing or invalid".into());
@@ -438,7 +463,7 @@ pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_
     if let Some(id) = parent {
         note["parent"] = json!(id);
     }
-    let mut v = envelope_offer(node, n, address, &xb, &script, note, coin.as_ref(), dest, Keep::Postage, rate)?;
+    let mut v = envelope_offer(node, n, address, &xb, &script, note, coin.as_ref(), dest, Keep::Postage, rate, row)?;
     v["inscription_id"] = json!(format!("{}i0", v["reveal_txid"].as_str().unwrap_or("")));
     if let Some(id) = parent {
         v["parent"] = json!(id);
@@ -517,9 +542,9 @@ pub enum Keep {
 /// reveal spends the commit to `address` with what `keep` says. `note`: what the commit carries (Recover), "script" and "leaf"
 /// are added. A commit for exactly this script that waits already is finished (phase "reveal"), no new commit.
 /// `parent`: the coin of a parent inscription (`parent_coin`), spent as the reveal's second input and given back.
-/// `dest`: where the reveal's output goes, else `address`.
+/// `dest`: where the reveal's output goes, else `address`. `row`: what stands before it in the same undertaking.
 #[allow(clippy::too_many_arguments)]
-pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], script: &[u8], note: Value, parent: Option<&Value>, dest: Option<&str>, keep: Keep, rate: f64) -> Result<Value, String> {
+pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], script: &[u8], note: Value, parent: Option<&Value>, dest: Option<&str>, keep: Keep, rate: f64, row: &Row) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
     let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
     let mine = crate::wallets::script_to(p, &address)?;
@@ -538,8 +563,20 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
     // a commit for exactly this content waits already (sent earlier, the reveal did not follow): finish it, no new commit
     let spk_hex = hex::encode(&spk);
     let commit_address = crate::swaps::bech32_encode(p.bech32_hrp.ok_or("no SegWit on this chain")?, 1, &spk[2..]);
+    let ask = |m: &str, q: Value| node.call(m, q);
+    // on these outputs of the reveal lies an inscription: no money for what follows in the same undertaking
+    let held: &[u64] = match (keep, parent) {
+        (Keep::Least, _) => &[],
+        (_, None) => &[0],
+        _ => &[0, 1],
+    };
     if let Some(c) = taproot_outputs(node, &commit_address, &spk_hex)?.into_iter().next() {
-        let value = c["amount"].as_u64().unwrap_or(0);
+        let ctxid = c["txid"].as_str().unwrap_or("").to_string();
+        if !row.before(&ask, p, &ctxid) {
+            // its place in the block would not be certain
+            return Err(format!("{}The first transaction for this content was sent before.", crate::waiting::LATER));
+        }
+        let value = sat(&c);
         let most = value
             .checked_sub(least)
             .filter(|f| *f >= fee_at(vsize(rw), crate::wallets::min_rate(n.net)))
@@ -552,6 +589,8 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
             with_parent(&mut reveal, pc, &mine)?;
         }
         sent_commits().lock().unwrap().remove(&spk_hex);
+        reveal["held"] = json!(held);
+        crate::waiting::note_size(&mut reveal, vsize(rw), &crate::waiting::pile_of(&ask, p, &ctxid));
         return Ok(json!({"phase": "reveal", "reveal": reveal, "commit_txid": reveal["inputs"][0]["txid"], "reveal_weight": rw, "reveal_vsize": vsize(rw),
             "postage": back, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT, "reveal_txid": txid_of(&reveal)?}));
     }
@@ -564,45 +603,26 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
     let commit_value = (least + reveal_fee).max(crate::wallets::dust_hex(n.net, &spk_hex));
     let back = commit_value - reveal_fee;
     // commit: P2WPKH inputs (272 WU each with a 72-byte signature), outputs P2TR (43 bytes) + change P2WPKH (31 bytes)
-    let mut coins = clean_coins(node, &address)?;
-    coins.sort_by_key(|c| std::cmp::Reverse(c["amount"].as_u64().unwrap_or(0)));
-    let dust = crate::wallets::dust_hex(n.net, &mine);
-    let (mut inputs, mut total) = (Vec::new(), 0u64);
-    let mut fee = 0;
-    let mut change = 0;
-    let mut done = false;
-    for c in coins.iter().take(200) {
-        inputs.push(c.clone());
-        total += c["amount"].as_u64().unwrap_or(0);
-        let weight = |outs: u64| 42 + 272 * inputs.len() as u64 + 172 + 124 * outs;
-        let with_change = fee_at(vsize(weight(1)), rate);
-        if total >= commit_value + with_change + dust {
-            fee = with_change;
-            change = total - commit_value - with_change;
-            done = true;
-            break;
+    let weight = |k: usize, ch: bool| 42 + IN_WU * k as u64 + out_wu(34) + if ch { out_wu(22) } else { 0 };
+    let (got, mut pile) = match choose(node, n, &address, &mine, row, &Next { spend: commit_value, rate, weight: &weight, with: None, then: Some(vsize(rw)) })? {
+        Choice::Go(got, pile) => (got, pile),
+        Choice::Short(coins) => {
+            let have: u64 = coins.iter().map(sat).sum();
+            return Err(format!("Not enough free {} on {address}: about {} needed, {} free (coins with inscriptions or runes are never spent for fees).{}", n.unit,
+                crate::nice(commit_value + fee_at(vsize(weight(1, true)), rate)), crate::nice(have), waits_but(node, n, &address, &coins)));
         }
-        let without = fee_at(vsize(weight(0)), rate);
-        if total >= commit_value + without {
-            // the rest under the dust limit goes to the fee
-            fee = total - commit_value;
-            done = true;
-            break;
-        }
-    }
-    if !done {
-        let have: u64 = coins.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
-        return Err(format!("Not enough free {} on {address}: about {} sat needed, {have} sat free (coins with inscriptions or runes are never spent for fees).{}", n.unit, commit_value + fee_at(vsize(42 + 272 + 172 + 124), rate), waits(node, n, &address)));
-    }
+    };
     let mut note = note;
     note["script"] = json!(hex::encode(&spk));
     note["leaf"] = json!(hex::encode(tap_leaf(script)));
     let mut outputs = vec![json!({"value": commit_value, "script": hex::encode(&spk)})];
-    if change > 0 {
-        outputs.push(json!({"value": change, "script": mine}));
+    if got.change > 0 {
+        outputs.push(json!({"value": got.change, "script": mine}));
     }
-    let commit = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native",
+    let size = vsize(weight(got.inputs.len(), got.change > 0));
+    let mut commit = json!({"version": 2, "locktime": 0, "inputs": got.inputs, "outputs": outputs, "fee": got.fee, "chain": n.net, "kind": "native",
         "note": note});
+    crate::waiting::note_size(&mut commit, size, &pile);
     let ctxid = txid_of(&commit)?;
     let mut reveal = json!({"version": 2, "locktime": 0,
         "inputs": [{"txid": ctxid, "vout": 0, "amount": commit_value, "script": hex::encode(&spk), "sequence": SEQ}],
@@ -610,6 +630,9 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
     if let Some(pc) = parent {
         with_parent(&mut reveal, pc, &mine)?;
     }
+    pile.insert(ctxid.clone(), size);
+    reveal["held"] = json!(held);
+    crate::waiting::note_size(&mut reveal, vsize(rw), &pile);
     Ok(json!({"phase": "commit", "commit": commit, "reveal": reveal, "commit_txid": ctxid, "reveal_weight": rw, "reveal_vsize": vsize(rw),
         "postage": back, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT,
         "reveal_txid": txid_of(&reveal)?}))
@@ -625,10 +648,10 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
 /// Offer for one MoonBrix command from the SegWit address: {"via": "opreturn", "tx"} or {"via": "taproot", commit/reveal}
 /// `pay`: Zahlungen [(Adresse, sat)] in derselben Transaktion (TLD-Claim an die Gebuehren-Adresse; Nutzer 2026-12-20:
 /// MoonBrix-Werkzeuge auf tLTC/LTC), jede mindestens die Staubgrenze ihrer Adresse; nur ueber OP_RETURN.
-/// `parent`: eine eigene, noch unbestaetigte MoonBrix-Transaktion; ihr Wechselgeld an die Adresse ist der erste Eingang ->
-/// dieser Befehl steht im Block zwingend danach (Name-Claim: IP claimen + benennen im selben Block, wie auf Kotia;
-/// Nutzer 2026-12-20). Nur ueber OP_RETURN.
-pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8], pay: &[(String, u64)], parent: Option<&str>, rate: f64) -> Result<Value, String> {
+/// `row`: was in demselben Vorhaben davor steht (waiting.rs): dieser Befehl gibt einen Ausgang davon aus und steht im Block zwingend
+/// danach (Name-Claim: IP claimen + benennen im selben Block, wie auf Kotia; Nutzer 2026-12-20).
+#[allow(clippy::too_many_arguments)]
+pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8], pay: &[(String, u64)], row: &Row, rate: f64) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
     let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
     let mine = crate::wallets::script_to(p, &address)?;
@@ -638,7 +661,6 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
     }
     let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
     let placed = node.call("mb_outputs", json!([hex::encode(payload), x]))?;
-    let dust = crate::wallets::dust_hex(n.net, &mine);
     // the same payment is on its way already (another device, a reloaded page): not again
     if let Some((to, _)) = pay.first() {
         if let Some(t) = crate::waiting::same_command(&|m, q| node.call(m, q), p, &address, to.trim(), payload)? {
@@ -655,7 +677,7 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
         pays.push((s, *v));
     }
     if placed["via"] == "taproot" {
-        if !pays.is_empty() || parent.is_some() {
+        if !pays.is_empty() {
             return Err("This command is too large for an OP_RETURN here and a Taproot envelope has no payment: shorten it (e.g. the message).".into());
         }
         let leaf = hex::decode(placed["leaf"].as_str().unwrap_or("")).map_err(|_| "leaf")?;
@@ -663,7 +685,7 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
         if leaf.len() < 34 || leaf[0] != 0x20 || leaf[1..33] != xb || leaf[33] != 0xac {
             return Err("chaind built a leaf without this account's key".into());
         }
-        let mut v = envelope_offer(node, n, &address, &xb, &leaf, json!({"kind": "moonbrix", "size": payload.len()}), None, None, Keep::Least, rate)?;
+        let mut v = envelope_offer(node, n, &address, &xb, &leaf, json!({"kind": "moonbrix", "size": payload.len()}), None, None, Keep::Least, rate, row)?;
         v["via"] = json!("taproot");
         return Ok(v);
     }
@@ -676,41 +698,17 @@ pub fn mb_offer(node: &dyn Node, n: &Net, address: &str, x: &str, payload: &[u8]
         spend += v;
         outputs.push(json!({"value": v, "script": s}));
     }
-    // das Wechselgeld der eigenen unbestaetigten Vorgaenger-Transaktion zuerst (steht sie schon im Block, zaehlt sie
-    // als gewoehnliche Muenze und die Reihenfolge ist ohnehin klar)
-    let mut ins: Vec<Value> = Vec::new();
-    if let Some(pt) = parent.map(str::trim).filter(|t| t.len() == 64 && t.bytes().all(|c| c.is_ascii_hexdigit())) {
-        let r = node.call("getrawtransaction", json!([pt, 1])).map_err(|_| "The first transaction is not in the mempool (yet): its change cannot be spent.".to_string())?;
-        if r["height"].is_null() {
-            let raw = hex::decode(r["hex"].as_str().unwrap_or("")).map_err(|_| "parent: hex")?;
-            let t = arcade_chain::Tx::parse_with(&raw, &p.format).map_err(|_| "parent: not a transaction")?;
-            let want = hex::decode(&mine).unwrap_or_default();
-            for (i, o) in t.outputs.iter().enumerate() {
-                if o.script_pubkey == want {
-                    ins.push(json!({"txid": pt, "vout": i, "amount": o.value, "script": mine, "sequence": SEQ}));
-                }
-            }
-            if ins.is_empty() {
-                return Err("The first transaction has no change to your address: send the second one after its block.".into());
-            }
-        }
-    }
-    let have: u64 = ins.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
-    let mut coins = sorted_clean(node, &address)?;
     let weight = |k: usize, ch: bool| 42 + IN_WU * k as u64 + wu + if ch { out_wu(22) } else { 0 };
-    let mut funded = fund(&coins, ins.len(), have, spend, rate, dust, &weight);
-    if funded.is_none() {
-        // only then the change that still waits for its block (a second command before the next block, D4)
-        coins.extend(waiting_change(node, n, &address, &mine)?.into_iter().filter(|c| !ins.iter().any(|i| i["txid"] == c["txid"] && i["vout"] == c["vout"])));
-        funded = fund(&coins, ins.len(), have, spend, rate, dust, &weight);
+    let (got, pile) = match choose(node, n, &address, &mine, row, &Next { spend, rate, weight: &weight, with: None, then: None })? {
+        Choice::Go(got, pile) => (got, pile),
+        Choice::Short(coins) => return Err(format!("Not enough free {} on {address} for this and its fee.{}", n.unit, waits_but(node, n, &address, &coins))),
+    };
+    if got.change > 0 {
+        outputs.push(json!({"value": got.change, "script": mine}));
     }
-    let (more, fee, change) = funded.ok_or_else(|| format!("Not enough free {} on {address} for this and its fee.{}", n.unit, waits_but(node, n, &address, &coins)))?;
-    let mut inputs = ins;
-    inputs.extend(more);
-    if change > 0 {
-        outputs.push(json!({"value": change, "script": mine}));
-    }
-    let tx = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"});
+    let size = vsize(weight(got.inputs.len(), got.change > 0));
+    let mut tx = json!({"version": 2, "locktime": 0, "inputs": got.inputs, "outputs": outputs, "fee": got.fee, "chain": n.net, "kind": "native"});
+    crate::waiting::note_size(&mut tx, size, &pile);
     Ok(json!({"via": "opreturn", "tx": tx, "address": address, "unit": n.unit}))
 }
 
@@ -735,7 +733,7 @@ pub fn mb_split(node: &dyn Node, n: &Net, address: &str, b: &Value) -> Result<Va
     }
     let weight = |k: usize, ch: bool| 42 + 8 + IN_WU * k as u64 + out_wu(22) * (count + u64::from(ch));
     let (inputs, fee, change) = fund(&coins, 0, 0, value * count, rate, crate::wallets::dust_hex(n.net, &mine), &weight)
-        .ok_or_else(|| format!("Not enough free {} on {address}: about {} sat needed.{}", n.unit, value * count + fee_at(vsize(weight(1, true)), rate), waits(node, n, &address)))?;
+        .ok_or_else(|| format!("Not enough free {} on {address}: about {} needed.{}", n.unit, crate::nice(value * count + fee_at(vsize(weight(1, true)), rate)), waits(node, n, &address)))?;
     let mut outputs = vec![json!({"value": value, "script": mine}); count as usize];
     if change > 0 {
         outputs.push(json!({"value": change, "script": mine}));
@@ -756,7 +754,9 @@ fn out_wu(script_len: usize) -> u64 {
     (8 + varint(script_len as u64).len() + script_len) as u64 * 4
 }
 
-pub fn send_offer(node: &dyn Node, n: &Net, address: &str, id: &str, to: &str, rate: f64) -> Result<Value, String> {
+/// `row`: the inscription may come from the transaction before it in the same undertaking (LTC-20: inscribe a transfer and send
+/// it, in one block): then the index does not know it yet, and the row says where it lies.
+pub fn send_offer(node: &dyn Node, n: &Net, address: &str, id: &str, to: &str, rate: f64, row: &Row) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
     let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
     let mine = crate::wallets::script_to(p, &address)?;
@@ -769,6 +769,29 @@ pub fn send_offer(node: &dyn Node, n: &Net, address: &str, id: &str, to: &str, r
     if !(rate.is_finite() && rate >= min && rate <= 10_000.0) {
         return Err(format!("The fee must be at least {min} sat/vByte."));
     }
+    let made = id.strip_suffix("i0").map(str::to_ascii_lowercase).and_then(|t| row.inscribed(&t, 0, &mine).map(|v| (t, v)));
+    let (coin, along) = match made {
+        Some((txid, value)) => (json!({"txid": txid, "vout": 0, "amount": value, "script": mine, "sequence": SEQ}), vec![json!(id)]),
+        None => coin_of(node, id, &mine)?,
+    };
+    let value = sat(&coin);
+    let weight = |k: usize, ch: bool| 42 + IN_WU * k as u64 + out_wu(to_script.len() / 2) + if ch { out_wu(22) } else { 0 };
+    let (got, pile) = match choose(node, n, &address, &mine, row, &Next { spend: value, rate, weight: &weight, with: Some(coin), then: None })? {
+        Choice::Go(got, pile) => (got, pile),
+        Choice::Short(coins) => return Err(format!("Not enough free {} on {address} for the fee (coins with inscriptions or runes are never spent for fees).{}", n.unit, waits_but(node, n, &address, &coins))),
+    };
+    let mut outputs = vec![json!({"value": value, "script": to_script})];
+    if got.change > 0 {
+        outputs.push(json!({"value": got.change, "script": mine}));
+    }
+    let size = vsize(weight(got.inputs.len(), got.change > 0));
+    let mut tx = json!({"version": 2, "locktime": 0, "inputs": got.inputs, "outputs": outputs, "fee": got.fee, "chain": n.net, "kind": "native", "held": [0]});
+    crate::waiting::note_size(&mut tx, size, &pile);
+    Ok(json!({"tx": tx, "to": to, "to_script": to_script, "inscriptions": along, "value": value, "address": address, "unit": n.unit}))
+}
+
+/// The coin an inscription lies on, as an input, and all inscriptions on it: on the own address `mine`, in a block, without runes
+fn coin_of(node: &dyn Node, id: &str, mine: &str) -> Result<(Value, Vec<Value>), String> {
     let i = node.call("ord_inscription", json!([id]))?;
     if i.is_null() {
         return Err("No such inscription".into());
@@ -777,7 +800,7 @@ pub fn send_offer(node: &dyn Node, n: &Net, address: &str, id: &str, to: &str, r
     let mut parts = sp.split(':');
     let (txid, vout) = (parts.next().unwrap_or(""), parts.next().and_then(|v| v.parse::<u64>().ok()).ok_or("satpoint")?);
     let o = node.call("ord_output", json!([format!("{txid}:{vout}")]))?;
-    if o["script_pubkey"].as_str() != Some(mine.as_str()) || o["spent"] != false {
+    if o["script_pubkey"].as_str() != Some(mine) || o["spent"] != false {
         return Err("This inscription is not on your SegWit address (or is being sent already).".into());
     }
     if o["indexed"] != true || o["confirmations"].as_u64().unwrap_or(0) == 0 {
@@ -787,38 +810,7 @@ pub fn send_offer(node: &dyn Node, n: &Net, address: &str, id: &str, to: &str, r
         return Err("This output also holds runes – they would go along. Not sent.".into());
     }
     let value = o["value"].as_u64().ok_or("value")?;
-    let along: Vec<Value> = o["inscriptions"].as_array().cloned().unwrap_or_default();
-    let dust = crate::wallets::dust_hex(n.net, &mine);
-    let to_len = to_script.len() / 2;
-    let mut inputs = vec![json!({"txid": txid, "vout": vout, "amount": value, "script": mine, "sequence": SEQ})];
-    let mut coins = clean_coins(node, &address)?;
-    coins.sort_by_key(|c| std::cmp::Reverse(c["amount"].as_u64().unwrap_or(0)));
-    let mut total = 0u64;
-    let (mut fee, mut change, mut done) = (0, 0, false);
-    for c in coins.iter().take(200) {
-        inputs.push(c.clone());
-        total += c["amount"].as_u64().unwrap_or(0);
-        let weight = |with_change: bool| 42 + IN_WU * inputs.len() as u64 + out_wu(to_len) + if with_change { out_wu(22) } else { 0 };
-        let f1 = fee_at(vsize(weight(true)), rate);
-        if total >= f1 + dust {
-            (fee, change, done) = (f1, total - f1, true);
-            break;
-        }
-        let f0 = fee_at(vsize(weight(false)), rate);
-        if total >= f0 {
-            (fee, done) = (total, true);
-            break;
-        }
-    }
-    if !done {
-        return Err(format!("Not enough free {} on {address} for the fee (coins with inscriptions or runes are never spent for fees).{}", n.unit, waits(node, n, &address)));
-    }
-    let mut outputs = vec![json!({"value": value, "script": to_script})];
-    if change > 0 {
-        outputs.push(json!({"value": change, "script": mine}));
-    }
-    let tx = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"});
-    Ok(json!({"tx": tx, "to": to, "to_script": to_script, "inscriptions": along, "value": value, "address": address, "unit": n.unit}))
+    Ok((json!({"txid": txid, "vout": vout, "amount": value, "script": mine, "sequence": SEQ}), o["inscriptions"].as_array().cloned().unwrap_or_default()))
 }
 
 // ------------------------------------------------------------------ Checks before an inscription (tokens, names, blocks)
@@ -981,27 +973,71 @@ fn sorted_clean(node: &dyn Node, address: &str) -> Result<Vec<Value>, String> {
 }
 
 /// Add clean coins until the inputs (`fixed` of them already, worth `have`) pay `spend` sat of outputs plus the fee.
-/// weight(inputs, with_change). -> (added coins, fee, change); change under the dust limit goes to the fee.
+/// weight(inputs, with_change). -> (added coins, fee, change). A rest under the dust limit cannot come back and goes to the fee,
+/// unless one coin more, with change, costs less (in a row the first coin is given and can be very small).
 fn fund(coins: &[Value], fixed: usize, have: u64, spend: u64, rate: f64, dust: u64, weight: &dyn Fn(usize, bool) -> u64) -> Option<(Vec<Value>, u64, u64)> {
     let mut used = Vec::new();
     let mut total = have;
+    let mut plain = None;
     let mut i = coins.iter().take(200);
     loop {
         let n = fixed + used.len();
         if n > 0 && total >= spend {
             let f1 = fee_at(vsize(weight(n, true)), rate);
             if total >= spend + f1 + dust {
-                return Some((used, f1, total - spend - f1));
+                return plain.filter(|p: &(_, u64, _)| p.1 <= f1).or(Some((used, f1, total - spend - f1)));
             }
             let f0 = fee_at(vsize(weight(n, false)), rate);
-            if total >= spend + f0 {
-                return Some((used, total - spend, 0));
+            if plain.is_none() && total >= spend + f0 {
+                plain = Some((used.clone(), total - spend, 0));
             }
         }
-        let c = i.next()?;
+        let Some(c) = i.next() else { return plain };
         total += c["amount"].as_u64().unwrap_or(0);
         used.push(c.clone());
     }
+}
+
+fn sat(c: &Value) -> u64 {
+    c["amount"].as_u64().unwrap_or(0)
+}
+
+/// The next transaction of an undertaking, before its coins are chosen
+struct Next<'a> {
+    /// what it pays out, without its change
+    spend: u64,
+    rate: f64,
+    /// its weight with so many inputs, with or without change
+    weight: &'a dyn Fn(usize, bool) -> u64,
+    /// its first input: the coin with the inscription it sends
+    with: Option<Value>,
+    /// the size in vByte of the one that spends it at once: a commit's reveal
+    then: Option<u64>,
+}
+
+/// Its coins: what the row before it gives back, the clean coins of `address` (biggest first), and only when that is not enough
+/// the own change that still waits for its block (a second action before the next block, D4)
+fn choose(node: &dyn Node, n: &Net, address: &str, mine: &str, row: &Row, next: &Next) -> Result<Choice, String> {
+    let dust = crate::wallets::dust_hex(n.net, mine);
+    let pick = |fixed: usize, l: &[Value]| {
+        let have = l[..fixed].iter().map(sat).sum();
+        let (more, fee, change) = fund(&l[fixed..], fixed, have, next.spend, next.rate, dust, next.weight)?;
+        Some(Picked { inputs: [&l[..fixed], &more[..]].concat(), fee, change })
+    };
+    let choice = row.choose(mine, sorted_clean(node, address)?, &Need {
+        fixed: next.with.clone().into_iter().collect(),
+        n: 1 + usize::from(next.then.is_some()),
+        size: &|k| vsize((next.weight)(k.min(200), true)) + next.then.unwrap_or(0),
+        pick: &pick,
+        change: &|room| waiting_change(node, n, address, mine, room),
+    })?;
+    Ok(match choice {
+        Choice::Go(mut got, pile) => {
+            got.inputs.iter_mut().for_each(|i| i["sequence"] = json!(SEQ));
+            Choice::Go(got, pile)
+        }
+        short => short,
+    })
 }
 
 /// Mint once from an open rune: output 0 (own, POSTAGE) gets the minted runes, change back, runestone last
@@ -1560,7 +1596,7 @@ fn note_remove(account: &str, ids: &[String]) {
 fn note_room(account: &str) -> Result<(), String> {
     with_notes(false, |m| {
         if m.get(account).and_then(|l| l.as_array()).map_or(0, |l| l.len()) >= NOTES_PER_ACCOUNT {
-            return Err(format!("You have {NOTES_PER_ACCOUNT} unfinished commits – finish them or bring them back first (Recover → Check Taproot)."));
+            return Err(format!("You have {NOTES_PER_ACCOUNT} unfinished commits – finish them or bring them back first (“Recover” at the bottom of the Ordinals tab)."));
         }
         if m.values().filter_map(|l| l.as_array()).map(|l| l.len()).sum::<usize>() >= NOTES_MAX {
             return Err("The box holds too many unfinished commits right now – please try again later.".into());
@@ -1749,6 +1785,7 @@ fn run(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> Resu
         let tx = body["offer"].as_str().and_then(|id| app.offers.lock().unwrap().get(id).map(|o| o.1.clone()));
         let r = crate::wallets::pay_send(app, pk, body).map_err(|e| (400, e))?;
         if let (Some(tx), Some(txid)) = (tx, r["txid"].as_str()) {
+            crate::waiting::sent(&tx, txid);
             remember_commits(&tx, txid);
             notes_after_send(pk, &tx, txid);
         }
@@ -1808,14 +1845,27 @@ fn run(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> Resu
             Ok(v)
         }
         ("POST", "send_offer") => {
-            let mut v = send_offer(&node, n, body["address"].as_str().unwrap_or(""), body["id"].as_str().unwrap_or(""), body["to"].as_str().unwrap_or(""), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
-            v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
+            let row = Row::of(app, pk, n.net, body).map_err(|e| (400, e))?;
+            let r = send_offer(&node, n, body["address"].as_str().unwrap_or(""), body["id"].as_str().unwrap_or(""), body["to"].as_str().unwrap_or(""), body["rate"].as_f64().unwrap_or(0.0), &row);
+            let mut v = crate::waiting::later(body, r).map_err(|e| (400, e))?;
+            if v["tx"].is_object() {
+                v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
+            }
             Ok(v)
         }
         ("POST", "mb") => {
             let payload = hex::decode(body["payload"].as_str().unwrap_or("").trim()).map_err(|_| (400, "payload: hex".to_string()))?;
             let pay: Vec<(String, u64)> = body["pay"].as_array().map(|l| l.iter().filter_map(|p| Some((p["to"].as_str()?.to_string(), p["value"].as_u64()?))).collect()).unwrap_or_default();
-            let mut v = mb_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), &payload, &pay, body["parent"].as_str(), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
+            let address = body["address"].as_str().unwrap_or("");
+            let mut row = Row::of(app, pk, n.net, body).map_err(|e| (400, e))?;
+            if let (true, Some(t), Some(p)) = (row.is_empty(), body["parent"].as_str(), crate::wallets::params(n.net)) {
+                row.waits_on(&|m, q| node.call(m, q), p, address, t.trim()).map_err(|e| (400, e))?;
+            }
+            let r = mb_offer(&node, n, address, body["x"].as_str().unwrap_or(""), &payload, &pay, &row, body["rate"].as_f64().unwrap_or(0.0));
+            let mut v = crate::waiting::later(body, r).map_err(|e| (400, e))?;
+            if v["later"].is_string() {
+                return Ok(v);
+            }
             if v["via"] == "opreturn" {
                 v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
                 return Ok(v);
@@ -1836,7 +1886,12 @@ fn run(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> Resu
             if let Some(d) = dest {
                 old_transfer(n, d, body["content_type"].as_str().unwrap_or(""), &data).map_err(|e| (400, e))?;
             }
-            let mut v = inscribe_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), body["content_type"].as_str().unwrap_or(""), &data, body["parent"].as_str(), dest, rate).map_err(|e| (400, e))?;
+            let row = Row::of(app, pk, n.net, body).map_err(|e| (400, e))?;
+            let r = inscribe_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), body["content_type"].as_str().unwrap_or(""), &data, body["parent"].as_str(), dest, rate, &row);
+            let mut v = crate::waiting::later(body, r).map_err(|e| (400, e))?;
+            if v["later"].is_string() {
+                return Ok(v);
+            }
             if v["phase"] == "commit" {
                 open_commits(&node, n, pk).map_err(|e| (400, e))?;
                 note_room(pk).map_err(|e| (400, e))?;
@@ -1950,7 +2005,7 @@ mod tests {
             {"outpoint": format!("{}:1", t('b')), "value": 900_000, "indexed": true, "spent": false, "confirmations": 3, "inscriptions": [format!("{}i0", t('c'))], "runes": {}, "script_pubkey": mine},
             {"outpoint": format!("{}:2", t('d')), "value": 800_000, "indexed": false, "spent": false, "confirmations": 0, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
         let x = "187791b6f712a8ea41c8ecdd0ee77fab3e85263b37e1ec18a3651926b3a6cf27";
-        let v = inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain;charset=utf-8", b"hello", None, None, 2.0).unwrap();
+        let v = inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain;charset=utf-8", b"hello", None, None, 2.0, &Row::default()).unwrap();
         let c = &v["commit"];
         assert_eq!(c["inputs"].as_array().unwrap().len(), 1);
         assert_eq!(c["inputs"][0]["txid"], t('a'));
@@ -1962,15 +2017,16 @@ mod tests {
         assert_eq!(50_000 - outs, c["fee"].as_u64().unwrap());
         // a token transfer for an old address (oldaddr.rs): only the reveal's output changes, its fee pays for the longer script
         let old = "2N3oefVeg6stiTb5Kh3ozCSkaqmx91FDbsm";
-        let w = inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain;charset=utf-8", b"hello", None, Some(old), 2.0).unwrap();
+        let w = inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain;charset=utf-8", b"hello", None, Some(old), 2.0, &Row::default()).unwrap();
         assert_eq!(w["reveal"]["outputs"][0]["script"].as_str(), Some(crate::wallets::script_to(crate::wallets::params("btctest").unwrap(), old).unwrap().as_str()));
         assert_eq!((w["commit"]["outputs"][1]["script"].as_str(), w["reveal_weight"].as_u64().unwrap()), (Some(mine), v["reveal_weight"].as_u64().unwrap() + 4));
         assert!(old_transfer(n, old, "text/plain", b"{\"p\":\"brc-20\",\"op\":\"mint\"}").is_err() && old_transfer(n, old, "image/png", b"x").is_err());
         // a reveal above 400,000 WU is refused
         let big = vec![0u8; 400_000];
-        assert!(inscribe_offer(&Fake(m.clone()), n, a, x, "image/png", &big, None, None, 2.0).unwrap_err().contains("Too large"));
-        // too little clean money (the inscribed 900,000 do not count)
-        assert!(inscribe_offer(&Fake(m), n, a, x, "text/plain", &[1; 150_000], None, None, 2.0).unwrap_err().contains("Not enough free"));
+        assert!(inscribe_offer(&Fake(m.clone()), n, a, x, "image/png", &big, None, None, 2.0, &Row::default()).unwrap_err().contains("Too large"));
+        // too little clean money (the inscribed 900,000 do not count, and nothing of the own waits)
+        m.insert("getaddresscoins".into(), json!({"height": 9, "coins": []}));
+        assert!(inscribe_offer(&Fake(m), n, a, x, "text/plain", &[1; 150_000], None, None, 2.0, &Row::default()).unwrap_err().contains("Not enough free"));
     }
 
     /// LTC-20 self-mint (user 2026-12-20): the mint carries the deploy as parent (tag 3 = its txid, internal order);
@@ -1994,7 +2050,7 @@ mod tests {
             m
         };
         let m = base(json!([id]));
-        let v = inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain;charset=utf-8", body, Some(&id), None, 2.0).unwrap();
+        let v = inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain;charset=utf-8", body, Some(&id), None, 2.0, &Row::default()).unwrap();
         let r = &v["reveal"];
         assert_eq!(r["inputs"].as_array().unwrap().len(), 2);
         assert_eq!((r["inputs"][0]["txid"].as_str(), r["inputs"][0]["vout"].as_u64()), (v["commit_txid"].as_str(), Some(0)));
@@ -2013,10 +2069,10 @@ mod tests {
         assert_eq!(v["commit"]["note"]["parent"], id);
         assert_eq!(v["reveal_txid"].as_str().map(String::from), txid_of(r).ok());
         // refused: another index than i0, a coin with more inscriptions, a fee that would eat the parent's sat
-        assert!(inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain", body, Some(&format!("{pt}i1")), None, 2.0).unwrap_err().contains("ending in i0"));
+        assert!(inscribe_offer(&Fake(m.clone()), n, a, x, "text/plain", body, Some(&format!("{pt}i1")), None, 2.0, &Row::default()).unwrap_err().contains("ending in i0"));
         let two = base(json!([id, format!("{}i0", "e".repeat(64))]));
-        assert!(inscribe_offer(&Fake(two), n, a, x, "text/plain", body, Some(&id), None, 2.0).unwrap_err().contains("other inscriptions"));
-        assert!(inscribe_offer(&Fake(m), n, a, x, "text/plain", body, Some(&id), None, 60.0).unwrap_err().contains("fee is too high"));
+        assert!(inscribe_offer(&Fake(two), n, a, x, "text/plain", body, Some(&id), None, 2.0, &Row::default()).unwrap_err().contains("other inscriptions"));
+        assert!(inscribe_offer(&Fake(m), n, a, x, "text/plain", body, Some(&id), None, 60.0, &Row::default()).unwrap_err().contains("fee is too high"));
     }
 
     /// End to end with the page (ordtx-test/sign.mjs): 1. this probe writes an offer for the test words,
@@ -2034,7 +2090,7 @@ mod tests {
             {"outpoint": format!("{}:1", "5e".repeat(32)), "value": 30_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine},
             {"outpoint": format!("{}:0", "7a".repeat(32)), "value": 25_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
         let body = "Hello from the Arcade – ".repeat(1200);
-        let mut v = inscribe_offer(&Fake(m), n, a, "55355ca83c973f1d97ce0e3843c85d78905af16b4dc531bc488e57212d230116", "text/plain;charset=utf-8", body.as_bytes(), None, None, 3.5).unwrap();
+        let mut v = inscribe_offer(&Fake(m), n, a, "55355ca83c973f1d97ce0e3843c85d78905af16b4dc531bc488e57212d230116", "text/plain;charset=utf-8", body.as_bytes(), None, None, 3.5, &Row::default()).unwrap();
         assert_eq!(v["commit"]["inputs"].as_array().unwrap().len(), 2);
         v["test_body"] = json!(body);
         v["test_ctype"] = json!("text/plain;charset=utf-8");
@@ -2047,7 +2103,7 @@ mod tests {
             "inscriptions": [id.clone()], "runes": {}, "script_pubkey": mine}));
         m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [
             {"outpoint": format!("{}:3", "5e".repeat(32)), "value": 30_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
-        let mut s = send_offer(&Fake(m), n, a, &id, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 2.0).unwrap();
+        let mut s = send_offer(&Fake(m), n, a, &id, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 2.0, &Row::default()).unwrap();
         s["test_satpoint"] = json!(format!("{}:0:0", "c4".repeat(32)));
         std::fs::write(format!("{dir}/send.json"), s.to_string()).unwrap();
         // rune mint and rune send on the test address
@@ -2120,7 +2176,7 @@ mod tests {
         rec.insert("etch".into(), recover_offer(&Fake(m), n, acct, a, xk, &[format!("{}:0", "d2".repeat(32))], 2.0).unwrap());
         let mut m: HashMap<String, Value> = HashMap::new();
         m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [{"outpoint": format!("{}:1", "c7".repeat(32)), "value": 12_000, "spent": false, "confirmations": 1, "script_pubkey": hex::encode(&ins_spk)}]}));
-        let fin = inscribe_offer(&Fake(m), n, a, xk, "text/plain;charset=utf-8", content, None, None, 2.0).unwrap();
+        let fin = inscribe_offer(&Fake(m), n, a, xk, "text/plain;charset=utf-8", content, None, None, 2.0, &Row::default()).unwrap();
         assert_eq!(fin["phase"], "reveal");
         rec.insert("finish".into(), fin);
         std::fs::write(format!("{dir}/recover.json"), Value::Object(rec).to_string()).unwrap();
@@ -2194,7 +2250,7 @@ mod tests {
         m.insert("ord_inscription".into(), json!({"satpoint": format!("{pt}:0:0")}));
         m.insert("ord_output".into(), json!({"value": 10_000, "indexed": true, "spent": false, "confirmations": 2, "inscriptions": [id.clone()], "runes": {}, "script_pubkey": mine}));
         let body = r#"{"p":"ltc-20","op":"mint","tick":"fives","amt":"100"}"#;
-        let mut v = inscribe_offer(&Fake(m), n, a, "55355ca83c973f1d97ce0e3843c85d78905af16b4dc531bc488e57212d230116", "text/plain;charset=utf-8", body.as_bytes(), Some(&id), None, 2.0).unwrap();
+        let mut v = inscribe_offer(&Fake(m), n, a, "55355ca83c973f1d97ce0e3843c85d78905af16b4dc531bc488e57212d230116", "text/plain;charset=utf-8", body.as_bytes(), Some(&id), None, 2.0, &Row::default()).unwrap();
         v["test_body"] = json!(body);
         v["test_ctype"] = json!("text/plain;charset=utf-8");
         std::fs::write(format!("{dir}/pmint-offer.json"), v.to_string()).unwrap();
@@ -2255,7 +2311,7 @@ mod tests {
         m.insert("ord_output".into(), out(json!({}), mine));
         m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [
             {"outpoint": format!("{}:1", t('a')), "value": 40_000, "indexed": true, "spent": false, "confirmations": 3, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
-        let v = send_offer(&Fake(m.clone()), n, a, &id, to, 2.0).unwrap();
+        let v = send_offer(&Fake(m.clone()), n, a, &id, to, 2.0, &Row::default()).unwrap();
         let tx = &v["tx"];
         assert_eq!(tx["inputs"][0]["txid"], t('e'));
         assert_eq!(tx["inputs"][1]["txid"], t('a'));
@@ -2264,7 +2320,7 @@ mod tests {
         assert_eq!(tx["outputs"][1]["script"], mine);
         let outs: u64 = tx["outputs"].as_array().unwrap().iter().map(|o| o["value"].as_u64().unwrap()).sum();
         assert_eq!(50_000 - outs, tx["fee"].as_u64().unwrap());
-        assert!(send_offer(&Fake(m.clone()), n, a, &id, "@tbuuol", 2.0).unwrap_err().contains("addresses only"));
+        assert!(send_offer(&Fake(m.clone()), n, a, &id, "@tbuuol", 2.0, &Row::default()).unwrap_err().contains("addresses only"));
         // nur Native SegWit, auf allen Ketten mit Ord: nie Legacy, P2SH, Taproot oder P2WSH (Nutzer 2026-12-22)
         for net in ["ltc", "ltctest", "btctest"] {
             let (n, p) = (super::net(net).unwrap(), crate::wallets::params(net).unwrap());
@@ -2277,14 +2333,14 @@ mod tests {
             }
         }
         let taproot = crate::swaps::bech32_encode(crate::wallets::params(n.net).unwrap().bech32_hrp.unwrap(), 1, &[7; 32]);
-        assert!(send_offer(&Fake(m.clone()), n, a, &id, &taproot, 2.0).unwrap_err().contains("Native SegWit addresses only"));
+        assert!(send_offer(&Fake(m.clone()), n, a, &id, &taproot, 2.0, &Row::default()).unwrap_err().contains("Native SegWit addresses only"));
         assert!(rune_send_offer(&Fake(m.clone()), n, a, "LUNA•RUNE", "1", &taproot, 2.0).is_err());
         let mut r = m.clone();
         r.insert("ord_output".into(), out(json!({"RUNE": 5}), mine));
-        assert!(send_offer(&Fake(r), n, a, &id, to, 2.0).unwrap_err().contains("runes"));
+        assert!(send_offer(&Fake(r), n, a, &id, to, 2.0, &Row::default()).unwrap_err().contains("runes"));
         let mut f = m;
         f.insert("ord_output".into(), out(json!({}), "0014d0c4a3ef09e997b6e99e397e518fe3e41a118ca1"));
-        assert!(send_offer(&Fake(f), n, a, &id, to, 2.0).unwrap_err().contains("not on your SegWit"));
+        assert!(send_offer(&Fake(f), n, a, &id, to, 2.0, &Row::default()).unwrap_err().contains("not on your SegWit"));
     }
 
     /// A node that answers with errors as chaind does (message only, as share_rpc returns it)
@@ -2570,14 +2626,100 @@ mod tests {
         // the guard's question about that coin: no inscription, no runes
         m.insert("ord_status".into(), json!({"height": 9, "inscription_index": true, "rune_index": true, "parts": {"inscriptions": 9, "runes": 9}}));
         m.insert("ord_held".into(), json!([{"indexed": true, "inscriptions": false, "runes": false}]));
-        let e = mb_offer(&Fake(m.clone()), n, &a, x, payload, &[(to.clone(), 20_000)], None, 2.0).unwrap_err();
+        let e = mb_offer(&Fake(m.clone()), n, &a, x, payload, &[(to.clone(), 20_000)], &Row::default(), 2.0).unwrap_err();
         assert_eq!(e, crate::waiting::already(&id));
-        let v = mb_offer(&Fake(m.clone()), n, &a, x, b"MB\x03\x04sun!", &[(to, 20_000)], None, 2.0).unwrap();
+        let v = mb_offer(&Fake(m.clone()), n, &a, x, b"MB\x03\x04sun!", &[(to, 20_000)], &Row::default(), 2.0).unwrap();
         assert_eq!(v["tx"]["inputs"], json!([{"txid": id, "vout": 2, "amount": 400_000, "script": mine, "sequence": SEQ}]));
         // money from somebody else that waits is not taken; the refusal says that something is on its way
         m.insert(format!("getaddresscoins [\"{a}\",false]"), json!({"height": 9, "coins": []}));
-        let e = mb_offer(&Fake(m), n, &a, x, b"MB\x03\x04sun!", &[], None, 2.0).unwrap_err();
-        assert!(e.starts_with("Not enough free tLTC") && e.ends_with("0.00400000 tLTC on this address wait for the next block; you can use them after it."), "{e}");
+        let e = mb_offer(&Fake(m), n, &a, x, b"MB\x03\x04sun!", &[], &Row::default(), 2.0).unwrap_err();
+        assert!(e.starts_with("Not enough free tLTC") && e.ends_with("0.004 tLTC on this address wait for the next block; you can use them after it."), "{e}");
+    }
+
+    /// The newest inscription first: the index names them by the id of their coin, not by time
+    #[test]
+    fn the_newest_inscription_comes_first() {
+        let n = net("btctest").unwrap();
+        let a = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        let id = |c: &str| format!("{}i0", c.repeat(32));
+        let mut m: HashMap<String, Value> = HashMap::new();
+        m.insert("ord_status".into(), json!({"height": 100}));
+        m.insert("ord_address".into(), json!({"inscriptions": [id("a1"), id("b2"), id("c3"), id("d4")], "runes_balances": []}));
+        for (c, number) in [("a1", 5), ("b2", 9), ("c3", 7), ("d4", 8)] {
+            m.insert(format!("ord_inscription [\"{}\"]", id(c)), json!({"number": number, "content_type": "image/png"}));
+        }
+        let order = |m: &HashMap<String, Value>| view(&Fake(m.clone()), n, a).unwrap()["inscriptions"].as_array().unwrap().iter().map(|i| i["number"].as_i64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(order(&m), [5, 9, 7, 8], "no answer about the coins: as the index says");
+        m.insert(format!("ord_outputs_address [\"{a}\",\"inscribed\",null]"), json!({"more": false, "outputs": [
+            {"inscriptions": [id("a1")], "confirmations": 3}, {"inscriptions": [id("c3"), id("d4")], "confirmations": 9}, {"inscriptions": [id("b2")], "confirmations": 40}]}));
+        assert_eq!(order(&m), [5, 8, 7, 9], "by the time it lies there, in one block the higher number first");
+    }
+
+    /// Package 6: an inscription and its sending, a MoonBrix command and the next one, in one row and so in one block
+    #[test]
+    fn a_row_of_envelopes_and_commands() {
+        let n = net("ltctest").unwrap();
+        let p = crate::wallets::params("ltctest").unwrap();
+        let q = |k: u8| {
+            let a = crate::swaps::bech32_encode("tltc", 0, &[k; 20]);
+            let s = crate::wallets::script_to(p, &a).unwrap();
+            (a, s)
+        };
+        let ((a, mine), (to, theirs)) = (q(7), q(8));
+        let x = "187791b6f712a8ea41c8ecdd0ee77fab3e85263b37e1ec18a3651926b3a6cf27";
+        let mut m: HashMap<String, Value> = HashMap::new();
+        m.insert("getrawmempool".into(), json!([]));
+        m.insert("getaddresscoins".into(), json!({"height": 9, "coins": []}));
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": []}));
+        // one single coin
+        m.insert(format!("ord_outputs_address [\"{a}\",\"cardinal\",null]"), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:1", "5e".repeat(32)), "value": 60_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+        let body = br#"{"p":"ltc-20","op":"transfer","tick":"oatt","amt":"5"}"#;
+        let v = inscribe_offer(&Fake(m.clone()), n, &a, x, "text/plain;charset=utf-8", body, None, None, 2.0, &Row::default()).unwrap();
+        let id = v["inscription_id"].as_str().unwrap();
+        assert_eq!(send_offer(&Fake(m.clone()), n, &a, id, &to, 2.0, &Row::default()).unwrap_err(), "no answer for ord_inscription [\"".to_string() + id + "\"]", "without the row the index is asked");
+        let mut row = Row::default();
+        row.push(&v["commit"], None).unwrap();
+        row.push(&v["reveal"], None).unwrap();
+        let s = send_offer(&Fake(m.clone()), n, &a, id, &to, 2.0, &row).unwrap();
+        let ins = s["tx"]["inputs"].as_array().unwrap();
+        assert_eq!((ins[0]["txid"].clone(), ins[0]["amount"].as_u64(), ins.len()), (v["reveal_txid"].clone(), Some(POSTAGE), 2));
+        assert_eq!((ins[1]["txid"].clone(), ins[1]["vout"].as_u64()), (v["commit_txid"].clone(), Some(1)), "the fee comes from the commit's change");
+        assert_eq!(s["tx"]["outputs"][0], json!({"value": POSTAGE, "script": theirs}));
+        assert_eq!(s["inscriptions"], json!([id]));
+        assert_eq!(s["tx"]["pile"].as_object().unwrap().len(), 2);
+        for t in [&v["commit"], &v["reveal"], &s["tx"]] {
+            let (fee, size) = (t["fee"].as_u64().unwrap(), t["vsize"].as_u64().unwrap());
+            assert!(fee >= 2 * size && fee <= 2 * size + 3, "{fee} sat for {size} vByte");
+        }
+        // sending it once more in the same row: it is gone already
+        row.push(&s["tx"], None).unwrap();
+        assert!(send_offer(&Fake(m.clone()), n, &a, id, &to, 2.0, &row).is_err());
+
+        // MoonBrix: a command, a large one over Taproot, and one more; each spends an output of the one before
+        m.insert("mb_outputs".into(), json!({"via": "opreturn", "scripts": ["6a094d4203046d6f6f6e"]}));
+        let first = mb_offer(&Fake(m.clone()), n, &a, x, b"MB\x03\x04moon", &[], &Row::default(), 2.0).unwrap();
+        let mut row = Row::default();
+        row.push(&first["tx"], None).unwrap();
+        let mut large = m.clone();
+        large.insert("mb_outputs".into(), json!({"via": "taproot", "leaf": format!("20{x}ac0063024d42{}68", "0a".repeat(1))}));
+        let second = mb_offer(&Fake(large.clone()), n, &a, x, b"MB\x03\x04moon", &[], &row, 2.0).unwrap();
+        assert_eq!(second["commit"]["inputs"], json!([{"txid": txid_of(&first["tx"]).unwrap(), "vout": 1, "amount": first["tx"]["outputs"][1]["value"], "script": mine, "sequence": SEQ}]));
+        row.push(&second["commit"], None).unwrap();
+        row.push(&second["reveal"], None).unwrap();
+        let third = mb_offer(&Fake(m.clone()), n, &a, x, b"MB\x03\x04sun!", &[], &row, 2.0).unwrap();
+        let ins = third["tx"]["inputs"].as_array().unwrap();
+        assert_eq!(ins.iter().map(|i| i["txid"].clone()).collect::<Vec<_>>(), [second["reveal_txid"].clone(), second["commit_txid"].clone()]);
+        assert_eq!(third["tx"]["pile"].as_object().unwrap().len(), 3);
+        // the commit of the large one was sent before and waits by itself: its place would not be certain
+        let spk = second["commit"]["outputs"][0]["script"].as_str().unwrap();
+        let ca = crate::swaps::bech32_encode("tltc", 1, &hex::decode(&spk[4..]).unwrap());
+        large.insert(format!("ord_outputs_address [\"{ca}\",\"any\",null]"), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:0", "c0".repeat(32)), "value": 10_300, "indexed": false, "spent": false, "confirmations": 0, "inscriptions": [], "runes": {}, "script_pubkey": spk}]}));
+        let mut row = Row::default();
+        row.push(&first["tx"], None).unwrap();
+        assert!(mb_offer(&Fake(large.clone()), n, &a, x, b"MB\x03\x04moon", &[], &row, 2.0).unwrap_err().starts_with(crate::waiting::LATER));
+        assert_eq!(mb_offer(&Fake(large), n, &a, x, b"MB\x03\x04moon", &[], &Row::default(), 2.0).unwrap()["phase"], "reveal");
     }
 
     #[test]
@@ -2614,31 +2756,34 @@ mod tests {
         let mut o = m.clone();
         o.insert("mb_outputs".into(), json!({"via": "opreturn", "scripts": ["6a094d4203046d6f6f6e"]}));
         o.insert("getaddresscoins".into(), json!({"height": 9, "coins": []}));
-        let v = mb_offer(&Fake(o.clone()), n, a, x, payload, &[], None, 2.0).unwrap();
+        let v = mb_offer(&Fake(o.clone()), n, a, x, payload, &[], &Row::default(), 2.0).unwrap();
         assert_eq!(v["via"], "opreturn");
         assert_eq!(v["tx"]["outputs"][0], json!({"value": 0, "script": "6a094d4203046d6f6f6e"}));
         assert_eq!(v["tx"]["outputs"][1]["script"], mine);
         assert_eq!(v["tx"]["outputs"].as_array().unwrap().len(), 2, "a transaction to oneself");
         // Zahlung (TLD-Claim): eigener Ausgang mit genau dem Betrag; unter der Staubgrenze abgelehnt
         let to = "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7".to_string();
-        let pv = mb_offer(&Fake(o.clone()), n, a, x, payload, &[(to.clone(), 5_000)], None, 2.0).unwrap();
+        let pv = mb_offer(&Fake(o.clone()), n, a, x, payload, &[(to.clone(), 5_000)], &Row::default(), 2.0).unwrap();
         assert_eq!(pv["tx"]["outputs"][1]["value"].as_u64(), Some(5_000));
-        assert!(mb_offer(&Fake(o.clone()), n, a, x, payload, &[(to.clone(), 329)], None, 2.0).unwrap_err().contains("dust"));
+        assert!(mb_offer(&Fake(o.clone()), n, a, x, payload, &[(to.clone(), 329)], &Row::default(), 2.0).unwrap_err().contains("dust"));
         // parent (Name-Claim im selben Block): das unbestaetigte Wechselgeld des Claims ist Eingang 0
-        let pt = "7a".repeat(32);
-        let raw = format!(concat!("02000000", "01{}00000000", "00ffffffff", "01a086010000000000", "16{}", "00000000"), "11".repeat(32), mine);
+        let (pt, raw) = crate::waiting::tests::tx("btctest", &[(&"11".repeat(32), 0)], &[(100_000, hex::decode(mine).unwrap())]);
         let mut q = o.clone();
-        q.insert("getrawtransaction".into(), json!({"height": null, "hex": raw}));
-        let pv = mb_offer(&Fake(q), n, a, x, payload, &[], Some(&pt), 2.0).unwrap();
+        q.insert(format!("getrawtransaction [\"{pt}\",1]"), json!({"height": null, "hex": raw}));
+        q.insert(format!("getaddresscoins [\"{a}\"]"), json!({"height": 9, "coins": [{"txid": pt, "vout": 0, "sats": 100_000, "confirmations": 0}]}));
+        let mut row = Row::default();
+        let qf = Fake(q);
+        row.waits_on(&|m, p| qf.call(m, p), crate::wallets::params("btctest").unwrap(), a, &pt).unwrap();
+        let pv = mb_offer(&qf, n, a, x, payload, &[], &row, 2.0).unwrap();
         assert_eq!(pv["tx"]["inputs"][0]["txid"], pt);
         assert_eq!(pv["tx"]["inputs"][0]["amount"].as_u64(), Some(100_000));
         assert_eq!(pv["tx"]["inputs"].as_array().unwrap().len(), 1);
-        assert!(mb_offer(&Fake(o), n, a, x, b"XX", &[], None, 2.0).is_err());
+        assert!(mb_offer(&Fake(o), n, a, x, b"XX", &[], &Row::default(), 2.0).is_err());
         // too large: Taproot commit + reveal with the leaf chaind built for this key
         let leaf = format!("20{x}ac0063024d42{}68", "0a".repeat(1));
         let mut t = m.clone();
         t.insert("mb_outputs".into(), json!({"via": "taproot", "leaf": leaf}));
-        let v = mb_offer(&Fake(t.clone()), n, a, x, payload, &[], None, 2.0).unwrap();
+        let v = mb_offer(&Fake(t.clone()), n, a, x, payload, &[], &Row::default(), 2.0).unwrap();
         assert_eq!((v["via"].as_str(), v["phase"].as_str()), (Some("taproot"), Some("commit")));
         let (spk, _) = commit_of(&hex::decode(x).unwrap().try_into().unwrap(), &hex::decode(&leaf).unwrap()).unwrap();
         assert_eq!(v["commit"]["outputs"][0]["script"], hex::encode(spk));
@@ -2654,7 +2799,7 @@ mod tests {
         let mut small = t.clone();
         small.get_mut(&key).unwrap()["outputs"][0]["value"] = json!(4_000);
         for rate in [0.1, 2.0, 8.0] {
-            let v = mb_offer(&Fake(small.clone()), n, a, x, payload, &[], None, rate).unwrap();
+            let v = mb_offer(&Fake(small.clone()), n, a, x, payload, &[], &Row::default(), rate).unwrap();
             let (c, r) = (&v["commit"], &v["reveal"]);
             let sum = |t: &Value| t["outputs"].as_array().unwrap().iter().map(|o| o["value"].as_u64().unwrap()).sum::<u64>();
             assert_eq!(sum(c) + c["fee"].as_u64().unwrap(), 4_000);
@@ -2667,16 +2812,16 @@ mod tests {
         let cs = hex::encode(commit_of(&hex::decode(x).unwrap().try_into().unwrap(), &hex::decode(&leaf).unwrap()).unwrap().0);
         wait.insert(format!("ord_outputs_address [\"{ca}\",\"any\",null]"), json!({"more": false, "outputs": [
             {"outpoint": format!("{}:0", "c0".repeat(32)), "value": 10_300, "indexed": false, "spent": false, "confirmations": 0, "inscriptions": [], "runes": {}, "script_pubkey": cs}]}));
-        let v = mb_offer(&Fake(wait), n, a, x, payload, &[], None, 2.0).unwrap();
+        let v = mb_offer(&Fake(wait), n, a, x, payload, &[], &Row::default(), 2.0).unwrap();
         assert_eq!(v["phase"], "reveal");
         assert_eq!(v["reveal"]["fee"].as_u64(), Some(paid));
         assert_eq!(v["reveal"]["outputs"][0]["value"].as_u64(), Some(10_300 - paid));
         // a leaf without this key is refused
         let mut w = m.clone();
         w.insert("mb_outputs".into(), json!({"via": "taproot", "leaf": "0063024d42010a6851"}));
-        assert!(mb_offer(&Fake(w), n, a, x, payload, &[], None, 2.0).unwrap_err().contains("key"));
+        assert!(mb_offer(&Fake(w), n, a, x, payload, &[], &Row::default(), 2.0).unwrap_err().contains("key"));
         // Taproot has no payment
-        assert!(mb_offer(&Fake(t.clone()), n, a, x, payload, &[("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7".to_string(), 5_000)], None, 2.0).is_err());
+        assert!(mb_offer(&Fake(t.clone()), n, a, x, payload, &[("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7".to_string(), 5_000)], &Row::default(), 2.0).is_err());
     }
 
     #[test]

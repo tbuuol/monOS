@@ -166,10 +166,10 @@ pub fn note(coins: &[Value], net: &str, unit: &str) -> String {
     let mut s = String::new();
     if h > 0 {
         let tab = if crate::ord::net(net).is_some() { " – move those in the Ordinals tab" } else { "" };
-        s += &format!(" Held back: {} ({} {unit}) with {}{tab}.", n(h), crate::fmt_pep(hs), what(net));
+        s += &format!(" Held back: {} ({} {unit}) with {}{tab}.", n(h), crate::nice(hs), what(net));
     }
     if u > 0 {
-        s += &format!(" Not usable right now: {} ({} {unit}) not checked for inscriptions yet – try again in a moment.", n(u), crate::fmt_pep(us));
+        s += &format!(" Not usable right now: {} ({} {unit}) not checked for inscriptions yet – try again in a moment.", n(u), crate::nice(us));
     }
     s
 }

@@ -6,7 +6,7 @@
 // Schluessel aus den 12 Woertern (kit.js marks, "accounts:top"). Die Box erfaehrt weder das noch, welche Wallets hier liegen.
 import * as V from './vault.js?v=1';
 import * as W from './wallet.js?v=17';
-import * as K from './kit.js?v=3';
+import * as K from './kit.js?v=4';
 
 let X = null;   // Helfer aus app.js
 export function setup(x) { X = x; }
@@ -288,11 +288,12 @@ export function list(chain, type, show) {
   if (!who || (l.length < 2 && !top())) return false;
   const from = (w, last, c, t) => {
     const mine = isOpen(w.id), ns = Array.from({ length: last + 1 }, (_, n) => n).filter((n) => to.length < 12 && !(mine && n === who.n));
-    const got = t === 'mweb' ? ns.map((n) => X.mwebAddress(w.words, chain, n)) : W.addressesOf({ words: w.words, n: 0 }, [c], ns).map((x) => x[chain][t]);
+    const all = t === 'mweb' ? [] : W.addressesOf({ words: w.words, n: 0 }, [c], ns).map((x) => x[chain]), got = t === 'mweb' ? ns.map((n) => X.mwebAddress(w.words, chain, n)) : all.map((x) => x[t]);
     ns.forEach((n, i) => {
       if (!got[i] || to.length >= 12) return;
       const name = `${mine ? '' : `${label(w)} · `}Account ${n + 1}`;
-      to.push({ address: got[i], t: name }); labels.set(got[i], name);
+      to.push({ address: got[i], t: name });
+      for (const a of [got[i], ...Object.values(all[i] || {})]) if (a) labels.set(a, name);   // auch seine anderen Adressformen: Token liegen auf Nested oder Legacy
     });
     show(to);
   };

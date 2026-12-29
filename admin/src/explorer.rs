@@ -741,6 +741,13 @@ fn mweb_out(x: &Ctx, s: &[u8]) -> Value {
     }
 }
 
+/// Welcher Omnilayer-Befehl in diesem Ausgang steht ("omni", 2 Bytes Version, 2 Bytes Art): die Seite sagt damit, was hier ankommt
+/// (Paket 6: eine Reservierung sind keine Token)
+fn omni_type(spk: &[u8]) -> Option<u16> {
+    let d = crate::op_return_data(spk)?;
+    (d.len() >= 8 && d.starts_with(b"omni")).then(|| u16::from_be_bytes([d[6], d[7]]))
+}
+
 fn tx(x: &Ctx, id: &str) -> R {
     let txid = Hash256::from_hex(id.trim()).map_err(|_| format!("{id} is not a txid"))?;
     let tid = txid.to_hex();
@@ -786,7 +793,7 @@ fn tx(x: &Ctx, id: &str) -> R {
         .iter()
         .enumerate()
         .map(|(k, o)| {
-            json!({"vout": k, "value": o.value, "address": shown_address(x.p, &o.script_pubkey), "tag": null, "op_return": o.script_pubkey.first() == Some(&0x6a),
+            json!({"vout": k, "value": o.value, "address": shown_address(x.p, &o.script_pubkey), "tag": null, "op_return": o.script_pubkey.first() == Some(&0x6a), "omni": omni_type(&o.script_pubkey),
                 "mweb": mweb_out(x, &o.script_pubkey), "spent_by": spent_by.get(k).cloned().unwrap_or(Value::Null), "inscriptions": []})
         })
         .collect();

@@ -12,8 +12,8 @@
 //   swap     arcade.swap.trade: Tausch zwischen zwei @name-Spielern im selben Raum, eine Transaktion (trade.rs)
 import { makeMedia } from './media.js?v=1';
 import { makeDoors } from './doors.js?v=2';
-import * as K from '../kit.js?v=3';
-import * as H from '../activity.js?v=2';
+import * as K from '../kit.js?v=4';
+import * as H from '../activity.js?v=3';
 import { back } from '../back.js?v=1';
 const $ = (s) => document.querySelector(s);
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1097,7 +1097,7 @@ async function allowed(kind) {
 async function arcMod() {
   if (!AR) {
     AR = (async () => {
-      const m = await import('../arc.js?v=12');
+      const m = await import('../arc.js?v=13');
       arcMe = await get('/api/arc/me');
       let params = null;
       m.setup({ api: call, esc, pep, me: () => ({ arc: arcMe }), acct: () => acct, loadParams: async () => (params ??= await get('/api/chainparams')), msg() {}, toast() {}, setBusy() {},
@@ -1628,7 +1628,7 @@ async function moonbrixDoor(m) {
   try { return await moonbrixSend(m, ticker, int); } finally { sendBusy = false; }
 }
 async function moonbrixSend(m, ticker, int) {
-  const MB = await import('../moonbrix.js?v=7');
+  const MB = await import('../moonbrix.js?v=8');
   const p = await mbRead('mb_property', [ticker]);
   if (!p) throw new Error(`there is no ${ticker}`);
   const to = String(m.to || '').trim();

@@ -534,6 +534,10 @@ fn fmt_pep(s: u64) -> String {
     format!("{}.{:08}", s / COIN, s % COIN)
 }
 
+/// Derselbe Betrag in einem Satz fuer Menschen: ohne Nullen am Ende ("0.004", "5")
+fn nice(s: u64) -> String {
+    fmt_pep(s).trim_end_matches('0').trim_end_matches('.').to_string()
+}
 
 
 /// Sendet nur genau die fuer `addr` angebotene Transaktion (gleiche Inputs, gleiche Outputs): Kotia (die Heimat)

@@ -270,7 +270,7 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
         let Some(s) = parse_amount(&b["amount"]) else { return (400, json!({"error": "say who to pay and how much (amount in coins, e.g. \"1.5\")"})) };
         let least = crate::wallets::dust_for(t.net, &to_address).unwrap_or(0);
         if s < least {
-            return (400, json!({"error": format!("at least {} coins", crate::fmt_pep(least))}));
+            return (400, json!({"error": format!("at least {} coins", crate::nice(least))}));
         }
         sats = s;
         amount = match &b["amount"] { Value::String(x) => x.trim().to_string(), v => v.to_string() };

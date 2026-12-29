@@ -12,7 +12,8 @@
 // Gebuehren (vorbelegt mit dem Vorschlag fuer den naechsten Block, aenderbar). Der letzte Stand bleibt stehen, bis der neue da ist.
 import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=17';
-import * as K from './kit.js?v=3';
+import * as K from './kit.js?v=4';
+import * as PT from './parts.js?v=1';
 
 let X = null;          // Hilfen aus app.js (setup)
 let ov = null;         // letzte Antwort von /api/swaps
@@ -132,7 +133,7 @@ const coins = (sats) => (Number(sats || 0) / 1e8).toLocaleString('en-US', { maxi
 function dur(secs) {
   secs = Math.max(0, Math.round(Number(secs) || 0));
   const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600), m = Math.floor((secs % 3600) / 60);
-  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+  return d ? `${d} d${h ? ` ${h} h` : ''}` : h ? `${h} h${m ? ` ${m} min` : ''}` : `${m} min`;
 }
 const chainOf = (net) => (ov?.chains || []).find((c) => c.chain === net) || { chain: net, name: net, unit: net, spacing: 150, confs: 3 };
 const blocksFor = (net, secs) => Math.ceil((secs * 5) / 4 / chainOf(net).spacing);
@@ -361,7 +362,7 @@ const legs = (give, get) => [['You give', `${give.amount} ${give.unit} (${give.n
 
 let secEl = null, mask = null, failed = false;   // failed: die letzte Nachfrage ging nicht durch, der Takt fragt noch einmal
 setInterval(() => {
-  if (!X.busy || document.hidden || X.busy()) return;
+  if (!X?.busy || document.hidden || X.busy()) return;
   if (mask?.isConnected || (secEl?.isConnected && (failed || (ov?.mine || []).some(shown)))) fresh();
 }, 30_000);
 
@@ -615,11 +616,12 @@ function drawOffers(el) {
   const box = el.querySelector('[data-list]'), list = ov.offers || [];
   if (box.querySelector('.takecard:not(:empty)')) return;   // hier nimmt gerade jemand eines an
   if (ov.open_offer) posted = null;
-  const btn = (o) => (waits(onWay.get(o.id)) ? `<span class="muted small">${X.esc(waits(onWay.get(o.id)))}</span>` : o.mine ? `<button type="button" class="alt" data-w="${X.esc(o.id)}">Withdraw</button>` : `<button type="button" data-k="${X.esc(o.id)}">Take</button>`);
-  const row = (o) => `<div class="swapoffer"><p><b>${X.esc(o.give.amount)} ${X.esc(o.give.unit)}</b> for <b>${X.esc(o.get.amount)} ${X.esc(o.get.unit)}</b>
-      <span class="muted small">· ${X.esc(o.maker || 'unnamed')}${o.online ? ' · online now' : ''} · min. ${o.dmin} h · valid ${dur(o.exp_secs)}</span></p>
-      <div class="row">${btn(o)}</div><div class="takecard" id="tk-${X.esc(o.id)}"></div></div>`;
-  if (!put(box, `${waits(posted) ? `<p class="msg ok">${X.esc(posted.text)}</p>` : ''}${list.length ? list.map(row).join('') : '<p class="muted">No offers right now. Post one under “New offer”.</p>'}`)) return;
+  const btn = (o) => (waits(onWay.get(o.id)) ? `<span class="muted small">${X.esc(waits(onWay.get(o.id)))}</span>` : o.mine ? `<button type="button" class="alt sm" data-w="${X.esc(o.id)}">Withdraw</button>` : `<button type="button" class="sm" data-k="${X.esc(o.id)}">Take</button>`);
+  // dieselbe Zeile wie an den Boersen von MoonBrix und Omnilayer (LW18): je Paar das guenstigste Stueck zuerst
+  const l = list.map((o) => ({ o, pair: `${o.give.chain} ${o.get.chain}`, price: o.get.value, amount: o.give.value })), pairs = l.map((x) => x.pair);
+  l.sort((x, y) => pairs.indexOf(x.pair) - pairs.indexOf(y.pair) || PT.cheapest(x, y));
+  const row = ({ o, price, amount }) => `<div>${PT.offer({ key: null, what: `${K.fmt(o.give.amount)} ${o.give.unit}`, name: [o.maker || 'unnamed', o.online && 'online now', `min. ${o.dmin} h`].filter(Boolean).join(' · '), each: PT.each(price, amount, 8, o.get.unit), total: `${K.fmt(o.get.amount)} ${o.get.unit}`, time: `valid ${dur(o.exp_secs)}`, button: btn(o) })}<div class="takecard" id="tk-${X.esc(o.id)}"></div></div>`;
+  if (!put(box, `${waits(posted) ? `<p class="msg ok">${X.esc(posted.text)}</p>` : ''}${l.length ? `<div class="plist">${l.map(row).join('')}</div>` : '<p class="muted">No offers right now. Post one under “New offer”.</p>'}`)) return;
   box.querySelectorAll('[data-k]').forEach((b) => { b.onclick = () => takeCard(box.querySelector(`#tk-${CSS.escape(b.dataset.k)}`), list.find((o) => o.id === b.dataset.k)); });
   box.querySelectorAll('[data-w]').forEach((b) => { b.onclick = () => cancel(b, b.dataset.w); });
 }

@@ -1263,6 +1263,16 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
             ctx.require_token_issuer(&spec.from, id)?;
             // die Adresse steht in der Nutzlast, kein Referenz-Ausgang (rpctx.cpp: "no ref address is sent to WalletTxBuilder")
             spec.payload = payload(node, &f, json!([target, id, format_mp(amount, div)]))?;
+            // Litecoin: OmniLite liest eine P2SH-Adresse in der Nutzlast nur mit der alten Versionszahl (3…/2…: 5/196, parsing.cpp
+            // HashToAddress). Sein eigener Befehl schreibt die neue (M…/Q…: 50/58), und das ist dann fuer keinen Knoten ein Omni-Befehl
+            // (gefunden 2026-12-28). Es ist dieselbe Adresse, also steht hier die Zahl, die alle lesen
+            if let Some(v) = spec.payload.get_mut(16) {
+                *v = match *v {
+                    50 => 5,
+                    58 => 196,
+                    v => v,
+                };
+            }
             spec.lines = vec![("Property".into(), pid_line(&ctx, id)), ("Address".into(), target.clone()), ("Amount".into(), format_mp(amount, div))];
             spec.expect_reference = Some(target);
         }
@@ -2091,6 +2101,13 @@ mod tests {
             assert_eq!(m2.called(&format!("omni_createpayload_{f}")), Some(json!([to.0, 2147483651u32, "1.00000000"])));
             assert_eq!(d.outputs.len(), 2);
             assert!(d.outputs.iter().all(|o| o.1 != to.1));
+        }
+        // eine P2SH-Adresse: in der Nutzlast steht die Versionszahl, die OmniLite dort liest (5/196 statt 50/58)
+        for (wrote, reads) in [(50u8, 5u8), (58, 196), (5, 5), (196, 196), (48, 48), (111, 111)] {
+            let head = "000000b9800000030000000005f5e100";
+            m2.answers.insert("omni_createpayload_freeze".into(), json!(format!("{head}{wrote:02x}{}", "ab".repeat(20))));
+            let (spec, _, _) = build(&m2, &json!({"fn": "freeze", "fromaddress": issuer.0, "toaddress": to.0, "propertyid": 2147483651u32, "amount": "1"})).unwrap();
+            assert_eq!(hex::encode(&spec.payload), format!("{head}{reads:02x}{}", "ab".repeat(20)));
         }
         // nicht managed
         let fixed = mock_with(&[(&issuer, &[100_000])]).on("omni_getproperty", property(true, true, false, &issuer.0));

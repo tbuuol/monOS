@@ -11,7 +11,8 @@
 //!   /api/<kette>/token/<ticker>/txs?page=, /holders?page=
 //!   /api/<kette>/token/<ticker>/nft/<n>       genau EINE NFT (Nutzer 2026-12-22)
 //!   /api/<kette>/dex?page=                    offene Angebote, laufende Annahmen, Verkaeufe
-//!   /api/<kette>/inscriptions?kind=&page=, /inscription/<id>, /apps
+//!   /api/<kette>/inscriptions?kind=&by=&page=  Inschriften; by: nur die, die diese Adresse eingeschrieben hat ("Your files" der Arcade)
+//!   /api/<kette>/inscription/<id>, /apps
 //!   /api/<kette>/address/<adresse>?page=, /tx/<txid>, /block/<hoehe>, /search?q=
 //!
 //! Der Inhalt von Inschriften kommt nicht von hier, sondern vom Weg /content/<id> der Arcade (nur kurzer Text steht dabei).
@@ -489,8 +490,10 @@ impl Api {
     fn inscriptions(&self, l: &List, q: &Query) -> Res {
         let (total, mut list) = {
             let st = l.read();
-            let kind = q.get("kind");
-            let (total, rows) = page_of(st.inscriptions.iter().rev().map(|n| &st.rows[*n as usize]).filter(|r| kind.is_empty() || media(r.s("mime")) == kind), q.page());
+            let (kind, by) = (q.get("kind"), q.get("by"));
+            let from = if by.is_empty() { &st.inscriptions[..] } else { st.by_addr.get(by).map_or(&[][..], |v| v) };
+            let wanted = |r: &&Row| (by.is_empty() || (r.is_inscription() && r.from == by)) && (kind.is_empty() || media(r.s("mime")) == kind);
+            let (total, rows) = page_of(from.iter().rev().map(|n| &st.rows[*n as usize]).filter(wanted), q.page());
             (total, rows.into_iter().map(brief).collect::<Vec<_>>())
         };
         // die Groesse einer grossen Datei kennt nur der Knoten (sie steht in ihren Teilen)

@@ -282,6 +282,24 @@ fn start_lists_and_filters() {
     assert_eq!((&v["tlds"][0]["tld"], &v["tlds"][0]["ips"], &v["tlds"][0]["message"]), (&json!("moon"), &json!(1), &json!("<b>first</b>")));
 }
 
+/// "Your files" der Arcade: nur was die Adresse selbst eingeschrieben hat, neueste zuerst, nichts Abgelehntes
+#[test]
+fn the_files_of_one_address() {
+    let mut f = fake();
+    let file = |n: u32, from: &Addr, name: &str, why| made(n, from, &Cmd::Inscribe { mime: "image/png".into(), name: name.into(), data: vec![n as u8] }, why, Value::Null);
+    f.blocks.push(("h8".into(), vec![file(20, &A, "one", None), file(21, &B, "two", None), file(22, &A, "bad", Some("too large"))]));
+    f.blocks.push(("h9".into(), vec![file(23, &A, "three", None)]));
+    let a = Api::new(vec![Arc::new(read("files", f).2)]);
+    let names = |q: &str| {
+        let v = ask(&a, &format!("/api/tltc/inscriptions?{q}"));
+        (v["total"].as_u64().unwrap(), v["inscriptions"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap().to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(names("page=1"), (3, vec!["three".into(), "two".into(), "one".into()]));
+    assert_eq!(names(&format!("by={}", text(&A))), (2, vec!["three".into(), "one".into()]));
+    assert_eq!(names(&format!("by={}&kind=text", text(&A))).0, 0);
+    assert_eq!(names("by=nobody").0, 0);
+}
+
 #[test]
 fn an_offer_and_what_became_of_it() {
     let a = api("offer");

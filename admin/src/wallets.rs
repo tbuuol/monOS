@@ -425,11 +425,19 @@ fn mark_held(net: &str, port: &str, list: &mut [Value]) {
 
 /// Das eigene Wechselgeld auf `from`, das noch auf seinen Block wartet und schon wieder ausgegeben werden darf (waiting.rs):
 /// eine zweite Aktion vor dem naechsten Block geht (Website-Plan 2026-12-26, D4). Nur am eigenen Knoten. `more`: weitere eigene
-/// Adressen, von denen die wartende Zahlung auch genommen haben kann (waiting.rs)
-pub fn waiting_change(net: &str, from: &str, more: &[&str]) -> Result<Vec<Value>, String> {
+/// Adressen, von denen die wartende Zahlung auch genommen haben kann (waiting.rs). `size`: so gross wird die neue Zahlung ohne dieses
+/// Wechselgeld (vByte); `pile`: was unbestaetigt schon an ihr haengt. Es kommt nur so viel, wie alle Knoten zusammen annehmen (D7);
+/// auf ARCADE zaehlt der eigene Knoten selbst
+pub fn waiting_change(net: &str, from: &str, more: &[&str], size: u64, pile: &mut crate::waiting::Pile) -> Result<Vec<Value>, String> {
     let (p, Src::Own(port)) = chain_of(net)? else { return Ok(Vec::new()) };
     let ask = |m: &str, q: Value| if net == crate::arc::NET { crate::arc::ask(m, q) } else { share_rpc(port, m, q) };
-    crate::waiting::change(&ask, p, from, more, &|l| mark_held(net, port, l)).map_err(|e| plain(net, &e))
+    let room = (net != crate::arc::NET).then_some(crate::waiting::Room { n: 1, size, pile });
+    crate::waiting::change(&ask, p, from, more, &|l| mark_held(net, port, l), room).map_err(|e| plain(net, &e))
+}
+
+/// Wie gross eine Zahlung mit diesen Eingaengen hoechstens wird (vByte), fuer `waiting_change`
+fn size_with(coins: usize) -> u64 {
+    400 + crate::waiting::IN_SIZE * coins as u64
 }
 
 /// Reicht das bestaetigte Geld in `coins` nicht fuer `need`, zaehlt danach auch dieses Wechselgeld
@@ -647,7 +655,7 @@ fn wallet_row(c: &Value, addrs: &Value) -> Option<Value> {
                                 if unconfirmed > 0 {
                                     // davon das eigene Wechselgeld, das schon wieder ausgegeben werden darf; der Rest ist von anderen unterwegs
                                     let more: Vec<&str> = ns.iter().map(|n| n.1.as_str()).filter(|x| *x != a.as_str()).collect();
-                                    item["change"] = json!(waiting_change(&net, a, &more).map_or(0, |l| l.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>()));
+                                    item["change"] = json!(waiting_change(&net, a, &more, size_with(1), &mut Default::default()).map_or(0, |l| sum(&l)));
                                 }
                                 item
                             }
@@ -1109,7 +1117,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
     let to_dust = dust_hex(net, &to_script);
     let dust = dust_of(net, &mine_s);
     if !all && amount < to_dust {
-        return Err(format!("Too little: at least {} {} (dust limit for this address).", fmt_pep(to_dust), unit(net)));
+        return Err(format!("Too little: at least {} {} (dust limit for this address).", nice(to_dust), unit(net)));
     }
     let mut coins = coins_on(app, net, from)?;
     let all_there = coins.clone();
@@ -1123,8 +1131,10 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
     let most = merge_most(kind, src);
     let left = coins.len().saturating_sub(most);
     coins.truncate(most);
+    let pile = std::cell::RefCell::new(crate::waiting::Pile::new());
     if !all {
-        add_change(&mut coins, amount + fee, || waiting_change(net, from, also))?;
+        let n = coins.len();
+        add_change(&mut coins, amount + fee, || waiting_change(net, from, also, size_with(n), &mut pile.borrow_mut()))?;
     }
     let waits = || crate::waiting::note(&all_there, &coins, unit(net));
     let owned = |c: &Value| json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"], "address": from, "kind": kind});
@@ -1138,7 +1148,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
             let mut l = coins_on(app, net, a)?;
             l.retain(|c| mined(c) && !blocked(c));
             if change {
-                l.extend(waiting_change(net, a, &own)?);
+                l.extend(waiting_change(net, a, &own, size_with(coins.len() + l.len()), &mut pile.borrow_mut())?);
             }
             Ok(l)
         }, &tokens);
@@ -1155,7 +1165,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
             total += c["sats"].as_u64().unwrap_or(0);
         }
         if inputs.is_empty() || total < fee + to_dust {
-            return Err(format!("{from} holds too little to send anything after the fee ({} {}).{held_note}{}", fmt_pep(fee), unit(net), waits()));
+            return Err(format!("{from} holds too little to send anything after the fee ({} {}).{held_note}{}", nice(fee), unit(net), waits()));
         }
         total - fee
     } else {
@@ -1171,18 +1181,18 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, also: &[&str],
         inputs.append(&mut more);
         if inputs.is_empty() || total < amount + fee {
             // die Gebuehr kennt erst die zweite Runde: davor steht sie nicht da
-            let with = if fee > 0 { format!(" (with fee {})", fmt_pep(fee)) } else { " and the fee".into() };
+            let with = if fee > 0 { format!(" (with fee {})", nice(fee)) } else { " and the fee".into() };
             let (at, here) = if also.is_empty() { (from.to_string(), "") } else { ("your addresses on this chain".into(), " on the address you chose") };
             let rest = if coins.is_empty() { String::new() } else { format!(" \"All\" sends everything that is left{here}.") };
             let mut there = Vec::new();
             for a in also.iter().filter(|a| **a != from) {
                 let kind = kind_of(&hex::decode(script_to(p, a)?).unwrap_or_default()).unwrap_or("");
-                let (l, change) = (coins_on(app, net, a)?, sum(&waiting_change(net, a, &own)?));
+                let (l, change) = (coins_on(app, net, a)?, sum(&waiting_change(net, a, &own, size_with(1), &mut Default::default())?));
                 let free = l.iter().filter(|c| mined(c) && !blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>() + change;
                 let waiting = l.iter().filter(|c| !mined(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
                 there.push((kind, if kind != "native" && free > 0 && tokens(a) { free.min(TOKEN_KEEP) } else { 0 }, waiting.saturating_sub(change)));
             }
-            return Err(format!("Not enough {} on {at}: {} needed{with}.{rest}{held_note}{}{}", unit(net), fmt_pep(amount + fee), waits(), others_note(unit(net), &there)));
+            return Err(format!("Not enough {} on {at}: {} needed{with}.{rest}{held_note}{}{}", unit(net), nice(amount + fee), waits(), others_note(unit(net), &there)));
         }
         amount
     };
@@ -1231,10 +1241,10 @@ fn others_note(unit: &str, there: &[(&str, u64, u64)]) -> String {
             _ => "Native SegWit",
         };
         if *kept > 0 {
-            s += &format!(" {} {unit} stay on your {at} address for the fees of its tokens; choose that address to use them.", fmt_pep(*kept));
+            s += &format!(" {} {unit} stay on your {at} address for the fees of its tokens; choose that address to use them.", nice(*kept));
         }
         if *waiting > 0 {
-            s += &format!(" {} {unit} on your {at} address wait for the next block; you can use them after it.", fmt_pep(*waiting));
+            s += &format!(" {} {unit} on your {at} address wait for the next block; you can use them after it.", nice(*waiting));
         }
     }
     s
@@ -1335,7 +1345,7 @@ fn merge_packs(mut coins: Vec<Value>, most: usize) -> Vec<Vec<Value>> {
 fn merge_tx(net: &str, p: &ChainParams, pack: &[Value], mine: &str, kind: &str, fee: u64) -> Result<Value, String> {
     let total: u64 = pack.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum();
     if total < fee + dust_hex(net, mine) {
-        return Err(format!("These coins are worth less than the fee for merging them ({} {}).", fmt_pep(fee), unit(net)));
+        return Err(format!("These coins are worth less than the fee for merging them ({} {}).", nice(fee), unit(net)));
     }
     let inputs: Vec<Value> = pack.iter().map(|c| json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"]})).collect();
     let mut tx = json!({"version": if kind == "legacy" { 1 } else { 2 }, "locktime": 0, "inputs": inputs, "outputs": [{"value": total - fee, "script": mine}], "fee": fee, "chain": net, "kind": kind});
@@ -1393,7 +1403,8 @@ pub fn fund_on(app: &App, from: &str, net: &str, mut outputs: Vec<Value>, fee: u
     let dust = dust_hex(net, &mine);
     let need = outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>() + fee;
     let mut coins = spendable(app, net, from)?;
-    add_change(&mut coins, need, || waiting_change(net, from, &[]))?;
+    let size = size_with(coins.len()) + outputs.iter().map(|o| 9 + o["script"].as_str().map_or(0, str::len) as u64 / 2).sum::<u64>();
+    add_change(&mut coins, need, || waiting_change(net, from, &[], size, &mut Default::default()))?;
     let waits = || crate::waiting::note(&coins_on(app, net, from).unwrap_or_default(), &coins, unit(net));
     let (mut inputs, mut total) = (Vec::new(), 0u64);
     for c in &coins {
@@ -1408,7 +1419,7 @@ pub fn fund_on(app: &App, from: &str, net: &str, mut outputs: Vec<Value>, fee: u
         return Err(format!("There are no {} to spend on {from} yet: even the fee needs some.{}", unit(net), waits()));
     }
     if total < need {
-        return Err(format!("Not enough {} on {from}: {} needed (with fee).{}", unit(net), fmt_pep(need), waits()));
+        return Err(format!("Not enough {} on {from}: {} needed (with fee).{}", unit(net), nice(need), waits()));
     }
     let change = total - need;
     if change >= dust {
@@ -1518,7 +1529,7 @@ mod tests {
         let (l, back) = from_others(p, "x", &[&nested], 60, 9, &young, &|_| false).unwrap();
         assert_eq!((sats(&l), net_of(&l, &back)), (vec![50, 900], 950));
         assert_eq!(others_note("tBTC", &[("nested", 0, 0), ("legacy", 49_311, 0), ("native", 0, 5_000)]),
-            " 0.00049311 tBTC stay on your Legacy address for the fees of its tokens; choose that address to use them. 0.00005000 tBTC on your Native SegWit address wait for the next block; you can use them after it.");
+            " 0.00049311 tBTC stay on your Legacy address for the fees of its tokens; choose that address to use them. 0.00005 tBTC on your Native SegWit address wait for the next block; you can use them after it.");
         let u = used(&json!([{"address": "a", "kind": "nested", "amount": 5}, {"address": "b", "kind": "legacy", "amount": 7}, {"address": "a", "kind": "nested", "amount": 1}]));
         assert_eq!(u, json!([{"address": "a", "kind": "nested", "sats": 6, "coins": 2}, {"address": "b", "kind": "legacy", "sats": 7, "coins": 1}]));
     }

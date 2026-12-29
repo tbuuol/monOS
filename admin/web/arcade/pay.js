@@ -7,12 +7,12 @@
 //                           nichts hinaus. Einmal im Hintergrund, wenn Empfaenger und Betrag dastehen; "Next" nimmt genau diese
 //   fragen   form()         das Formular: "Send" rechts, "Move to MWEB" und "Move out" am Guthaben (dort steht der Empfaenger fest)
 // Was hinausgeht, steht vorher in der Activity (activity.js).
-import * as K from './kit.js?v=3';
+import * as K from './kit.js?v=4';
 import * as C from './crypto.js?v=17';
 import * as W from './wallet.js?v=17';
 import * as OT from './ordtx.js?v=3';
-import * as MW from './mweb.js?v=14';
-import * as H from './activity.js?v=2';
+import * as MW from './mweb.js?v=15';
+import * as H from './activity.js?v=3';
 import { parseAddress } from './mwebtx.js?v=3';
 
 // Helfer aus app.js: {api, esc, pep, putHtml, msg, toast, busy, unlock, loadParams, dustFor, mb, splitName, typeName,
@@ -125,7 +125,7 @@ export async function find(chain, type, r) {
 }
 const twin = new Map();   // "Kette Name" -> wem er dort gehoert
 /** Gehoert derselbe Name auf Litecoin oder Bitcoin jemand anderem? Bezahlt wird immer, wem er auf Kotia gehoert -> Satz oder '' */
-async function twins(chain, name) {
+export async function twins(chain, name) {
   const n = X.splitName(name), nets = (info(chain)?.testnet ? [chain] : ['ltc', 'btc']).filter((c) => ['ltc', 'btc', 'ltctest', 'btctest'].includes(c) && info(c));
   const hit = await Promise.all(nets.map(async (net) => {
     const k = `${net} ${name}`;
@@ -241,76 +241,93 @@ const forms = new Map();   // Element -> was dort gerade zu sehen ist
 /** Neue Guthaben oder ein neuer Block: Knoepfe und die Zeile unter dem Betrag nachziehen; was getippt ist, bleibt stehen */
 export function fresh() { for (const [el, f] of forms) if (el.isConnected) f.fresh(); else forms.delete(el); }
 const enter = (input, f) => { input.onkeydown = (ev) => { if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); f(); } }; };
+
+/** Das Feld "To" in `el`: liest, was dasteht, prueft es beim Tippen und schlaegt Empfaenger vor. `o`: {k: Vorsilbe der Felder, chain, type (fuer die
+ *  eigenen Accounts), label, hint, value, seek(gelesen) -> wie find(), fits(an wen): gehoert dieser Vorschlag hierher (sonst alle), here(): das
+ *  Formular ist noch zu sehen, typed(Text), linked(Betrag aus einem Link), changed(), picked(): ein Vorschlag wurde angetippt, next(): Eingabetaste, go({chain, to}): Knoepfe "Pay on …"}
+ *  -> {input, target(): der gepruefte Empfaenger oder null, found(): Promise darauf, check(Wartezeit), typed(), missing(Satz)} */
+export function toField(el, o) {
+  const { k, chain } = o;
+  el.innerHTML = `<label for="${k}to">${e(o.label || 'To')}</label><input id="${k}to" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" placeholder="${e(o.hint)}">
+    <div id="${k}tom" class="tom" aria-live="polite"></div><div class="chips own" id="${k}own"></div>`;
+  const input = el.querySelector(`#${k}to`), m = el.querySelector(`#${k}tom`), box = el.querySelector(`#${k}own`), here = () => input.isConnected && (!o.here || o.here());
+  let target = null, turn = 0, wake = null, run = Promise.resolve(), only = null, mine = [];
+  function tell(f) {
+    if (!f) return X.putHtml(m, '');
+    const both = !!(f.name && f.address), say = (!both && f.warn) || f.say || f.why || '';   // ein Name: erst wohin er fuehrt, darunter die Warnung
+    X.putHtml(m, `${say || f.name ? `<p class="msg small ${f.warn && !both ? 'wait' : f.address ? (f.name || f.fine ? 'ok' : 'muted') : f.bad ? 'err' : 'wait'}">${both || (f.name && !f.warn) ? `${e(f.name)} ✓ <span class="muted">${e(say)}</span>` : e(say)}</p>` : ''}
+      ${both && f.warn ? `<p class="msg wait small">${e(f.warn)}</p>` : ''}
+      ${o.go && f.to?.length ? `<div class="row tight">${f.to.map((c) => `<button type="button" class="alt sm" data-go="${e(c)}">Pay on ${e(called(c))}</button>`).join('')}</div>` : ''}
+      ${f.ask && X.write(f.ask) ? '<div class="row tight"><button type="button" class="alt sm" data-ask>Ask for it</button></div>' : ''}`);
+    m.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => o.go({ chain: b.dataset.go, to: input.value.trim() }); });
+    const ask = m.querySelector('[data-ask]');
+    if (ask) ask.onclick = () => X.write(f.ask)(`Hi, I would like to pay you in ${called(chain)}. Please link your address to your name: open your wallet and press “Link now” under Names.`);
+    if (f.name && f.on === 'Kotia') twins(chain, f.name).then((t) => { if (!t || t === f.warn || target !== f || !here()) return; m.insertAdjacentHTML('beforeend', `<p class="msg wait small">${e(t)}</p>`); m._html = null; }).catch(() => {});
+  }
+  function check(wait = 350) {
+    const t = input.value.trim(), n = ++turn;
+    target = null; wake?.();
+    chips(); o.changed?.();
+    if (!t) { only = null; run = Promise.resolve(); return tell(null); }
+    run = new Promise((ok) => { wake = ok; setTimeout(ok, wait); }).then(X.loadParams).then(() => (n === turn ? o.seek(read(t, only)) : null)).catch((err) => ({ why: err.message, bad: true }))
+      .then((f) => { if (n !== turn || !here()) return; target = f; tell(f); o.changed?.(); });
+  }
+  /** Der Empfaenger, sobald er geprueft ist */
+  const found = async () => { for (let r; r !== run;) { r = run; await r; } return target; };
+  function typed() {
+    const r = read(input.value);
+    if (r.link && r.kind) {   // ein Zahlungs-Link: Adresse und Betrag kommen an ihre Plaetze
+      input.value = r.t; only = r.only;
+      if (r.amount) o.linked?.(r.amount);
+    } else only = null;
+    o.typed?.(input.value);
+    check();
+  }
+  function chips() {
+    const v = input.value.trim().toLowerCase(), l = [], add = (t, to) => { if (to && (!o.fits || o.fits(to)) && !l.some((x) => x.to.toLowerCase() === to.toLowerCase())) l.push({ t, to }); };
+    // ein eigener Account steht hier einmal, mit der Adresse, die hierher gehoert
+    H.recent(chain, 3, o.fits).forEach((x) => { const t = x.name || X.nameOf(x.addr) || short(x.addr), own = mine.find((m) => m.t === t); add(t, own ? own.address : x.to); });
+    mine.forEach((x) => add(x.t, x.address));
+    X.people(chain).forEach((x) => { if (l.length < 8) add(x.t, x.to); });
+    const paste = !!navigator.clipboard?.readText;
+    X.putHtml(box, `${l.map((x) => `<button type="button" data-to="${e(x.to)}" title="${e(x.to)}"${x.to.toLowerCase() === v ? ' class="on"' : ''}>${e(x.t)}</button>`).join('')}${paste ? '<button type="button" data-paste>Paste</button>' : ''}`);
+    box.querySelectorAll('[data-to]').forEach((b) => { b.onclick = () => { K.put(input, b.dataset.to); o.picked?.(); }; });
+    const p = box.querySelector('[data-paste]');
+    if (p) p.onclick = async () => {
+      let t = '';
+      try { t = (await navigator.clipboard.readText()).trim().slice(0, 500); } catch { /* der Browser erlaubt es nicht */ }
+      if (t) K.put(input, t); else { input.focus(); tell({ why: 'Nothing to paste. Copy a name or an address first.' }); }
+    };
+  }
+  input.value = o.value || '';
+  input.oninput = typed;
+  if (o.next) enter(input, o.next);
+  if (input.value) typed(); else chips();
+  if (o.type) X.accounts(chain, o.type, (l) => { if (!here()) return; mine = l; chips(); if (target?.fine && !target.name) check(0); });
+  return { input, target: () => target, found, check, typed, missing(why) { if (!input.value.trim()) tell({ why, bad: true }); input.focus(); } };
+}
 /** `k`: Vorsilbe der Felder; `d`: der Entwurf; `box`: wo die Karte erscheint; `fixed`: der Empfaenger steht fest ({address, mweb, label});
  *  `done(gesendet)`: danach */
 function form(el, { k, chain, type, d, box, fixed = null, done }) {
   const who = X.pot(), u = unit(chain), at = `${who?.n || 0} ${type}`, q = (s) => el.querySelector(`#${k}${s}`);
   const several = W.typesOf(info(chain) || {}).length > 1, on = several || type === 'mweb' ? ` on ${X.typeName(type)}` : '';
   if (d.all && d.allAt !== at) d.all = false;   // "All" meint die Coins dieser Adresse, nicht die der naechsten
-  el.innerHTML = `${fixed ? '' : `<label for="${k}to">To</label><input id="${k}to" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" placeholder="${chain === ARC || (tagged(chain) && X.isArc()) ? '@name' : 'name.tld'} or address">
-    <div id="${k}tom" class="tom" aria-live="polite"></div><div class="chips own" id="${k}own"></div>`}
+  el.innerHTML = `${fixed ? '' : `<div id="${k}tof"></div>`}
     <label for="${k}am">Amount${u ? ` (${e(u)})` : ''}</label><div class="inrow"><input id="${k}am" inputmode="decimal" autocomplete="off" enterkeyhint="go"><button type="button" class="alt sm" id="${k}all" aria-pressed="false">All</button></div>
     <p class="muted small amof" id="${k}of" aria-live="polite"></p>
     <div id="${k}feel"></div>
     <div class="row"><button type="button" id="${k}send">Next</button>${fixed ? `<button type="button" class="link" id="${k}no">Cancel</button>` : ''}</div>
     <p class="muted small hidden" id="${k}why"></p>`;
   const am = q('am'), allB = q('all'), next = q('send');
-  let target = null, turn = 0, wake = null, run = Promise.resolve(), only = null, mine = [];   // der Empfaenger
   let timer = null, job = null;   // die eben gebaute Zahlung: {key, at, run}
+  let to = null;                  // das Feld fuer den Empfaenger; steht er fest, keins
+  const target = () => to?.target() || null;
   let bad = '', badAt = '', fee = null;   // was am Betrag nicht stimmt, und bei welchem Guthaben
   const have = () => { const r = room(chain, type); return `${r.own} ${r.more}`; };
   const self = {}, here = () => el.isConnected && forms.get(el) === self;
   forms.set(el, self);
   fee = K.feeLine(q('feel'), { id: `${k}fee`, chain, value: d.fee, changed: (v) => { d.fee = v; soon(); } });
   K.numLine(am, u, { quiet: true });
-
-  // ---- der Empfaenger
-  function tell(f) {
-    const m = q('tom');
-    if (!f) return X.putHtml(m, '');
-    const say = f.warn || f.say || f.why || '';
-    X.putHtml(m, `${say || f.name ? `<p class="msg small ${f.warn ? 'wait' : f.address ? (f.name || f.fine ? 'ok' : 'muted') : f.bad ? 'err' : 'wait'}">${f.name && !f.warn ? `${e(f.name)} ✓ <span class="muted">${e(say)}</span>` : e(say)}</p>` : ''}
-      ${f.to?.length ? `<div class="row tight">${f.to.map((c) => `<button type="button" class="alt sm" data-go="${e(c)}">Pay on ${e(called(c))}</button>`).join('')}</div>` : ''}
-      ${f.ask && X.write(f.ask) ? '<div class="row tight"><button type="button" class="alt sm" data-ask>Ask for it</button></div>' : ''}`);
-    m.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => X.go({ chain: b.dataset.go, to: q('to').value.trim(), amount: d.all ? '' : am.value.trim() }); });
-    const ask = m.querySelector('[data-ask]');
-    if (ask) ask.onclick = () => X.write(f.ask)(`Hi, I would like to pay you in ${called(chain)}. Please link your address to your name: open your wallet and press “Link now” under Names.`);
-    if (f.name && f.on === 'Kotia') twins(chain, f.name).then((t) => { if (!t || target !== f || !here()) return; m.insertAdjacentHTML('beforeend', `<p class="msg wait small">${e(t)}</p>`); m._html = null; }).catch(() => {});
-  }
-  function check(wait = 350) {
-    const t = q('to').value.trim(), n = ++turn;
-    target = null; wake?.();
-    chips(); soon();
-    if (!t) { only = null; run = Promise.resolve(); return tell(null); }
-    run = new Promise((ok) => { wake = ok; setTimeout(ok, wait); }).then(X.loadParams).then(() => (n === turn ? find(chain, type, read(t, only)) : null)).catch((err) => ({ why: err.message, bad: true }))
-      .then((f) => { if (n !== turn || !here()) return; target = f; tell(f); soon(); });
-  }
-  /** Der Empfaenger, sobald er geprueft ist */
-  const found = async () => { for (let r; r !== run;) { r = run; await r; } return target; };
-  function typed() {
-    const to = q('to'), r = read(to.value);
-    if (r.link && r.kind) {   // ein Zahlungs-Link: Adresse und Betrag kommen an ihre Plaetze
-      to.value = r.t; only = r.only;
-      if (r.amount) { d.all = false; d.amount = r.amount; showAmount(); }
-    } else only = null;
-    setTo(chain, to.value);
-    check();
-  }
-  function chips() {
-    const v = q('to').value.trim().toLowerCase(), l = [], add = (t, to) => { if (to && !l.some((x) => x.to.toLowerCase() === to.toLowerCase())) l.push({ t, to }); };
-    H.recent(chain, 3).forEach((x) => add(x.name || X.nameOf(x.addr) || short(x.addr), x.to));
-    mine.forEach((x) => add(x.t, x.address));
-    X.people(chain).forEach((x) => { if (l.length < 8) add(x.t, x.to); });
-    const paste = !!navigator.clipboard?.readText;
-    X.putHtml(q('own'), `${l.map((x) => `<button type="button" data-to="${e(x.to)}" title="${e(x.to)}"${x.to.toLowerCase() === v ? ' class="on"' : ''}>${e(x.t)}</button>`).join('')}${paste ? '<button type="button" data-paste>Paste</button>' : ''}`);
-    q('own').querySelectorAll('[data-to]').forEach((b) => { b.onclick = () => { K.put(q('to'), b.dataset.to); if (!am.value) am.focus(); }; });
-    const p = q('own').querySelector('[data-paste]');
-    if (p) p.onclick = async () => {
-      let t = '';
-      try { t = (await navigator.clipboard.readText()).trim().slice(0, 500); } catch { /* der Browser erlaubt es nicht */ }
-      if (t) K.put(q('to'), t); else { q('to').focus(); tell({ why: 'Nothing to paste. Copy a name or an address first.' }); }
-    };
-  }
 
   // ---- der Betrag
   function showAmount() {
@@ -343,17 +360,17 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
 
   // ---- bauen
   function order() {
-    const to = fixed || target;
-    return { chain, type, who, to: to.address, mweb: !!to.mweb, all: d.all, want: amount(), rate: fee.rate(), from: X.addrs(chain)?.[type] || '', also: d.all || type === 'mweb' ? [] : others(chain, type) };
+    const whom = fixed || target();
+    return { chain, type, who, to: whom.address, mweb: !!whom.mweb, all: d.all, want: amount(), rate: fee.rate(), from: X.addrs(chain)?.[type] || '', also: d.all || type === 'mweb' ? [] : others(chain, type) };
   }
   const keyOf = (o) => { const r = room(chain, type); return JSON.stringify([o.to, o.all, String(o.want), o.rate, o.from, o.also, String(r.own), String(r.more)]); };
   function soon() {
     clearTimeout(timer);
-    if (!(fixed || target?.address) || (!d.all && !am.value.trim())) fee?.quote('');
+    if (!(fixed || target()?.address) || (!d.all && !am.value.trim())) fee?.quote('');
     timer = setTimeout(quote, 700);
   }
   async function quote() {
-    if (!here() || X.working() || !(fixed || target?.address) || !room(chain, type).can) return;
+    if (!here() || X.working() || !(fixed || target()?.address) || !room(chain, type).can) return;
     let o;
     try { o = order(); } catch { return fee.quote(''); }
     const key = keyOf(o), r = room(chain, type);
@@ -370,25 +387,25 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
 
   // ---- fragen und senden
   function ask(p, level) {
-    const all = p.all ? 'all: ' : '', from = p.used?.length ? p.used : [], names = from.map((x) => `${X.typeName(x.kind)} ${amt(x.sats)} ${u}`);
-    const whom = fixed ? fixed.label : target.name || X.nameOf(p.to) || short(p.to);
+    const t = target(), all = p.all ? 'all: ' : '', from = p.used?.length ? p.used : [], names = from.map((x) => `${X.typeName(x.kind)} ${amt(x.sats)} ${u}`);
+    const whom = fixed ? fixed.label : t.name || X.nameOf(p.to) || short(p.to);
     const late = room(chain, type).waits, stay = [p.all && late > 0n ? `${amt(late)} ${u} that wait for the ${K.nextBlock(chain)}` : '', p.left ? `${p.left} small coins (too many for one transaction)` : '', p.heldCoins ? `${amt(p.held)} ${u} in ${p.heldCoins} coin${p.heldCoins === 1 ? '' : 's'} with ${p.heldWhat || 'an inscription'}` : '', p.unchecked ? `${p.unchecked} coin${p.unchecked === 1 ? '' : 's'} not checked for inscriptions yet` : ''].filter(Boolean).join(', ');
     return K.card(box, fixed ? `Move ${all}${amt(p.amount)} ${u} ${fixed.mweb ? 'to MWEB' : 'out of MWEB'}?` : `Send ${all}${amt(p.amount)} ${u} to ${whom}?`,
-      [['To', fixed ? fixed.label : target.name ? `${target.name} (name on ${target.on})` : p.to], ['Amount', `${amt(p.amount)} ${u}`], ['Fee', `${amt(p.fee)} ${u}`], ['Total', `${amt(p.total)} ${u}`], ['Chain', called(chain)],
+      [['To', fixed ? fixed.label : t.name ? `${t.name} (name on ${t.on})` : p.to], ['Amount', `${amt(p.amount)} ${u}`], ['Fee', `${amt(p.fee)} ${u}`], ['Total', `${amt(p.total)} ${u}`], ['Chain', called(chain)],
         ...(X.many() ? [['From', `Account ${who.n + 1}`]] : []), ...(p.pegout ? [['Can be spent', `after ${K.blocks(6, chain)}`]] : []), ...(p.all && stay ? [['Stays here', stay]] : [])],
       'Sign and send', { chain, fee: { rate: p.rate, level },
-        warn: [target?.warn || '', from.length > 1 ? `This takes coins from ${from.length === 2 ? 'two' : from.length} of your addresses (${names.join(', ')}). Everyone can then see that they belong together.`
+        warn: [t?.warn || '', from.length > 1 ? `This takes coins from ${from.length === 2 ? 'two' : from.length} of your addresses (${names.join(', ')}). Everyone can then see that they belong together.`
           : from.length && from[0].address !== p.from ? `There is nothing to spend on ${X.typeName(type)}, so the coins come from your ${X.typeName(from[0].kind)} address.${p.rest ? ` The change goes to ${X.typeName(type)}: others can then see that both belong together.` : ''}` : ''].filter(Boolean),
-        details: [...(target?.name || fixed ? [['Address', p.to]] : []), ...(target?.old ? [['You entered', target.old]] : []),
+        details: [...(t?.name || fixed ? [['Address', p.to]] : []), ...(t?.old ? [['You entered', t.old]] : []),
           ...(type === 'mweb' ? [['From', 'your MWEB coins']] : from.map((x) => [`From${from.length > 1 ? ` (${X.typeName(x.kind)})` : ''}`, `${x.address}${from.length > 1 ? '' : on && ` (${X.typeName(x.kind)})`}`])),
           ...(p.part ? [['Of the fee', `${amt(p.part.fee)} ${u} for MWEB`]] : []), ...(p.vsize ? [['Size', `${p.vsize} vByte at ${p.rate} sat/vByte`]] : [['Fee rate', `${p.rate} sat/vByte`]]),
           ...(p.keeps?.length ? [['Goes back', p.keeps.map((x) => `${amt(x.sats)} ${u} to ${x.address}`).join(', ')]] : []), ...(!p.all && p.heldCoins ? [['Held back', stay]] : [])] });
   }
   /** Was in der Activity steht */
   async function entry(p) {
-    const n = await X.whose(chain, p.to).catch(() => null), same = n === who.n;
+    const n = await X.whose(chain, p.to).catch(() => null), same = n === who.n, name = target()?.name;
     const kind = same ? (p.mweb && type !== 'mweb' ? 'mweb' : type === 'mweb' && !p.mweb ? 'mwebout' : 'self') : 'out';
-    return { kind, n: who.n, to: target?.name || p.to, name: target?.name || (n !== null && !same ? `Account ${n + 1}` : X.nameOf(p.to)), addr: p.to, from: p.from || '', sats: Number(p.amount), fee: Number(p.fee) };
+    return { kind, n: who.n, to: name || p.to, name: name || (n !== null && !same ? `Account ${n + 1}` : X.nameOf(p.to)), addr: p.to, from: p.from || '', sats: Number(p.amount), fee: Number(p.fee) };
   }
   async function pay() {
     const say = (t, c = 'err') => X.msg(box, t, c);
@@ -399,9 +416,8 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
     try {
       if (!await X.unlock(box)) return;
       if (!fixed) {
-        if (target?.name) check(0);   // der Name kann inzwischen woandershin fuehren (hoechstens eine Minute alt)
-        await found();
-        if (!target?.address) { if (!q('to').value.trim()) tell({ why: 'Who gets the coins? Enter a name or an address.', bad: true }); q('to').focus(); return; }
+        if (target()?.name) to.check(0);   // der Name kann inzwischen woandershin fuehren (hoechstens eine Minute alt)
+        if (!(await to.found())?.address) return to.missing('Who gets the coins? Enter a name or an address.');
       }
       let o;
       try { fee.rate(); } catch (err) { fee.open(); return say(err.message); }
@@ -417,9 +433,9 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
         if (!ok) { say('Cancelled.', 'muted'); return; }
         if (ok.rate) { o.rate = ok.rate; if (here()) K.put(q('fee'), String(ok.rate)); continue; }
         job = null; sending = true;
-        const log = await entry(p), r = await p.send(say, log);
+        const whom = target()?.name || X.nameOf(p.to) || short(p.to), log = await entry(p), r = await p.send(say, log);
         say('', 'muted');
-        X.toast(`${r.found ? 'It went out' : fixed ? 'Moving' : 'Sent'}: ${amt(p.amount)} ${u} ${fixed ? (fixed.mweb ? 'to MWEB' : 'out of MWEB') : `to ${target.name || X.nameOf(p.to) || short(p.to)}`}. ${K.arrival(p.rate, fee.level())}`);
+        X.toast(`${r.found ? 'It went out' : fixed ? 'Moving' : 'Sent'}: ${amt(p.amount)} ${u} ${fixed ? (fixed.mweb ? 'to MWEB' : 'out of MWEB') : `to ${whom}`}. ${K.arrival(p.rate, fee.level())}`);
         Object.assign(d, { to: '', amount: '', all: false, fee: '' });
         if (!fixed) someone = '';
         X.sent();
@@ -445,13 +461,9 @@ function form(el, { k, chain, type, d, box, fixed = null, done }) {
   enter(am, pay);
   showAmount(); state();
   if (fixed) q('no').onclick = () => done(false);
-  else {
-    q('to').value = draftTo(chain);
-    q('to').oninput = typed;
-    enter(q('to'), () => (am.value || d.all ? pay() : am.focus()));
-    if (q('to').value) typed(); else chips();
-    X.accounts(chain, type, (l) => { if (!here()) return; mine = l; chips(); if (target?.fine && !target.name) check(0); });
-  }
+  else to = toField(q('tof'), { k, chain, type, value: draftTo(chain), hint: `${chain === ARC || (tagged(chain) && X.isArc()) ? '@name' : 'name.tld'} or address`, here, seek: (r) => find(chain, type, r),
+    typed: (v) => setTo(chain, v), changed: soon, linked: (v) => { d.all = false; d.amount = v; showAmount(); }, picked: () => { if (!am.value) am.focus(); },
+    next: () => (am.value || d.all ? pay() : am.focus()), go: (x) => X.go({ ...x, amount: d.all ? '' : am.value.trim() }) });
 }
 /** Rechts unter "Send"; neu gezeichnet wird nur, wenn es um eine andere Adresse geht */
 export function sendForm(el, again = false) {
