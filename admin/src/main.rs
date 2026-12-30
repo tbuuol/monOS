@@ -171,15 +171,20 @@ fn varint(n: usize) -> Vec<u8> {
 }
 /// Core "verifymessage": stimmt die base64-Signatur ueber `message` zur Adresse?
 fn verify_message(sig_b64: &str, message: &str, address: &str) -> bool {
-    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()) else { return false };
+    // dieselbe Schluessel-Kennung, gleich in welcher Chain-Schreibweise die Adresse kommt (ein Schluessel, eine Person)
+    signer(sig_b64, message).is_some_and(|h| home::key_hash(address) == Some(h))
+}
+
+/// Die Kennung (hash160) des Schluessels, der `message` unterschrieben hat
+fn signer(sig_b64: &str, message: &str) -> Option<[u8; 20]> {
+    let raw = base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()).ok()?;
     if raw.len() != 65 || raw[0] < 27 || raw[0] > 34 {
-        return false;
+        return None;
     }
     let head = raw[0] - 27;
     let compressed = head >= 4;
-    let Some(recid) = RecoveryId::from_byte(head & 3) else { return false };
-    let Ok(mut sig) = Signature::from_slice(&raw[1..65]) else { return false };
-    let mut recid = recid;
+    let mut recid = RecoveryId::from_byte(head & 3)?;
+    let mut sig = Signature::from_slice(&raw[1..65]).ok()?;
     if let Some(n) = sig.normalize_s() {
         sig = n;
         recid = RecoveryId::new(!recid.is_y_odd(), recid.is_x_reduced());
@@ -188,10 +193,8 @@ fn verify_message(sig_b64: &str, message: &str, address: &str) -> bool {
     m.extend_from_slice(sig_magic().as_bytes());
     m.extend(varint(message.len()));
     m.extend_from_slice(message.as_bytes());
-    let Ok(key) = VerifyingKey::recover_from_prehash(&dsha(&m), &sig, recid) else { return false };
-    let pt = key.to_encoded_point(compressed);
-    // dieselbe Schluessel-Kennung, gleich in welcher Chain-Schreibweise die Adresse kommt (ein Schluessel, eine Person)
-    home::key_hash(address) == Some(hash160(pt.as_bytes()))
+    let key = VerifyingKey::recover_from_prehash(&dsha(&m), &sig, recid).ok()?;
+    Some(hash160(key.to_encoded_point(compressed).as_bytes()))
 }
 
 // ------------------------------------------------------------------ @name-Regeln (tags.py)
@@ -762,6 +765,7 @@ fn route(app: &App, method: &str, url: &str, body: &Value) -> Resp {
         ("POST", "/apps") => set_apps(app, body),
         ("GET", "/miner") => (200, miner::status(&app.cfg.state)),
         ("POST", "/miner") => set_miner(app, body),
+        ("GET", "/faucet") => (200, faucet::overview(app)),
         _ => err(404, "unbekannt"),
     }
 }

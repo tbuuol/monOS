@@ -46,6 +46,11 @@ fn down(e: String) -> (u16, String) {
     (503, e)
 }
 
+/// Der @name, den eine ARCADE-Adresse jetzt haelt (swaps.rs); None auch, wenn der Ledger gerade schweigt
+pub(crate) fn tag_at(addr: &str) -> Option<String> {
+    names(look::height(NET)?).ok()?.get(addr).cloned()
+}
+
 /// (Hoehe, Kennung der Liste, Liste)
 type Keys = (u32, String, Value);
 
