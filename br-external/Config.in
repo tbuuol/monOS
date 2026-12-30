@@ -10,5 +10,6 @@ config BR2_MONOS_RELEASE
 
 
 source "$BR2_EXTERNAL_MONOS_PATH/package/meshd/Config.in"
+source "$BR2_EXTERNAL_MONOS_PATH/package/monos-desk/Config.in"
 
 endmenu

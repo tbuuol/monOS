@@ -1,0 +1,41 @@
+#!/bin/sh
+# Der Bildschirm der Box (S99status): haelt den Desktop monos-desk am Laufen (Nutzer 2026-12-30). Die alte Statusseite
+# (status-screen, nur Text) springt ein, wenn es keinen passenden Bildschirm gibt, nach einem Absturz fuer 30 s und
+# nach drei Abstuerzen kurz hintereinander ganz. Abschalten: Datei /state/desk/disabled (dann nur die Statusseite).
+. /usr/lib/monos/common.sh
+BIN=${DESK_BIN:-/usr/sbin/monos-desk}
+HOSTKEY=/etc/dropbear/dropbear_ed25519_host_key
+child=""
+halt() { [ -n "$child" ] && { kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; }; exit 0; }
+trap halt TERM INT
+
+# Host-Key gleich erzeugen (sonst erst bei der ersten SSH-Verbindung), damit der Fingerabdruck schon vorher zu sehen ist
+if [ ! -f "$HOSTKEY" ] && [ -d "${HOSTKEY%/*}" ]; then
+	dropbearkey -t ed25519 -f "$HOSTKEY.new" >/dev/null 2>&1 && mv "$HOSTKEY.new" "$HOSTKEY"
+fi
+
+seite() { # die Statusseite, fuer $1 Sekunden oder (ohne Zahl) fuer immer
+	/usr/lib/monos/status-screen &
+	child=$!
+	if [ -n "$1" ]; then sleep "$1" & wait $!; kill "$child" 2>/dev/null; fi
+	wait "$child" 2>/dev/null
+	child=""
+}
+
+[ -f /state/desk/disabled ] || [ ! -x "$BIN" ] && { seite; exit 0; }
+n=0
+while :; do
+	t=$(uptime_s)
+	"$BIN" 2>/run/desk.err &
+	child=$!
+	wait "$child"; r=$?
+	child=""
+	logger -t desk "monos-desk beendet ($r): $(tail -n 1 /run/desk.err)"
+	"$BIN" --text 2>/dev/null
+	[ $r = 3 ] && { seite; exit 0; }
+	# lief er laenger als 10 min, zaehlt es neu
+	[ $(($(uptime_s) - t)) -gt 600 ] && n=0
+	n=$((n + 1))
+	[ $n -ge 3 ] && { logger -t desk "dreimal abgestuerzt, ab jetzt die Statusseite"; seite; exit 0; }
+	seite 30
+done

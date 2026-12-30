@@ -18,3 +18,4 @@ __pycache__/
 admin/target/
 arcnode/target/
 ledger/target/
+desk/target/

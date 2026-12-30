@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="de">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>monOS · Arcade einrichten</title>
+<title>monOS · Set up the arcade</title>
 <style>
 :root { --bg:#04121c; --panel:#0a2233; --line:#1d4560; --text:#d8f3ff; --muted:#7fa6bd; --pri:#4fd8ff; --acc:#ffb547; --ok:#54f2a6; --warn:#ff6b5a;
   --mono:ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; }
@@ -32,7 +32,7 @@ button.alt { background:transparent; color:var(--pri); border:1px solid var(--pr
 button:disabled { opacity:.45; cursor:not-allowed; }
 .addr { font-family:var(--mono); word-break:break-all; background:#06192a; border:1px dashed var(--pri); border-radius:8px; padding:8px 10px; }
 .msg { margin-top:10px; font-size:.9rem; } .msg.err { color:var(--warn); } .msg.ok { color:var(--ok); } .msg.wait { color:var(--acc); }
-.kv { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; font-size:.9rem; } .kv b { color:var(--muted); font-weight:500; } .kv span { font-family:var(--mono); word-break:break-all; }
+.kv { display:grid; grid-template-columns:fit-content(38%) 1fr; gap:4px 14px; font-size:.9rem; } .kv b { color:var(--muted); font-weight:500; } .kv span { font-family:var(--mono); word-break:break-all; }
 .big { font-size:1.6rem; font-weight:700; color:var(--ok); }
 .warnbox { border-color:var(--acc); } .warnbox h2 { color:var(--acc); }
 .bar { height:6px; background:var(--line); border-radius:9px; overflow:hidden; margin:6px 0; } .bar i { display:block; height:100%; background:var(--pri); }
@@ -50,18 +50,21 @@ button:disabled { opacity:.45; cursor:not-allowed; }
 .sw input:disabled + span { opacity:.35; cursor:not-allowed; } .sw input:focus-visible + span { outline:2px solid var(--pri); }
 .pill { display:inline-block; font-size:.75rem; padding:1px 8px; border-radius:9px; border:1px solid var(--line); margin-left:6px; color:var(--muted); font-weight:500; }
 .pill.on { border-color:var(--ok); color:var(--ok); }
+.top { display:flex; gap:12px; align-items:flex-start; justify-content:space-between; }
+#lang { background:#06192a; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 8px; font:inherit; font-size:.88rem; cursor:pointer; flex:none; }
+#lang:focus-visible { outline:2px solid var(--pri); border-color:transparent; }
 </style>
 </head>
 <body>
 <main>
-  <h1>monOS · <em>Arcade einrichten</em></h1>
-  <p class="lead">Dein Admin-Konto, dein @name, und die anderen Arcades sehen, wer diese Arcade betreibt.</p>
-  <ol class="steps" id="steps"><li>1 · Admin-Konto</li><li>2 · Guthaben</li><li>3 · @name</li><li>4 · Fertig</li></ol>
-  <nav class="tabs" id="tabs" hidden><button data-tab="setup">Arcade</button><button data-tab="chains">Chains</button><button data-tab="apps">Apps</button><button data-tab="miner">Miner</button><button data-tab="faucet">Faucet</button></nav>
+  <div class="top"><h1>monOS · <em data-t="Arcade einrichten">Set up the arcade</em></h1><select id="lang" aria-label="Language"></select></div>
+  <p class="lead" data-t="Dein Admin-Konto, dein @name, und die anderen Arcades sehen, wer diese Arcade betreibt.">Your admin account, your @name, and the other arcades see who runs this arcade.</p>
+  <ol class="steps" id="steps"><li data-t="1 · Admin-Konto">1 · Admin account</li><li data-t="2 · Guthaben">2 · Balance</li><li data-t="3 · @name">3 · @name</li><li data-t="4 · Fertig">4 · Done</li></ol>
+  <nav class="tabs" id="tabs" hidden><button data-tab="setup" data-t="Arcade">Arcade</button><button data-tab="chains" data-t="Chains">Chains</button><button data-tab="apps" data-t="Apps">Apps</button><button data-tab="miner" data-t="Miner">Miner</button><button data-tab="faucet" data-t="Faucet">Faucet</button></nav>
   <div id="arcban"></div>
-  <div id="view"><div class="box"><p class="muted">Lade …</p></div></div>
+  <div id="view"><div class="box"><p class="muted" data-t="Lade …">Loading …</p></div></div>
   <p class="muted" id="foot"></p>
 </main>
-<script type="module" src="app.js?v=dyn6"></script>
+<script type="module" src="app.js?v=dyn8"></script>
 </body>
 </html>

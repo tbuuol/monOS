@@ -305,6 +305,7 @@ tests/reboot-soak.sh     # Neustart-Dauerlauf mit Diagnose (QMP-Abfrage bei Hän
   Rootfs-Overlay, Post-Build/Post-Image-Skripte
 - `tests/` – Tests in QEMU (`lib.sh`: gemeinsame Hilfsfunktionen)
 - `tools/` – `sign-update.sh` (Update-Paket signieren), `live-vm.sh` (dauerhafte Live-VM)
+- `desk/` – Desktop am Bildschirm der Box, nur mit der Tastatur ([docs/desktop.md](docs/desktop.md))
 - `meshd/` – Mesh-Dienst in Rust (Arcade-Mesh-Protokoll, [docs/mesh-protocol.md](docs/mesh-protocol.md)):
   `meshd run` (Dauerbetrieb, im Image als Dienst `S60meshd`), `meshd status`, `meshd probe host:port|wss://… …`
 - `docs/` – Spezifikationen

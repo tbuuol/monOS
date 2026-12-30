@@ -429,13 +429,79 @@ pub fn shared_settings() -> BTreeMap<String, bool> {
     st().lock().unwrap().share.clone()
 }
 
+/// Wer chains.json aendert (Formular der Admin-Seite, Desktop), aendert sie allein
+static WRITING: Mutex<()> = Mutex::new(());
+
+fn read_settings(path: &std::path::Path) -> Value {
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).filter(Value::is_object).unwrap_or(json!({}))
+}
+
+fn save_settings(path: &std::path::Path, v: &Value) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = path.with_extension("new");
+    std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap()).map_err(|e| e.to_string())?;
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// So alt darf eine Bitte des Desktops hoechstens sein: eine liegen gebliebene dreht nie spaeter etwas zurueck
+const DESK_FRESH: u64 = 60;
+
+/// Der Desktop am Bildschirm der Box (monos-desk) schaltet das Leihen ohne Signatur (Nutzer 2026-12-30: "Ketten so bauen"):
+/// sein Helfer legt als root {"doge": true} ab, wartet, bis borrow.json es zeigt, und raeumt die Datei weg. Es gilt nur
+/// eine frische, gewoehnliche Datei von `owner`, die sonst niemand schreiben darf, und nur fuer die Netze in WANTED.
+fn desk_wish(path: &std::path::Path, owner: u32, now: u64) -> Option<Vec<(&'static str, bool)>> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    if !m.is_file() || m.uid() != owner || m.mode() & 0o022 != 0 || m.len() > 1024 || (m.mtime() as u64).abs_diff(now) > DESK_FRESH {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let w: Vec<_> = crate::borrow::WANTED.iter().filter_map(|n| v[*n].as_bool().map(|b| (*n, b))).collect();
+    (!w.is_empty()).then_some(w)
+}
+
+/// true: etwas hat sich geaendert und ist gespeichert
+fn desk_apply(path: &std::path::Path, wish: &[(&str, bool)]) -> Result<bool, String> {
+    let _w = WRITING.lock().unwrap();
+    let mut v = read_settings(path);
+    let mut b = v["borrow"].as_object().cloned().unwrap_or_default();
+    let mut changed = false;
+    for (n, on) in wish {
+        if b.get(*n).and_then(Value::as_bool).unwrap_or(false) != *on {
+            b.insert((*n).into(), json!(on));
+            changed = true;
+        }
+    }
+    if changed {
+        v["borrow"] = Value::Object(b);
+        save_settings(path, &v)?;
+    }
+    Ok(changed)
+}
+
+fn desk_loop(app: Arc<App>) {
+    let file = std::path::PathBuf::from(crate::env("ADMIN_DESK_BORROW", "/run/monos/desk-borrow"));
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let Some(w) = desk_wish(&file, 0, now()) else { continue };
+        match desk_apply(&settings_path(&app), &w) {
+            Ok(false) => {}
+            Ok(true) => {
+                load(&app);
+                wake();
+                log(&format!("leihen: am Bildschirm der Box geschaltet: {w:?}"));
+            }
+            Err(e) => log(&format!("leihen: Desktop: {e}")),
+        }
+    }
+}
+
 /// Neue Freigaben (nur bekannte Chains), gespeichert; das Angebot folgt beim naechsten Blick (hoechstens OFFER_EVERY)
 pub fn set_settings(app: &App, share: &Map<String, Value>, borrow: &Map<String, Value>, payto: &Map<String, Value>) -> Result<(), String> {
     let path = settings_path(app);
-    let mut v: Value = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
-    if !v.is_object() {
-        v = json!({});
-    }
+    let writing = WRITING.lock().unwrap();
+    let mut v = read_settings(&path);
     // die Chains, die gerade laufen, wie geschickt (signiert); gespeicherte anderer Chains (Knoten gerade weg) bleiben
     let cur = chains();
     let mut new: Map<String, Value> = v["share"].as_object().cloned().unwrap_or_default();
@@ -462,13 +528,8 @@ pub fn set_settings(app: &App, share: &Map<String, Value>, borrow: &Map<String, 
         }
     }
     v["payto"] = Value::Object(pt);
-    let tmp = path.with_extension("new");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap()).map_err(|e| e.to_string())?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    save_settings(&path, &v)?;
+    drop(writing);
     load(app);
     wake();
     Ok(())
@@ -619,6 +680,10 @@ pub fn run(app: Arc<App>) {
     std::thread::spawn(offer_loop);
     std::thread::spawn(pool_loop);
     std::thread::spawn(crate::borrow::tips_loop);
+    {
+        let app = app.clone();
+        std::thread::spawn(move || desk_loop(app));
+    }
     loop {
         let path = std::env::var("ADMIN_MESHD_EXT").unwrap_or_else(|_| "/run/meshd/ext.sock".into());
         match UnixStream::connect(&path) {
@@ -1013,6 +1078,43 @@ pub fn peers() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Die Bitte des Desktops: nur frisch, nur vom Richtigen, nur ohne fremde Schreibrechte, nur Netze zum Leihen
+    #[test]
+    fn the_desktop_switches_borrowing_and_nothing_else() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = std::env::temp_dir().join(format!("desk-borrow-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (f, c) = (d.join("wish"), d.join("chains.json"));
+        let put = |t: &str, mode: u32| {
+            std::fs::write(&f, t).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        assert_eq!(desk_wish(&f, 0, now()), None);
+        put(r#"{"doge": false, "arctest": true, "kot": true, "share": {"kot": true}, "main": "x"}"#, 0o644);
+        let me = std::fs::metadata(&f).unwrap().uid();
+        let w = desk_wish(&f, me, now()).unwrap();
+        assert_eq!(w, vec![("doge", false), ("arctest", true)]);
+        assert_eq!(desk_wish(&f, me + 1, now()), None, "von jemand anderem");
+        assert_eq!(desk_wish(&f, me, now() + DESK_FRESH + 5), None, "liegen geblieben");
+        put(r#"{"doge": false}"#, 0o666);
+        assert_eq!(desk_wish(&f, me, now()), None, "jeder kann sie schreiben");
+        for t in ["", "[]", "{}", r#"{"kot": true}"#] {
+            put(t, 0o644);
+            assert_eq!(desk_wish(&f, me, now()), None, "{t}");
+        }
+        put(r#"{"doge": false}"#, 0o644);
+        let l = d.join("link");
+        std::os::unix::fs::symlink(&f, &l).unwrap();
+        assert_eq!(desk_wish(&l, me, now()), None, "Verweis");
+        // alles andere in chains.json bleibt
+        std::fs::write(&c, r#"{"share": {"kot": true}, "borrow": {"doge": true, "main": true}, "payto": {"kot": "K"}}"#).unwrap();
+        assert_eq!(desk_apply(&c, &w), Ok(true));
+        assert_eq!(read_settings(&c), json!({"share": {"kot": true}, "borrow": {"doge": false, "main": true, "arctest": true}, "payto": {"kot": "K"}}));
+        assert_eq!(std::fs::metadata(&c).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(desk_apply(&c, &w), Ok(false));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn swap_claims_and_refunds_are_not_counted() {

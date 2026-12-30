@@ -1,0 +1,7 @@
+config BR2_PACKAGE_MONOS_DESK
+	bool "monos-desk"
+	depends on BR2_PACKAGE_HOST_RUSTC_TARGET_ARCH_SUPPORTS
+	select BR2_PACKAGE_HOST_RUSTC
+	help
+	  Der schlichte Desktop am Bildschirm der Box, alles mit der Tastatur
+	  (docs/desktop.md).

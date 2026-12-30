@@ -1,0 +1,11 @@
+#!/bin/sh
+# desk-aus reboot|poweroff: erst alle Dienste mit Daten sauber beenden, dann neu starten oder ausschalten
+# (monos-desk, Bereich System). Dieselbe Reihenfolge wie bei den Neustarts fuer OS-Updates.
+case "$1" in reboot|poweroff) ;; *) echo "Aufruf: desk-aus reboot|poweroff" >&2; exit 2;; esac
+. /usr/lib/monos/common.sh
+audit "desk-$1" "am Bildschirm"
+for s in S69mergemine S67admin S66kotfaucet S66omniexplorer S66ordexplorer S66mbexplorer S65arcledger S62arcnode S66lentd S68lwq S64chaind; do
+	[ -x /etc/init.d/$s ] && /etc/init.d/$s stop
+done
+sync
+exec "$1"

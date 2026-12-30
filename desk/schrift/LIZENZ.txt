@@ -1,0 +1,9 @@
+ShareTechMono.ttf: Share Tech Mono, Copyright (c) 2012, Carrois Type Design, Ralph du Carrois
+(post@carrois.com www.carrois.com), with Reserved Font Name 'Share'.
+Licensed under the SIL Open Font License, Version 1.1: https://openfontlicense.org
+Dieselbe Schrift wie auf der Arcade-Seite (admin/web/arcade/fonts), nur als TTF statt WOFF2 verpackt.
+
+Kyrillisch.ttf: Auszug aus Iosevka, Copyright (c) 2015-2026, Renzhi Li (aka. Belleve Invis, belleve@typeof.net),
+SIL Open Font License 1.1.
+Chinesisch.otf: Auszug aus Noto Sans CJK SC, Copyright 2014-2021 Adobe (http://www.adobe.com/), SIL Open Font License 1.1.
+Beide Auszuege baut schrift/bauen.sh.
