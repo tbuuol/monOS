@@ -19,7 +19,7 @@ let S = null;          // letzter Status der Box
 let acct = null;       // entsperrtes Konto (nur im Speicher dieses Tabs)
 let draft = null;      // neue Woerter waehrend der Einrichtung
 let timer = null;
-let tab = 'setup';     // Reiter: setup (Arcade), chains, apps, miner
+let tab = 'setup';     // Reiter: setup (Arcade), chains, apps, miner, faucet
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const pep = (s) => (Number(s || 0) / 1e8).toLocaleString('de-DE', { maximumFractionDigits: 8 });
@@ -79,6 +79,7 @@ function render() {
   if (me && tab === 'chains') return chainsView();
   if (me && tab === 'apps') return appsView();
   if (me && tab === 'miner') return minerView();
+  if (me && tab === 'faucet') return faucetView();
   if (!S.operator) return draft ? confirmWords() : start();
   if (!acct) return unlock();
   if (acct.address !== S.operator.address) {
@@ -491,6 +492,40 @@ async function minerView(quiet) {
   };
   clearInterval(timer);
   timer = setInterval(() => { if (tab === 'miner' && !document.querySelector('.msg.wait')) minerView(true); }, 10000);
+}
+
+// ------------------------------------------------------------------ Reiter: Faucet (Adressen und Kontostaende)
+/** Betrag in ganzen Coins, hoechstens 8 Stellen, ohne Nullen am Ende */
+const coins = (v) => (v / 1e8).toLocaleString('de-DE', { maximumFractionDigits: 8 });
+async function faucetView(quiet) {
+  if (!quiet) view.innerHTML = '<div class="box"><p class="muted">Lade …</p></div>';
+  let a;
+  try { a = await api('/faucet'); } catch (e) { if (tab === 'faucet') view.innerHTML = `<div class="box"><p class="msg err">${esc(e.message)}</p></div>`; return; }
+  if (tab !== 'faucet') return;
+  const pot = (p) => {
+    const head = (r) => `<h2>${esc(p.name)} <span class="pill">${esc(p.unit)}</span></h2>${r}`;
+    if (!p.address) return `<div class="box">${head(`<p class="msg err">${esc(p.off ? 'Noch nicht eingerichtet: für diesen Coin gibt es keinen Schlüssel.' : p.error)}</p>`)}</div>`;
+    const known = p.balance != null, n = known ? Math.floor(p.balance / p.claim) : 0;
+    const fill = p.most ? `Füllt sich jeden Tag um 0:00 UTC auf: bis zu ${coins(p.a_day)} ${esc(p.unit)} aus dem Staking, nie über ${coins(p.most)}.` : 'Füllt sich nicht von selbst: Schick Coins an diese Adresse.';
+    return `<div class="box">${head('')}
+      <p class="big">${known ? `${coins(p.balance)} ${esc(p.unit)}` : '–'}</p>
+      ${known ? `<p class="${n ? 'muted' : 'msg err'}">${n ? `Reicht für ${nf(n)} Auszahlung${n === 1 ? '' : 'en'} zu ${coins(p.claim)} ${esc(p.unit)}` : `Leer: Eine Auszahlung braucht ${coins(p.claim)} ${esc(p.unit)}`} · ${nf(p.claims)} in den letzten 24 Stunden</p>`
+        : '<p class="msg err">Der Knoten antwortet gerade nicht, der Stand ist unbekannt.</p>'}
+      ${p.waiting ? `<p class="msg wait">+${coins(p.waiting)} ${esc(p.unit)} noch nicht nutzbar (unterwegs, noch nicht reif oder mit Inscription)</p>` : ''}
+      <label>Adresse</label><div class="addr">${esc(p.address)}</div>
+      <div class="row"><button type="button" class="alt" data-copy="${esc(p.address)}">Adresse kopieren</button></div>
+      <p class="muted">${fill}</p></div>`;
+  };
+  const html = a.pots.map(pot).join('') + `<div class="box"><h2>ARCADE Testnet <span class="pill">tARC</span></h2>
+    <p>Hier zahlt nicht deine Arcade: Andere Arcades füllen die Adresse eines Nutzers auf ${coins(a.network.target)} tARC auf, wenn sie etwas übrig haben.</p>
+    <p class="muted">${nf(a.network.asks)} von höchstens ${nf(a.network.most)} Anfragen in den letzten 24 Stunden.</p></div>`;
+  if (view._faucet !== html || !view.querySelector('[data-copy]')) {   // eine markierte Adresse bleibt markiert, solange sich nichts aendert
+    view.innerHTML = html;
+    view._faucet = html;
+    view.querySelectorAll('[data-copy]').forEach((b) => { b.onclick = () => copy(b.dataset.copy).then(() => { b.textContent = 'Kopiert'; }, (e) => { b.textContent = e.message; }); });
+  }
+  clearInterval(timer);
+  timer = setInterval(() => { if (tab === 'faucet') faucetView(true); }, 30000);
 }
 
 refresh();

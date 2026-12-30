@@ -1,11 +1,13 @@
-// Atomic Swaps – HTLC zwischen tLTC, tBTC, Kotia (eigene Knoten) und Pepecoin (geliehen) (Plan v3,
-// /state/log/swap-plan-2026-12-08.md). Seit S4 (G3) stehen Angebot, Annahme und Rueckzug als MoonBrix-Befehle 24-26 auf
-// Kotia (OP_RETURN); die Box nennt nur die Felder, die Seite kodiert und sendet (app.js mbSend). Die Box haelt nie Schluessel oder Muenzen: sie baut Transaktionen, der Browser
+// Atomic Swaps – HTLC zwischen allen Ketten der Arcade, Test-Coins nur gegen Test-Coins, echte nur gegen echte (Plaene
+// /state/log/swap-plan-2026-12-08.md und swap-plan-2026-12-30.md). Es gibt zwei Orderbuecher, je Ebene eines (Nutzer 2026-12-30): in der
+// Kotia-Ebene MoonBrix-Befehle 24-26 (die Seite kodiert und sendet, app.js mbSend), in der Arcade-Ebene AnyData "SWAP" auf ARCADE (die Box
+// baut, die Seite vergleicht Byte fuer Byte, arc.js entry). Dass die angebotenen Coins einem gehoeren, zeigt eine Unterschrift nur der Box; auf
+// keiner Kette steht etwas davon. Laufende Swaps gehen aus beiden Ebenen weiter. Die Box haelt nie Schluessel oder Muenzen: sie baut Transaktionen, der Browser
 // rechnet Skript, Adresse, Betraege, Ausgaben und Zeitsperren SELBST nach und signiert erst dann.
 //
 // Schluessel je Swap aus den 12 Woertern (nichts im Browser-Speicher, Neuladen = gesperrt):
 //   m/24946'/1'/idx'  mit idx = die ersten 31 Bit von sha256(label)
-//   Maker: label "maker:<x>:<n>:<y>:<m>:<dmin>:<exp>" (alles steht im Angebot auf der Kette -> wiederherstellbar)
+//   Maker: label "maker:<x>:<n>:<y>:<m>:<dmin>:<exp>", auf ARCADE "maker:arctest:<x>:…" (alles steht im Angebot auf der Kette -> wiederherstellbar)
 //   Taker: label "taker:<offer txid>";  Secret S = HMAC-SHA256(Taker-Schluessel, offer txid), H = sha256(S)
 // Der Taker sperrt zuerst und haelt deshalb das Secret. Texte der Seite auf Englisch (Nutzer 2026-12-08).
 // Seit 2026-12-29 (Paket 7): das Fenster oeffnet mit den Angeboten, was fehlt, steht mit seinem Knopf darueber; anbieten braucht drei Felder, annehmen
@@ -17,12 +19,12 @@ import * as W from './wallet.js?v=19';
 import * as K from './kit.js?v=6';
 import * as PT from './parts.js?v=4';
 
-// Hilfen aus app.js (setup); fuer den Tausch besonders: mine() (mb_owner des Kontos), loadMine(), name() (der eigene Name), names() (einen holen), link(Kasten)
-// ("Link now"), linking() (es wartet auf seinen Block), freeCoins() (Faucet -> "0.1 KOT"), typeName
+// Hilfen aus app.js (setup); fuer den Tausch besonders: book() (das Orderbuch der offenen Ebene), toBook(b) (in seine Ebene wechseln), arc() (arc.js, nur in
+// der Arcade-Ebene), name() (der eigene Name dort), names() (einen holen), mine() (mb_owner des Kontos), loadMine(), freeCoins() (Faucet -> "0.1 KOT"), typeName
 let X = null;
 let ov = null;         // letzte Antwort von /api/swaps
 let maskTab = 'offers';
-const ACC = 'kot';
+const ACC = 'kot', ARC = 'arctest';   // zugleich die Namen der Orderbuecher: die Kette, auf der es steht
 const SEQ = 0xfffffffe;
 
 export function setup(ctx) { X = ctx; }
@@ -70,7 +72,7 @@ export function htlcScript(H, recv, refund, t) {
   return cat(Uint8Array.of(0x63, 0x82, 0x01, 0x20, 0x88, 0xa8), pushData(H), Uint8Array.of(0x88), pushData(recv), Uint8Array.of(0x67),
     lock, Uint8Array.of(0xb1, 0x75), pushData(refund), Uint8Array.of(0x68, 0xac));
 }
-const segwit = (net) => net === 'ltctest' || net === 'btctest';
+const segwit = (net) => ['ltctest', 'btctest', 'ltc', 'btc'].includes(net);
 const TIMED = (net) => net === 'kot';   // Kotia: jede Transaktion traegt eine Zeit, auch im Signatur-Hash
 export function outScript(net, script) {
   return segwit(net) ? cat(Uint8Array.of(0x00, 0x20), C.sha256(script)) : cat(Uint8Array.of(0xa9, 0x14), C.hash160(script), Uint8Array.of(0x87));
@@ -127,8 +129,8 @@ function swapKey(label) {
   const k = C.HDKey.fromMasterSeed(seed()).derive(`m/24946'/1'/${idx}'`);
   return { priv: k.privateKey, pub: k.publicKey, pubHex: hex(k.publicKey) };
 }
-const makerLabel = (x, n, y, m, dmin, exp) => `maker:${x}:${n}:${y}:${m}:${dmin}:${exp}`;
-const makerKey = (s) => swapKey(makerLabel(s.x, s.n, s.y, s.m, s.dmin, s.exp));
+const makerLabel = (b, x, n, y, m, dmin, exp) => `maker:${b === ARC ? `${ARC}:` : ''}${x}:${n}:${y}:${m}:${dmin}:${exp}`;
+const makerKey = (s) => swapKey(makerLabel(s.book, s.x, s.n, s.y, s.m, s.dmin, s.exp));
 const takerKey = (id) => swapKey(`taker:${id}`);
 const secretOf = (k, id) => hmac(k.priv, unhex(id));
 
@@ -145,8 +147,8 @@ const tB = (d) => (2 * d + 2) * 3600;
 const tA = (d) => d * 3600;
 const margin = (d) => Math.max(4 * 3600, d * 1800);
 // Ist t nicht die vereinbarte Sperrhoehe? Die Box rechnet mit Hoehe und Takt von jetzt, diese Seite mit denen von eben: 3 Bloecke
-// Spielraum, auf Kotia (der Takt aendert sich mit jedem Block um ein, zwei Sekunden) 5 % dazu, weit unter den 25 % Aufschlag
-const notAgreed = (net, t, h, secs) => Math.abs(t - h - blocksFor(net, secs)) > 3 + (net === ACC ? blocksFor(net, secs) / 20 : 0);
+// Spielraum, auf Kotia und ARCADE (der Takt aendert sich mit jedem Block um ein, zwei Sekunden) 5 % dazu, weit unter den 25 % Aufschlag
+const notAgreed = (net, t, h, secs) => Math.abs(t - h - blocksFor(net, secs)) > 3 + (net === ACC || net === ARC ? blocksFor(net, secs) / 20 : 0);
 function heightOf(net) {
   const h = chainOf(net).height;
   if (h == null) throw new Error(`The box does not know the height of ${chainOf(net).name} yet – try again in a minute.`);
@@ -154,7 +156,7 @@ function heightOf(net) {
 }
 
 // ------------------------------------------------------------------ eigene Adressen
-// Immer Account 1 (Nutzer 2026-12-27): ein Angebot gehoert zum Namen, und die Box prueft die Coins bei dessen Besitzer
+// Immer Account 1 (Nutzer 2026-12-27): ein Angebot gehoert zum Namen
 // Auszahlungen: Native SegWit auf tLTC/tBTC, sonst Legacy (auf Kotia die Konto-Adresse)
 function payTo(net) {
   const c = params(net);
@@ -191,12 +193,13 @@ function checkLock(r, net, script, value, fromScript) {
 }
 function checkSpend(r, lock, script, pay, refund) {
   const tx = r.tx, i = tx.inputs?.[0], net = lock.net || lock.chain;
-  const fee = chainOf(net).fee;
+  const fee = tx.outputs.length === 1 ? Number(lock.value) - tx.outputs[0].value : -1;
   if (tx.inputs.length !== 1 || i.txid !== lock.txid || Number(i.vout) !== Number(lock.vout) || Number(i.amount) !== Number(lock.value)) throw new Error('The transaction does not spend the swap lock – nothing signed.');
   if (i.script !== hex(script) || lock.script !== hex(script)) throw new Error('The lock script is not the one your browser computed – nothing signed.');
   if (Number(i.sequence) !== SEQ) throw new Error('Unexpected sequence – nothing signed.');
   if (tx.outputs.length !== 1 || tx.outputs[0].script !== pay.script) throw new Error('The transaction does not pay to your own address – nothing signed.');
-  if (tx.outputs[0].value !== Number(lock.value) - fee) throw new Error('The fee is not the announced one – nothing signed.');
+  // angesagt ist sie im Fenster; auf Litecoin und Bitcoin folgt sie dem Mempool und kann sich seither bewegt haben, bis zum Dreifachen
+  if (!(fee > 0 && fee <= 3 * chainOf(net).fee && fee <= Number(lock.value) / 4)) throw new Error('The fee is not the announced one – nothing signed.');
   if (Number(tx.locktime) !== (refund ? Number(lock.t) : 0)) throw new Error('The time lock of the transaction is wrong – nothing signed.');
   if (Number(tx.version) !== (segwit(net) ? 2 : 1)) throw new Error('Unexpected transaction version – nothing signed.');
   if (TIMED(net) ? !(Math.abs(Number(tx.time) - Date.now() / 1000) < 3600) : tx.time != null) throw new Error('Unexpected transaction time – nothing signed (is your clock right?).');
@@ -218,8 +221,9 @@ async function buildLock(body, net, rate, scriptFor, value) {
   const sign = (r) => { if (!home) return W.signMeasured(r.tx, from.key, r.kind); const h = C.signTx(r.tx, from); return { hex: h, vsize: h.length / 2 }; };
   let fee = 0, r, signed;
   for (let k = 0; k < 5; k++) {
-    r = await X.api('/api/swaps/lock', { ...body, from: from.address, fee });
+    r = await X.api('/api/swaps/lock', { ...body, from: from.address, fee, rate });
     signed = sign(r);
+    if (net === ARC) break;   // dort rechnet die Box die Gebuehr aus dem Satz
     const want = Math.ceil(signed.vsize * rate) + 1;
     if (fee >= want) break;
     fee = want;
@@ -239,14 +243,59 @@ async function sendLock(box, built, net, sats, get) {
   }
 }
 
-// Die Felder der Box (r.cmd) als MoonBrix-Befehl; gesendet wie jeder MoonBrix-Befehl (Pruefung + Bestaetigung in mbSend)
+// ------------------------------------------------------------------ Die zwei Orderbuecher
+const bookName = (b) => (b === ARC ? 'ARCADE' : 'Kotia');
+const layerOf = (b) => (b === ARC ? 'Arcade layer' : 'Kotia layer');
+const other = (b) => (b === ARC ? ACC : ARC);
+const nextBlock = (b) => `with the next ${bookName(b)} block`;
+const u16 = (n) => Uint8Array.of(n >> 8, n & 0xff), be = (b) => b.reverse();
+/** Der Eintrag auf ARCADE (arcledger swaps.rs), hex: "SWAP" 1, die Art, die Felder; Zahlen big endian */
+export function entryHex(c) {
+  const head = cat(enc.encode('SWAP'), Uint8Array.of(1, c.op - 23));
+  if (c.op === 24) return hex(cat(head, Uint8Array.of(c.x), be(u64(c.n)), Uint8Array.of(c.y), be(u64(c.m)), u16(c.dmin), unhex(c.key), be(u32(c.exp))));
+  if (c.op === 25) return hex(cat(head, unhex(c.offer), unhex(c.h), u16(c.d), unhex(c.key), unhex(c.lock), be(u32(c.vout)), be(u32(c.t))));
+  return hex(cat(head, unhex(c.offer)));
+}
+/** Was der Befehl `c` im Orderbuch `b` kostet: auf Kotia wird er dafuer wirklich gebaut */
+async function entryCost(box, b, c, fee) {
+  if (b === ACC) return (await X.mbSend(box, mbCmd(c), { dry: true, fee })).fee;
+  await K.feeFor(ARC, fee);
+  return X.arc().entryFee(entryHex(c), fee.rate);
+}
+/** Ins Orderbuch `b` schreiben, aus seiner Ebene. `op`, `body`: der Aufruf der Box, die prueft (und auf ARCADE baut); `c`: was dort stehen soll, hier
+ *  selbst gerechnet. -> true oder null (abgebrochen) */
+async function write(box, b, op, body, c, { what = '', lines = [], warn = '', text = '', fee = {}, ask = true }) {
+  const log = text ? { text } : null, path = `/api/swaps/${op}`;
+  if (b !== X.book()) throw new Error(`Please switch to the ${layerOf(b)} first.`);
+  if (b === ARC) return await X.arc().entry(box, (rate) => X.api(path, { ...body, rate }), entryHex(c), { what, lines, warn, fee, confirm: ask, log }) ? true : null;
+  const r = await X.api(path, body);
+  if (Object.keys(c).some((x) => String(r.cmd[x]).toLowerCase() !== String(c[x]).toLowerCase())) throw new Error('The box names other terms than your browser – nothing signed.');
+  X.msg(box, '', 'muted');
+  return await X.mbSend(box, mbCmd(c), { what, lines, warn, fee, ask, log }) ? true : null;
+}
+/** Geschrieben wird aus der Ebene des Orderbuchs: ist die andere offen, wechselt die Seite dorthin, das Fenster bleibt -> true, wenn sie es tat */
+async function toBook(b) {
+  if (X.book() === b) return false;
+  await X.toBook(b);
+  if (X.book() !== b) throw new Error(`The ${layerOf(b)} cannot be opened right now.`);
+  X.toast(`This is written on ${bookName(b)}: you are in the ${layerOf(b)} now.`);
+  await openMask();
+  return true;
+}
+/** Der Box zeigen, dass die Coins einem gehoeren (Nutzer 2026-12-30, statt "Link now"): eine Unterschrift mit dem Schluessel der Adresse, auf der sie
+ *  liegen. Sie gilt nur hier und nur fuer dieses eine Angebot, und die Box gibt sie niemandem */
+function proof(b, give, need, key, exp) {
+  const f = payFrom(give, need);
+  return { from: f.address, sig: C.signMessage(f.key.priv, ['monos-swap', ov.site, give, f.address, b, key, exp].join('\n')) };
+}
+
+// Die Felder als MoonBrix-Befehl; gesendet wie jeder MoonBrix-Befehl (Pruefung + Bestaetigung in mbSend)
 function mbCmd(c) {
   if (c.op === 24) return { cmd: 'swapOffer', x: c.x, n: c.n, y: c.y, m: c.m, dmin: c.dmin, key: unhex(c.key), exp: c.exp };
   if (c.op === 25) return { cmd: 'swapTake', offer: c.offer, h: unhex(c.h), d: c.d, key: unhex(c.key), lock: c.lock, vout: c.vout, t: c.t };
   if (c.op === 26) return { cmd: 'swapCancel', offer: c.offer };
   throw new Error('unexpected swap command');
 }
-const sendMb = (box, r, what, lines = [], warn = '', text = '', fee = {}) => X.mbSend(box, mbCmd(r.cmd), { what, lines, warn, fee, log: text ? { text } : null });
 
 // eine Ausgabe der Sperre vorab (bzw. beim Abholen sofort) signieren
 async function presign(s, kind, key) {
@@ -349,7 +398,7 @@ const nextOf = (s) => (s.role === 'taker' && s.state === 'open' && s.exp_secs > 
 const shown = (s) => s.active || ['lock', 'redeem', 'presign', 'take'].includes(s.next);
 const told = new Map();    // Swap -> [Satz, Art]: was aus dem letzten Schritt wurde
 const said = new Map();    // Angebot -> [Satz, Art]: warum es sich gerade nicht annehmen liess
-const onWay = new Map();   // Angebot -> {text, at}: ein Kotia-Befehl dazu ist gesendet und wartet auf seinen Block
+const onWay = new Map();   // Angebot -> {text, at}: ein Eintrag dazu ist gesendet und wartet auf seinen Block
 const unfolded = new Set();   // Swaps, deren "Details" offen sind
 let posted = null;         // {text, at}: ein neues Angebot ist gesendet
 let coming = null;         // {text, at}: KOT vom Faucet sind unterwegs
@@ -437,7 +486,7 @@ function story(s) {
     if (next === 'wait_a' || (a.state === 'pending' && s.collect_by > t)) return [`${Who} has locked. Your ${get} are ready at about ${K.clock(t + a.wait_secs)}, then you collect them by ${K.clock(s.collect_by)}.`, QUIET];
     return ['The time to collect is over.', b ? back(b) : ''];
   }
-  if (s.d == null) return ['Someone is taking your offer. It counts with the next Kotia block.', QUIET];
+  if (s.d == null) return ['Someone is taking your offer. It counts ' + nextBlock(s.book) + '.', QUIET];
   if (!a) {
     if (next === 'lock') return [`${Who} has locked. Lock your ${give} by ${K.clock(s.lock_by)}.`, 'After that the swap is off, and nothing left your wallet.', [`Lock ${give}`, 'lock']];
     if (next === 'wait_b' || (b?.state === 'pending' && s.lock_by > t)) return [`${Who} has taken your offer. Their coins are safe at about ${K.clock(t + (b?.wait_secs || 0))}, then it is your turn until ${K.clock(s.lock_by)}.`, QUIET];
@@ -452,7 +501,7 @@ const stepOf = (s) => (s.d == null ? 2 : Math.min(5, s.step + 1));
 function card(s) {
   const mine = s.role === 'maker' ? 'a' : 'b', theirs = mine === 'a' ? 'b' : 'a', id = X.esc(s.id), t = told.get(s.id), [line, more, button] = story(s);
   return `<div class="swapcard" data-swap="${id}">
-    <p><b>${X.esc(sum(s.give))} for ${X.esc(sum(s.get))}</b></p>
+    <p><b>${X.esc(sum(s.give))} for ${X.esc(sum(s.get))}</b> <span class="muted small">· ${bookName(s.book)}</span></p>
     <p class="small">Step ${stepOf(s)} of 5 · ${X.esc(line)}</p>
     ${more ? `<p class="muted small">${X.esc(more)}</p>` : ''}
     ${button ? `<div class="row"><button type="button" data-id="${id}" data-act="${button[1]}">${X.esc(button[0])}</button></div>` : ''}
@@ -464,6 +513,12 @@ function card(s) {
 async function act(btn, id, what) {
   const box = btn.closest('.swapcard'), s = (ov?.mine || []).find((x) => x.id === id);
   if (!s || btn.disabled) return;
+  if (what === 'finish' && s.book !== X.book()) {   // nur das muss noch ins Orderbuch
+    try { await toBook(s.book); } catch (err) { X.toast(err.message, 'err'); return; }
+    const again = mask?.querySelector(`[data-act="finish"][data-id="${CSS.escape(id)}"]`);
+    if (again) await act(again, id, what);
+    return;
+  }
   X.setBusy(true); btn.disabled = true; told.delete(id);
   try {
     if (!await X.unlock(box)) return;
@@ -540,16 +595,15 @@ async function redeem(box, s) {
   } finally { end(); }
 }
 
-const TAKEN = 'The offer is taken with the next Kotia block. Then it is the other side’s turn to lock.';
-/** Gesperrt ist schon, die Annahme auf Kotia fehlt noch: der Vorgang brach dazwischen ab */
+const takenText = (b) => `The offer is taken ${nextBlock(b)}. Then it is the other side’s turn to lock.`;
+/** Gesperrt ist schon, die Annahme im Orderbuch fehlt noch: der Vorgang brach dazwischen ab */
 async function finish(box, s) {
   const k = takerKey(s.id);
   if (!s.presigned.refund_b) { X.msg(box, 'Signing your refund …', 'wait'); await presign(s, 'refund_b', k); }
-  const r = await X.api('/api/swaps/take', { offer: s.id });
-  if (r.cmd.op !== 25 || r.cmd.key !== k.pubHex || r.cmd.h !== hex(C.sha256(secretOf(k, s.id)))) throw new Error('The acceptance does not carry your key – nothing signed.');
-  if (!await sendMb(box, r, 'Finish taking the offer?', legs(s.give, s.get), '', 'Take a swap offer')) return null;
-  onWay.set(s.id, now(TAKEN));
-  return TAKEN;
+  const l = s.locks.b, c = { op: 25, offer: s.id, h: hex(C.sha256(secretOf(k, s.id))), d: Number(s.locked_d), key: k.pubHex, lock: l.txid, vout: Number(l.vout), t: Number(l.t) };
+  if (!await write(box, s.book, 'take', { offer: s.id }, c, { what: 'Finish taking the offer?', lines: legs(s.give, s.get), text: 'Take a swap offer' })) return null;
+  onWay.set(s.id, now(takenText(s.book)));
+  return takenText(s.book);
 }
 
 // ------------------------------------------------------------------ Tausch-Fenster (ueber der ganzen Seite)
@@ -644,12 +698,15 @@ function howText() {
   <p>The taker of an offer creates the secret. Whoever collects first has to publish S on the chain – and with that S the other side can collect too. That is what makes it atomic.</p>
   <h3>Who does what</h3>
   <ol class="timeline">
-    <li><b>Maker (A) posts an offer</b> on the Kotia chain (MoonBrix): “I give n of coin x for m of coin y”, a minimum time d<sub>min</sub> (${lim.dmin}–${lim.dmax} h) and how long the offer is valid (at most 7 days). One open offer per person for now. A needs a name and notifications switched on.</li>
-    <li><b>Taker (B) accepts</b> – the box first sends A a silent check notification; only if A’s browser answers within 30 seconds (or A is online right now) can B go on. In one step B picks the time d ≥ d<sub>min</sub>, <b>locks m of coin y</b> on a swap address for A (time lock T<sub>B</sub> ≈ 2·d + 2 hours), signs the refund in advance, and writes the acceptance to the Kotia chain. B’s browser computes the secret S from B’s words; it never leaves the browser before B collects.</li>
+    <li><b>Maker (A) posts an offer</b> in the order book of the layer A is in – on Kotia in the Kotia layer, on ARCADE in the Arcade layer: “I give n of coin x for m of coin y”, a minimum time d<sub>min</sub> (${lim.dmin}–${lim.dmax} h) and how long the offer is valid (at most 7 days). One open offer per person for now, in one of the two. A needs a name there and notifications switched on. A’s browser shows this arcade, and nobody else, that the coins are A’s: it signs with the key of their address.</li>
+    <li><b>Taker (B) accepts</b> – the box first sends A a silent check notification; only if A’s browser answers within 30 seconds (or A is online right now) can B go on. In one step B picks the time d ≥ d<sub>min</sub>, <b>locks m of coin y</b> on a swap address for A (time lock T<sub>B</sub> ≈ 2·d + 2 hours), signs the refund in advance, and writes the acceptance into the same order book. B’s browser computes the secret S from B’s words; it never leaves the browser before B collects.</li>
     <li><b>A locks n of coin x</b> on a swap address for B (time lock T<sub>A</sub> ≈ d hours) after B’s lock has its confirmations – within 2 hours of the acceptance, otherwise the swap lapses and B gets a refund. A’s browser signs in advance: A’s refund, and A’s collection of B’s coins (still without S).</li>
     <li><b>B collects</b> A’s coins with S (at least one hour before T<sub>A</sub>). The box sees S.</li>
     <li><b>The box completes A’s side:</b> it inserts S into A’s pre-signed collection and sends it. If anything stops, the box sends the pre-signed refunds once the time locks run out.</li>
   </ol>
+  <p>Once an offer is taken, this arcade keeps its own copy of the terms: a swap that runs goes on from both layers, even if the order book does not answer.</p>
+  <h3>Who sees what</h3>
+  <p>The order book shows your name, the amounts and the times, not the address your coins lie on. The other side only learns whether you have enough. <b>After a swap that address can be found:</b> the lock is a normal payment from it, and the acceptance in the order book names the lock.</p>
   <h3>Why the times are ordered this way</h3>
   <p>B locks first and holds the secret, so B’s lock must last longer: T<sub>B</sub> ends at least max(4 h, d/2) after T<sub>A</sub>. If B collects late, A still has hours left to collect. Every time lock gets 25 % extra blocks in case a chain is slow.</p>
   <h3>What the box can and cannot do</h3>
@@ -661,34 +718,27 @@ function howText() {
   <h3>Reachable</h3>
   <p>Only offers of makers that are reachable show up: notifications are on and their arcade has seen them within the last ${reach()} hours. Notifications carry no amounts, addresses or names.</p>
   <h3>Costs</h3>
-  <p>No fee for the arcade. You pay the normal network fees: the lock on your chain, the offer/acceptance on Kotia (KOT), and the fee of the collection or refund, which is taken from the coins you receive.</p>`;
+  <p>No fee for the arcade. You pay the normal network fees: the lock on your chain, the offer or acceptance on Kotia (KOT) or ARCADE (tARC), and the fee of the collection or refund, which is taken from the coins you receive.</p>`;
 }
 const reach = () => Math.round((ov.limits?.reach_secs || 10800) / 3600);
 const FIRST = 'Swaps run through Account 1: its coins are used, and what you get arrives there.';
 
 // ------------------------------------------------------------------ Was vorher da sein muss (E15)
 const confirmedOn = (net) => (X.wallets()?.wallets || []).find((x) => x.chain === net)?.addresses?.find((a) => a.type === 'legacy')?.confirmed ?? null;
-/** Die Adresse auf `net`, die der eigene Name oeffentlich nennt ("Link now"); '' keine, null: noch nicht gelesen */
-const linkedOn = (net) => { const own = X.mine(); return own ? (own.wallets?.proofs || []).find((x) => x[0] === net)?.[1] || '' : null; };
-/** -> [{ok, text, button, go}]. `give`: die Kette, von der man anbieten will: dort muessen andere sehen, dass die Coins einem gehoeren */
-function needs(give = '') {
-  const name = X.name(), KU = chainOf(ACC).unit, kot = confirmedOn(ACC), l = [];
-  l.push(name ? { ok: true, text: `Your name: ${name}` } : { text: 'You have no name yet. The other side sees it.', button: 'Choose a name', go: 'name' });
-  const enough = kot === null || kot >= 500 * (K.lastLevel(ACC)?.start || 1);   // so gross wird ein Angebot oder eine Annahme hoechstens
-  l.push(enough ? { ok: true, text: `${KU} for the small fees` } : waits(coming) ? { text: waits(coming) } : { text: `You need a little ${KU} for the fees`, button: `Get ${KU}`, go: 'kot' });
+/** -> [{ok, text, button, go}] fuer das Orderbuch der offenen Ebene */
+function needs() {
+  const b = X.book(), name = X.name(), KU = chainOf(b).unit, have = confirmedOn(b), l = [];
+  l.push(name ? { ok: true, text: `Your name: ${name}` } : { text: `You have no ${b === ARC ? '@name' : 'name'} yet. The other side sees it.`, button: 'Choose a name', go: 'name' });
+  const enough = have === null || have >= 500 * (K.lastLevel(b)?.start || 1);   // so gross wird ein Angebot oder eine Annahme hoechstens
+  l.push(enough ? { ok: true, text: `${KU} for the small fees` } : b === ACC && waits(coming) ? { text: waits(coming) } : { text: `You need a little ${KU} for the fees`, ...(b === ACC ? { button: `Get ${KU}`, go: 'kot' } : {}) });
   const why = ov.push ? '' : pushWhy();
   l.push(ov.push ? { ok: true, text: 'Notifications are on' } : why ? { text: why } : { text: 'Notifications are off. They tell you when it is your turn.', button: 'Turn on', go: 'push' });
-  if (give && give !== ACC && linkedOn(give) !== null) {
-    const u = chainOf(give).unit;
-    l.push(linkedOn(give) ? { ok: true, text: `Your ${u} address is linked to ${name}` } : X.linking() ? { text: `Your ${u} address is linked to ${name} with the next block` }
-      : { text: `Your ${u} address is not linked to your name yet. Linked, others can see that the coins are yours.`, ...(name ? { button: 'Link now', go: 'link' } : {}) });
-  }
   return l;
 }
 const MISSING = 'Something is still missing for a swap: see the list at the top.';
 /** Was fehlt, mit seinem Knopf; ist alles da, ist die Liste weg */
-function drawNeeds(el, give = '') {
-  const l = needs(give);
+function drawNeeds(el, off = false) {
+  const l = off ? [] : needs();
   if (!put(el, l.every((x) => x.ok) ? '' : `<h3>${ov.mine.length ? 'Before you can swap' : 'Before your first swap'}</h3><div class="needs">${l.map((x) => `<div class="need${x.ok ? ' ok' : ''}"><span>${x.ok ? '✓ ' : ''}${X.esc(x.text)}</span>${x.button ? `<button type="button" class="sm" data-go="${x.go}">${X.esc(x.button)}</button>` : ''}</div>`).join('')}</div>`)) return;
   el.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => fix(b, el); });
 }
@@ -699,7 +749,6 @@ async function fix(btn, el) {
   try {
     if (what === 'kot') coming = now(`${await X.freeCoins()} are on their way. They count with the next block.`);
     if (what === 'push') { await setPush(true); X.toast('Notifications are on.'); }
-    if (what === 'link') await X.link(el);
   } catch (err) { X.msg(el, what === 'kot' ? `${err.message} Any ${chainOf(ACC).unit} sent to your ${chainOf(ACC).name} address will do.` : err.message); } finally { X.setBusy(false); btn.disabled = false; }
   if (!el.querySelector('.msg.err')) fresh();
 }
@@ -711,7 +760,7 @@ function drawOffers(el) {
   if (!el.querySelector('[data-list]')) { el._html = null; el.innerHTML = '<div data-needs></div><div data-list></div>'; }
   if (taking) return;
   drawNeeds(el.querySelector('[data-needs]'));
-  const box = el.querySelector('[data-list]'), list = ov.offers || [], t = secs();
+  const b = X.book(), o2 = other(b), box = el.querySelector('[data-list]'), all = ov.offers || [], list = all.filter((o) => o.mine || o.book === b), t = secs();
   if (ov.open_offer) posted = null;
   const wait = (o) => waits(onWay.get(o.id));
   const btn = (o) => (wait(o) ? `<span class="muted small">${X.esc(wait(o))}</span>` : o.mine ? `<button type="button" class="alt sm" data-w="${X.esc(o.id)}">Withdraw</button>` : `<button type="button" class="sm" data-k="${X.esc(o.id)}">Take</button>`);
@@ -720,7 +769,7 @@ function drawOffers(el) {
     const note = said.get(o.id), who = o.mine ? '' : [o.maker || 'unnamed', o.online ? 'online now' : `seen ${K.clock(t - o.seen_secs)}`].join(' · ');
     return `<div data-swap="${X.esc(o.id)}">${PT.offer({ key: null, what: sum(o.give), name: who, each: PT.each(o.get.value, o.give.value, 8, o.get.unit), total: sum(o.get), time: o.mine || o.exp_secs > 3 * 3600 ? '' : `ends in ${dur(o.exp_secs)}`, button: btn(o) })}<div class="takecard" id="tk-${X.esc(o.id)}">${note ? `<p class="msg ${note[1]}">${X.esc(note[0])}</p>` : ''}</div></div>`;
   };
-  const own = (o) => `<h3>Your offer</h3><div class="plist">${row(o)}</div>${wait(o) ? '' : `<p class="muted small">${trades(o.give.chain) && trades(o.get.chain) ? `Others see it while this page is open, and until ${K.clock(t + (ov.limits.reach_secs || 10800))} after that.` : 'Others do not see it right now: one of the two coins is not open for swaps on this arcade.'} It ends ${K.clock(t + o.exp_secs)}.</p>`}`;
+  const own = (o) => `<h3>Your offer${o.book === b ? '' : ` · in the order book on ${bookName(o.book)}`}</h3><div class="plist">${row(o)}</div>${wait(o) ? '' : `<p class="muted small">${!ov.push ? 'Others do not see it right now: your notifications are off.' : trades(o.give.chain) && trades(o.get.chain) ? `Others see it in the ${layerOf(o.book)} while this page is open, and until ${K.clock(t + (ov.limits.reach_secs || 10800))} after that.` : 'Others do not see it right now: one of the two coins is not open for swaps on this arcade.'} It ends ${K.clock(t + o.exp_secs)}.</p>`}`;
   // je Paar das guenstigste Stueck zuerst; oben, was zur offenen Coin passt; echte gegen Test-Coins ganz unten, mit Warnung (Entscheidung 3)
   const groups = new Map();
   for (const o of list.filter((x) => !x.mine)) { const k = `${o.give.chain} ${o.get.chain}`; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(o); }
@@ -730,23 +779,30 @@ function drawOffers(el) {
     l.sort((a, b) => PT.cheapest({ price: a.get.value, amount: a.give.value }, { price: b.get.value, amount: b.give.value }));
     return `<h3 class="asis">${X.esc(o.give.unit)} for ${X.esc(o.get.unit)}</h3>${warn ? `<p class="msg err small">${X.esc(warn)}</p>` : ''}<div class="plist">${l.map(row).join('')}</div>`;
   }).join('');
-  const none = html ? '' : `<p class="muted">No offers ${list.length ? 'of others ' : ''}right now.${ov.open_offer || waits(posted) ? '' : ' <button type="button" class="link" data-make>Make one</button>'}</p>`;
-  if (!put(box, `${waits(posted) ? `<p class="msg ok">${X.esc(posted.text)}</p>` : ''}${list.filter((o) => o.mine).map(own).join('')}${html}${none}`)) return;
+  // Eintraege der anderen Ebene stehen nicht dazwischen, aber sie sind einen Klick entfernt
+  const there = all.filter((o) => !o.mine && o.book === o2).length;
+  const hint = there ? `<p class="small"><button type="button" class="link" data-layer>${there} more offer${there === 1 ? '' : 's'} on the ${layerOf(o2)}</button></p>` : '';
+  const quiet = (k) => (ov.books?.[k]?.error ? `<p class="msg wait small">The order book on ${bookName(k)} does not answer right now. Swaps that run go on.</p>` : '');
+  const none = html || quiet(b) ? '' : `<p class="muted">No offers ${list.length ? 'of others ' : ''}right now.${ov.open_offer || waits(posted) ? '' : ' <button type="button" class="link" data-make>Make one</button>'}</p>`;
+  if (!put(box, `<h3 class="asis">Order book: ${b === ARC ? 'ARCADE (testnet)' : 'Kotia'}</h3>${quiet(b)}${waits(posted) ? `<p class="msg ok">${X.esc(posted.text)}</p>` : ''}${list.filter((o) => o.mine).map(own).join('')}${html}${none}${hint}${quiet(o2)}`)) return;
+  const go = box.querySelector('[data-layer]');
+  if (go) go.onclick = async () => { try { await X.toBook(o2); await fresh(); } catch (err) { X.toast(err.message, 'err'); } };
   box.querySelectorAll('[data-k]').forEach((b) => { b.onclick = () => takeNow(b, box.querySelector(`#tk-${CSS.escape(b.dataset.k)}`), list.find((o) => o.id === b.dataset.k)); });
   box.querySelectorAll('[data-w]').forEach((b) => { b.onclick = () => cancel(b, b.dataset.w); });
   const make = box.querySelector('[data-make]');
   if (make) make.onclick = () => { maskTab = 'new'; showTab(); };
 }
 async function cancel(btn, id) {
-  const body = mask.querySelector('#swapbody');
+  const body = mask.querySelector('#swapbody'), b = (ov.offers || []).find((o) => o.id === id)?.book || X.book();
+  try { await toBook(b); } catch (err) { X.toast(err.message, 'err'); return; }
   X.setBusy(true); btn.disabled = true;
   try {
     if (!await X.unlock(body)) return;
     X.msg(body, 'Building the withdrawal …', 'wait');
-    const r = await X.api('/api/swaps/cancel', { offer: id });
-    if (!await sendMb(body, r, 'Withdraw your swap offer?', [], '', 'Withdraw a swap offer')) return;
-    onWay.set(id, now('Withdrawn. It is gone with the next Kotia block.'));
-    X.toast('Offer withdrawn. It is gone with the next Kotia block.');
+    if (!await write(body, b, 'cancel', { offer: id }, { op: 26, offer: id }, { what: 'Withdraw your swap offer?', text: 'Withdraw a swap offer' })) { X.msg(body, '', 'muted'); return; }
+    onWay.set(id, now(`Withdrawn. It is gone ${nextBlock(b)}.`));
+    drawMask();
+    X.toast(`Offer withdrawn. It is gone ${nextBlock(b)}.`);
   } catch (err) { X.msg(body, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; fresh(); }
 }
 
@@ -785,7 +841,7 @@ async function take(el, o) {
   }
   if (!there) throw new Error(`${o.maker || 'The other side'} did not answer within 30 seconds – they are not reachable right now. Nothing was locked.`);
   // 2. alles pruefen, bevor etwas gesperrt wird (E13): Sperre und Annahme sind gebaut, eine Karte nennt beide Gebuehren
-  const same = net === ACC, fee = await lockFee(net), kot = same ? fee : await K.feeFor(ACC, {}), KU = chainOf(ACC).unit;
+  const B = o.book, same = net === B, fee = await lockFee(net), kot = same ? fee : await K.feeFor(B, {}), KU = chainOf(B).unit;   // kot: der Satz fuer das Orderbuch
   let built, c, d = o.dmin;   // die kuerzeste Zeit ist gesetzt
   for (let ok = 'again'; ok === 'again';) {
     X.msg(el, 'Building your lock …', 'wait');
@@ -799,23 +855,23 @@ async function take(el, o) {
     const t = Number(built.r.lock.t);
     c = { op: 25, offer: o.id, h: hex(H), d, key: k.pubHex, lock: K.txidOf(built.hex, TIMED(net)), vout: built.vout, t };
     let acc;
-    try { acc = await X.mbSend(el, mbCmd(c), { dry: true, fee: kot }); } catch (err) { throw new Error(`The acceptance on Kotia needs a small fee. ${err.message} Nothing was locked.`); }
-    const have = same ? confirmedOn(ACC) : null, need = value + built.fee + acc.fee;
-    if (have !== null && have < need) throw new Error(`Not enough ${KU}: the lock and the acceptance need ${coins(need)} together, you have ${coins(have)}. Nothing was locked.`);
+    try { acc = await entryCost(el, B, c, kot); } catch (err) { throw new Error(`The acceptance on ${bookName(B)} needs a small fee. ${err.message} Nothing was locked.`); }
+    const have = same || B === ARC ? confirmedOn(B) : null, need = (same ? value + built.fee : 0) + acc;
+    if (have !== null && have < need) throw new Error(`Not enough ${KU}: ${same ? 'the lock and the acceptance need' : 'the acceptance needs'} ${coins(need)}${same ? ' together' : ''}, you have ${coins(have)}. Nothing was locked.`);
     X.msg(el, '', 'muted');
     const time = d === o.dmin ? 'Shortest time' : 'Time';
     const lines = [...legs(o.get, o.give), ['With', o.maker || 'unnamed'],
-      ...(same ? [['Fee', `${coins(built.fee + acc.fee)} ${KU} for the lock and the acceptance`]] : [['Fee', `${coins(built.fee)} ${chainOf(net).unit}`], ['Fee on Kotia', `${coins(acc.fee)} ${KU}`]]),
+      ...(same ? [['Fee', `${coins(built.fee + acc)} ${KU} for the lock and the acceptance`]] : [['Fee', `${coins(built.fee)} ${chainOf(net).unit}`], [`Fee on ${bookName(B)}`, `${coins(acc)} ${KU}`]]),
       ['If it fails', `your ${sum(o.get)} are back by about ${backAt(net, t, hy)}`], [time, hours(d)], ...realRow(net, o.give.chain)];
     ok = await K.askFee(fee, async (f) => {
-      const r = await X.confirmCard(el, `Swap ${sum(o.get)} for ${sum(o.give)}?`, lines, 'Swap', { chain: K.isReal(net) ? net : ACC, warn: warnings(net, o.give.chain, fee), fee: f, pick: { key: time, open: (row, done) => pickHours(row, h, o, done) },
-        details: [['Swap address', built.r.lock.address], ['Refund from block', String(t)], ['Chains', `${chainOf(net).name}, ${chainOf(o.give.chain).name}`]], ...(same ? {} : { second: { key: 'Fee on Kotia', rate: kot.rate, level: kot.level } }) });
+      const r = await X.confirmCard(el, `Swap ${sum(o.get)} for ${sum(o.give)}?`, lines, 'Swap', { chain: K.isReal(net) ? net : B, warn: warnings(net, o.give.chain, fee), fee: f, pick: { key: time, open: (row, done) => pickHours(row, h, o, done) },
+        details: [['Swap address', built.r.lock.address], ['Refund from block', String(t)], ['Chains', `${chainOf(net).name}, ${chainOf(o.give.chain).name}`]], ...(same ? {} : { second: { key: `Fee on ${bookName(B)}`, rate: kot.rate, level: kot.level } }) });
       if (r?.pick) d = r.pick;
       return r;
     }, kot);
     if (!ok) return false;
   }
-  // 3. sperren, Rueckzahlung vorab unterschreiben, Annahme auf Kotia: ein Vorgang ohne weitere Frage
+  // 3. sperren, Rueckzahlung vorab unterschreiben, Annahme ins Orderbuch: ein Vorgang ohne weitere Frage
   const end = K.begin('Taking a swap offer …');
   let out = false;
   try {
@@ -828,10 +884,8 @@ async function take(el, o) {
     X.msg(el, 'Signing your refund …', 'wait');
     await presign(s, 'refund_b', k);
     X.msg(el, 'Writing the acceptance …', 'wait');
-    const r = await X.api('/api/swaps/take', { offer: o.id });
-    if (Object.keys(c).some((x) => String(r.cmd[x]).toLowerCase() !== String(c[x]).toLowerCase())) throw new Error('The box names another lock than the one you sent – nothing written.');
-    await X.mbSend(el, mbCmd(c), { ask: false, fee: kot, log: { text: 'Take a swap offer' } });
-    onWay.set(o.id, now(TAKEN));
+    await write(el, B, 'take', { offer: o.id }, c, { ask: false, fee: kot, text: 'Take a swap offer' });
+    onWay.set(o.id, now(takenText(B)));
     X.toast('Locked and taken. You get a notification when it is your turn.');
   } catch (err) {
     if (!out) throw err;
@@ -849,18 +903,18 @@ function giveNow() {
   const l = (ov.chains || []).filter((c) => c.trade).map((c) => c.chain);
   return l.find((c) => funds(c)?.sats > 0) || l[0] || '';
 }
-/** Was man auf `net` anbieten kann: die Box sieht nur die Coins auf der Adresse, die zum Namen gehoert (Kotia: das Konto)
- *  -> {sats, type, more: anderswo liegt mehr} oder null */
+/** Was man auf `net` anbieten kann: eine Sperre kommt von einer Adresse, der mit dem meisten (payFrom)
+ *  -> {sats, type, more: anderswo liegt auch etwas} oder null */
 function funds(net) {
-  const w = (X.wallets()?.wallets || []).find((x) => x.chain === net), at = net === ACC ? '' : linkedOn(net), type = segwit(net) ? 'native' : 'legacy';
-  const l = (w?.addresses || []).filter((a) => a.confirmed != null && a.type !== 'pq'), a = l.find((x) => (at ? x.address === at : x.type === type));
-  return a ? { sats: Number(a.confirmed), type: a.type, more: l.some((x) => x !== a && Number(x.confirmed) > Number(a.confirmed)) } : null;
+  const w = (X.wallets()?.wallets || []).find((x) => x.chain === net);
+  const [a, ...rest] = (w?.addresses || []).filter((x) => x.confirmed != null && x.type !== 'pq' && x.type !== 'mweb').sort((x, y) => y.confirmed - x.confirmed);
+  return a ? { sats: Number(a.confirmed), type: a.type, more: rest.some((x) => Number(x.confirmed) > 0) } : null;
 }
 /** Das Formular wird je Coin einmal gebaut und bleibt; nur was darueber und darunter steht, zieht mit */
 function drawNew(el) {
-  const give = giveNow(), U = (c) => chainOf(c).unit, to = (ov.chains || []).filter((c) => c.trade && c.chain !== give && alike(c.chain, give));
+  const b = X.book(), give = giveNow(), U = (c) => chainOf(c).unit, to = (ov.chains || []).filter((c) => c.trade && c.chain !== give && alike(c.chain, give));
   if (!give || !to.length) { el._key = ''; put(el, '<p class="muted">Nothing can be swapped on this arcade right now.</p>'); return; }
-  const key = JSON.stringify([give, to.map((c) => c.chain), ov.limits]);
+  const key = JSON.stringify([b, give, to.map((c) => c.chain), ov.limits]);
   if (el._key !== key || !el.querySelector('.swapform')) {
     el._key = key; el._html = null;
     if (!drafts.has(give)) drafts.set(give, { n: '', m: '', y: '', open: '24', time: '6', fee: '' });
@@ -875,7 +929,7 @@ function drawNew(el) {
       <div class="hidden" id="nwtime"><div class="row2"><div><label for="nwv">Open for (hours, at most 168)</label><input id="nwv" inputmode="numeric" autocomplete="off" enterkeyhint="next"></div>
         <div><label for="nwd">Time to swap (hours, ${ov.limits.dmin}–${ov.limits.dmax})</label><input id="nwd" inputmode="numeric" autocomplete="off" enterkeyhint="next"></div></div>
         <p class="muted small" id="nwlong"></p></div>
-      <p class="muted small">Others see it while this page is open and for ${hours(reach())} after that.</p>
+      <p class="muted small">It goes into the order book on ${b === ARC ? 'ARCADE' : 'Kotia'}. Others see it while this page is open and for ${hours(reach())} after that.</p>
       <div data-fee></div>
       <div class="row"><button type="button" id="nwgo">Post offer</button></div></div>`;
     const q = (s) => el.querySelector(s), n = q('#nwn'), m = q('#nwm'), y = q('#nwy'), body = mask.querySelector('#swapbody');
@@ -888,16 +942,16 @@ function drawNew(el) {
         try {
           const v = wanted(give, d);
           if (!el.isConnected || X.busy()) return;
-          const r = await X.mbSend(el, mbCmd({ op: 24, x: chainOf(give).id, n: v.n, y: chainOf(d.y).id, m: v.m, dmin: v.dmin, key: v.key.pubHex, exp: v.exp }), { dry: true, fee: { rate: fee.rate(), own: true } });
-          if (r && at === JSON.stringify(d)) fee.quote(`${coins(r.fee)} ${U(ACC)}`);
+          const cost = await entryCost(el, b, v.cmd, { rate: fee.rate(), own: true });
+          if (at === JSON.stringify(d)) fee.quote(`${coins(cost)} ${U(b)}`);
         } catch { fee.quote(''); }
       }, 700);
     };
-    const fee = K.feeLine(q('[data-fee]'), { id: 'nwfee', chain: ACC, value: d.fee, changed: (v) => { d.fee = v; soon(); } });
+    const fee = K.feeLine(q('[data-fee]'), { id: 'nwfee', chain: b, value: d.fee, changed: (v) => { d.fee = v; soon(); } });
     const paint = () => {
       let each = '', a = 0n;
       try { a = K.sats(n.value); const b = K.sats(m.value); if (a > 0n && b > 0n) each = `${PT.each(b, a, 8, U(d.y))} for each ${U(give)}`; } catch { /* noch keine Zahl */ }
-      const f = funds(give), of = q('#nwof'), over = f && a > BigInt(f.sats), text = !f ? '' : `${over ? 'More than you have there:' : 'of'} ${coins(f.sats)} ${U(give)}${f.more ? ` on your ${X.typeName(f.type, give)} address, the one linked to your name` : ''}`;
+      const f = funds(give), of = q('#nwof'), over = f && a > BigInt(f.sats), text = !f ? '' : `${over ? 'More than you have there:' : 'of'} ${coins(f.sats)} ${U(give)}${f.more ? ` on your ${X.typeName(f.type, give)} address (an offer uses one address)` : ''}`;
       if (of.textContent !== text) of.textContent = text;
       of.classList.toggle('bad', !!over); of.classList.toggle('muted', !over);
       q('#nweach').textContent = each;
@@ -918,7 +972,7 @@ function drawNew(el) {
     el._paint = paint;
     const btn = q('#nwgo');
     btn.onclick = async () => {
-      if (needs(give).some((x) => !x.ok)) { X.msg(body, MISSING); mask.scrollTop = 0; return; }
+      if (needs().some((x) => !x.ok)) { X.msg(body, MISSING); mask.scrollTop = 0; return; }
       X.setBusy(true); btn.disabled = true;
       try { await postOffer(body, give, d, fee); } catch (err) { X.msg(body, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; fresh(); }
     };
@@ -926,22 +980,24 @@ function drawNew(el) {
   }
   el._paint();
   if (ov.open_offer) posted = null;
-  const o = (ov.offers || []).find((x) => x.mine), have = waits(posted) || (ov.open_offer ? `You already have an open offer${o ? `: ${sum(o.give)} for ${sum(o.get)}` : ''}. One at a time for now.` : '');
-  drawNeeds(el.querySelector('[data-needs]'), have ? '' : give);
+  const o = (ov.offers || []).find((x) => x.mine), have = waits(posted) || (ov.open_offer ? `You already have an open offer${o ? `: ${sum(o.give)} for ${sum(o.get)}` : ''}, in the order book on ${bookName(ov.open_offer)}. One at a time for now.` : '');
+  drawNeeds(el.querySelector('[data-needs]'), !!have);
   const hv = el.querySelector('[data-have]');
   if (put(hv, have ? `<p class="muted">${X.esc(have)}</p>${o && !waits(onWay.get(o.id)) ? '<div class="row"><button type="button" class="alt sm">Withdraw it</button></div>' : ''}` : '') && hv.querySelector('button')) hv.querySelector('button').onclick = (e) => cancel(e.target, o.id);
   el.querySelector('.swapform').classList.toggle('hidden', !!have);
 }
-/** Der Entwurf als Angebot, geprueft -> {n, m, dmin, hours, valid, exp, key}; sonst ein Fehler mit Satz */
+/** Der Entwurf als Angebot fuer das Orderbuch der offenen Ebene, geprueft -> {n, m, dmin, open, valid, exp, key, cmd}; sonst ein Fehler mit Satz */
 function wanted(give, d) {
+  const b = X.book(), at = ov.books?.[b] || {};
   const n = Number(K.sats(d.n, 'Please enter both amounts.')), m = Number(K.sats(d.m, 'Please enter both amounts.')), dmin = Number(d.time), open = Number(d.open);
   if (!n || !m) throw new Error('Both amounts must be above 0.');
   if (!(dmin >= ov.limits.dmin && dmin <= ov.limits.dmax && Number.isInteger(dmin))) throw new Error(`The time to swap must be a whole number of hours from ${ov.limits.dmin} to ${ov.limits.dmax}.`);
   if (!(open >= 1 && open <= 168 && Number.isInteger(open))) throw new Error('An offer can be open for 1 to 168 whole hours.');
-  // so viele Kotia-Bloecke, wie es im Takt der letzten 100 sind; laenger als valid_blocks_max gilt kein Angebot (MoonBrix)
-  const valid = Math.min(Math.ceil((open * 3600) / chainOf(ACC).spacing), ov.limits.valid_blocks_max || Infinity), exp = Number(ov.kot_height) + valid;
-  const x = chainOf(give).id, y = chainOf(d.y).id;
-  return { n, m, dmin, open, valid, exp, key: swapKey(makerLabel(give, n, d.y, m, dmin, exp)), x, y };
+  if (at.height == null) throw new Error(`The order book on ${bookName(b)} does not answer right now. Please try again in a minute.`);
+  // so viele Bloecke, wie es im Takt der letzten 100 sind; laenger als blocks_max gilt kein Angebot
+  const valid = Math.min(Math.ceil((open * 3600) / at.spacing), at.blocks_max || Infinity), exp = Number(at.height) + valid;
+  const key = swapKey(makerLabel(b, give, n, d.y, m, dmin, exp));
+  return { n, m, dmin, open, valid, exp, key, cmd: { op: 24, x: chainOf(give).id, n, y: chainOf(d.y).id, m, dmin, key: key.pubHex, exp } };
 }
 
 // Was die Karte ueber echte und Test-Coins sagt (give: was ICH gebe). Rot wird sie von selbst, wenn echtes Geld fliesst (kit.js card)
@@ -954,18 +1010,20 @@ const warnings = (give, get, fee = null) => [
 
 async function postOffer(body, give, d, line) {
   if (!await X.unlock(body)) return;
-  const v = wanted(give, d), fee = { rate: line.rate(), level: line.level(), own: !!line.own() }, gu = chainOf(give).unit, yu = chainOf(d.y).unit;
+  if (X.other()) await X.loadWallets();
+  const b = X.book(), v = wanted(give, d), fee = { rate: line.rate(), level: line.level(), own: !!line.own() }, gu = chainOf(give).unit, yu = chainOf(d.y).unit;
   X.msg(body, 'Building the offer …', 'wait');
-  const r = await X.api('/api/swaps/offer', { give: { chain: give, amount: K.read(d.n) }, get: { chain: d.y, amount: K.read(d.m) }, dmin: v.dmin, valid_hours: v.open, exp: v.exp, pub: v.key.pubHex });
-  X.msg(body, '', 'muted');
-  const ok = await sendMb(body, r, 'Post this swap offer?', [['You give', `${coins(v.n)} ${gu}`], ['You get', `${coins(v.m)} ${yu}`], ['Price', `${PT.each(v.m, v.n, 8, yu)} for each ${gu}`],
-    ['Open until', `about ${K.clock(secs() + v.valid * chainOf(ACC).spacing)}`], ['Time to swap', `at least ${hours(v.dmin)}`], ...realRow(give, d.y)], warnings(give, d.y), `Swap offer: ${coins(v.n)} ${gu} for ${coins(v.m)} ${yu}`, fee);
-  if (!ok) return;
-  posted = now(`Your offer (${coins(v.n)} ${gu} for ${coins(v.m)} ${yu}) is on its way. It shows up with the next Kotia block. Keep notifications on.`);
-  X.toast('Offer posted. It shows up with the next Kotia block.');
+  const ask = { book: b, give: { chain: give, amount: K.read(d.n) }, get: { chain: d.y, amount: K.read(d.m) }, dmin: v.dmin, exp: v.exp, pub: v.key.pubHex, ...proof(b, give, v.n + chainOf(give).fee, v.key.pubHex, v.exp) };
+  const ok = await write(body, b, 'offer', ask, v.cmd, { what: 'Post this swap offer?', lines: [['You give', `${coins(v.n)} ${gu}`], ['You get', `${coins(v.m)} ${yu}`], ['Price', `${PT.each(v.m, v.n, 8, yu)} for each ${gu}`],
+    ['Open until', `about ${K.clock(secs() + v.valid * ov.books[b].spacing)}`], ['Time to swap', `at least ${hours(v.dmin)}`], ['Order book', bookName(b)], ...realRow(give, d.y)],
+  warn: warnings(give, d.y), text: `Swap offer: ${coins(v.n)} ${gu} for ${coins(v.m)} ${yu}`, fee });
+  if (!ok) { X.msg(body, '', 'muted'); return; }
+  posted = now(`Your offer (${coins(v.n)} ${gu} for ${coins(v.m)} ${yu}) is on its way. It shows up ${nextBlock(b)}. Keep notifications on.`);
+  X.toast(`Offer posted. It shows up ${nextBlock(b)}.`);
   drafts.delete(give);
   mask.querySelector('[data-tab="new"]')._key = '';   // beim naechsten Mal leer
   maskTab = 'offers';
+  drawMask();   // gleich, nicht erst mit der naechsten Antwort der Box
   showTab();
 }
 
@@ -983,6 +1041,6 @@ function fate(s) {
 }
 function drawPast(el) {
   const when = (s) => s.ended || s.began || s.at || 0, l = ov.mine.filter(past).sort((a, b) => when(b) - when(a)), few = l.slice(0, 50);
-  put(el, l.length ? `<div class="past">${few.map((s) => { const [what, more] = fate(s); return `<div class="pastrow" data-swap="${X.esc(s.id)}"><b>${what}</b><small class="muted">${X.esc([`${sum(s.give)} for ${sum(s.get)}`, when(s) ? K.clock(when(s)) : '', more].filter(Boolean).join(' · '))}</small></div>`; }).join('')}</div>${l.length > few.length ? `<p class="muted small">The last ${few.length} of ${l.length}.</p>` : ''}`
+  put(el, l.length ? `<div class="past">${few.map((s) => { const [what, more] = fate(s); return `<div class="pastrow" data-swap="${X.esc(s.id)}"><b>${what}</b><small class="muted">${X.esc([`${sum(s.give)} for ${sum(s.get)}`, bookName(s.book), when(s) ? K.clock(when(s)) : '', more].filter(Boolean).join(' · '))}</small></div>`; }).join('')}</div>${l.length > few.length ? `<p class="muted small">The last ${few.length} of ${l.length}.</p>` : ''}`
     : '<p class="muted">Nothing here yet. Your finished swaps show up here, and offers that ended.</p>');
 }

@@ -9,7 +9,7 @@
 import * as C from './crypto.js?v=18';
 import * as W from './wallet.js?v=19';
 import * as O from './omni.js?v=28';
-import * as S from './swap.js?v=14';
+import * as S from './swap.js?v=16';
 import * as D from './ord.js?v=26';
 import * as U from './upload.js?v=26';
 import * as MT from './mbtools.js?v=31';
@@ -303,8 +303,8 @@ const layerChoice = () => `<div class="tabs layer" role="group" aria-label="Laye
 function layerWire(fresh = false) {
   const show = () => {
     document.querySelectorAll('.layer button').forEach((b) => { b.classList.toggle('on', b.dataset.l === layer); b.setAttribute('aria-pressed', String(b.dataset.l === layer)); });
-    // wer neu ist, soll vorher wissen, dass es fuer tARC hier keinen Faucet gibt (A9)
-    $('#layt').textContent = !isArc() ? 'Your name.tld and messenger on Kotia, wallet starts with KOT.' : `Your @name and messenger of the Arcade network, wallet starts with tARC.${fresh ? ' New here? tARC only comes from someone who has some. Kotia starts with free coins, and you can switch at any time.' : ''}`;
+    // wer neu ist, soll vorher wissen, dass tARC von anderen Arcades kommt und niemand es zusagt (A9, Faucet 2026-12-30)
+    $('#layt').textContent = !isArc() ? 'Your name.tld and messenger on Kotia, wallet starts with KOT.' : `Your @name and messenger of the Arcade network, wallet starts with tARC.${fresh ? ' New here? Your first tARC come from another arcade, if one has some to give. Kotia starts with free coins of its own, and you can switch at any time.' : ''}`;
     if ($('#layh')) $('#layh').textContent = `${layerName()} · ${layerUnit()}`;
     if ($('#layn')) { $('#layn').textContent = layerName(); $('#laynet').textContent = isArc() ? 'testnet' : 'mainnet'; }
     subline();
@@ -314,12 +314,12 @@ function layerWire(fresh = false) {
   show();
 }
 /** Was die Arcade-Ebene braucht: ihre Datei und den Stand auf der ARCADE-Chain (me.arc) */
-const arcFile = () => import('./arc.js?v=16');
+const arcFile = () => import('./arc.js?v=18');
 async function loadArc(m) {
   if (!isArc()) { N.live('arc-late', null); return m; }   // was arc.js load() dort gemeldet hat, sagt in der Kotia-Ebene niemandem etwas
   if (!A) {
     const a = await arcFile();
-    a.setup({ api, esc, pep, msg, toast, note: N, confirmCard, copy, loadParams, layout, showPanel, stats, P, me: () => me, acct: () => acct, account1: () => !pot?.n,
+    a.setup({ api, esc, pep, msg, toast, note: N, confirmCard, copy, loadParams, layout, showPanel, stats, P, me: () => me, acct: () => acct, account1: () => !pot?.n, faucet: () => faucets[ARC], faucetWaits: (f) => arcWaits(f), askCoins: (box, btn) => coinsFree(box, btn, ARC),
       setBusy: (on) => { busyNow = on; }, reload: () => home(), opened: () => recents().length > 0, person: T.meet, card: PS.show });
     A = a;
   }
@@ -1249,7 +1249,10 @@ function swapSetup() {
   if (swapReady) return;
   swapReady = true;
   S.setup({ api, esc, msg, toast, confirmCard, unlock, mbSend, acct: () => acct, wallets: () => (pot?.n ? walletsOf.get(acct.address) : wallets), loadWallets: loadFirst, other: () => !!pot?.n, alone: () => V.wallets().length < 2, chainParams: () => chainParams, openAccount,
-    setBusy: (on) => { busyNow = on; }, busy: () => busyNow, mine: () => mine || lastMine, loadMine, name: () => (mine || lastMine)?.shown || me?.held || '', names: () => openNames(ACC, 'R'), link: linkNames, linking: () => !!linkedAt, typeName,
+    setBusy: (on) => { busyNow = on; }, busy: () => busyNow, mine: () => mine || lastMine, loadMine, typeName,
+    // das Orderbuch der offenen Ebene (Nutzer 2026-12-30), der Name darin und wo man einen bekommt
+    book: () => (isArc() ? ARC : ACC), toBook: (b) => openLayer(b === ARC ? 'arcade' : 'kotia'), arc: () => A,
+    name: () => (isArc() ? me?.arc?.tag && `@${me.arc.tag}` : (mine || lastMine)?.shown || me?.held) || '', names: () => { if (isArc()) { showWallet(ARC); showPanel('L'); } else openNames(ACC, 'R'); },
     freeCoins: async () => { const r = await claimCoins(); loadWallets(); pulse?.(); return `${pep(r.amount)} ${HU}`; } });
 }
 function swapSection() {
@@ -1572,11 +1575,11 @@ function stepsOpen() {
 }
 /** Wie es um das Faucet steht: {free} oder {why: ein Satz} */
 function faucetNow() {
-  const f = faucetSeen;
+  const f = faucets[ACC];
   if (!f) return { why: 'Asking the faucet …' };
   if (f.off || f.balance == null) return { why: 'The faucet cannot be reached right now.' };
   if (f.wait_until > f.now) return { why: `This account or your internet connection already got coins today. Next in ${inTime(f.wait_until - f.now)}.` };
-  if (f.balance < f.claim + 1e4) return { why: `The faucet is empty. Next refill in ${inTime(f.next_fill - f.now)}.` };
+  if (f.balance < f.claim + (f.fee || 0)) return { why: `The faucet is empty. Next refill in ${inTime(f.next_fill - f.now)}.` };
   return { free: true };
 }
 function firstSteps() {
@@ -1585,7 +1588,7 @@ function firstSteps() {
   if (isArc()) { if (pot?.n) putHtml(el, ''); else A.firstSteps(); return; }
   const s = stepsOpen();
   if (!s) return putHtml(el, '');
-  const fc = faucetNow(), gift = `${faucetSeen?.claim ? pep(faucetSeen.claim) : '0.1'} ${HU}`, coming = MT.claiming(ACC);
+  const fc = faucetNow(), gift = `${pep(faucets[ACC]?.claim || 1e8)} ${HU}`, coming = MT.claiming(ACC);
   // den Namen gibt es, sobald eine Gebuehr bezahlt werden kann: mit Coins im Block, mit denen vom Faucet auch schon davor
   const can = me.confirmed > 0 || !!faucetTx || (s.coins && fc.free);
   const items = [
@@ -1642,7 +1645,7 @@ function nameField(inp, out) {
 }
 /** Den Namen holen. Wer noch keine Coins hat (`free`), bekommt sie im selben Zug aus dem Faucet: eine Karte fuer alles */
 async function getName(box, raw, free = false) {
-  try { await MT.claimName(box, raw, { coins: free ? { amount: faucetSeen.claim, get: claimCoins } : null, parent: me.confirmed > 0 ? '' : faucetTx }); } catch (e) { msg(box, e.message); }
+  try { await MT.claimName(box, raw, { coins: free ? { amount: faucets[ACC].claim, get: () => claimCoins() } : null, parent: me.confirmed > 0 ? '' : faucetTx }); } catch (e) { msg(box, e.message); }
   firstSteps(); faucetBox();
 }
 
@@ -2266,7 +2269,7 @@ async function askOut(box) {
 function closeWallet() {
   K.dropCards();
   acct = pot = null; me = null; mine = lastMine = null; wantN = null; pots.clear(); memAddrs.clear(); forgetWallet(); ringSync(); N.close(); K.marks.close(); H.close(); PY.forget(); forgetKeys(); T.forget(); MM.forget(); unread = 0; A?.reset(); opens.clear(); seenAs.clear();
-  goal = ''; events.length = 0; appSel = null; faucetSeen = null; faucetTx = '';
+  goal = ''; events.length = 0; appSel = null; faucets = {}; faucetTx = '';
   MT.forget(); O.forget(); D.forget(); S.forget(); MW.forget(); AC.forget(); ST.forget(); PT.forget(); BUY.forget(); clearTimeout(sentT);
   ['L', 'M', 'R'].forEach((k) => { P[k].innerHTML = ''; });   // nichts davon bleibt anklickbar
 }
@@ -2389,59 +2392,88 @@ function moneyWent(net) {
 // ------------------------------------------------------------------ Namen: TLDs und IPs (ersetzen die @names)
 // Der gezeigte Name eines Kontos = die IP, die es am laengsten haelt ("Ab Besitz", Nutzer 2026-12-19), als name.tld.
 // Nachrichten gehen nur an IPs: ohne IP bekommt ein Konto keine (F1).
-// Kotia-Faucet (Nutzer 2026-12-22): 0,1 KOT je Claim, Konto und Netz (IP) warten danach 24 h; Betrag, Sperre und
-// Auffuellen entscheidet das Faucet-Programm der Box, die Seite zeigt nur seinen Stand
-// faucetTx: die Zahlung des Faucets, solange sie auf ihren Block wartet. Damit bezahlt schon der Name (im selben Block)
-let faucetTimer = 0, faucetBusy = false, faucetSeen = null, faucetTx = '';
+// Faucet (Nutzer 2026-12-22 und 2026-12-30): 1 KOT, 0,1 tLTC, 100 tPEP je Claim; Konto, Adresse und Netz (IP) warten danach 24 h, je
+// Coin fuer sich. Betrag, Sperre und Auffuellen entscheidet das Faucet-Programm der Box, die Seite zeigt nur seinen Stand. tARC
+// kommt von den anderen Arcades: diese bittet darum, eine andere fuellt auf 0,05 auf
+// faucets: der letzte Stand je Kette. faucetTx: die Zahlung in KOT, solange sie auf ihren Block wartet. Damit bezahlt schon der Name
+let faucetTimer = 0, faucetBusy = false, faucets = {}, faucetTx = '';
+const FAUCETS = [ACC, 'ltctest', 'test', ARC];
 const inTime = (s) => { const m = Math.max(1, Math.ceil(s / 60)); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
+/** Wohin die Coins gehen: die uebliche Adresse von Account 1 auf dieser Kette (tLTC: Native SegWit) */
+async function faucetTo(chain, who) {
+  if (chain === ACC) return who.address;
+  const a = (await myAddrs(who))[chain] || {};
+  return a.native || a.legacy || '';
+}
+/** Die Kette der Ebene, wenn dort die ersten Coins noch fehlen: dann steht der Knopf dafuer in den ersten Schritten */
+const firstCoins = () => (isArc() ? (A?.rich?.() === false ? ARC : '') : stepsOpen()?.coins ? ACC : '');
+/** Fuer welche Kette gerade ein Faucet gebraucht wird: die offene, sonst die der ersten Schritte */
+const faucetChain = () => (!me || pot.n ? '' : FAUCETS.includes(curChain) ? curChain : firstCoins());
+async function faucetAsk(chain, who) {
+  try { const f = await api(`/api/faucet?chain=${chain}&to=${encodeURIComponent(await faucetTo(chain, who))}`); if (f.error) throw new Error(f.error); return f; } catch (e) { return { off: e.message }; }
+}
 async function faucetBox() {
-  const el = $('#faucet'), who = acct, need = () => !!me && !pot.n && (curChain === ACC || !!stepsOpen()?.coins);
+  const el = $('#faucet'), who = acct, chain = faucetChain();
   clearTimeout(faucetTimer);
   if (!el) return;
-  if (!need()) return putHtml(el, '');
+  if (!chain) return putHtml(el, '');
   if (faucetBusy) return;
-  if (faucetSeen) faucetDraw(el);
-  let f;
-  try { f = await api('/api/faucet'); if (f.error) throw new Error(f.error); } catch (e) { f = { off: e.message }; }
-  if (!el.isConnected || acct !== who || !need() || faucetBusy) return;
-  faucetSeen = f;
+  if (faucets[chain]) faucetDraw(el); else if (el._chain !== chain) putHtml(el, '');
+  el._chain = chain;
+  // die ersten Schritte brauchen ihren Stand auch, wenn eine andere Kette offen ist
+  const first = firstCoins(), also = first !== chain ? first : '';
+  const [f, k] = await Promise.all([faucetAsk(chain, who), also && faucetAsk(also, who)]);
+  if (acct !== who || faucetBusy) return;
+  faucets[chain] = f;
+  if (k) faucets[also] = k;
+  if (!el.isConnected || faucetChain() !== chain) return;
   faucetDraw(el); firstSteps();
   faucetTimer = setTimeout(faucetBox, 60000);
 }
 function faucetDraw(el) {
-  const f = faucetSeen;
-  if (curChain !== ACC || stepsOpen()?.coins) return putHtml(el, '');
-  if (f.off) return putHtml(el, `<div class="box"><h2>Faucet <span class="hx">${esc(HN)}</span></h2><p class="msg err">${esc(f.off)}</p></div>`);
-  const known = f.balance != null, wait = f.wait_until ? f.wait_until - f.now : 0;
-  if (wait > 0) return putHtml(el, `<div class="box slim"><p class="muted small"><b>Faucet</b> · again in ${esc(inTime(wait))}</p></div>`);
-  const empty = known && f.balance < f.claim + 1e4;
-  const next = `${inTime(f.next_fill - f.now)} (0:00 UTC)`;
-  const note = empty ? `The faucet is empty. Next refill in ${next}.` : `Free ${HU} for your ${HN} address, once every 24 hours per account and per internet connection.`;
-  const html = `<div class="box" id="faucetbox"><h2>Faucet <span class="hx">${esc(HN)}</span></h2>
+  const f = faucets[curChain], unit = UNITS[curChain] || '', arc = curChain === ARC;
+  if (!f || !FAUCETS.includes(curChain) || curChain === firstCoins()) return putHtml(el, '');
+  const h = `<h2>Faucet <span class="hx">${esc(unit)}</span></h2>`, slim = (t) => putHtml(el, `<div class="box slim"><p class="muted small"><b>Faucet</b> · ${esc(t)}</p></div>`);
+  if (f.off) return putHtml(el, `<div class="box">${h}<p class="msg err">${esc(f.off)}</p></div>`);
+  const wait = f.wait_until ? f.wait_until - f.now : 0;
+  if (arc && f.full) return putHtml(el, '');   // wer genug hat, bekommt vom Netzwerk nichts
+  if (wait > 0) return slim(arc && f.now - f.asked < 86400 ? arcWaits(f) : `again in ${inTime(wait)}`);
+  const known = arc || f.balance != null, empty = !arc && known && f.balance < f.claim + (f.fee || 0);
+  const next = f.next_fill ? `${inTime(f.next_fill - f.now)} (0:00 UTC)` : '';
+  const note = arc ? `Free test coins from the Arcade network: another arcade tops your address up to ${pep(f.claim)} ${unit}, once every 24 hours per account and per internet connection.`
+    : empty ? `The faucet is empty. ${next ? `Next refill in ${next}.` : 'It is refilled by hand, please look again later.'}`
+      : `Free ${curChain === ACC ? unit : `test coins (${unit})`} for your ${chainInfo(curChain)?.name || unit} address, once every 24 hours per account and per internet connection.`;
+  const html = `<div class="box" id="faucetbox">${h}
     <p class="muted small">${esc(note)}</p>
-    ${known ? '' : `<p class="msg wait small">The ${esc(HN)} node does not answer right now.</p>`}
-    <div class="row"><button type="button" id="fclaim" ${empty || !known ? 'disabled' : ''}>Claim ${pep(f.claim)} ${esc(HU)}</button></div>
-    ${known ? `<p class="muted small">${pep(f.balance)} ${esc(HU)} left in the faucet${f.balance < f.low && !empty ? ` · +${pep(f.fill)} ${esc(HU)} in ${next}` : ''}</p>` : ''}</div>`;
+    ${known ? '' : `<p class="msg wait small">The ${esc(unit)} node does not answer right now.</p>`}
+    <div class="row"><button type="button" id="fclaim" ${empty || !known ? 'disabled' : ''}>${arc ? `Ask for ${esc(unit)}` : `Claim ${pep(f.claim)} ${esc(unit)}`}</button></div>
+    ${known && !arc ? `<p class="muted small">${pep(f.balance)} ${esc(unit)} left in the faucet${f.fill > 0 && !empty ? ` · +${pep(f.fill)} ${esc(unit)} in ${next}` : ''}</p>` : ''}</div>`;
   if (el._html === html) return;
   putHtml(el, html);
-  $('#fclaim').onclick = (e) => coinsFree($('#faucetbox'), e.target);
+  $('#fclaim').onclick = (e) => coinsFree($('#faucetbox'), e.target, curChain);
 }
-/** Das Faucet um Coins bitten -> {txid, amount}; sonst ein Fehler mit Satz */
-async function claimCoins() {
+/** tARC: gebeten ist, bezahlt vielleicht noch nicht. Eine Zusage gibt es nicht, das steht dann auch da */
+const arcWaits = (f) => (f.now - f.asked < 600 ? 'The other arcades are asked. Your coins usually arrive within a few minutes.'
+  : `No arcade has topped you up so far. They still can; ask again in ${inTime(f.wait_until - f.now)}.`);
+/** Das Faucet um Coins bitten -> {txid, amount} (tARC: {asked, amount}); sonst ein Fehler mit Satz */
+async function claimCoins(chain = ACC) {
   const who = acct;
   faucetBusy = true;
   try {
-    const r = await api('/api/faucet', {});
-    if (!r.txid) throw new Error(r.code === 'cooldown' ? 'No coins this time: this account or your internet connection has already got some in the last 24 hours.' : r.code === 'empty' ? 'The faucet is empty right now.' : r.error || 'That did not work.');
-    if (acct === who) { faucetTx = r.txid; H.coming({ chain: ACC, txid: r.txid, sats: r.amount, name: 'the faucet', gift: true, mine: who.address }).catch(() => {}); }
+    const r = await api('/api/faucet', { chain, to: await faucetTo(chain, who) });
+    if (!r.txid && !r.asked) throw new Error(r.code === 'cooldown' ? 'No coins this time: this account or your internet connection has already got some in the last 24 hours.' : r.code === 'empty' && chain !== ARC ? 'The faucet is empty right now.' : r.error || 'That did not work.');
+    if (acct === who && r.txid) {
+      if (chain === ACC) faucetTx = r.txid;
+      H.coming({ chain, txid: r.txid, sats: r.amount, name: 'the faucet', gift: true, mine: await faucetTo(chain, who) }).catch(() => {});
+    }
     return r;
   } finally { faucetBusy = false; }
 }
-async function coinsFree(box, btn) {
+async function coinsFree(box, btn, chain = ACC) {
   btn.disabled = true;
   try {
-    const r = await claimCoins();
-    toast(`${pep(r.amount)} ${HU} are on their way to you. They arrive with the next block.`);
+    const r = await claimCoins(chain);
+    toast(r.txid ? `${pep(r.amount)} ${UNITS[chain]} are on their way to you. They arrive with the next block.` : `Asked ${r.arcades} arcade${r.arcades === 1 ? '' : 's'} for ${pep(r.amount)} tARC. If one of them pays, they usually arrive within a few minutes.`);
     loadWallets(); loadCoins();
     pulse?.();
   } catch (e) { if (box.isConnected) msg(box, e.message); else toast(e.message, 'err'); btn.disabled = false; }
