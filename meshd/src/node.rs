@@ -1888,12 +1888,32 @@ impl crate::ext::Links for Node {
     fn done(&self, peer: &str) {
         self.side_done(peer);
     }
+    fn faucet(&self, addr: &str) -> usize {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let f = faucet_ask(&self.key, addr, at);
+        let n = self.st.lock().unwrap().links.values().filter(|l| l.tx.send((f.clone(), Vec::new())).is_ok()).count();
+        ev("info", "faucet_ask", json!({"links": n}));
+        n
+    }
     fn links(&self) -> Vec<(String, bool, Option<f64>)> {
         self.st.lock().unwrap().links.iter().map(|(id, l)| (id.clone(), l.inbound, l.rtt)).collect()
     }
     fn node_id(&self) -> String {
         self.id.clone()
     }
+}
+
+/// Die Bitte an das Arcade-Netzwerk, `addr` mit tARC aufzufuellen (v1 arcfaucet.rs `ask`: bis 0,05, einmal am Tag je Adresse):
+/// {a: unser Knoten, addr, at, k:"ask", sig}, unterschrieben wie die wl-Saetze (alles ausser sig)
+fn faucet_ask(key: &SigningKey, addr: &str, at: u64) -> Value {
+    let r = json!({"a": hex::encode(key.verifying_key().to_bytes()), "addr": addr, "at": at, "k": "ask"});
+    json!({"t": "af", "recs": [signed(key, r)]})
+}
+
+fn signed(key: &SigningKey, mut r: Value) -> Value {
+    use ed25519_dalek::Signer;
+    r["sig"] = json!(hex::encode(key.sign(crate::rooms::canon(&r).as_bytes()).to_bytes()));
+    r
 }
 
 /// op/me-Rahmen aus dem Inhalt von about.json
@@ -1934,6 +1954,18 @@ pub(crate) mod tests {
     use super::*;
 
     // ---- Sicherheits-Fix 2026-12-20 (A-M01, A-M03) ----
+
+    /// v1 welcome.rs golden_signatures: derselbe Schluessel, derselbe Satz, dieselbe Unterschrift
+    #[test]
+    fn a_faucet_ask_is_signed_as_v1_signs() {
+        let k = SigningKey::from_bytes(&[7u8; 32]);
+        let id = hex::encode(k.verifying_key().to_bytes());
+        let r = signed(&k, json!({"a": id, "addr": "nYW2BPLENpu2nGa7WCExvzxD3hQYueULFa", "at": 1_793_281_039u64, "k": "ask", "tag": "bob"}));
+        assert_eq!(r["sig"], "10c7cc1ce1dca45645c9b393880e5e4d9be5226f17d5352f1a760832039381d4604fe2e2cb14f452f8e005429cf91f981638f0e24b2db96bdbf3c366023f3605");
+        let f = faucet_ask(&k, "abzbD4k9FBPnZm1rv3zZ9CgapRA99eZEnJ", 5);
+        let keys: Vec<&str> = f["recs"][0].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!((f["t"].as_str(), keys), (Some("af"), vec!["a", "addr", "at", "k", "sig"]));
+    }
 
     #[test]
     fn a_queue_nobody_reads_turns_full_and_stays_full() {

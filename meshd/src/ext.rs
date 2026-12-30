@@ -5,7 +5,7 @@
 //!
 //! Zugang: Unix-Socket (Standard /run/meshd/ext.sock, Rechte 0660, Gruppe von meshd), dazu prueft meshd die
 //! Nutzer-ID der Gegenseite (SO_PEERCRED) gegen MESHD_EXT_UIDS (Standard "0,1001"). Welche Arten es ueberhaupt
-//! gibt, legt MESHD_EXT_KINDS fest (Standard "cr,rooms,ac,sh,sv"; sv = Dienste anderer Arcades (side.rs), ac = Blob-Stuecke der ARCADE-Chain, sh = Fragen an die Indizes anderer Arcades). Ohne verbundenen Dienst sendet meshd nie einen dieser
+//! gibt, legt MESHD_EXT_KINDS fest (Standard "cr,rooms,ac,sh,sv,af"; af = tARC-Faucet des Arcade-Netzwerks; sv = Dienste anderer Arcades (side.rs), ac = Blob-Stuecke der ARCADE-Chain, sh = Fragen an die Indizes anderer Arcades). Ohne verbundenen Dienst sendet meshd nie einen dieser
 //! Rahmen: ob und was geteilt wird, entscheidet allein der Dienst (Admin-Oberflaeche, Standard: nichts).
 //!
 //! Auf dem Socket: Rahmen = u32 BE Laenge | u16 BE Kopflaenge | Kopf (JSON-Objekt) | Anhang (Bytes).
@@ -16,6 +16,9 @@
 //!   {"op":"reach","id":n,"peer":<id>,"at":[Adressen],"via":[{"id","at"}]}   (via: Arcades, die vermitteln; nur wer "sv" bestellt hat) fuer eine Frage an einen Dienst eine
 //!                                                 Verbindung bereithalten; Antwort {"op":"reached","id":n,"ok":b,"error"}
 //!   {"op":"done","peer":<id>}                     keine Frage an ihn mehr offen
+//!   {"op":"faucet","id":n,"addr":<ARCADE-Adresse>}   (nur wer "af" bestellt hat) die anderen Arcades bitten, die Adresse
+//!                                                 aufzufuellen (v1 arcfaucet.rs); meshd unterschreibt genau diesen Satz mit
+//!                                                 seinem Knoten-Schluessel. Antwort {"op":"faucet-reply","id":n,"links":m}
 //! meshd -> Dienst:
 //!   {"op":"hello","node":<eigene id>,"kinds":[...]}   was gewaehrt ist
 //!   {"op":"up","peer":<id>,"inbound":b}               Verbindung steht (nach hello fuer alle bestehenden)
@@ -54,7 +57,7 @@ impl ExtConfig {
         };
         ExtConfig {
             socket: std::env::var("MESHD_EXT").map(PathBuf::from).unwrap_or_else(|_| "/run/meshd/ext.sock".into()),
-            kinds: list("MESHD_EXT_KINDS", "cr,rooms,ac,sh,sv").into_iter().collect(),
+            kinds: list("MESHD_EXT_KINDS", "cr,rooms,ac,sh,sv,af").into_iter().collect(),
             uids: list("MESHD_EXT_UIDS", "0,1001").iter().filter_map(|s| s.parse().ok()).collect(),
         }
     }
@@ -81,6 +84,13 @@ pub trait Links: Send + Sync + 'static {
     fn room(&self, h: &Value, blob: Vec<u8>) -> Value;
     fn reach(self: Arc<Self>, peer: String, at: Vec<String>, via: Vec<(String, String)>) -> Reached;
     fn done(&self, peer: &str);
+    /// die Bitte um tARC fuer `addr` unterschreiben und an alle Verbindungen geben; an wie viele sie ging
+    fn faucet(&self, addr: &str) -> usize;
+}
+
+/// Was wie eine ARCADE-Adresse aussieht (Base58); ob sie stimmt, prueft, wer zahlt
+fn address_like(a: &str) -> bool {
+    (26..=36).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_alphanumeric() && !b"0OIl".contains(&b))
 }
 
 pub struct Ext {
@@ -267,6 +277,11 @@ impl Ext {
                 });
                 continue;
             }
+            if h["op"] == "faucet" && kinds.contains("af") {
+                let links = h["addr"].as_str().filter(|a| address_like(a)).map(|a| node.faucet(a));
+                let _ = reply_tx.try_send(encode(&json!({"op": "faucet-reply", "id": h["id"], "links": links}), b""));
+                continue;
+            }
             if h["op"] != "send" {
                 continue;
             }
@@ -309,6 +324,10 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
         fn done(&self, _: &str) {}
+        fn faucet(&self, addr: &str) -> usize {
+            self.sent.lock().unwrap().push(("*".into(), json!({"addr": addr}), vec![]));
+            3
+        }
         fn offers(&self) -> Vec<(String, Value)> {
             vec![("aa".repeat(32), json!({"t": "cr", "op": "offer", "nets": {"dgb": {"h": 1}}}))]
         }
@@ -355,6 +374,38 @@ mod tests {
         let sent = fake.sent.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
         assert_eq!((sent[0].1["t"].as_str(), sent[0].2.as_slice()), (Some("cr"), &b"xyz"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_faucet_ask_needs_its_kind_and_an_address() {
+        let dir = std::env::temp_dir().join(format!("meshd-ext3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ext.sock");
+        let e = Ext::new(ExtConfig { socket: sock.clone(), kinds: ["cr".to_string(), "af".to_string()].into(), uids: vec![unsafe_uid()] });
+        let fake = Arc::new(Fake { sent: Mutex::new(Vec::new()) });
+        let f2: Arc<dyn Links> = fake.clone();
+        tokio::spawn(e.clone().run(f2));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let ask = json!({"op": "faucet", "id": 7, "addr": "abzbD4k9FBPnZm1rv3zZ9CgapRA99eZEnJ"});
+        for (kinds, asks, links) in [(json!(["af"]), ask.clone(), json!(3)), (json!(["af"]), json!({"op": "faucet", "id": 7, "addr": "a b"}), Value::Null)] {
+            let (mut r, mut w) = UnixStream::connect(&sock).await.unwrap().into_split();
+            w.write_all(&encode(&json!({"op": "hello", "kinds": kinds}), b"")).await.unwrap();
+            w.write_all(&encode(&asks, b"")).await.unwrap();
+            let h = loop {
+                let (h, _) = read_local(&mut r).await.unwrap();
+                if h["op"] == "faucet-reply" {
+                    break h;
+                }
+            };
+            assert_eq!((h["id"].clone(), h["links"].clone()), (json!(7), links));
+        }
+        // wer "af" nicht bestellt hat, wird ueberhoert
+        let (_r, mut w) = UnixStream::connect(&sock).await.unwrap().into_split();
+        w.write_all(&encode(&json!({"op": "hello", "kinds": ["cr"]}), b"")).await.unwrap();
+        w.write_all(&encode(&ask, b"")).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(fake.sent.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
