@@ -1,5 +1,5 @@
 //! Atomic swaps (plan step S3): who spent a watched coin. A small extra index in the index pass (chaind_core::sink),
-//! on the testnets only (ltctest, btctest).
+//! on every chain that is swapped (lib.rs swapwatch_for).
 //!
 //!   watch set   owners (33 bytes, as `owner::owner_of`), in memory and in `<chain dir>/swapwatch.json` (hex list)
 //!   spent       outpoint (36: txid | vout u32 BE)  -> spending txid (32) | height u32 BE

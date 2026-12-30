@@ -848,13 +848,17 @@ fn wallets(st: &mut St, c: &Ctx, set: u64, proofs: &[Proof]) -> Out {
 
 // ------------------------------------------------------------------ swap offers (as the ARCADE ledger's)
 
-/// Chains a swap names (ids as the admin's swaps.rs; 1, ARCADE, is out)
+/// Chains a swap names (ids as the admin's swaps.rs)
 pub fn swap_chain(id: u8) -> Option<&'static str> {
     match id {
+        1 => Some("arctest"),
         2 => Some("ltctest"),
         3 => Some("btctest"),
         4 => Some("pep"),
         5 => Some("kot"),
+        6 => Some("ltc"),
+        7 => Some("btc"),
+        8 => Some("peptest"),
         _ => None,
     }
 }
@@ -929,6 +933,12 @@ fn swap_cancel(st: &mut St, c: &Ctx, offer: &Id) -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swap_names_the_chains_of_the_admin() {
+        let all: Vec<_> = (0..=9).map(swap_chain).collect();
+        assert_eq!(all, [None, Some("arctest"), Some("ltctest"), Some("btctest"), Some("pep"), Some("kot"), Some("ltc"), Some("btc"), Some("peptest"), None]);
+    }
 
     #[test]
     fn a_target_is_an_address_of_the_chain_and_not_the_sender() {
