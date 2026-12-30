@@ -178,7 +178,7 @@ impl Led {
     /// ARCADE: der Stand, den Block 0 nennt, vor Block 1 (einmal)
     fn carry_in(&self) -> Result<(), String> {
         let Kind::Arc { ledger, .. } = &self.chain.kind else { return Ok(()) };
-        // der Lauf der Coins (chains::tarc_coins) fuehrt keinen Ledger, in den er gehoerte
+        // die Laeufe der Coins und der Swaps (chains::tarc_coins, tarc_swaps) fuehren keinen Ledger, in den er gehoerte
         if self.chain.ixs.len() == 1 {
             return Ok(());
         }

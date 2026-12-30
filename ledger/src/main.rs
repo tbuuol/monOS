@@ -22,6 +22,7 @@ mod prize;
 mod q;
 mod sites;
 mod sitetext;
+mod swaps;
 mod sync;
 mod write;
 
@@ -48,13 +49,15 @@ fn run() -> Result<(), String> {
     let ords = vec![open(chains::tpep_ord(), &tpep)?];
     // was auf den Coins der ARCADE-Chain liegt: nur fuer /held
     let coins = open(chains::tarc_coins()?, &tarc)?;
-    for l in leds.iter().chain(&ords).chain([&coins]) {
+    // das Orderbuch der Atomic Swaps: nur fuer /swaps
+    let swaps = open(chains::tarc_swaps()?, &tarc)?;
+    for l in leds.iter().chain(&ords).chain([&coins, &swaps]) {
         eprintln!("arcledger {}: {} at block {:?}, node {}", env!("CARGO_PKG_VERSION"), l.chain.dir, l.db.height().ok().flatten(), l.node.addr);
         let l = l.clone();
         // ein Fehler im Faden (panic = abort) beendet das Programm: die Aufsicht startet es neu, statt still zu stehen
         std::thread::spawn(move || l.run());
     }
-    let r = http::serve(&var("ARCLEDGER_HTTP", "127.0.0.1:47720"), leds, ords, coins);
+    let r = http::serve(&var("ARCLEDGER_HTTP", "127.0.0.1:47720"), leds, ords, coins, swaps);
     drop(lock);
     r
 }

@@ -160,32 +160,42 @@ ARCADE testnet ist die einzige Heimat des Admins. Pepecoin testnet und Kotia sin
 - **Web:** `arcade/app.js` hat ARCADE als Konto-Eintrag „arctest“. `crypto.js` nutzt als Vorgabe ARCADE (0x53) mit
   V1_SIGN_MAGIC. Die Bundles baut esbuild aus `web/src/crypto.js` in der chroot `/work/admin-js`.
 
-## 9. Atomic Swaps – Nutzlast "SWAP" (Plan `/state/log/swap-plan-2026-12-08.md`, Stand 2026-12-09)
+## 9. Atomic Swaps – Nutzlast "SWAP" (Plaene `/state/log/swap-plan-2026-12-08.md` und `swap-plan-2026-12-30.md`, Stand 2026-12-30)
 
-HTLC-Tausch zwischen tARC (arctest), tLTC (ltctest), tBTC (btctest), Kotia (kot, eigener Knoten) und Pepecoin (main,
-geliehen), nur innerhalb einer Arcade. KOT und PEP sind echte Coins. Die Box haelt keine Schluessel: Browser rechnet Skript/Adresse/Betraege/Zeitsperren selbst nach
-und signiert; die Box sendet nur, was signiert ist (vorab signierte Refunds und das Abholen des Makers).
+HTLC-Tausch, nur innerhalb einer Arcade. Test-Coins nur gegen Test-Coins, echte nur gegen echte. Die Box haelt keine Schluessel: der
+Browser rechnet Skript, Adresse, Betraege und Zeitsperren selbst nach und signiert; die Box sendet nur, was signiert ist (vorab signierte
+Refunds und das Abholen des Makers).
 
-AnyData-Nutzlast (wie `A://`, `INSC`), alle Zahlen big-endian; Chain-Kennung 1 = arctest, 2 = ltctest, 3 = btctest, 4 = main (Pepecoin),
-5 = kot (Kotia):
+Zwei Orderbuecher, je Ebene eines: in der Kotia-Ebene MoonBrix-Befehle 24-26 auf Kotia (`chaind/moonbrix/src/rules.rs`), in der Arcade-Ebene
+die AnyData-Nutzlast hier (wie `A://`, `INSC`), alle Zahlen big-endian. Kennungen in beiden: 1 = arctest, 2 = ltctest, 3 = btctest,
+4 = main (Pepecoin), 5 = kot, 6 = ltc, 7 = btc, 8 = test (Pepecoin Testnet).
 
-| op | Name | Inhalt nach `"SWAP" 01 op` | Regeln im Ledger (admin/src/arcgit.rs `swap`) |
+| op | Name | Inhalt nach `"SWAP" 01 op` | Regeln in arcledger (`ledger/src/swaps.rs`) |
 |---|---|---|---|
-| 01 | Angebot | x u8, n u64, y u8, m u64, dmin u16 (Stunden), pubA 33 B, exp u32 (ARCADE-Hoehe) | Absender hat @name; x ≠ y; dmin 2–48; h < exp ≤ h + 7 Tage; je Maker hoechstens EIN offenes, nicht abgelaufenes Angebot |
-| 02 | Annahme | offer txid 32 B, H 32 B, d u16, pubB 33 B, lock txid 32 B, vout u32, T_B u32 | Angebot offen und h ≤ exp; Annehmer hat @name und ist nicht der Maker; dmin ≤ d ≤ 48 |
+| 01 | Angebot | x u8, n u64, y u8, m u64, dmin u16 (Stunden), pubA 33 B, exp u32 (ARCADE-Hoehe) | x ≠ y; n, m > 0; dmin 2–48; gueltiger Schluessel; h < exp ≤ h + 7 Tage zu 150 s + 100 |
+| 02 | Annahme | offer txid 32 B, H 32 B, d u16, pubB 33 B, lock txid 32 B, vout u32, T_B u32 | Angebot offen und h ≤ exp; nicht der Maker; dmin ≤ d ≤ 48 |
 | 03 | Rueckzug | offer txid 32 B | nur der Maker, nur offen |
 
-txids stehen in Anzeige-Reihenfolge (wie im Explorer). Tabellen: `swap` (txid -> Zeile), `swap_by` (Adresse|00|txid).
+txids stehen in Anzeige-Reihenfolge (wie im Explorer). Der Lauf liest ab Block 25800 (`arctest-swaps` in `/status`), neben dem Ledger, dessen
+Pruefsummen davon nichts wissen. Tabellen: `swap.offer` (txid -> Zeile), `swap.by` (Anbieter|00|Hoehe|Stelle -> txid), `swap.take`
+(Angebot|Sperre|Absender -> Annahme). Gelesen wird ueber `POST /swaps {by, takes}`: Angebote nur nach Anbieter, Annahmen nur nach Angebot,
+Sperre und Absender. Der Rest liegt beim Admin (`admin/src/swaps.rs`): @name, hoechstens EIN offenes Angebot je Person ueber beide
+Orderbuecher, und eine Annahme zaehlt nur, wenn sie genau die Sperre nennt, die durch diese Box ging.
 
-HTLC (P2SH auf ARCADE, Pepecoin und Kotia, P2WSH auf tLTC/tBTC; Kotia mit Transaktionszeit im Signatur-Hash):
+Dass die angebotenen Coins jemandem gehoeren, zeigt sein Browser nur der Box: eine Unterschrift mit dem Schluessel ihrer Adresse ueber
+`monos-swap`, Seite, Chain, Adresse, Orderbuch, Tausch-Schluessel und exp (je eine Zeile), gemerkt in `swapown.json`, bis das Angebot endet.
+Ab der Sperre haelt die Box eine Abschrift der Zeile (`row` in `swaps.json`); bis zum Ende braucht der Swap das Orderbuch dann nicht mehr.
+
+HTLC (P2SH auf ARCADE, Pepecoin und Kotia, P2WSH auf Litecoin und Bitcoin, main und test; Kotia mit Transaktionszeit im Signatur-Hash):
 `OP_IF OP_SIZE 32 OP_EQUALVERIFY OP_SHA256 <H> OP_EQUALVERIFY <Empfaenger> OP_ELSE <T> OP_CLTV OP_DROP <Refund> OP_ENDIF OP_CHECKSIG`.
 Ablauf: B (Taker) sperrt m von y fuer A mit T_B ≈ 2d+2 h und schreibt die Annahme; A sperrt n von x fuer B mit
 T_A ≈ d h (binnen 2 h, nur wenn bis T_B noch T_A + max(4 h, d/2) bleibt); B holt mit S ab; die Box setzt S in A's
-vorab signiertes Abholen ein. Zeitsperren in Bloecken mit 25 % Aufschlag; auf Kotia zaehlt der Abstand der letzten 100
-Bloecke, hoechstens 140 s (seit 2026-12-26). Schluessel je Swap: m/24946'/1'/idx'
+vorab signiertes Abholen ein. Zeitsperren in Bloecken mit 25 % Aufschlag; auf Kotia und ARCADE zaehlt der Abstand der letzten 100
+Bloecke, hoechstens 140 und 150 s. Gebuehr einer Ausgabe: 3 x Satz, auf LTC und BTC main der Vorschlag fuer den naechsten Block. Schluessel je Swap: m/24946'/1'/idx'
 (idx = 31 Bit aus sha256(label)); S = HMAC-SHA256(Taker-Schluessel, offer txid). Code: admin/src/swaps.rs, web/arcade/swap.js.
 
-Pepecoin und Kotia haben kein `getspender`: dort liest `admin/src/chainwatch.rs` jeden Block und findet Sperre, Ausgabe und
+Wer eine Sperre ausgab, sagen chaind (`getspender`, swapwatch) und arcnode. Pepecoin und Kotia haben kein `getspender`: dort liest `admin/src/chainwatch.rs` jeden Block und findet Sperre, Ausgabe und
 Secret selbst (Stand in `swapblocks-<net>.json`). Geliehene Bloecke zaehlen nur mit geprueftem AuxPoW, Verkettung, genauer
 Schwierigkeit, Zeit und BIP34-Hoehe; der Anfang braucht zwei einige Teiler, ein anderer Zweig mehr Arbeit, und die Hoehe
-gilt nur, solange der letzte Block hoechstens 1 h alt ist. Gesendet wird an alle Teiler. Bestaetigungen: PEP 10, KOT 10.
+gilt nur, solange der letzte Block hoechstens 1 h alt ist. Gesendet wird an alle Teiler. Bestaetigungen: PEP 10, KOT 10, tPEP 10,
+LTC 6, tLTC, BTC und tARC 3, tBTC 2.

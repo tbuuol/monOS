@@ -24,6 +24,7 @@ const TPEP_RULES: &str = "arcade-v1 c870e259 / 1";
 const TARC_RULES: &str = "arcade-v1 c870e259 / 2";
 const ORD_RULES: &str = "arcade-v1 c870e259 / ord 1";
 const COIN_RULES: &str = "arcade-v1 c870e259 / coins 1";
+const SWAP_RULES: &str = "swaps 1";
 
 /// Der Ledger der Arcade: Tokens, Markt, Inschriften, @namen, Profile, Beitraege
 const LEDGER: [&dyn Indexer; 3] = [&LedgerIndexer, &ProfileIndexer, &MessageIndexer];
@@ -107,6 +108,11 @@ pub fn tarc_coins() -> Result<Chain, String> {
     Ok(Chain { dir: "arctest-coins", rules: COIN_RULES, ixs: &[&ArcNamesIndexer], ..tarc()? })
 }
 
+/// Das Orderbuch der Atomic Swaps (swaps.rs): ein eigener Lauf ab swaps::START, der Ledger wird dafuer nicht neu gelesen
+pub fn tarc_swaps() -> Result<Chain, String> {
+    Ok(Chain { dir: "arctest-swaps", start: crate::swaps::START, rules: SWAP_RULES, ixs: &[&crate::swaps::SwapIndexer], ..tarc()? })
+}
+
 /// Der Stand, den Block 0 nennt, geprueft gegen dessen Pruefsumme
 pub fn snapshot(want: &[u8; 32]) -> Result<Value, String> {
     use sha2::{Digest, Sha256};
@@ -137,5 +143,7 @@ mod tests {
         assert_eq!((k.net, k.dir, k.start, k.params.chain_no), ("arctest", "arctest-coins", 0, a.params.chain_no));
         assert!(k.ixs.len() == 1 && arcade_ledger::arcnames::runs_on(k.params));
         assert_ne!(a.params.chain_no, p.params.chain_no);
+        let s = tarc_swaps().unwrap();
+        assert_eq!((s.net, s.dir, s.start, s.ixs.len()), ("arctest", "arctest-swaps", crate::swaps::START, 1));
     }
 }
