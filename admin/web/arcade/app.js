@@ -506,6 +506,8 @@ function layout(active, names, first = 'M') {
 // Die Explorer (User 2026-12-24) sind eigene, oeffentliche Seiten: neuer Tab, denn Neuladen sperrt das Konto. Sie gehen auf der Kette auf, die im
 // Wallet gewaehlt ist (F13); wo es sie dort nicht gibt, auf ihrer ersten
 const EXPLORERS = [['/omni-explorer/', 'Omni Explorer', 'tokens', 'ltc'], ['/ord-explorer/', 'Ordinals Explorer', 'ord', 'ltc'], ['/moonbrix-explorer/', 'MoonBrix Explorer', 'mb', ACC]];
+// Der Treffpunkt auf Discord (Nutzer 2026-12-30); am Rechner steht er auch in der Fusszeile (index.html)
+const DISCORD = 'https://discord.gg/H3RDCkU35C';
 const explorerOn = (base, tab, first) => (curChain === first || !TABS_ON[tab].includes(curChain) ? base : `${base}${{ ltctest: 'tltc', btctest: 'tbtc' }[curChain] || curChain}/`);
 function navMenu(active) {
   const items = me ? areas() : [['apps', 'Apps'], ['in', hasSeal ? 'Unlock' : 'Sign in']];
@@ -524,6 +526,7 @@ function navMenu(active) {
     m.setAttribute('role', 'menu');
     m.innerHTML = items.map(([k, t]) => `<button type="button" role="menuitem" data-a="${k}" class="${k === active ? 'on' : ''}">${esc(t)}${badge(k)}</button>`).join('')
       + EXPLORERS.map(([u, t, tab, first], i) => `<a role="menuitem" href="${explorerOn(u, tab, first)}" target="_blank" rel="noopener"${i ? '' : ' class="first"'}>${esc(t)}<span aria-hidden="true">↗</span></a>`).join('')
+      + `<a role="menuitem" href="${DISCORD}" target="_blank" rel="noopener noreferrer" class="first">Discord<span aria-hidden="true">↗</span></a>`
       // am Handy steckt der Stil-Schalter im Menue (der im Kopf ist dort ausgeblendet); theme.js bleibt der Schalter
       + `<div class="navtheme" role="group" aria-label="Theme"><span>Style</span>${[...document.querySelectorAll('.top .switch button')]
         .map((b) => `<button type="button" data-t="${esc(b.dataset.t)}" aria-pressed="${b.getAttribute('aria-pressed')}">${esc(b.textContent)}</button>`).join('')}</div>`;
