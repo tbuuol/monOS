@@ -16,7 +16,8 @@ pub const KEEP: u32 = 300;
 /// The rules a database was read with. Raise it with every change of what a command means: each node then reads its
 /// chain again from the activation on. 2: NFTs, DEX, folders (2026-12-25). 3: the prices of the TLDs end after a year.
 /// 4: wallet proofs of Bitcoin Testnet4 addresses hold (2026-12-29; until then a record with one was refused as a whole).
-pub const RULES: u32 = 4;
+/// 5: swap offers of ARCADE, Litecoin, Bitcoin and Pepecoin testnet (2026-12-30).
+pub const RULES: u32 = 5;
 
 pub fn e(x: chaind_core::kv::Error) -> String {
     x.to_string()

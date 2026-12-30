@@ -1,8 +1,14 @@
 //! Atomic Swaps mit HTLC und Secret (Plan /state/log/swap-plan-2026-12-08.md, v3; Nutzer 2026-12-08).
 //!
-//! Seit MoonBrix S4 stehen Angebot, Annahme und Rueckzug auf Kotia (MoonBrix-Befehle 24, 25, 26, als OP_RETURN; der
-//! Browser kodiert sie selbst, /api/mbtx baut die Transaktion), gelesen aus chaind kotia (mb_swaps). ARCADE ist raus.
-//! Die Zeilen haben dieselbe Form wie im frueheren ARCADE-Ledger; Fristen ("exp") sind Kotia-Hoehen.
+//! Zwei Orderbuecher (Plan /state/log/swap-plan-2026-12-30.md; Nutzer: "Orderbook auf Kotia oder tARC, je nachdem ueber welchen
+//! Layer der User grad aktiv ist"). Angebot, Annahme und Rueckzug stehen auf der Chain der Ebene, in der man ist:
+//!   "kot"      MoonBrix-Befehle 24, 25, 26 (der Browser kodiert sie, /api/mbtx baut), gelesen aus chaind kotia (mb_swaps)
+//!   "arctest"  AnyData "SWAP" auf ARCADE (hier gebaut, der Browser vergleicht Byte fuer Byte), gelesen aus arcledger (/swaps)
+//! Die Zeilen haben dieselbe Form, dazu "book"; Fristen ("exp") sind Hoehen der Chain dieses Orderbuchs.
+//!
+//! Dass die angebotenen Coins jemandem gehoeren, beweist sein Browser nur dieser Box (`Own`, swapown.json), auf keiner Chain.
+//! Sobald jemand gesperrt hat, haelt die Box eine Abschrift der Zeile ("row" in swaps.json): bis zum Ende braucht der Swap
+//! das Orderbuch dann nicht mehr.
 //!
 //! Ablauf: A (Maker) stellt ein Angebot (Befehl 24). B (Taker) nimmt an, nachdem eine Push-Probe A
 //! erreicht hat: B erzeugt das Secret S (H = SHA256(S)), sperrt m Coins y im HTLC_B (Empfaenger A, Refund B, lange
@@ -12,11 +18,12 @@
 //! Wer zuerst sperrt, haelt das Secret - sonst koennte der Secret-Halter abholen, ohne selbst zu sperren.
 //!
 //! Die Box haelt nie einen Schluessel: sie baut Transaktionen, der Browser signiert (SIGHASH_ALL ueber Ausgaben), die
-//! Box prueft jede Signatur und setzt nur das Secret ein. Ketten: tARC, tLTC, tBTC, seit 2026-12-09 auch echte Coins:
-//! Kotia (eigener Knoten) und Pepecoin (geliehen) - dort liest chainwatch.rs die Bloecke selbst. Nur Spieler derselben Arcade, hoechstens ein offenes Angebot je Maker.
+//! Box prueft jede Signatur und setzt nur das Secret ein. Ketten seit 2026-12-30 alle eigenen: tARC, tLTC, tBTC, tPEP und echt LTC,
+//! BTC, KOT, dazu PEP (geliehen); Test-Coins nur gegen Test-Coins, echte nur gegen echte. Auf Kotia und Pepecoin liest chainwatch.rs
+//! die Bloecke selbst. Nur Spieler derselben Arcade, hoechstens ein offenes Angebot je Person, ueber beide Orderbuecher.
 //!
 //! HTLC (alle Ketten gleich): IF SIZE 32 EQUALVERIFY SHA256 <H> EQUALVERIFY <Empfaenger> ELSE <T> CLTV DROP <Refund>
-//! ENDIF CHECKSIG. ARCADE, Pepecoin und Kotia als P2SH (kein SegWit), tLTC/tBTC als P2WSH. T ist eine Blockhoehe
+//! ENDIF CHECKSIG. ARCADE, Pepecoin und Kotia als P2SH (kein SegWit), Litecoin und Bitcoin als P2WSH. T ist eine Blockhoehe
 //! (ARCADE kennt nur Hoehen-Sperren).
 
 use serde_json::{json, Value};
@@ -32,23 +39,40 @@ use crate::App;
 pub struct Ch {
     pub id: u8,
     pub net: &'static str,
-    /// Sekunden je Block (Ziel); auf Kotia misst `ch` sie nach (KOT_PACE)
+    /// Sekunden je Block (Ziel); auf Kotia und ARCADE misst `ch` sie nach (PACES)
     pub spacing: u64,
     /// Bestaetigungen, bevor die Gegenseite handeln darf
     pub confs: u64,
 }
 
-pub const CHAINS: [Ch; 4] = [
+pub const CHAINS: [Ch; 8] = [
+    Ch { id: 1, net: "arctest", spacing: ARC_SPACING, confs: 3 },
     Ch { id: 2, net: "ltctest", spacing: 150, confs: 3 },
     Ch { id: 3, net: "btctest", spacing: 600, confs: 2 },
     // echte Coins: mehr Bestaetigungen. Kotia: 140 s gemessen (letzte 5000 Bloecke, 2026-12-09)
     Ch { id: 4, net: "main", spacing: 60, confs: 10 },
     Ch { id: 5, net: "kot", spacing: KOT_SPACING, confs: 10 },
+    // seit 2026-12-30 alle eigenen Ketten; dieselben Kennzahlen in MoonBrix (rules.rs swap_chain)
+    Ch { id: 6, net: "ltc", spacing: 150, confs: 6 },
+    Ch { id: 7, net: "btc", spacing: 600, confs: 3 },
+    Ch { id: 8, net: "test", spacing: 60, confs: 10 },
 ];
+
+/// Die Orderbuecher, nach der Chain, auf der sie stehen
+pub const BOOKS: [&str; 2] = ["kot", crate::arc::NET];
+
+fn book_name(book: &str) -> &'static str {
+    if book == crate::arc::NET { "ARCADE" } else { "Kotia" }
+}
+
+/// Das Orderbuch einer Zeile (vor dem 2026-12-30 gab es nur das auf Kotia)
+fn book_of(row: &Value) -> &'static str {
+    if row["book"] == crate::arc::NET { crate::arc::NET } else { "kot" }
+}
 
 /// Die Kette mit den Sekunden je Block, mit denen ihre Fristen gerade rechnen
 fn paced(c: &Ch) -> Ch {
-    Ch { spacing: if c.net == "kot" { KOT_PACE.load(Ordering::Relaxed) } else { c.spacing }, ..*c }
+    Ch { spacing: pace_of(c.net).unwrap_or(c.spacing), ..*c }
 }
 
 pub fn ch(net: &str) -> Option<Ch> {
@@ -65,26 +89,35 @@ pub const D_MAX: u16 = 48;
 /// Sekunden je Kotia-Block, solange nur gestaket wird; mit dieser Zahl rechnet auch MoonBrix (chaind-moonbrix
 /// KOTIA.spacing), wie lange ein Angebot hoechstens gilt
 pub const KOT_SPACING: u64 = 140;
-/// Sekunden je Kotia-Block fuer die Fristen: der Abstand der letzten PACE_BLOCKS Bloecke (Nutzer 2026-12-26). Ab 1.1.2027
+/// Sekunden je Block der ARCADE-Chain (Ziel)
+pub const ARC_SPACING: u64 = 150;
+/// Sekunden je Block fuer die Fristen auf Kotia und ARCADE: der Abstand der letzten PACE_BLOCKS Bloecke (Nutzer 2026-12-26). Ab 1.1.2027
 /// kommen geschuerfte Bloecke zu den gestakten, dann ist eine Frist aus gleich vielen Bloecken womoeglich doppelt so
 /// schnell um.
-static KOT_PACE: AtomicU64 = AtomicU64::new(KOT_SPACING);
+static PACES: [(&str, u64, AtomicU64); 2] = [("kot", KOT_SPACING, AtomicU64::new(KOT_SPACING)), (crate::arc::NET, ARC_SPACING, AtomicU64::new(ARC_SPACING))];
 const PACE_BLOCKS: u64 = 100;
 
-/// Der Abstand aus den Zeiten des ersten und des letzten Blocks, hoechstens KOT_SPACING: nach einem Stillstand (28. bis
+/// Der gemessene Takt von Kotia oder ARCADE
+fn pace_of(net: &str) -> Option<u64> {
+    PACES.iter().find(|p| p.0 == net).map(|p| p.2.load(Ordering::Relaxed))
+}
+
+/// Der Abstand aus den Zeiten des ersten und des letzten Blocks, hoechstens das Ziel: nach einem Stillstand (28. bis
 /// 30.11.2026: zweimal ein Tag) waere eine Frist sonst nach wenigen Bloecken um. So hat sie nie weniger als bisher.
-fn pace(first: u64, last: u64) -> u64 {
-    (last.saturating_sub(first) / PACE_BLOCKS).clamp(1, KOT_SPACING)
+fn pace(first: u64, last: u64, most: u64) -> u64 {
+    (last.saturating_sub(first) / PACE_BLOCKS).clamp(1, most)
 }
 
 /// `pace` auf der Hoehe h
-fn kot_pace(h: u64) -> Option<u64> {
-    let time = |h: u64| rpc("kot", "getblockheader", json!([rpc("kot", "getblockhash", json!([h])).ok()?])).ok()?["time"].as_u64();
-    Some(pace(time(h.checked_sub(PACE_BLOCKS)?)?, time(h)?))
+fn pace_at(net: &str, most: u64, h: u64) -> Option<u64> {
+    let time = |h: u64| rpc(net, "getblockheader", json!([rpc(net, "getblockhash", json!([h])).ok()?])).ok()?["time"].as_u64();
+    Some(pace(time(h.checked_sub(PACE_BLOCKS)?)?, time(h)?, most))
 }
 
-/// ein Angebot gilt hoechstens 7 Tage (in Kotia-Bloecken mit Aufschlag, wie die MoonBrix-Regel)
-pub const VALID_MAX_BLOCKS: u32 = (7 * 86_400 / KOT_SPACING as u32) + 100;
+/// ein Angebot gilt hoechstens 7 Tage (in Bloecken des Orderbuchs mit Aufschlag, wie MoonBrix und arcledger swaps.rs es pruefen)
+fn valid_max(book: &str) -> u32 {
+    7 * 86_400 / if book == crate::arc::NET { ARC_SPACING } else { KOT_SPACING } as u32 + 100
+}
 /// A muss so bald nach der Annahme sperren
 pub const LOCK_A_WITHIN: u64 = 2 * 3600;
 /// erreichbar: letztes Lebenszeichen hoechstens so alt (Nutzer: 3 h)
@@ -167,12 +200,12 @@ pub fn htlc_script(h: &[u8; 32], recv: &[u8], refund: &[u8], lock: u32) -> Vec<u
 }
 
 pub fn segwit(net: &str) -> bool {
-    matches!(net, "ltctest" | "btctest")
+    matches!(net, "ltctest" | "btctest" | "ltc" | "btc")
 }
 
 /// Echte Coins (kein Testnet)
 pub fn real(net: &str) -> bool {
-    matches!(net, "main" | "kot")
+    matches!(net, "main" | "kot" | "ltc" | "btc")
 }
 
 /// Kotia: jede Transaktion traegt eine Zeit, auch im Signatur-Hash
@@ -180,32 +213,207 @@ fn timed(net: &str) -> bool {
     crate::wallets::params(net).is_some_and(|p| p.format.tx_time)
 }
 
-// ------------------------------------------------------------------ MoonBrix auf Kotia (chaind kotia)
+// ------------------------------------------------------------------ Die zwei Orderbuecher
 
-/// Alle Swap-Angebote (mb_swaps: Zeilen mit id, maker, x, n, y, m, dmin, pub, exp, state, take ...)
-fn rows() -> Result<Vec<Value>, String> {
-    let v = crate::mbx::call("mb_swaps", json!([])).map_err(|e| crate::wallets::plain(crate::mbx::NET, &e))?;
-    Ok(v.as_array().cloned().unwrap_or_default())
-}
-/// Dasselbe fuer den Waechter: ohne Knoten leer
-fn swap_rows() -> Vec<Value> {
-    rows().unwrap_or_default()
+/// Wer fragt: sein Konto (Kotia-Form; daran haengen Push und Lebenszeichen) und seine Adresse auf ARCADE. `arc` fehlt nur einer
+/// Anmeldung von vor dem 2026-12-22
+struct Me {
+    acct: String,
+    arc: Option<String>,
 }
 
-/// Bis wohin MoonBrix auf Kotia gelesen hat (die Hoehe, an der Fristen gemessen werden)
-fn kot_height() -> u32 {
-    crate::mbx::call("mb_status", json!([])).ok().and_then(|v| v["height"].as_u64()).unwrap_or(0) as u32
+impl Me {
+    /// Unter welcher Adresse er in diesem Orderbuch steht
+    fn at(&self, book: &str) -> &str {
+        if book == crate::arc::NET { self.arc.as_deref().unwrap_or("-") } else { &self.acct }
+    }
 }
 
-/// Der Name einer Adresse (names.rs: die IP, die sie am laengsten haelt)
-fn the_name(addr: &str) -> Option<String> {
-    crate::names::name_of(addr)
+/// Was beide Orderbuecher gerade sagen, dazu die Abschriften der laufenden Swaps
+#[derive(Default)]
+struct Books {
+    rows: Vec<Value>,
+    /// bis wohin jedes gelesen ist (daran misst man seine Fristen); fehlt es, schweigt es
+    heights: HashMap<&'static str, u64>,
+    /// dasselbe, als es zuletzt antwortete
+    last: HashMap<&'static str, u64>,
+    errs: HashMap<&'static str, String>,
 }
 
-/// Die bewiesenen Adressen eines Kontos (MoonBrix Befehl 23): (Coin, Adresse)
-fn proven(owner: &str) -> Vec<(String, String)> {
-    let w = crate::mbx::call("mb_wallets", json!([owner])).unwrap_or(Value::Null);
-    w["proofs"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string()))).collect()
+impl Books {
+    fn height(&self, book: &str) -> u64 {
+        self.heights.get(book).or(self.last.get(book)).copied().unwrap_or(0)
+    }
+
+    /// Bietet derselbe Anbieter frueher schon etwas an? Es gilt eines je Person, das aeltere (auf Kotia sorgt MoonBrix dafuer)
+    fn second(&self, g: &St, row: &Value) -> bool {
+        let acct = maker_acct(g, row);
+        acct.is_some() && self.rows.iter().any(|r| {
+            r["state"] == "open" && r["id"] != row["id"] && r["exp"].as_u64().unwrap_or(0) > self.height(book_of(r)) && maker_acct(g, r) == acct
+                && (r["time"].as_u64(), r["id"].as_str()) < (row["time"].as_u64(), row["id"].as_str())
+        })
+    }
+}
+
+/// Die Zeilen von Kotia (mb_swaps: id, maker, x, n, y, m, dmin, pub, exp, state, take ...) und bis wohin MoonBrix gelesen hat
+fn kot_rows() -> Result<(Vec<Value>, u64), String> {
+    let plain = |e: String| crate::wallets::plain(crate::mbx::NET, &e);
+    let v = crate::mbx::call("mb_swaps", json!([])).map_err(plain)?;
+    let h = crate::mbx::call("mb_status", json!([])).map_err(plain)?["height"].as_u64().ok_or("Kotia's node names no height right now")?;
+    Ok((v.as_array().cloned().unwrap_or_default(), h))
+}
+
+/// Die Zeilen von ARCADE: nur die dieser Anbieter, und zu jeder Sperre, die diese Box kennt, ob ihre Annahme schon da ist
+fn arc_rows(by: &[String], locked: &[(String, Value)]) -> Result<(Vec<Value>, u64), String> {
+    let takes: Vec<Value> = locked.iter().map(|(id, rec)| json!([id, rec["locks"]["b"]["txid"], rec["b"]["taker"]])).collect();
+    let mut v = crate::ledger::swaps(&json!({"by": by, "takes": takes}))?;
+    let h = v["height"].as_u64().ok_or("the order book on ARCADE is still being read")?;
+    let mut rows = match v["rows"].take() { Value::Array(a) => a, _ => Vec::new() };
+    for ((id, rec), take) in locked.iter().zip(v["takes"].as_array().into_iter().flatten()) {
+        if let Some(r) = rows.iter_mut().find(|r| r["id"] == id.as_str()).filter(|_| same_take(rec, take)) {
+            r["state"] = json!("taken");
+            r["take"] = take.clone();
+        }
+    }
+    Ok((rows, h))
+}
+
+/// Nennt die Annahme genau die Sperre, die durch diese Box ging? Eine andere zaehlt nicht: niemand haette etwas gesperrt
+fn same_take(rec: &Value, take: &Value) -> bool {
+    let (b, l) = (&rec["b"], &rec["locks"]["b"]);
+    !take.is_null() && take["taker"] == b["taker"] && take["H"] == b["h"] && take["pub"] == b["pub"] && take["d"] == b["d"]
+        && take["lock"] == l["txid"] && take["vout"] == l["vout"] && take["T"] == l["t"]
+}
+
+/// Beide Orderbuecher lesen. Schweigt eines, gehen das andere und die laufenden Swaps weiter
+fn books(me: Option<&Me>) -> Books {
+    let (local, own) = {
+        let g = st();
+        (g.local.clone(), g.own.clone())
+    };
+    let mut b = Books::default();
+    let mut add = |book: &'static str, r: Result<(Vec<Value>, u64), String>| match r {
+        Ok((mut rows, h)) => {
+            rows.iter_mut().for_each(|r| r["book"] = json!(book));
+            b.rows.extend(rows);
+            b.heights.insert(book, h);
+        }
+        Err(e) => {
+            b.errs.insert(book, e);
+        }
+    };
+    add("kot", kot_rows());
+    let on_arc = |r: &Value| r["row"]["book"] == crate::arc::NET;
+    let makers = own.values().filter(|o| o["book"] == crate::arc::NET).map(|o| &o["maker"]).chain(local.values().filter(|r| on_arc(r)).map(|r| &r["row"]["maker"]));
+    let by: std::collections::BTreeSet<String> = makers.filter_map(|m| m.as_str().map(String::from)).chain(me.and_then(|m| m.arc.clone())).collect();
+    let locked: Vec<(String, Value)> = local.iter().filter(|(_, r)| on_arc(r) && r["row"]["state"] != "taken" && !r["locks"]["b"].is_null()).map(|(k, r)| (k.clone(), r.clone())).collect();
+    add(crate::arc::NET, arc_rows(&by.into_iter().collect::<Vec<_>>(), &locked));
+    {
+        let mut g = st();
+        g.read_to.extend(b.heights.iter().map(|(k, h)| (*k, *h)));
+        b.last = g.read_to.clone();
+    }
+    keep_rows(&mut b.rows, &local);
+    b
+}
+
+/// Die Abschriften: was angenommen ist, bleibt, wie es war; was erst gesperrt ist, zeigt sie nur, solange das Orderbuch schweigt.
+/// Eine Annahme, die gerade in einen Block kam, wird hier abgeschrieben
+fn keep_rows(rows: &mut Vec<Value>, local: &serde_json::Map<String, Value>) {
+    let mut new = Vec::new();
+    for (id, rec) in local {
+        let kept = &rec["row"];
+        let at = rows.iter().position(|r| r["id"] == id.as_str());
+        match at {
+            Some(i) if kept["state"] == "taken" => rows[i] = kept.clone(),
+            None if !kept.is_null() => rows.push(kept.clone()),
+            Some(i) if rows[i]["state"] == "taken" && !rec["b"].is_null() && rows[i]["take"]["taker"] == rec["b"]["taker"] => new.push((id, rows[i].clone())),
+            _ => {}
+        }
+    }
+    if !new.is_empty() {
+        let mut g = st();
+        for (id, row) in new {
+            if let Some(r) = g.local.get_mut(id) {
+                r["row"] = row;
+            }
+        }
+        save_local(&g);
+    }
+}
+
+/// Schweigt das Orderbuch, steht der Name da, den die Adresse beim Annehmen trug (`names`, beim Sperren gemerkt)
+fn name_in(rec: &Value, book: &str, addr: &str) -> Option<String> {
+    the_name(book, addr).or_else(|| rec["names"][addr].as_str().map(String::from))
+}
+/// Der Name, unter dem man in diesem Orderbuch steht: auf Kotia die IP (names.rs), auf ARCADE der @name
+fn the_name(book: &str, addr: &str) -> Option<String> {
+    if book == crate::arc::NET { crate::arclayer::tag_at(addr).map(|t| format!("@{t}")) } else { crate::names::name_of(addr) }
+}
+
+/// Das Konto hinter dem Anbieter einer Zeile; None: sein Angebot ging nicht durch diese Box
+fn maker_acct(g: &St, row: &Value) -> Option<String> {
+    if book_of(row) == "kot" {
+        return row["maker"].as_str().map(String::from);
+    }
+    let rec = g.local.get(row["id"].as_str().unwrap_or(""));
+    rec.and_then(|r| r["maker_acct"].as_str()).map(String::from).or_else(|| own_of(g, row).and_then(|o| o["acct"].as_str().map(String::from)))
+}
+
+/// Das Konto hinter dem, der annimmt
+fn taker_acct(row: &Value, rec: &Value) -> Option<String> {
+    let kot = if book_of(row) == "kot" { row["take"]["taker"].as_str().or(rec["b"]["taker"].as_str()) } else { None };
+    rec["b"]["acct"].as_str().or(kot).map(String::from)
+}
+
+// ------------------------------------------------------------------ Wem die angebotenen Coins gehoeren
+
+/// Was der Browser mit dem Schluessel der Adresse unterschreibt, auf der die Coins liegen: es gilt nur hier und nur fuer dieses Angebot
+fn proof_text(host: &str, net: &str, address: &str, book: &str, pubk: &str, exp: u64) -> String {
+    format!("monos-swap\n{host}\n{net}\n{address}\n{book}\n{pubk}\n{exp}")
+}
+
+/// Gehoert `address` auf `net` dem Schluessel `h`? Legacy, Native SegWit und Nested SegWit
+fn owned_by(net: &str, address: &str, h: &[u8; 20]) -> bool {
+    let Some(s) = crate::wallets::params(net).and_then(|p| crate::wallets::script_to(p, address).ok()) else { return false };
+    let native = [&[0x00, 0x14][..], h].concat();
+    let nested = [&[0xa9, 0x14][..], &crate::hash160(&native), &[0x87]].concat();
+    s == crate::p2pkh_script(h) || segwit(net) && (s == hex::encode(&native) || s == hex::encode(nested))
+}
+
+/// Der Nachweis zu einer Zeile: derselbe Tausch-Schluessel, derselbe Anbieter
+fn own_of<'a>(g: &'a St, row: &Value) -> Option<&'a Value> {
+    g.own.get(row["pub"].as_str()?).filter(|o| o["maker"] == row["maker"] && o["book"] == book_of(row))
+}
+
+/// So viele Nachweise je Konto und insgesamt (Konten sind gratis)
+const OWN_EACH: usize = 5;
+const OWN_ALL: usize = 5_000;
+
+/// Einen Nachweis merken; die aeltesten desselben Kontos fallen weg
+fn keep_own(g: &mut St, pubk: String, o: Value) {
+    g.own.insert(pubk, o.clone());
+    let at = |o: &Value| o["at"].as_u64().unwrap_or(0);
+    let drop_old = |g: &mut St, most: usize, of: &dyn Fn(&Value) -> bool| {
+        let mut l: Vec<(u64, String)> = g.own.iter().filter(|x| of(x.1)).map(|x| (at(x.1), x.0.clone())).collect();
+        l.sort_by_key(|x| std::cmp::Reverse(x.0));
+        l.into_iter().skip(most).for_each(|x| {
+            g.own.remove(&x.1);
+        });
+    };
+    drop_old(g, OWN_EACH, &|x| x["acct"] == o["acct"]);
+    drop_old(g, OWN_ALL, &|_| true);
+}
+
+/// Ist das Angebot zu diesem Nachweis vorbei? `rows`, `h`: das Orderbuch, wenn es gerade antwortet
+fn own_over(pubk: &str, o: &Value, rows: &[Value], h: Option<u64>, t: u64) -> bool {
+    let row = rows.iter().find(|r| r["pub"] == pubk && r["maker"] == o["maker"]);
+    match (row, h) {
+        (Some(r), Some(h)) => r["state"] != "open" || r["exp"].as_u64().unwrap_or(0) <= h,
+        // nie auf der Chain angekommen
+        (None, Some(_)) => t > o["at"].as_u64().unwrap_or(0) + 2 * 86_400,
+        _ => t > o["until"].as_u64().unwrap_or(0),
+    }
 }
 
 /// Ist die Kette hier offen? Geliehene nur, solange der Betreiber sie leiht
@@ -214,7 +422,7 @@ fn open(net: &str) -> bool {
 }
 
 /// Die Ketten, auf denen hier gerade neue Swaps beginnen (Nutzer 2026-12-29). KOT hat einen eigenen Schalter (Reiter Apps,
-/// "swaps-kot"). Laufende Swaps und das Schreiben der Angebote, das immer auf Kotia geschieht, haengen nicht daran.
+/// "swaps-kot"). Laufende Swaps und das Schreiben ins Orderbuch haengen nicht daran.
 fn trading() -> Vec<&'static str> {
     let on: Vec<&'static str> = CHAINS.iter().map(|c| c.net).filter(|n| open(n) && (*n != "kot" || crate::apps::builtin_on("swaps-kot"))).collect();
     paired(&on)
@@ -227,6 +435,9 @@ fn paired(on: &[&'static str]) -> Vec<&'static str> {
 
 /// Beide Seiten eines Angebots tauschbar? Sonst der Satz, welche fehlt
 fn both_trade(x: &str, y: &str) -> Result<(), (u16, String)> {
+    if real(x) != real(y) {
+        return Err((400, "coins of a test network are swapped for coins of a test network only, real coins for real coins only".into()));
+    }
     let on = trading();
     match [x, y].into_iter().find(|n| !on.contains(n)) {
         Some(n) => Err((409, format!("{} is not open for swaps on this arcade right now", unit(n)))),
@@ -287,9 +498,24 @@ fn pubkey_ok(p: &[u8]) -> bool {
     p.len() == 33 && (p[0] == 2 || p[0] == 3) && k256::PublicKey::from_sec1_bytes(p).is_ok()
 }
 
-/// Regeln fuer ein Angebot, wie MoonBrix sie auf Kotia prueft: die Ketten, Betraege, Fristen (Kotia-Hoehen)
-pub fn offer_ok(x: u8, n: u64, y: u8, m: u64, dmin: u16, pubk: &[u8], exp: u32, h: u32) -> bool {
-    ch_id(x).is_some() && ch_id(y).is_some() && x != y && n > 0 && m > 0 && (D_MIN..=D_MAX).contains(&dmin) && pubkey_ok(pubk) && exp > h && exp <= h + VALID_MAX_BLOCKS
+/// Regeln fuer ein Angebot, wie MoonBrix und arcledger sie pruefen: die Ketten, Betraege, Fristen (Hoehen des Orderbuchs, das bei `h` steht)
+#[allow(clippy::too_many_arguments)]
+pub fn offer_ok(book: &str, x: u8, n: u64, y: u8, m: u64, dmin: u16, pubk: &[u8], exp: u32, h: u32) -> bool {
+    ch_id(x).is_some() && ch_id(y).is_some() && x != y && n > 0 && m > 0 && (D_MIN..=D_MAX).contains(&dmin) && pubkey_ok(pubk) && exp > h && exp <= h + valid_max(book)
+}
+
+/// Ein Eintrag im Orderbuch auf ARCADE (arcledger swaps.rs), als Ausgabe. `parts`: die Felder hinter "SWAP" 1 und der Art
+fn arc_out(kind: u8, parts: &[&[u8]]) -> (u64, String) {
+    (0, crate::op_return_script(&[crate::MARKER, &[0, 0, 0, 0xc8], b"SWAP\x01", &[kind], &parts.concat()].concat()))
+}
+
+/// Diesen Eintrag bauen, vom ARCADE-Konto bezahlt; gesendet wird er wie jeder andere ueber /api/arc/send. `rate`: der Satz des Nutzers
+fn arc_write(app: &App, me: &Me, out: (u64, String), label: &str, rate: &Value) -> Result<Value, (u16, String)> {
+    let addr = me.arc.as_deref().ok_or((409, "reload the page and sign in again: the Arcade layer needs your tARC address".to_string()))?;
+    if crate::ledger::look::late(crate::arc::NET).is_some() {
+        return Err((503, "The ARCADE node of this arcade is still starting, please try again in a few minutes.".into()));
+    }
+    crate::arcpay::at_rate(crate::arc::NET, rate, || crate::arcpay::fund_outputs(app, addr, vec![out], label))
 }
 
 pub fn take_ok(d: u16, dmin: u16, pubk: &[u8]) -> bool {
@@ -463,11 +689,16 @@ pub fn find_secret(raw: &[u8], net: &str, h: &[u8; 32]) -> Option<[u8; 32]> {
 
 /// Gebuehrensatz der Swaps (je 1000 vByte). Pepecoin: 0.01 PEP/kB, die empfohlene Gebuehr der Dogecoin-Familie - mit
 /// der Mindestgebuehr fuers Weiterleiten (0.001) kann eine Transaktion liegen bleiben, und hier laeuft eine Frist.
-/// Bitcoin bleibt hier bei 1 sat/vByte (die Senkung auf 0.1 am 2026-12-12 gilt nur fuers Senden; Swaps haben Fristen).
+/// Bitcoin Testnet bleibt hier bei 1 sat/vByte (die Senkung auf 0.1 am 2026-12-12 gilt nur fuers Senden; Swaps haben Fristen).
+/// Litecoin und Bitcoin: der Vorschlag fuer den naechsten Block, mindestens 1 und 2 sat/vByte; was vorab signiert wird, zahlt davon
+/// das Dreifache (spend_fee), denn es geht vielleicht erst Tage spaeter hinaus. Sagt der Mempool nichts: 10 sat/vByte
 pub fn rate(net: &str) -> u64 {
+    let next = |least: f64| (crate::wallets::fee_hint(net)["suggest"].as_f64().unwrap_or(10.0).max(least) * 1000.0).ceil() as u64;
     match net {
-        "main" => 1_000_000,
-        "btctest" | "btc" => 1_000,
+        "main" | "test" => 1_000_000,
+        "btctest" => 1_000,
+        "ltc" => next(1.0),
+        "btc" => next(2.0),
         _ => crate::wallets::fee_policy(net).0,
     }
 }
@@ -486,7 +717,8 @@ pub fn dust(net: &str) -> u64 {
 /// Die Ausgabe-Transaktion eines HTLC (unsigniert): an `to_script`, Refund mit nLockTime = T
 pub fn spend_tx(net: &str, lock: &Value, to_script: &str, refund: bool) -> Result<Value, String> {
     let value = lock["value"].as_u64().ok_or("lock value")?;
-    let fee = spend_fee(net);
+    // steigt der Satz nach der Einigung stark, bleibt der groesste Teil trotzdem beim Empfaenger
+    let fee = spend_fee(net).min(value / 4);
     let out = value.checked_sub(fee).filter(|v| *v >= dust(net)).ok_or("the locked amount does not cover the fee")?;
     let mut tx = json!({
         "version": if segwit(net) { 2 } else { 1 },
@@ -518,7 +750,7 @@ pub fn height(net: &str) -> Result<u64, String> {
 
 /// Ein Coin: (txid, vout, Wert, Bestaetigungen); ARCADE: nur bestaetigte, im Mempool ausgegebene fehlen
 fn coins(net: &str, addr: &str) -> Result<Vec<(String, u32, u64, u64)>, String> {
-    let r = rpc(net, "getaddresscoins", json!([addr]))?;
+    let r = if net == crate::arc::NET { crate::arc::ask("getaddresscoins", json!([addr]))? } else { rpc(net, "getaddresscoins", json!([addr]))? };
     Ok(r["coins"].as_array().cloned().unwrap_or_default().iter().filter(|c| c["spent_in_mempool"].is_null()).filter_map(|c| {
         Some((c["txid"].as_str()?.to_string(), c["vout"].as_u64()? as u32, c["value"].as_u64().or_else(|| c["sats"].as_u64())?, c["confirmations"].as_u64().unwrap_or(0)))
     }).collect())
@@ -534,7 +766,8 @@ fn rawtx(net: &str, txid: &str, h: Option<u64>) -> Result<Vec<u8>, String> {
     if crate::chainwatch::follows(net) {
         return crate::chainwatch::spender_raw(net, txid).ok_or_else(|| "no transaction".to_string());
     }
-    let r = rpc(net, "getrawtransaction", json!([txid, h]))?;
+    // arcnode nimmt an zweiter Stelle keine Hoehe
+    let r = rpc(net, "getrawtransaction", if net == crate::arc::NET { json!([txid]) } else { json!([txid, h]) })?;
     let s = r.as_str().or_else(|| r["hex"].as_str()).ok_or("no transaction")?;
     hex::decode(s).map_err(|_| "transaction is not hex".to_string())
 }
@@ -553,8 +786,8 @@ pub(crate) fn txid_of(net: &str, hexs: &str) -> Result<String, String> {
 }
 
 fn watch(net: &str, addr: &str) {
-    if crate::chainwatch::follows(net) {
-        return; // schon vor dem Senden angemeldet (locksend)
+    if crate::chainwatch::follows(net) || net == crate::arc::NET {
+        return; // schon vor dem Senden angemeldet (locksend); arcnode kennt jeden, der etwas ausgab
     }
     if let Err(e) = rpc(net, "watchaddress", json!([addr])) {
         crate::log(&format!("Swap: watchaddress {net} nicht moeglich ({e}) - der Waechter liest Coins und eigene Sendungen"));
@@ -566,9 +799,14 @@ fn watch(net: &str, addr: &str) {
 #[derive(Default)]
 struct St {
     /// je Angebot (txid) der lokale Stand: Sperren, vorab signierte Transaktionen, Secret, gesendet, Benachrichtigt
+    /// (dazu die Abschrift der Zeile "row" und das Konto des Anbieters "maker_acct")
     local: serde_json::Map<String, Value>,
+    /// Nachweise (Own): Tausch-Schluessel -> {acct, book, maker, net, address, until, at}
+    own: serde_json::Map<String, Value>,
     /// Bau einer Sperre: Zahlungs-Angebot -> {offer, side, net, script, t, value, address, h, d, pub}
     pend_lock: HashMap<String, Value>,
+    /// bis wohin jedes Orderbuch zuletzt gelesen war
+    read_to: HashMap<&'static str, u64>,
     /// gebaute Ausgabe-Transaktionen: (Angebot, Art) -> {tx, script, pub, seg, net, lock}
     pend_spend: HashMap<(String, String), Value>,
     /// Lebenszeichen je ARCADE-Adresse (Sekunden)
@@ -589,6 +827,7 @@ fn st() -> std::sync::MutexGuard<'static, St> {
         g.loaded = true;
         let rd = |n: &str| std::fs::read_to_string(crate::appnets::state_path(n)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default();
         g.local = rd("swaps.json");
+        g.own = rd("swapown.json");
         g.push = rd("push.json");
         // A-07: alte Abos an andere Ziele als die Push-Dienste der Browser fallen beim Laden weg
         for list in g.push.values_mut() {
@@ -613,6 +852,10 @@ fn save_file(name: &str, v: &serde_json::Map<String, Value>) {
 
 fn save_local(g: &St) {
     save_file("swaps.json", &g.local);
+}
+
+fn save_own(g: &St) {
+    save_file("swapown.json", &g.own);
 }
 
 fn now() -> u64 {
@@ -802,6 +1045,9 @@ fn chain_name(net: &str) -> &'static str {
         "btctest" => "Bitcoin Testnet",
         "main" => "Pepecoin",
         "kot" => "Kotia",
+        "ltc" => "Litecoin",
+        "btc" => "Bitcoin",
+        "test" => "Pepecoin Testnet",
         _ => "?",
     }
 }
@@ -833,8 +1079,9 @@ fn row_net(row: &Value, k: &str) -> &'static str {
     ch_id(row[k].as_u64().unwrap_or(0) as u8).map_or("?", |c| c.net)
 }
 
-/// Was ein Swap gerade ist, aus Ledger, lokalem Stand und Beobachtung
+/// Was ein Swap gerade ist, aus Orderbuch, lokalem Stand und Beobachtung. `me`: eine Adresse in diesem Orderbuch, `arc_h`: wo es steht
 fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
+    let book = book_of(row);
     let id = row["id"].as_str().unwrap_or("").to_string();
     let maker = row["maker"].as_str().unwrap_or("");
     let take = &row["take"];
@@ -892,7 +1139,7 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
         let ok = a["confs"].as_u64().unwrap_or(0) >= a["need_confs"].as_u64().unwrap_or(99) && a["secs_left"].as_u64().unwrap_or(0) >= REDEEM_MARGIN;
         next = if ok { json!("redeem") } else if a["secs_left"].as_u64().unwrap_or(0) < REDEEM_MARGIN { json!("too_late") } else { json!("wait_a") };
     }
-    // B hat gesperrt, die Annahme steht aber noch nicht auf ARCADE (Tab geschlossen o. ae.): nachholen
+    // B hat gesperrt, die Annahme steht aber noch nicht im Orderbuch (Tab geschlossen o. ae.): nachholen
     if role == "taker" && state == "open" && !b.is_null() && exp > arc_h {
         next = json!("take");
     }
@@ -920,65 +1167,72 @@ fn describe(g: &St, row: &Value, me: &str, arc_h: u64) -> Value {
     let (give, get) = if role == "taker" { ((y, m), (x, n)) } else { ((x, n), (y, m)) };
     let leg = |(net, v): (&str, u64)| json!({"chain": net, "name": chain_name(net), "unit": unit(net), "value": v, "amount": fmt(v)});
     json!({
-        "id": id, "role": role, "state": state, "step": step, "next": next, "turn": turn, "done": done,
-        "with": the_name(other).unwrap_or_else(|| other.to_string()),
-        "maker_tag": the_name(maker), "give": leg(give), "get": leg(get), "x": x, "y": y, "n": n, "m": m,
+        "id": id, "book": book, "role": role, "state": state, "step": step, "next": next, "turn": turn, "done": done,
+        "with": name_in(&loc, book, other).unwrap_or_else(|| other.to_string()),
+        "maker_tag": name_in(&loc, book, maker), "give": leg(give), "get": leg(get), "x": x, "y": y, "n": n, "m": m,
         "pub_maker": row["pub"], "pub_taker": take["pub"].as_str().or(loc["b"]["pub"].as_str()), "H": take["H"].as_str().or(loc["b"]["h"].as_str()),
-        "dmin": row["dmin"], "d": take["d"], "exp": exp, "exp_secs": exp.saturating_sub(arc_h) * KOT_PACE.load(Ordering::Relaxed),
+        "dmin": row["dmin"], "d": take["d"], "locked_d": loc["b"]["d"], "exp": exp, "exp_secs": exp.saturating_sub(arc_h) * pace_of(book).unwrap_or(KOT_SPACING),
         "locks": {"a": a, "b": b}, "secret_known": secret, "sent": loc["sent"], "presigned": {"refund_a": !pre["refund_a"].is_null(), "refund_b": !pre["refund_b"].is_null(), "redeem_a": !pre["redeem_a"].is_null()},
         "active": locked(&a) || locked(&b), "refunded": refunded(&a) || refunded(&b), "lock_by": lock_by, "collect_by": collect_by,
         "began": loc["locks"]["b"]["at"].as_u64().or(loc["locks"]["a"]["at"].as_u64()), "ended": loc["ended"], "at": row["time"],
     })
 }
 
-/// Schweigt der Knoten, ist das ein Fehler und keine leere Liste: sonst verschwaende ein laufender Swap von der Seite
-fn overview(account: &str) -> Result<Value, (u16, String)> {
-    let me = crate::home::home_address(account).unwrap_or_default();
-    let rows = if enabled() { rows().map_err(|e| (503, e))? } else { swap_rows() };
-    let arc_h = kot_height() as u64;
+/// Schweigt ein Orderbuch, steht das dabei ("books"): eine leere Liste hiesse, es gaebe keine Angebote
+fn overview(who: &Me, host: &str) -> Value {
+    let bk = books(Some(who));
     let on = trading();
+    // Fragen an die Knoten nie unter der Sperre
+    let fees: HashMap<&str, (u64, u64)> = CHAINS.iter().filter(|c| open(c.net)).map(|c| (c.net, (rate(c.net), spend_fee(c.net)))).collect();
     let g = st();
     let t = now();
     let mut offers = Vec::new();
     let mut mine = Vec::new();
-    let mut open_mine = false;
-    for row in &rows {
+    let mut open_mine = Value::Null;
+    for row in &bk.rows {
+        let book = book_of(row);
+        let (me, arc_h) = (who.at(book), bk.height(book));
         let id = row["id"].as_str().unwrap_or("");
         let maker = row["maker"].as_str().unwrap_or("");
-        let involved = maker == me || row["take"]["taker"].as_str() == Some(me.as_str()) || g.local.get(id).is_some_and(|l| l["b"]["taker"].as_str() == Some(me.as_str()));
+        let involved = maker == me || row["take"]["taker"].as_str() == Some(me) || g.local.get(id).is_some_and(|l| l["b"]["taker"].as_str() == Some(me));
         if involved {
-            mine.push(describe(&g, row, &me, arc_h));
+            mine.push(describe(&g, row, me, arc_h));
         }
         let open = row["state"] == "open" && row["exp"].as_u64().unwrap_or(0) > arc_h && !g.local.get(id).is_some_and(|l| !l["b"].is_null());
         if open && maker == me {
-            open_mine = true;
+            open_mine = json!(book);
         }
-        if open {
-            let seen = last_seen(&g, maker);
-            let reachable = has_push(&g, maker) && t.saturating_sub(seen) <= REACH;
+        // aus einer Abschrift allein bietet niemand etwas an
+        if open && bk.heights.contains_key(book) {
+            let (x, y) = (row_net(row, "x"), row_net(row, "y"));
+            // angeboten wird nur, wovon diese Box weiss, wem die Coins gehoeren
+            let proven = own_of(&g, row).is_some_and(|o| o["net"] == x);
+            let acct = maker_acct(&g, row).unwrap_or_default();
+            if maker != me && (!proven || !on.contains(&x) || !on.contains(&y) || bk.second(&g, row)) {
+                continue;
+            }
+            let seen = last_seen(&g, &acct);
+            let reachable = has_push(&g, &acct) && t.saturating_sub(seen) <= REACH;
             if !reachable && maker != me {
                 continue;
             }
-            let (x, y) = (row_net(row, "x"), row_net(row, "y"));
-            if maker != me && !(on.contains(&x) && on.contains(&y)) {
-                continue;
-            }
             let (n, m) = (row["n"].as_u64().unwrap_or(0), row["m"].as_u64().unwrap_or(0));
-            offers.push(json!({"id": id, "maker": the_name(maker).unwrap_or_default(), "mine": maker == me, "pub": row["pub"],
+            offers.push(json!({"id": id, "book": book, "maker": the_name(book, maker).unwrap_or_default(), "mine": maker == me, "proven": proven, "pub": row["pub"],
                 "give": {"chain": x, "name": chain_name(x), "unit": unit(x), "value": n, "amount": fmt(n)},
                 "get": {"chain": y, "name": chain_name(y), "unit": unit(y), "value": m, "amount": fmt(m)},
-                "dmin": row["dmin"], "exp_secs": row["exp"].as_u64().unwrap_or(0).saturating_sub(arc_h) * KOT_PACE.load(Ordering::Relaxed),
+                "dmin": row["dmin"], "exp_secs": row["exp"].as_u64().unwrap_or(0).saturating_sub(arc_h) * pace_of(book).unwrap_or(KOT_SPACING),
                 "online": t.saturating_sub(seen) <= ONLINE, "reachable": reachable, "seen_secs": t.saturating_sub(seen)}));
         }
     }
     mine.sort_by_key(|s| std::cmp::Reverse((s["active"] == true, s["done"] == false)));
-    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(paced).map(|c| json!({"chain": c.net, "real": real(c.net), "trade": on.contains(&c.net), "borrowed": crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": rate(c.net) as f64 / 1000.0, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
-        "height": g.obs.get("_h").and_then(|h| h[c.net].as_u64()), "fee": spend_fee(c.net), "dust": dust(c.net)})).collect();
-    Ok(json!({
-        "enabled": enabled(), "chains": chains, "vapid": drop_then(g, vapid_public), "kot_height": arc_h,
+    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(paced).map(|c| json!({"chain": c.net, "real": real(c.net), "trade": on.contains(&c.net), "borrowed": crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": fees.get(c.net).map_or(1.0, |f| f.0 as f64 / 1000.0), "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
+        "height": g.obs.get("_h").and_then(|h| h[c.net].as_u64()), "fee": fees.get(c.net).map(|f| f.1), "dust": dust(c.net)})).collect();
+    let books: serde_json::Map<String, Value> = BOOKS.iter().map(|b| (b.to_string(), json!({"name": book_name(b), "height": bk.heights.get(b), "spacing": pace_of(b), "error": bk.errs.get(b), "blocks_max": valid_max(b)}))).collect();
+    json!({
+        "enabled": enabled(), "chains": chains, "vapid": drop_then(g, vapid_public), "books": books, "site": host,
         "offers": offers, "mine": mine, "open_offer": open_mine,
-        "push": has_push(&st(), &me), "limits": {"dmin": D_MIN, "dmax": D_MAX, "valid_hours_max": 7 * 24, "valid_blocks_max": VALID_MAX_BLOCKS, "reach_secs": REACH, "lock_within": LOCK_A_WITHIN},
-    }))
+        "push": has_push(&st(), &who.acct), "limits": {"dmin": D_MIN, "dmax": D_MAX, "valid_hours_max": 7 * 24, "reach_secs": REACH, "lock_within": LOCK_A_WITHIN},
+    })
 }
 
 fn drop_then<T>(g: std::sync::MutexGuard<'_, St>, f: impl FnOnce() -> T) -> T {
@@ -1013,47 +1267,46 @@ fn bad<T>(c: u16, e: impl Into<String>) -> Result<T, (u16, String)> {
     Err((c, e.into()))
 }
 
-/// Wieviel ein Maker auf `net` hat: auf Kotia sein Konto, sonst die bewiesenen Adressen (Wallet-Beweise, MoonBrix
-/// Befehl 23: mb_wallets)
-fn maker_funds(app: &App, maker: &str, net: &str) -> Result<u64, String> {
-    if net == crate::mbx::NET {
-        return Ok(crate::wallets::coins_on(app, net, maker)?.iter().filter(|c| !crate::wallets::blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum());
+/// Was auf der Adresse liegt, deren Besitz der Anbieter nachgewiesen hat. Ein Fehler ist kein leeres Konto
+fn funds(app: &App, net: &str, address: &str) -> Result<u64, String> {
+    if !open(net) {
+        return Err(format!("{} is not open on this arcade right now", chain_name(net)));
     }
-    let p = crate::wallets::params(net).ok_or("unknown chain")?;
-    let addrs: Vec<String> = proven(maker).into_iter().filter(|(k, _)| k == p.key || k == net).map(|(_, a)| a).collect();
-    if addrs.is_empty() {
-        return Err(format!("the maker has no wallet proof on {} - their funds cannot be checked", chain_name(net)));
-    }
-    let mut sum = 0;
-    for a in addrs {
-        if !open(net) {
-            return Err(format!("{} is not open on this arcade right now", chain_name(net)));
-        }
-        if crate::wallets::own_port(net).is_none() {
-            // geliehen: ein Fehler ist kein leeres Konto
-            sum += crate::wallets::coins_on(app, net, &a)
-                .map_err(|e| format!("the maker's coins on {} cannot be read right now ({e})", chain_name(net)))?
-                .iter().filter(|c| !crate::wallets::blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
-            continue;
-        }
-        sum += crate::wallets::coins_on(app, net, &a).unwrap_or_default().iter().filter(|c| !crate::wallets::blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
-    }
-    Ok(sum)
+    let l = crate::wallets::coins_on(app, net, address).map_err(|e| format!("the coins on {} cannot be read right now ({e})", chain_name(net)))?;
+    Ok(l.iter().filter(|c| !crate::wallets::blocked(c)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum())
 }
 
-fn row_of(id: &str) -> Result<Value, (u16, String)> {
-    rows().map_err(|e| (503, e))?.into_iter().find(|r| r["id"] == id).ok_or((404, "this swap offer is not on Kotia (yet)".to_string()))
+/// Eine Zeile, frisch aus den Orderbuechern; ist der Swap angenommen, aus der Abschrift, ohne eines zu fragen
+fn row_of(me: &Me, id: &str) -> Result<Value, (u16, String)> {
+    if let Some(r) = st().local.get(id).map(|r| r["row"].clone()).filter(|r| r["state"] == "taken") {
+        return Ok(r);
+    }
+    let b = books(Some(me));
+    b.rows.into_iter().find(|r| r["id"] == id).ok_or_else(|| match BOOKS.iter().find_map(|k| b.errs.get(k)) {
+        Some(e) => (503, e.clone()),
+        None => (404, "this swap offer is not in the order book (yet)".to_string()),
+    })
 }
 
-/// Das Zahlungs-Angebot fuer eine Sperre: von `from` (wallets::pay_offer; auf Kotia das Konto selbst)
-fn lock_offer(app: &App, account: &str, net: &str, from: &str, address: &str, _script_out: &[u8], value: u64, fee: u64) -> Result<Value, (u16, String)> {
+/// Das Zahlungs-Angebot fuer eine Sperre: von `from` (wallets::pay_offer; auf Kotia das Konto selbst), auf ARCADE vom Konto dort,
+/// mit dem Satz des Nutzers (arcpay.rs baut die Gebuehr gleich mit)
+#[allow(clippy::too_many_arguments)]
+fn lock_offer(app: &App, account: &str, who: &Me, net: &str, from: &str, address: &str, script_out: &[u8], value: u64, b: &Value) -> Result<Value, (u16, String)> {
+    let fee = b["fee"].as_u64().unwrap_or(0);
+    if net == crate::arc::NET {
+        let mut v = arc_write(app, who, (value, hex::encode(script_out)), "#Swap lock", &b["rate"])?;
+        v["kind"] = json!("legacy");
+        return Ok(v);
+    }
     crate::wallets::pay_offer(app, account, net, from, &[], address, value, false, fee, None).map_err(|e| (400, e))
 }
 
-pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Value) -> Result<Value, (u16, String)> {
-    let me = crate::home::home_address(account).ok_or((400, "no Kotia address".to_string()))?;
+/// `account`: das Konto (Kotia), `arc`: dieselbe Person auf ARCADE, `host`: der Name dieser Seite (im Nachweis)
+#[allow(clippy::too_many_arguments)]
+pub fn api(app: &App, account: &str, arc: Option<String>, host: &str, method: &str, op: &str, query: &str, b: &Value) -> Result<Value, (u16, String)> {
+    let me = Me { acct: crate::home::home_address(account).ok_or((400, "no Kotia address".to_string()))?, arc };
     if method == "GET" && op.is_empty() {
-        return overview(account);
+        return Ok(overview(&me, host));
     }
     if method == "GET" && op == "probe" {
         let id = query.split('&').find_map(|x| x.strip_prefix("id=")).unwrap_or("");
@@ -1070,19 +1323,25 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
     if !enabled() {
         return bad(409, "atomic swaps are switched off on this arcade");
     }
-    // ein Name = eine IP auf Kotia (MoonBrix: Angebot und Annahme brauchen eine)
-    let tag = the_name(&me);
     match (method, op) {
         ("POST", "offer") => {
-            if tag.is_none() {
-                return bad(403, "a swap offer needs an IP (MoonBrix on Kotia): claim one first");
-            }
-            if !has_push(&st(), &me) {
+            let book = *BOOKS.iter().find(|k| b["book"] == **k).ok_or((400, "the order book is kot or arctest".to_string()))?;
+            named(book, &me)?;
+            if !has_push(&st(), &me.acct) {
                 return bad(409, "turn on notifications first: a swap needs you to be reachable");
             }
-            let arc_h = kot_height();
-            if rows().map_err(|e| (503, e))?.iter().any(|r| r["maker"] == me.as_str() && r["state"] == "open" && r["exp"].as_u64().unwrap_or(0) > arc_h as u64) {
-                return bad(409, "you already have an open swap offer (one at a time for now): withdraw it first");
+            let bk = books(Some(&me));
+            if let Some(e) = bk.errs.get(book) {
+                return bad(503, e.clone());
+            }
+            let arc_h = bk.height(book) as u32;
+            // eines je Person, in welchem Orderbuch auch immer: dieselben Coins stuenden sonst zweimal da
+            if let Some(r) = bk.rows.iter().find(|r| r["maker"] == me.at(book_of(r)) && r["state"] == "open" && r["exp"].as_u64().unwrap_or(0) > bk.height(book_of(r))) {
+                return bad(409, format!("you already have an open swap offer on {} (one at a time for now): withdraw it first", book_name(book_of(r))));
+            }
+            // schweigt das andere, sagt es der eigene Nachweis
+            if let Some(o) = st().own.values().find(|o| o["acct"] == me.acct.as_str() && o["book"].as_str().is_some_and(|k| bk.errs.contains_key(k)) && o["until"].as_u64().unwrap_or(0) > now()) {
+                return bad(503, format!("the order book on {} does not answer right now, and you may still have an offer there: please try again in a few minutes", book_name(o["book"].as_str().unwrap_or(""))));
             }
             let (x, y) = (ch(b["give"]["chain"].as_str().unwrap_or("")).ok_or((400, "the chain you give is not open for swaps".to_string()))?, ch(b["get"]["chain"].as_str().unwrap_or("")).ok_or((400, "the chain you get is not open for swaps".to_string()))?);
             both_trade(x.net, y.net)?;
@@ -1095,53 +1354,76 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
                 }
             }
             let dmin = b["dmin"].as_u64().unwrap_or(6) as u16;
-            let hours = b["valid_hours"].as_u64().unwrap_or(24).clamp(1, 7 * 24);
             let pubk = hex33(b, "pub")?;
-            // der Browser nennt exp (sein Swap-Schluessel haengt daran: aus den Woertern wiederherstellbar), sonst aus der Dauer
-            let exp = b["exp"].as_u64().map_or(arc_h + ((hours * 3600 / KOT_PACE.load(Ordering::Relaxed)) as u32).min(VALID_MAX_BLOCKS), |e| e as u32);
-            if !offer_ok(x.id, n, y.id, m, dmin, &pubk, exp, arc_h) {
-                return bad(400, format!("the offer breaks a rule (two different chains, minimum time {D_MIN}-{D_MAX} h)"));
+            // der Browser nennt exp (sein Swap-Schluessel haengt daran: aus den Woertern wiederherstellbar)
+            let exp = b["exp"].as_u64().and_then(|e| u32::try_from(e).ok()).ok_or((400, "exp is missing".to_string()))?;
+            if !offer_ok(book, x.id, n, y.id, m, dmin, &pubk, exp, arc_h) {
+                return bad(400, format!("the offer breaks a rule (two different chains, minimum time {D_MIN}-{D_MAX} h, at most 7 days)"));
             }
-            let have = maker_funds(app, &me, x.net).map_err(|e| (409, e))?;
+            // dass die Coins ihm gehoeren: die Adresse, unter der er ohnehin im Orderbuch steht, oder eine, mit deren Schluessel er unterschreibt
+            let (address, key) = (b["from"].as_str().unwrap_or("").trim().to_string(), hex::encode(pubk));
+            if !(x.net == book && address == me.at(book)) {
+                let text = proof_text(host, x.net, &address, book, &key, exp.into());
+                if !crate::signer(b["sig"].as_str().unwrap_or(""), &text).is_some_and(|h| owned_by(x.net, &address, &h)) {
+                    return bad(400, format!("the signature does not show that this {} address is yours - reload the page and try again", unit(x.net)));
+                }
+            }
+            let have = funds(app, x.net, &address).map_err(|e| (409, e))?;
             if have < n + spend_fee(x.net) {
-                return bad(409, format!("you hold {} {} on {} - not enough to lock {}", fmt(have), unit(x.net), chain_name(x.net), fmt(n)));
+                return bad(409, format!("you hold {} {} on {} on one address - not enough to lock {}", fmt(have), unit(x.net), chain_name(x.net), fmt(n)));
             }
-            // der Browser kodiert Befehl 24 selbst und laesst ihn ueber /api/mbtx bauen
-            Ok(json!({"cmd": {"op": 24, "x": x.id, "n": n, "y": y.id, "m": m, "dmin": dmin, "key": hex::encode(pubk), "exp": exp}}))
+            let mut out = if book == crate::arc::NET {
+                let o = arc_out(1, &[&[x.id], &n.to_be_bytes(), &[y.id], &m.to_be_bytes(), &dmin.to_be_bytes(), &pubk, &exp.to_be_bytes()]);
+                arc_write(app, &me, o, "#Swap offer", &b["rate"])?
+            } else {
+                // der Browser kodiert Befehl 24 selbst und laesst ihn ueber /api/mbtx bauen
+                json!({"cmd": {"op": 24, "x": x.id, "n": n, "y": y.id, "m": m, "dmin": dmin, "key": key, "exp": exp}})
+            };
+            out["book"] = json!(book);
+            let mut g = st();
+            let until = now() + u64::from(exp - arc_h) * 2 * KOT_SPACING.max(ARC_SPACING) + 86_400;
+            keep_own(&mut g, key, json!({"acct": me.acct, "book": book, "maker": me.at(book), "net": x.net, "address": address, "until": until, "at": now()}));
+            save_own(&g);
+            Ok(out)
         }
         ("POST", "cancel") => {
             let id = b["offer"].as_str().unwrap_or("").to_ascii_lowercase();
-            let row = row_of(&id)?;
-            if row["maker"] != me.as_str() || row["state"] != "open" {
+            let row = row_of(&me, &id)?;
+            let book = book_of(&row);
+            if row["maker"] != me.at(book) || row["state"] != "open" {
                 return bad(409, "only your own open offer can be withdrawn");
             }
-            hex32(&json!({"o": id}), "o")?;
+            let raw = hex32(&json!({"o": id}), "o")?;
+            if book == crate::arc::NET {
+                return arc_write(app, &me, arc_out(3, &[&raw]), "#Swap withdrawal", &b["rate"]);
+            }
             Ok(json!({"cmd": {"op": 26, "offer": id}}))
         }
         ("POST", "probe") => {
             let id = b["offer"].as_str().unwrap_or("").to_ascii_lowercase();
-            let row = row_of(&id)?;
-            let maker = row["maker"].as_str().unwrap_or("").to_string();
-            if maker == me || row["state"] != "open" {
+            let row = row_of(&me, &id)?;
+            let maker = maker_acct(&st(), &row).ok_or((409, "this offer was not made on this arcade".to_string()))?;
+            if maker == me.acct || row["state"] != "open" {
                 return bad(409, "this offer cannot be taken");
             }
             both_trade(row_net(&row, "x"), row_net(&row, "y"))?;
             let online = now().saturating_sub(last_seen(&st(), &maker)) <= ONLINE;
             let (sent, pid) = notify(&maker, "probe", "Swap request", "Someone wants to take your swap offer. Open the Arcade to follow it.", &id, None, 0);
             if let Some(p) = st().probes.get_mut(&pid) {
-                p["by"] = json!(me);
+                p["by"] = json!(me.acct);
                 p["online"] = json!(online);
             }
             Ok(json!({"id": pid, "sent": sent, "online": online}))
         }
-        ("POST", "lock") => lock(app, account, &me, tag.as_deref(), b),
+        ("POST", "lock") => lock(app, account, &me, b),
         ("POST", "locksend") => locksend(app, account, &me, b),
         ("POST", "take") => {
             let id = b["offer"].as_str().unwrap_or("").to_ascii_lowercase();
-            let row = row_of(&id)?;
+            let row = row_of(&me, &id)?;
+            let book = book_of(&row);
             let loc = st().local.get(&id).cloned().unwrap_or(Value::Null);
             let l = &loc["locks"]["b"];
-            if loc["b"]["taker"].as_str() != Some(me.as_str()) || l.is_null() {
+            if loc["b"]["taker"].as_str() != Some(me.at(book)) || l.is_null() {
                 return bad(409, "lock your side first");
             }
             if row["state"] != "open" {
@@ -1150,23 +1432,41 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
             if l["unsure"] == true {
                 return bad(409, NOT_SURE);
             }
-            hex32(&json!({"o": id}), "o")?;
-            Ok(json!({"cmd": {"op": 25, "offer": id, "h": hex::encode(hex32(&loc["b"], "h")?), "d": loc["b"]["d"].as_u64().unwrap_or(0),
-                "key": hex::encode(hex33(&loc["b"], "pub")?), "lock": hex::encode(hex32(l, "txid")?), "vout": l["vout"].as_u64().unwrap_or(0),
-                "t": l["t"].as_u64().unwrap_or(0)}}))
+            let (raw, h, key, lock) = (hex32(&json!({"o": id}), "o")?, hex32(&loc["b"], "h")?, hex33(&loc["b"], "pub")?, hex32(l, "txid")?);
+            let (d, vout, t) = (loc["b"]["d"].as_u64().unwrap_or(0), l["vout"].as_u64().unwrap_or(0), l["t"].as_u64().unwrap_or(0));
+            if book == crate::arc::NET {
+                let o = arc_out(2, &[&raw, &h, &(d as u16).to_be_bytes(), &key, &lock, &(vout as u32).to_be_bytes(), &(t as u32).to_be_bytes()]);
+                return arc_write(app, &me, o, "#Swap acceptance", &b["rate"]);
+            }
+            Ok(json!({"cmd": {"op": 25, "offer": id, "h": hex::encode(h), "d": d, "key": hex::encode(key), "lock": hex::encode(lock), "vout": vout, "t": t}}))
         }
-        ("POST", "spendtx") => spendtx(app, &me, b),
+        ("POST", "spendtx") => spendtx(&me, b),
         ("POST", "sign") => sign(&me, b),
         _ => bad(404, "unknown swap call"),
+    }
+}
+
+/// Anbieten und Annehmen brauchen einen Namen in dem Orderbuch, in dem es steht: die andere Seite sieht ihn
+fn named(book: &str, me: &Me) -> Result<(), (u16, String)> {
+    if book == crate::arc::NET && me.arc.is_none() {
+        return bad(409, "reload the page and sign in again: the Arcade layer needs your tARC address");
+    }
+    match the_name(book, me.at(book)) {
+        Some(_) => Ok(()),
+        None if book == crate::arc::NET => bad(403, "a swap needs an @name: claim one first"),
+        None => bad(403, "a swap needs a name (MoonBrix on Kotia): claim one first"),
     }
 }
 
 const NOT_SURE: &str = "it is not sure yet whether your lock went out - please wait a moment";
 
 /// Eine Sperre bauen (side "b": Taker beim Annehmen; side "a": Maker nach der Annahme)
-fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Result<Value, (u16, String)> {
+fn lock(app: &App, account: &str, who: &Me, b: &Value) -> Result<Value, (u16, String)> {
     let id = b["offer"].as_str().unwrap_or("").to_ascii_lowercase();
-    let row = row_of(&id)?;
+    let row = row_of(who, &id)?;
+    let book = book_of(&row);
+    let me = who.at(book);
+    let seller = maker_acct(&st(), &row).ok_or((409, "this offer was not made on this arcade".to_string()))?;
     let side = b["side"].as_str().unwrap_or("");
     // je Seite eine Sperre: eine zweite wuerde die erste aus dem Gedaechtnis der Box draengen, und mit ihr den Weg zurueck
     if let Some(l) = st().local.get(&id).filter(|l| side != "b" || l["b"]["taker"].as_str() == Some(me)).map(|l| &l["locks"][side]).filter(|l| !l.is_null()) {
@@ -1175,17 +1475,18 @@ fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Res
     let (x, y) = (ch(row_net(&row, "x")).ok_or((400, "chain".to_string()))?, ch(row_net(&row, "y")).ok_or((400, "chain".to_string()))?);
     let maker = row["maker"].as_str().unwrap_or("").to_string();
     let maker_pub = hex::decode(row["pub"].as_str().unwrap_or("")).unwrap_or_default();
-    let fee = b["fee"].as_u64().unwrap_or(0);
     let from = b["from"].as_str().unwrap_or("");
     let (net, value, script, t, extra) = match side {
         "b" => {
-            if tag.is_none() {
-                return bad(403, "taking a swap needs an IP (MoonBrix on Kotia): claim one first");
-            }
+            named(book, who)?;
             if maker == me {
                 return bad(409, "you cannot take your own offer");
             }
-            let arc_h = kot_height() as u64;
+            let arc_h = if book == crate::arc::NET {
+                crate::ledger::look::height(book).filter(|_| crate::ledger::look::late(book).is_none()).ok_or((503, "The ARCADE node of this arcade is not ready right now, please try again in a few minutes.".to_string()))?.into()
+            } else {
+                kot_rows().map_err(|e| (503, e))?.1
+            };
             if row["state"] != "open" || row["exp"].as_u64().unwrap_or(0) <= arc_h {
                 return bad(409, "this offer is no longer open");
             }
@@ -1194,14 +1495,15 @@ fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Res
                 return bad(409, "someone else is taking this offer right now");
             }
             // die Probe: A hat geantwortet (oder war gerade online), hoechstens 10 Minuten her
-            let probed = st().probes.values().any(|p| p["offer"] == id.as_str() && p["by"] == me && now().saturating_sub(p["at"].as_u64().unwrap_or(0)) <= 600 && (!p["acked"].is_null() || p["online"] == true));
+            let probed = st().probes.values().any(|p| p["offer"] == id.as_str() && p["by"] == who.acct.as_str() && now().saturating_sub(p["at"].as_u64().unwrap_or(0)) <= 600 && (!p["acked"].is_null() || p["online"] == true));
             if !probed {
                 return bad(409, "the maker did not answer - they are not reachable right now");
             }
-            if !has_push(&st(), me) {
+            if !has_push(&st(), &who.acct) {
                 return bad(409, "turn on notifications first: a swap needs you to be reachable");
             }
-            let have = maker_funds(app, &maker, x.net).map_err(|e| (409, e))?;
+            let from = own_of(&st(), &row).filter(|o| o["net"] == x.net).and_then(|o| o["address"].as_str().map(String::from)).ok_or((409, "this arcade does not know whose coins are offered here - the maker has to post the offer again".to_string()))?;
+            let have = funds(app, x.net, &from).map_err(|e| (409, e))?;
             if have < row["n"].as_u64().unwrap_or(0) + spend_fee(x.net) {
                 return bad(409, "the maker does not hold enough coins for this offer right now");
             }
@@ -1215,7 +1517,7 @@ fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Res
             let hy = height(y.net).map_err(|e| (503, e))?;
             let t = (hy + blocks_for(y, t_b_secs(d))) as u32;
             let script = htlc_script(&h, &maker_pub, &hex33(b, "pub")?, t);
-            (y.net, row["m"].as_u64().unwrap_or(0), script, t, json!({"h": hex::encode(h), "d": d, "pub": b["pub"], "taker": me}))
+            (y.net, row["m"].as_u64().unwrap_or(0), script, t, json!({"h": hex::encode(h), "d": d, "pub": b["pub"], "taker": me, "acct": who.acct}))
         }
         "a" => {
             if maker != me {
@@ -1248,9 +1550,10 @@ fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Res
     };
     let address = htlc_address(net, &script).ok_or((500, "no address".to_string()))?;
     let so = out_script(net, &script);
-    let v = lock_offer(app, account, net, from, &address, &so, value, fee)?;
+    let v = lock_offer(app, account, who, net, from, &address, &so, value, b)?;
     let pid = v["offer"].as_str().unwrap_or("").to_string();
-    st().pend_lock.insert(pid, json!({"offer": id, "side": side, "net": net, "script": hex::encode(&script), "out": hex::encode(&so), "t": t, "value": value, "address": address, "extra": extra}));
+    let names: serde_json::Map<String, Value> = [row["maker"].as_str(), extra["taker"].as_str()].into_iter().flatten().filter_map(|a| Some((a.to_string(), json!(the_name(book_of(&row), a)?)))).collect();
+    st().pend_lock.insert(pid, json!({"offer": id, "side": side, "net": net, "script": hex::encode(&script), "out": hex::encode(&so), "t": t, "value": value, "address": address, "extra": extra, "row": row, "maker_acct": seller, "names": names}));
     let mut v = v;
     v["lock"] = json!({"chain": net, "address": address, "script": hex::encode(&script), "t": t, "value": value});
     Ok(v)
@@ -1268,7 +1571,7 @@ pub fn sends_lent(app: &App, path: &str, b: &Value) -> bool {
 }
 
 /// Die signierte Sperre senden und merken
-fn locksend(app: &App, account: &str, me: &str, b: &Value) -> Result<Value, (u16, String)> {
+fn locksend(app: &App, account: &str, who: &Me, b: &Value) -> Result<Value, (u16, String)> {
     let pid = b["offer"].as_str().unwrap_or("").to_string();
     let p = st().pend_lock.get(&pid).cloned().ok_or((404, "lock offer unknown (build it again)".to_string()))?;
     let net = p["net"].as_str().unwrap_or("").to_string();
@@ -1280,7 +1583,12 @@ fn locksend(app: &App, account: &str, me: &str, b: &Value) -> Result<Value, (u16
     }
     // schweigt der Knoten dabei, weiss niemand, ob die Sperre hinausging. Gemerkt wird sie trotzdem: ohne diesen Eintrag koennte die
     // Seite die Rueckzahlung nie unterschreiben (Website-Plan 2026-12-26, PB2)
-    let sent = crate::wallets::pay_send(app, account, &json!({"offer": pid, "hex": b["hex"]}));
+    let body = json!({"offer": pid, "hex": b["hex"]});
+    let sent = if net == crate::arc::NET {
+        crate::send_offer(app, who.at(&net), &body).map(|_| ()).map_err(|e| e.1)
+    } else {
+        crate::wallets::pay_send(app, account, &body).map(|_| ())
+    };
     if let Err(e) = sent.as_ref().map_err(Clone::clone) {
         if !crate::wallets::unsure(&e) {
             return bad(400, e);
@@ -1288,12 +1596,20 @@ fn locksend(app: &App, account: &str, me: &str, b: &Value) -> Result<Value, (u16
     }
     let id = p["offer"].as_str().unwrap_or("").to_string();
     let side = p["side"].as_str().unwrap_or("").to_string();
-    let lockv = json!({"net": net, "txid": txid, "vout": vout, "value": p["value"], "script": p["script"], "t": p["t"], "address": p["address"], "at": now(), "by": me, "unsure": sent.is_err()});
+    let lockv = json!({"net": net, "txid": txid, "vout": vout, "value": p["value"], "script": p["script"], "t": p["t"], "address": p["address"], "at": now(), "by": who.acct, "unsure": sent.is_err()});
     {
         let mut g = st();
         g.pend_lock.remove(&pid);
         let rec = g.local.entry(id.clone()).or_insert_with(|| json!({"locks": {}, "pre": {}, "sent": {}, "pushed": {}}));
         rec["locks"][&side] = lockv.clone();
+        // ab jetzt ist Geld gesperrt: die Zeile bleibt hier, auch wenn das Orderbuch schweigt
+        if rec["row"]["state"] != "taken" {
+            rec["row"] = p["row"].clone();
+        }
+        rec["maker_acct"] = p["maker_acct"].clone();
+        if rec["names"].is_null() {
+            rec["names"] = p["names"].clone();
+        }
         if side == "b" {
             rec["b"] = p["extra"].clone();
         }
@@ -1331,13 +1647,12 @@ fn spend_plan(row: &Value, loc: &Value, me: &str, kind: &str) -> Result<(String,
 }
 
 /// Eine Ausgabe-Transaktion zum Signieren bauen: {tx} (der Browser rechnet den Signatur-Hash selbst)
-fn spendtx(app: &App, me: &str, b: &Value) -> Result<Value, (u16, String)> {
-    let _ = app;
+fn spendtx(me: &Me, b: &Value) -> Result<Value, (u16, String)> {
     let id = b["offer"].as_str().unwrap_or("").to_ascii_lowercase();
     let kind = b["kind"].as_str().unwrap_or("").to_string();
-    let row = row_of(&id).or_else(|e| if kind == "refund_b" { Ok(json!({"id": id})) } else { Err(e) })?;
+    let row = row_of(me, &id).or_else(|e| if kind == "refund_b" { Ok(json!({"id": id})) } else { Err(e) })?;
     let loc = st().local.get(&id).cloned().unwrap_or(Value::Null);
-    let (_, l, pubk, refund) = spend_plan(&row, &loc, me, &kind)?;
+    let (_, l, pubk, refund) = spend_plan(&row, &loc, me.at(book_of(&row)), &kind)?;
     let net = l["net"].as_str().unwrap_or("").to_string();
     let p = crate::wallets::params(&net).ok_or((400, "chain".to_string()))?;
     let to = b["to"].as_str().unwrap_or("");
@@ -1359,7 +1674,7 @@ fn spendtx(app: &App, me: &str, b: &Value) -> Result<Value, (u16, String)> {
 }
 
 /// Die Signatur des Browsers pruefen und merken (vorab) bzw. sofort senden (B holt ab, mit S)
-fn sign(me: &str, b: &Value) -> Result<Value, (u16, String)> {
+fn sign(me: &Me, b: &Value) -> Result<Value, (u16, String)> {
     let id = b["offer"].as_str().unwrap_or("").to_ascii_lowercase();
     let kind = b["kind"].as_str().unwrap_or("").to_string();
     let p = st().pend_spend.get(&(id.clone(), kind.clone())).cloned().ok_or((404, "build the transaction first".to_string()))?;
@@ -1371,7 +1686,6 @@ fn sign(me: &str, b: &Value) -> Result<Value, (u16, String)> {
     if !sig_ok(&h, &sig, &pubk) {
         return bad(400, "the signature does not check - nothing stored");
     }
-    let _ = me;
     if kind != "redeem_b" {
         let mut g = st();
         let rec = g.local.entry(id.clone()).or_insert_with(|| json!({"locks": {}, "pre": {}, "sent": {}, "pushed": {}}));
@@ -1381,7 +1695,7 @@ fn sign(me: &str, b: &Value) -> Result<Value, (u16, String)> {
         return Ok(json!({"ok": true, "stored": kind}));
     }
     // B holt ab: S pruefen, senden, Secret merken, dann sofort A's vorab signiertes Abholen
-    let row = row_of(&id)?;
+    let row = row_of(me, &id)?;
     let hh: [u8; 32] = hex::decode(row["take"]["H"].as_str().unwrap_or("")).ok().and_then(|v| v.try_into().ok()).ok_or((500, "H".to_string()))?;
     let s = hex::decode(b["secret"].as_str().unwrap_or("")).map_err(|_| (400, "secret is not hex".to_string()))?;
     if s.len() != 32 || crate::sha256(&s) != hh {
@@ -1537,7 +1851,9 @@ fn settled(seen: bool, known: Option<&Value>, age: u64, height: Option<u64>, t: 
 }
 
 fn tick() {
-    let rows = swap_rows();
+    let bk = books(None);
+    drop_own(&bk);
+    let rows = &bk.rows;
     let (local, prev_obs) = {
         let g = st();
         (g.local.clone(), g.obs.clone())
@@ -1548,9 +1864,11 @@ fn tick() {
             heights[c.net] = json!(h);
         }
     }
-    if prev_obs.get("_h").is_none_or(|h| h["kot"] != heights["kot"]) {
-        if let Some(p) = heights["kot"].as_u64().and_then(kot_pace) {
-            KOT_PACE.store(p, Ordering::Relaxed);
+    for (net, most, now) in &PACES {
+        if prev_obs.get("_h").is_none_or(|h| h[*net] != heights[*net]) {
+            if let Some(p) = heights[*net].as_u64().and_then(|h| pace_at(net, *most, h)) {
+                now.store(p, Ordering::Relaxed);
+            }
         }
     }
     let mut new_obs: HashMap<String, Value> = HashMap::new();
@@ -1658,9 +1976,9 @@ fn tick() {
                     }
                     save_local(&g);
                     crate::log(&format!("Swap {}: Refund {side} gesendet ({net}): {txid}", &id[..12]));
-                    let who = if side == "a" { row["maker"].as_str() } else { row["take"]["taker"].as_str().or(rec["b"]["taker"].as_str()) };
+                    let who = if side == "a" { maker_acct(&st(), &row) } else { taker_acct(&row, rec) };
                     if let Some(w) = who {
-                        notify(w, "refund", "Swap refunded", "Your locked coins went back to you.", id, None, 3600);
+                        notify(&w, "refund", "Swap refunded", "Your locked coins went back to you.", id, None, 3600);
                     }
                 }
                 Err(e) => crate::log(&format!("Swap {}: Refund {side} abgelehnt: {e}", &id[..12])),
@@ -1668,7 +1986,21 @@ fn tick() {
         }
     }
     st().obs = new_obs;
-    tell(&rows, &local);
+    tell(&bk, &local);
+}
+
+/// Nachweise zu Angeboten, die vorbei sind: weg damit
+fn drop_own(bk: &Books) {
+    let t = now();
+    let mut g = st();
+    let n = g.own.len();
+    g.own.retain(|k, o| {
+        let book = if o["book"] == crate::arc::NET { crate::arc::NET } else { "kot" };
+        !own_over(k, o, &bk.rows, bk.heights.get(book).copied(), t)
+    });
+    if g.own.len() != n {
+        save_own(&g);
+    }
 }
 
 /// so lange vor dem Ende einer Frist erinnert die Box, wenn die erste Meldung laenger als REMIND_AFTER her ist
@@ -1725,26 +2057,28 @@ fn over(rec: &Value) -> bool {
 }
 
 /// Nach jedem Blick des Waechters: wer etwas wissen muss, bekommt genau eine Meldung dazu. `before`: der Stand vor diesem Blick
-fn tell(rows: &[Value], before: &serde_json::Map<String, Value>) {
-    let alive: Vec<&Value> = rows.iter().filter(|r| r["id"].as_str().and_then(|id| before.get(id)).is_some_and(|rec| !over(rec))).collect();
+fn tell(bk: &Books, before: &serde_json::Map<String, Value>) {
+    let alive: Vec<&Value> = bk.rows.iter().filter(|r| r["id"].as_str().and_then(|id| before.get(id)).is_some_and(|rec| !over(rec))).collect();
     if alive.is_empty() {
         return;
     }
-    let (h, t) = (kot_height() as u64, now());
+    let t = now();
     let mut out: Vec<(String, String, News)> = Vec::new();
     {
         let mut g = st();
         let mut ended = Vec::new();
         for row in alive {
             let id = row["id"].as_str().unwrap_or("");
-            let pushed = g.local.get(id).map_or(Value::Null, |r| r["pushed"].clone());
-            for who in [row["maker"].as_str(), row["take"]["taker"].as_str()].into_iter().flatten() {
-                let s = describe(&g, row, who, h);
+            let rec = g.local.get(id).cloned().unwrap_or(Value::Null);
+            let pushed = rec["pushed"].clone();
+            let sides = [(row["maker"].as_str(), maker_acct(&g, row)), (row["take"]["taker"].as_str(), taker_acct(row, &rec))];
+            for (who, acct) in sides.into_iter().filter_map(|(w, a)| Some((w?, a?))) {
+                let s = describe(&g, row, who, bk.height(book_of(row)));
                 if s["done"] == true && s["ended"].is_null() {
                     ended.push(id.to_string());
                 }
                 if let Some(n) = news(&s, &pushed, t) {
-                    out.push((id.to_string(), who.to_string(), n));
+                    out.push((id.to_string(), acct, n));
                 }
             }
         }
@@ -1823,12 +2157,15 @@ mod tests {
     #[test]
     fn offer_rules() {
         let (_, pk) = key(3);
-        assert!(offer_ok(5, 1, 2, 1, 6, &pk, 101, 100));
-        assert!(!offer_ok(1, 1, 2, 1, 6, &pk, 101, 100)); // ARCADE (1) ist raus
-        assert!(!offer_ok(5, 1, 5, 1, 6, &pk, 101, 100)); // dieselbe Kette
-        assert!(!offer_ok(5, 1, 2, 1, 1, &pk, 101, 100)); // Frist zu kurz
-        assert!(!offer_ok(5, 1, 2, 1, 6, &pk, 100 + VALID_MAX_BLOCKS + 1, 100));
-        assert_eq!(VALID_MAX_BLOCKS, 7 * 86_400 / 140 + 100); // wie die MoonBrix-Regel (Kotia, 140 s)
+        for book in BOOKS {
+            assert!(offer_ok(book, 5, 1, 2, 1, 6, &pk, 101, 100) && offer_ok(book, 1, 1, 8, 1, 6, &pk, 101, 100));
+            assert!(!offer_ok(book, 9, 1, 2, 1, 6, &pk, 101, 100)); // unbekannte Kette
+            assert!(!offer_ok(book, 5, 1, 5, 1, 6, &pk, 101, 100)); // dieselbe Kette
+            assert!(!offer_ok(book, 5, 1, 2, 1, 1, &pk, 101, 100)); // Frist zu kurz
+            assert!(offer_ok(book, 5, 1, 2, 1, 6, &pk, 100 + valid_max(book), 100) && !offer_ok(book, 5, 1, 2, 1, 6, &pk, 101 + valid_max(book), 100));
+        }
+        // wie MoonBrix (Kotia, 140 s) und arcledger swaps.rs VALID_MAX (150 s)
+        assert_eq!([valid_max("kot"), valid_max("arctest")], [7 * 86_400 / 140 + 100, 4132]);
         assert!(take_ok(6, 6, &pk) && !take_ok(5, 6, &pk) && !take_ok(49, 6, &pk));
     }
 
@@ -1888,7 +2225,7 @@ mod tests {
     #[test]
     fn timing_rules() {
         let (a, l, b) = (ch("kot").unwrap(), ch("ltctest").unwrap(), ch("btctest").unwrap());
-        assert!(ch("arctest").is_none());
+        assert_eq!(ch("arctest").map(|c| (c.id, c.confs)), Some((1, 3)));
         assert_eq!(blocks_for(a, 3600), 33); // 3600 s / 140 s mit Aufschlag
         assert_eq!(blocks_for(b, 3600), 8);
         // frisch angenommen: d = 6 -> T_B = 14 h * 1.25; A darf sperren
@@ -1902,11 +2239,11 @@ mod tests {
     #[test]
     fn deadlines_on_kotia_follow_its_last_blocks() {
         let t = 1_800_000_000;
-        assert_eq!(pace(t, t + 100 * 70), 70);
-        assert_eq!(pace(t, t + 100 * 139 + 99), 139); // lieber ein Block mehr
+        assert_eq!(pace(t, t + 100 * 70, KOT_SPACING), 70);
+        assert_eq!(pace(t, t + 100 * 139 + 99, KOT_SPACING), 139); // lieber ein Block mehr
         // langsamer als bisher (ein Stillstand von zwei Tagen): wie bisher
-        assert_eq!(pace(t, t + 2 * 86_400), KOT_SPACING);
-        assert_eq!(pace(t, t - 5), 1);
+        assert_eq!(pace(t, t + 2 * 86_400, KOT_SPACING), KOT_SPACING);
+        assert_eq!(pace(t, t - 5, KOT_SPACING), 1);
         // doppelt so schnell: doppelt so viele Bloecke fuer dieselbe Zeit
         let (k, l) = (ch("kot").unwrap(), ch("ltctest").unwrap());
         let fast = Ch { spacing: 70, ..k };
@@ -1924,6 +2261,117 @@ mod tests {
         assert_eq!(paired(&["ltctest", "btctest", "main", "kot"]), ["ltctest", "btctest", "main", "kot"]);
         assert_eq!(paired(&["ltctest", "btctest", "kot"]), ["ltctest", "btctest"]);
         assert!(paired(&["ltctest", "kot"]).is_empty() && paired(&[]).is_empty());
+        // jede Kette gehoert zu genau einer Gruppe
+        assert_eq!(CHAINS.iter().filter(|c| real(c.net)).map(|c| c.net).collect::<Vec<_>>(), ["main", "kot", "ltc", "btc"]);
+        assert_eq!(CHAINS.iter().filter(|c| !real(c.net)).map(|c| c.net).collect::<Vec<_>>(), ["arctest", "ltctest", "btctest", "test"]);
+        assert_eq!(CHAINS.iter().map(|c| c.id).collect::<std::collections::BTreeSet<_>>().len(), CHAINS.len());
+        assert_eq!(both_trade("ltc", "ltctest").unwrap_err().0, 400);
+        assert_eq!(both_trade("arctest", "kot").unwrap_err().0, 400);
+    }
+
+    /// Der Nachweis gilt fuer Legacy, Native und Nested SegWit desselben Schluessels, und nur fuer dieses eine Angebot
+    #[test]
+    fn the_coins_of_an_offer_are_shown_to_be_ones_own() {
+        let (sk, pk) = key(41);
+        let h = crate::hash160(&pk);
+        let text = proof_text("arcade.example", "ltctest", "tltc1x", "arctest", &hex::encode(&pk), 26_000);
+        assert_eq!(text, format!("monos-swap\narcade.example\nltctest\ntltc1x\narctest\n{}\n26000", hex::encode(&pk)));
+        let magic = crate::sig_magic();
+        let mut m = crate::varint(magic.len());
+        m.extend(magic.as_bytes());
+        m.extend(crate::varint(text.len()));
+        m.extend(text.as_bytes());
+        let (sig, rec) = sk.sign_prehash_recoverable(&crate::dsha(&m)).unwrap();
+        let mut raw = vec![31 + rec.to_byte()];
+        raw.extend(sig.to_bytes());
+        let sig = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, raw);
+        assert_eq!(crate::signer(&sig, &text), Some(h));
+        assert_ne!(crate::signer(&sig, &text.replace("26000", "26001")), Some(h));
+        assert!(crate::signer("zz", &text).is_none());
+        let native = [&[0x00, 0x14][..], &h].concat();
+        for (net, hrp) in [("ltctest", "tltc"), ("btctest", "tb")] {
+            let p = crate::wallets::params(net).unwrap();
+            assert!(owned_by(net, &crate::b58check(p.p2pkh_version, &h), &h));
+            assert!(owned_by(net, &bech32_encode(hrp, 0, &h), &h));
+            assert!(owned_by(net, &crate::b58check(p.p2sh_version, &crate::hash160(&native)), &h));
+            assert!(!owned_by(net, &bech32_encode(hrp, 0, &[7; 20]), &h));
+        }
+        let p = crate::wallets::params("test").unwrap();
+        assert!(owned_by("test", &crate::b58check(p.p2pkh_version, &h), &h));
+        assert!(!owned_by("test", &crate::b58check(p.p2sh_version, &crate::hash160(&native)), &h), "no SegWit there");
+        assert!(!owned_by("test", "", &h));
+    }
+
+    /// Ein Nachweis bleibt, solange sein Angebot offen ist; wenige je Konto
+    #[test]
+    fn a_proof_ends_with_its_offer() {
+        let o = json!({"acct": "K1", "book": "arctest", "maker": "a1", "net": "ltctest", "address": "x", "until": 5_000, "at": 1_000});
+        let row = |state: &str, exp: u64| vec![json!({"pub": "02aa", "maker": "a1", "state": state, "exp": exp})];
+        assert!(!own_over("02aa", &o, &row("open", 50), Some(49), 9_999_999));
+        assert!(own_over("02aa", &o, &row("open", 50), Some(50), 0) && own_over("02aa", &o, &row("taken", 50), Some(10), 0));
+        // nie gesendet: nach zwei Tagen weg; schweigt das Orderbuch, bleibt er bis zu seinem Ende
+        assert!(!own_over("02aa", &o, &[], Some(10), 1_000 + 2 * 86_400) && own_over("02aa", &o, &[], Some(10), 1_001 + 2 * 86_400));
+        assert!(!own_over("02aa", &o, &[], None, 5_000) && own_over("02aa", &o, &[], None, 5_001));
+        let mut g = St::default();
+        for i in 0..8u64 {
+            keep_own(&mut g, format!("k{i}"), json!({"acct": "K1", "at": i}));
+        }
+        keep_own(&mut g, "other".into(), json!({"acct": "K2", "at": 0}));
+        assert_eq!(g.own.keys().map(String::as_str).collect::<std::collections::BTreeSet<_>>(), ["k3", "k4", "k5", "k6", "k7", "other"].into());
+        // eine fremde Zeile mit demselben Schluessel ist nicht gemeint
+        g.own.insert("02aa".into(), o);
+        assert!(own_of(&g, &json!({"pub": "02aa", "maker": "a1", "book": "arctest"})).is_some());
+        assert!(own_of(&g, &json!({"pub": "02aa", "maker": "a2", "book": "arctest"})).is_none() && own_of(&g, &json!({"pub": "02aa", "maker": "a1"})).is_none());
+    }
+
+    /// Auf ARCADE zaehlt eine Annahme nur mit der Sperre, die durch diese Box ging
+    #[test]
+    fn an_acceptance_counts_with_its_lock_only() {
+        let rec = json!({"b": {"taker": "a2", "h": "11", "pub": "03", "d": 6}, "locks": {"b": {"txid": "ff", "vout": 1, "t": 77}}});
+        let take = json!({"taker": "a2", "H": "11", "pub": "03", "d": 6, "lock": "ff", "vout": 1, "T": 77, "t": 5});
+        assert!(same_take(&rec, &take) && !same_take(&rec, &Value::Null));
+        for (k, v) in [("taker", json!("a3")), ("H", json!("12")), ("pub", json!("02")), ("d", json!(7)), ("lock", json!("fe")), ("vout", json!(0)), ("T", json!(78))] {
+            let mut t = take.clone();
+            t[k] = v;
+            assert!(!same_take(&rec, &t), "{k}");
+        }
+    }
+
+    /// Schweigt das Orderbuch, gehen die laufenden Swaps mit ihrer Abschrift weiter
+    #[test]
+    fn a_running_swap_does_not_need_its_order_book() {
+        let mut local = serde_json::Map::new();
+        local.insert("t".into(), json!({"b": {"taker": "a2"}, "row": {"id": "t", "state": "taken", "book": "arctest", "take": {"taker": "a2"}}}));
+        local.insert("l".into(), json!({"b": {"taker": "a2"}, "row": {"id": "l", "state": "open", "book": "arctest"}}));
+        local.insert("old".into(), json!({"locks": {}}));
+        let mut rows = Vec::new();
+        keep_rows(&mut rows, &local);
+        assert_eq!(rows.iter().map(|r| (r["id"].as_str().unwrap(), r["state"].as_str().unwrap())).collect::<std::collections::BTreeSet<_>>(), [("l", "open"), ("t", "taken")].into());
+        // antwortet es, gilt fuer Angenommenes die Abschrift, fuer das andere das Orderbuch
+        let mut rows = vec![json!({"id": "t", "state": "cancelled"}), json!({"id": "l", "state": "cancelled"})];
+        keep_rows(&mut rows, &local);
+        assert_eq!((rows.len(), &rows[0]["state"], &rows[1]["state"]), (2, &json!("taken"), &json!("cancelled")));
+    }
+
+    #[test]
+    fn one_offer_per_person_the_older_one() {
+        let mut g = St::default();
+        g.own.insert("p1".into(), json!({"acct": "K1", "book": "arctest", "maker": "a1", "net": "ltctest"}));
+        let kot = json!({"id": "1", "book": "kot", "maker": "K1", "state": "open", "exp": 100, "time": 10, "pub": "p0"});
+        let arc = json!({"id": "2", "book": "arctest", "maker": "a1", "state": "open", "exp": 100, "time": 20, "pub": "p1"});
+        let mut b = Books { rows: vec![kot.clone(), arc.clone()], heights: [("kot", 50), ("arctest", 50)].into(), ..Default::default() };
+        assert!(b.second(&g, &arc) && !b.second(&g, &kot));
+        b.rows[0]["state"] = json!("cancelled");
+        assert!(!b.second(&g, &arc));
+    }
+
+    /// Was ins Orderbuch auf ARCADE geht, liest arcledger (swaps.rs parse): die Felder und ihre Laengen
+    #[test]
+    fn records_for_the_order_book_on_arcade() {
+        let (v, s) = arc_out(3, &[&[0xab; 32]]);
+        assert_eq!((v, s), (0, format!("6a2e61726364000000c8{}0103{}", hex::encode("SWAP"), "ab".repeat(32))));
+        let (_, s) = arc_out(1, &[&[2], &5u64.to_be_bytes(), &[3], &6u64.to_be_bytes(), &6u16.to_be_bytes(), &[2; 33], &9u32.to_be_bytes()]);
+        assert_eq!(s.len() / 2, 2 + 8 + 63);
     }
 
     #[test]

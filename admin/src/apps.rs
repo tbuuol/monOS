@@ -36,7 +36,7 @@ pub const BUILTIN: &[BuiltIn] = &[
         image: "",
         name: "Atomic Swaps",
         url: "",
-        about: "HTLC swaps: tLTC against tBTC, and KOT against PEP (real coins, Pepecoin is borrowed) once “KOT in Atomic Swaps” is on. The box never holds keys or coins.",
+        about: "HTLC swaps between tARC, tLTC, tBTC and tPEP, and between LTC, BTC and PEP (real coins, Pepecoin is borrowed), with KOT once “KOT in Atomic Swaps” is on. Test coins are never swapped for real ones. The box never holds keys or coins.",
         default_on: true,
     },
     // auch nur ein Schalter: swaps.rs trading() (Nutzer 2026-12-29)
@@ -45,7 +45,7 @@ pub const BUILTIN: &[BuiltIn] = &[
         image: "",
         name: "KOT in Atomic Swaps",
         url: "",
-        about: "Lets people start swaps of KOT, and with it of PEP, which is only swapped against KOT. Off: both are missing there, swaps that already run go on.",
+        about: "Lets people start swaps of KOT against LTC, BTC and PEP. Off: KOT is missing there, swaps that already run go on.",
         default_on: false,
     },
 ];

@@ -194,8 +194,10 @@ impl ChainModule for Pep {
         self.params(chain).map(|_| 100_000)
     }
 
-    fn start(&self, _chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
-        start_index_with(view, Vec::new(), None, None, None, None, false, None)
+    fn start(&self, chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
+        let mut sinks = Vec::new();
+        let swap = swapwatch_for(chain, &view, &mut sinks)?;
+        start_index_with(view, sinks, None, None, swap, None, false, None)
     }
 }
 
@@ -207,10 +209,10 @@ fn omni_for(net: &'static chaind_omni::params::OmniNet, sinks: &mut Vec<Arc<dyn 
     (Arc::new(OmniSink::new(net)), list)
 }
 
-/// Atomic swaps (plan step S3): the swapwatch sink, on the testnets only (ltctest, btctest). It needs no history, so
+/// Atomic swaps (plan step S3): the swapwatch sink, on every chain that is swapped. It needs no history, so
 /// it attaches to an index that already holds blocks (no rebuild) and records spends of watched owners from then on.
 fn swapwatch_for(chain: &str, view: &ChainView, sinks: &mut Vec<Arc<dyn chaind_core::sink::BlockSink>>) -> Result<Option<Arc<SwapWatch>>, String> {
-    if !matches!(chain, "ltctest" | "btctest") {
+    if !matches!(chain, "ltctest" | "btctest" | "ltcmain" | "btcmain" | "peptest") {
         return Ok(None);
     }
     let s = Arc::new(SwapWatch::new(&view.dir)?);
@@ -299,7 +301,7 @@ struct LtcRpc {
     ord: Option<Arc<OrdSink>>,
     /// the protocols switched on (LTC-20, .ltc, .litemap or BRC-20, .sats, .bitmap; chaind_protocols::rpc), one sink each
     protos: Vec<Arc<ProtocolsSink>>,
-    /// on ltctest/btctest: the swapwatch sink (atomic swaps, plan step S3), see SWAP_METHODS
+    /// on the chains that are swapped: the swapwatch sink (atomic swaps, plan step S3), see SWAP_METHODS
     swap: Option<Arc<SwapWatch>>,
     /// MoonBrix (chain.conf moonbrix=on): the mb_* methods (chaind_moonbrix::rpc)
     mb: Option<Arc<chaind_moonbrix::hook::Mb>>,
@@ -349,7 +351,7 @@ fn shared_list(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, sw
     L[usize::from(omni) + 2 * usize::from(ord) + 4 * p + 12 * usize::from(swap) + 24 * usize::from(mb) + 48 * usize::from(mw)].get_or_init(|| build(omni, ord, proto, swap, mb, mw))
 }
 
-/// The methods of the swapwatch sink (ltctest, btctest), also on the share port
+/// The methods of the swapwatch sink, also on the share port
 pub const SWAP_METHODS: &[&str] = &["watchaddress", "unwatchaddress", "getspender"];
 
 
@@ -1306,7 +1308,7 @@ mod tests {
         w.commit().unwrap();
         assert_eq!(swap.len(), 0);
 
-        // without the sink (ltcmain, btcmain): no such methods, not shared; getrawtransaction stays (every chain)
+        // without the sink: no such methods, not shared; getrawtransaction stays (every chain)
         let rpc = LtcRpc { swap: None, ..rpc };
         assert!(rpc.call("getspender", &[json!(cb.txid.to_hex()), json!(0)]).is_none());
         assert!(!rpc.shared().contains(&"watchaddress") && rpc.shared().contains(&"getrawtransaction"));

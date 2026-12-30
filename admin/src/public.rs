@@ -490,8 +490,10 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 if addr.is_empty() {
                     return bad(409, "this account has no address");
                 }
+                // dieselbe Person im Orderbuch auf ARCADE (bewiesen beim Anmelden, wie in der Arcade-Ebene)
+                let arc = address_on(&p.accounts.lock().unwrap()[pk.as_str()], crate::arc::NET);
                 let op = path.strip_prefix("/api/swaps").unwrap_or("").trim_start_matches('/');
-                return match crate::swaps::api(app, &addr, r.method, op, r.query, r.body) {
+                return match crate::swaps::api(app, &addr, arc, &p.host, r.method, op, r.query, r.body) {
                     Ok(v) => ok(v),
                     Err((c, e)) => bad(c, e),
                 };
@@ -784,10 +786,11 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                         Err(e) => bad(400, e),
                     }
                 }
-                // Kotia-Faucet (faucet.rs, Nutzer 2026-12-22): Stand bzw. 0,1 KOT an die Adresse dieser Anmeldung
+                // Faucet (faucet.rs, Nutzer 2026-12-22 und 2026-12-30): Stand bzw. Auszahlung; KOT immer an die Adresse dieser
+                // Anmeldung, Test-Coins an die, die die Seite nennt
                 ("GET", "/api/faucet") | ("POST", "/api/faucet") => {
                     let claim = r.method == "POST";
-                    let (key, n) = if claim { (format!("faucet-claim:{pk}"), 20) } else { (format!("faucet:{pk}"), 1200) };
+                    let (key, n) = if claim { (format!("faucet-claim:{pk}"), 20) } else { (format!("faucet:{pk}"), 2400) };
                     if !p.limit(&key, n, 3600) {
                         return bad(429, too_many());
                     }
@@ -795,7 +798,11 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     if addr.is_empty() || r.ip == "lokal" {
                         return bad(409, "The faucet needs your Kotia address and your network.");
                     }
-                    match crate::faucet::ask(app, if claim { "claim" } else { "status" }, &addr, &r.ip) {
+                    let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or_default();
+                    let b = |k: &str| r.body[k].as_str().unwrap_or("");
+                    let (chain, to) = if claim { (b("chain"), b("to")) } else { (q("chain="), q("to=")) };
+                    let chain = if chain.is_empty() { "kot" } else { chain };
+                    match crate::faucet::ask(app, chain, if claim { "claim" } else { "status" }, &addr, to, &r.ip) {
                         Ok(v) => ok(v),
                         Err(e) => bad(503, e),
                     }

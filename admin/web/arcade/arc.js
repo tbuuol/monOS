@@ -34,7 +34,7 @@ function put(el, html) { if (el._html === html) return false; el._html = html; e
 const inUse = (el) => el.contains(document.activeElement) || !!el.querySelector('.ask');
 const dot = (t) => (/[.!?]$/.test(t) ? t : `${t}.`);
 /** Reicht es fuer eine Gebuehr? true, false, oder null: die Coins sind gerade nicht zu lesen (K2: ein stiller Knoten heisst nie "0") */
-const rich = () => { const m = arc(); return m.confirmed + m.unconfirmed > 0 || (m.error ? null : false); };
+export const rich = () => { const m = arc(); return m.confirmed + m.unconfirmed > 0 || (m.error ? null : false); };
 /** Warum ein Knopf gesperrt ist: '' (ist er nicht), der Knoten schweigt, oder `need` */
 const why = (need = `You need some ${UNIT} first.`) => (rich() ? '' : rich() === null ? `The ${NAME} node is ${arc().late == null ? 'not answering right now' : 'still starting'}. Your coins are safe.` : need);
 
@@ -95,6 +95,27 @@ async function write(box, op, body, isRecord, what, lines, yes, more = {}) {
   X.msg(box, '', 'muted');
   return more.send ? { ...sent, blob: offer.blob } : sent.txid;
 }
+/** Ein Eintrag ins Orderbuch der Swaps (swap.js): `ask(rate)` laesst ihn bauen, `data` ist sein Inhalt (hex), den der Browser selbst gerechnet hat:
+ *  unterschrieben wird nur genau dieser. -> txid oder null (abgebrochen) */
+export async function entry(box, ask, data, { what, lines = [], yes = 'Send', warn = '', fee = {}, confirm = true, log = null }) {
+  const k = await key(), want = record(DATA + data);
+  await K.feeFor(NET, fee);
+  let offer, s;
+  for (let ok = 'again'; ok === 'again';) {
+    X.msg(box, 'Building the transaction …', 'wait');
+    offer = await ask(fee.rate);
+    X.msg(box, '', 'muted');
+    s = sign(offer, k, (x) => x === want, fee.rate);
+    ok = !confirm || await K.askFee(fee, (f) => X.confirmCard(box, what, [...lines, ['Fee', `${pep(s.fee)} ${UNIT}`]], yes, { chain: NET, fee: f, warn }));
+    if (!ok) return null;
+  }
+  X.msg(box, 'Sending …', 'wait');
+  const sent = await sendTx(box, { offer: offer.offer, hex: s.hex }, 'send', log ? { n: 0, kind: 'swap', fee: s.fee, ...log } : false);
+  X.msg(box, '', 'muted');
+  return sent.txid;
+}
+/** Was ein solcher Eintrag kostet, der einen Coin ausgibt (wie die Box ihn rechnet) */
+export const entryFee = (data, rate) => Math.ceil(sizeOf({ inputs: [0], outputs: [{ script: record(DATA + data) }, { script: '00'.repeat(25) }] }) * rate);
 /** Ein Stueck einer Nachricht bauen lassen, pruefen und senden -> txid */
 async function piece(box, payload, k, rate) {
   const offer = await post('message', { payload, rate }), want = record(DATA + payload);
@@ -168,10 +189,13 @@ export function firstSteps() {
   const el = $('#steps'), a = arc();
   if (!el) return;
   if (!X.account1() || !a.address || rich() === null) { put(el, ''); return; }   // weiss gerade niemand, ob schon etwas da ist (K2)
-  const has = rich();
+  const has = rich(), f = X.faucet(), asked = !!f && !f.off && f.asked && f.wait_until > f.now, free = !!f && !f.off && !asked;
+  // die anderen Arcades fuellen neue Adressen auf (Nutzer 2026-12-30); zugesagt ist das nie, darum bleibt der Weg ueber einen Menschen
+  const person = '<button type="button" class="link" data-how="ask">Copy a message to a friend</button> <button type="button" class="link" data-how="copy">Copy only my address</button>';
   const steps = [
-    { done: has, t: `Get ${UNIT}`, how: 'ask', btn: 'Copy message', and: '<button type="button" class="link" data-how="copy">Copy only my address</button>',
-      note: `Testnet coins without value. There is no ${UNIT} faucet yet, so new people get their first ones from someone who already has some. “Copy message” gives you a ready sentence with your address to pass on.` },
+    { done: has, t: `Get ${UNIT}`, how: free ? 'faucet' : 'ask', btn: free ? `Ask for ${UNIT}` : 'Copy message', and: free ? person : '<button type="button" class="link" data-how="copy">Copy only my address</button>',
+      note: `Testnet coins without value. ${free ? 'Another arcade gives new people their first ones, if it has some to spare. Someone you know can send you some too:'
+        : `${asked ? `${X.faucetWaits(f)} ` : ''}Someone who already has some can send you a little too: “Copy message” gives you a ready sentence with your address to pass on.`}` },
     { done: !!a.tag, wait: !!a.claiming, t: 'Claim your @name', how: 'claim', btn: 'Claim', need: has },
     { done: keyOn(), wait: announced && !keyOn(), t: 'Turn on the messenger', how: 'msgs', btn: 'Go to messages', need: has },
     { done: X.opened(), t: 'Open your first app', how: 'apps', btn: 'Go to apps', need: true },
@@ -183,6 +207,7 @@ export function firstSteps() {
   el.querySelectorAll('button[data-how]').forEach((b) => {
     b.onclick = () => {
       if (b.dataset.how === 'copy') X.copy(a.address, b);
+      else if (b.dataset.how === 'faucet') X.askCoins(el.querySelector('.box'), b);
       else if (b.dataset.how === 'ask') X.copy(`Hi! I am new in the Arcade network. Could you send a little ${UNIT} (testnet coins without value) to my address ${a.address}? Thank you!`, b);
       else if (b.dataset.how === 'claim') { X.showPanel('L'); $('#atn')?.focus(); }
       else if (b.dataset.how === 'msgs') T.openCard('');   // der Knopf dazu steht rechts (E20)

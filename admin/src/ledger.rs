@@ -74,6 +74,11 @@ fn ask_http(method: &str, path: &str, q: &[(&str, &str)], body: &str) -> Result<
     Ok((code, serde_json::from_slice(&r[at + 4..]).map_err(|_| DOWN)?))
 }
 
+/// Das Orderbuch der Atomic Swaps auf der ARCADE-Chain (arcledger swaps.rs read): {by, takes} -> {rows, takes, height}
+pub fn swaps(q: &Value) -> R {
+    good(ask_http("POST", "/swaps", &[], &q.to_string())?)
+}
+
 /// Der Lauf des Ledgers, der weiss, auf welchen Coins einer Kette etwas liegt (chaind und arcnode wissen es dort nicht):
 /// tPEP die Ordinals, tARC die Stuecke der Kette. None: fuer diese Kette sagt es chaind (LTC, tLTC, tBTC)
 pub fn coin_run(net: &str) -> Option<&'static str> {
