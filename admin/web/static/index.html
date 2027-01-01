@@ -42,6 +42,7 @@ button:disabled { opacity:.45; cursor:not-allowed; }
 .chain { display:grid; grid-template-columns:1fr auto; gap:4px 12px; align-items:center; padding:10px 0; border-top:1px solid var(--line); }
 .chain:first-of-type { border-top:0; } .chain .name { font-weight:600; } .chain .info { grid-column:1 / -1; font-size:.84rem; color:var(--muted); }
 .chain .info .ok { color:var(--ok); } .chain .info .warn { color:var(--acc); } .chain .info .bad { color:var(--warn); }
+.chain.pick { margin:0; color:inherit; font-size:inherit; cursor:pointer; } .chain.pick input { width:20px; height:20px; margin:0; accent-color:var(--ok); cursor:pointer; } .chain.pick input:disabled { cursor:not-allowed; } .chain.pick .info { word-break:break-word; }
 .chain input.pay { grid-column:1 / -1; font-family:var(--mono); font-size:.85rem; padding:6px 8px; }
 .sw { position:relative; width:46px; height:26px; flex:none; } .sw input { opacity:0; width:0; height:0; position:absolute; }
 .sw span { position:absolute; inset:0; background:var(--line); border-radius:26px; transition:.15s; cursor:pointer; }
@@ -65,6 +66,6 @@ button:disabled { opacity:.45; cursor:not-allowed; }
   <div id="view"><div class="box"><p class="muted" data-t="Lade …">Loading …</p></div></div>
   <p class="muted" id="foot"></p>
 </main>
-<script type="module" src="app.js?v=dyn9"></script>
+<script type="module" src="app.js?v=dyn10"></script>
 </body>
 </html>

@@ -281,6 +281,8 @@ mod tests {
         let two = LAST_MINED.map(|h| c.at(h).unwrap().1);
         let want = next_bits(two[0].bits, two[0].time, two[1].time);
         assert_eq!(c.want(true), want);
+        // on the real chain (block 999,999 with its bits, 65 s after 999,997)
+        assert_eq!(next_bits(0x1c04_4523, 1_717_185_620, 1_717_185_555), 0x1c03_9e21);
         assert_ne!(want, c.want(false));
         // no multiple of 16 s is asked of it
         let time = c.last_time() + 3;

@@ -1,0 +1,5 @@
+# Auszahlungsadressen des Miners. Auf der Box als Datei  auszahlung  neben mine.py (root, nur lesbar fuer den Miner).
+# <Kette> <Adresse> [<Skript in hex>]   Ketten: kot ltctest ltcmain tpep pep doge; fehlt eine, ist sie nicht waehlbar.
+# kot mit Skript (21<Schluessel>ac): auf denselben Schluessel wie die Stakes, dann staken die geminten Coins mit.
+kot K... 21...ac
+ltctest Q...

@@ -1834,7 +1834,7 @@ function normalize(d) {
   return d;
 }
 // Merge-Miner (nur Anzeige; geschaltet wird im Admin): miner.json schreibt der Waechter mergemine/switch.sh
-const MNAMES = { pep: 'PEP', doge: 'DOGE', flop: 'FLOP', shic: 'SHIC', lky: 'LKY', jkc: 'JKC' };
+const MNAMES = { kot: 'KOT', ltctest: 'tLTC', ltcmain: 'LTC', tpep: 'tPEP', pep: 'PEP', doge: 'DOGE' };
 function ago(t) { const s = Math.max(0, Math.floor(Date.now() / 1000) - t); return s < 120 ? s + ' s' : s < 7200 ? Math.round(s / 60) + ' min' : Math.round(s / 3600) + ' h'; }
 async function minerPoll() {
   let m = null;
@@ -1848,10 +1848,13 @@ async function minerPoll() {
   $('#minerRate').textContent = x ? (x.rate / 1000).toFixed(1) + ' kH/s' : '—';
   $('#minerWon').textContent = x ? String(x.won) : '—';
   if (!x) { $('#minerLtc').textContent = m.running ? 'waiting for first report …' : 'switch in Admin under “Miner”'; $('#minerPep').textContent = ''; $('#minerMain').textContent = ''; return; }
+  if (!x.main) return;   // ein Miner von vor 2027
+  // Hauptziel, Mitfahrer, Treffer auf echten Ketten
   const last = (b) => b ? `last own <b>${b.h.toLocaleString('en-GB')}</b> ${ago(b.t)} ago` : 'none of our own yet';
-  $('#minerLtc').innerHTML = `tLTC <b>${(x.ltc.h + 1).toLocaleString('en-GB')}</b>${x.ltc.pause ? ' · Pause' : ''} · ${last(x.last1)}`;
-  $('#minerPep').innerHTML = `tPEP <b>${(x.pep.h + 1).toLocaleString('en-GB')}</b> · ${last(x.last2)}`;
-  $('#minerMain').innerHTML = x.riders.map((r) => `${esc(MNAMES[r.chain] || r.chain)}${r.h != null ? '' : '?'}`).join(' · ') + (x.hits.length ? ` · hits: ${x.hits.map((h) => esc(MNAMES[h.chain] || h.chain) + ' ' + h.h).join(', ')}` : '');
+  const row = (k, r) => `${esc(MNAMES[k] || k)} <b>${r.h ? (r.h + 1).toLocaleString('en-GB') : '?'}</b>`;
+  $('#minerLtc').innerHTML = `${row(x.main.key, x.main)}${x.main.state === 'pause' ? ' · Pause' : x.main.state === 'rule' ? ' · waiting for the rule' : ''} · ${last(x.main.last)}`;
+  $('#minerPep').innerHTML = x.riders.map((r) => row(r.chain, r)).join(' · ') || 'no merge mining';
+  $('#minerMain').innerHTML = x.hits.length ? `hits: ${x.hits.map((h) => esc(MNAMES[h.chain] || h.chain) + ' ' + h.h).join(', ')}` : '';
 }
 minerPoll(); setInterval(minerPoll, 10000);
 async function poll() {

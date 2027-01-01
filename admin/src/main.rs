@@ -723,19 +723,34 @@ fn set_apps(app: &App, b: &Value) -> Resp {
     (200, apps::status(app))
 }
 
-/// Merge-Miner an/aus (miner.rs), signiert vom Betreiber wie die Apps
+/// Miner (miner.rs): an/aus ({on}) oder die Auswahl ({main, merge, coins}), signiert vom Betreiber wie die Apps
 fn set_miner(app: &App, b: &Value) -> Resp {
     let Some(addr) = app.operator_addr() else { return err(409, "noch kein Betreiber") };
-    let (Some(on), Some(nonce), Some(sig)) = (b["on"].as_bool(), b["nonce"].as_str(), b["sig"].as_str()) else {
+    let (Some(nonce), Some(sig)) = (b["nonce"].as_str(), b["sig"].as_str()) else {
         return err(400, "on, nonce, sig fehlen");
     };
+    let (on, choice) = (b["on"].as_bool(), miner::Choice::read(b));
+    if on.is_some() == choice.is_some() {
+        return err(400, "entweder on oder main, merge, coins");
+    }
     if app.nonces.lock().unwrap().remove(nonce).is_none() {
         return err(400, "Zufallszahl unbekannt oder abgelaufen, bitte neu laden");
     }
     let Some(node) = app.node_id() else { return err(503, "meshd laeuft nicht") };
-    if !verify_message(sig, &miner::message(&node, nonce, on), &addr) {
+    let text = choice.as_ref().map_or_else(|| miner::message(&node, nonce, on == Some(true)), |c| c.message(&node, nonce));
+    if !verify_message(sig, &text, &addr) {
         return err(403, "Signatur passt nicht zum Betreiber-Konto");
     }
+    if let Some(c) = choice {
+        return match miner::choose(&app.cfg.state, &c) {
+            Ok(v) => {
+                log(&format!("Miner: {}", c.message("-", "-").lines().skip(3).collect::<Vec<_>>().join(" / ")));
+                (200, v)
+            }
+            Err(e) => err(409, &e),
+        };
+    }
+    let on = on == Some(true);
     match miner::set(&app.cfg.state, on) {
         Ok(v) => {
             log(&format!("Miner {}", if on { "an" } else { "aus" }));

@@ -483,36 +483,55 @@ async function appsView() {
   };
 }
 
-// ------------------------------------------------------------------ Reiter: Miner (Merge-Mining mit der GPU)
-const NAMES = { pep: 'Pepecoin', doge: 'Dogecoin', flop: 'Flopcoin', shic: 'Shibacoin', lky: 'Luckycoin', jkc: 'Junkcoin' };
+// ------------------------------------------------------------------ Reiter: Miner (GPU: Hauptziel, Mitfahrer)
+let mnDraft = null;   // geaenderte, noch nicht gespeicherte Auswahl; das Auffrischen alle 10 s laesst sie stehen
 function since(t) {
   const s = Math.max(0, Math.floor(Date.now() / 1000) - t);
   return s < 120 ? T('vor {0} s', s) : s < 7200 ? T('vor {0} min', Math.round(s / 60)) : T('vor {0} h', Math.round(s / 3600));
 }
+/** mittlere Zeit bis zum naechsten eigenen Block */
+function meanTime(s) {
+  if (s == null) return '';
+  const t = s < 120 ? T('{0} s', nf(s)) : s < 7200 ? T('{0} min', nf(Math.round(s / 60))) : s < 172800 ? T('{0} h', nf(Math.round(s / 3600)))
+    : s < 63072000 ? T('{0} Tage', nf(Math.round(s / 86400))) : T('{0} Jahre', nf(Math.round(s / 31536000)));
+  return T('im Mittel ein Block in {0}', t);
+}
 async function minerView(quiet) {
-  if (!quiet) view.innerHTML = `<div class="box"><p class="muted">${T('Lade …')}</p></div>`;
+  if (!quiet) { mnDraft = null; view.innerHTML = `<div class="box"><p class="muted">${T('Lade …')}</p></div>`; }
   let a;
   try { a = await api('/miner'); } catch (e) { view.innerHTML = `<div class="box"><p class="msg err">${esc(said(e.message))}</p></div>`; return; }
   if (tab !== 'miner') return;
-  const m = a.miner;
+  const m = a.miner && a.miner.main ? a.miner : null, kept = a.choice, c = mnDraft || kept;
+  const name = (k) => esc(([...a.mains, ...a.coins].find((x) => x.key === k) || { name: k }).name);
   const state = !a.watcher ? `<span class="bad">${T('Wächter läuft nicht – der Schalter wirkt erst, wenn er wieder läuft')}</span>`
     : a.running ? (m ? `<span class="ok">${T('läuft')}</span>` : `<span class="warn">${T('startet …')}</span>`) : a.switch ? `<span class="warn">${T('startet …')}</span>` : T('aus');
-  const blk = (x) => x ? `${nf(x.h)} (${since(x.t)})` : '–';
+  const sent = (x) => [x.last ? T('letzter eigener {0}', `${nf(x.last.h)} (${since(x.last.t)})`) : '', x.inn && x.inn[1] ? T('{0} von {1} eigenen in der Kette', nf(x.inn[0]), nf(x.inn[1])) : ''];
+  const line = (x, key, extra) => `<div class="chain"><div class="name">${name(key)}</div><div>${x.h ? T('Block {0}', nf(x.h + 1)) : `<span class="muted">${T('wartet')}</span>`}</div>
+      <div class="info">${[...extra, meanTime(x.mean), x.tx != null ? T('{0} Transaktionen', nf(x.tx)) : T('noch keine Vorlage'), T('{0} Knoten', nf(x.peers)), ...sent(x)].filter(Boolean).join(' · ')}</div></div>`;
   let body = '';
   if (m) {
-    const rows = m.riders.map((r) => `<div class="chain"><div class="name">${esc(NAMES[r.chain] || r.chain)}</div><div>${r.h != null ? T('Block {0}', nf(r.h + 1)) : `<span class="muted">${T('wartet')}</span>`}</div>
-      <div class="info">${r.tx != null ? T('{0} Transaktionen', nf(r.tx)) : T('noch keine Vorlage')} · ${T('{0} Knoten', nf(r.peers))}</div></div>`).join('');
-    body = `<div class="box"><h2>${T('Testnetze')}</h2>
-      <div class="chain"><div class="name">Litecoin Testnet</div><div>${T('Block {0}', nf(m.ltc.h + 1))}${m.ltc.pause ? ` <span class="pill">${T('Pause')}</span>` : ''}</div>
-        <div class="info">${T('eigene in Folge {0}', nf(m.ltc.row))} · ${T('letzter eigener {0}', blk(m.last1))} · ${T('{0} Knoten', nf(m.ltc.peers))}${m.chain1 != null ? ` · ${T('{0} von {1} gesendeten in der Kette', nf(m.chain1), nf(m.sent1))}` : ''}</div></div>
-      <div class="chain"><div class="name">Pepecoin Testnet</div><div>${T('Block {0}', nf(m.pep.h + 1))}</div>
-        <div class="info">${T('letzter eigener {0}', blk(m.last2))} · ${T('{0} Knoten', nf(m.pep.peers))} · ${T('{0} gesendet', nf(m.sent2))}</div></div></div>
-      <div class="box"><h2>Mainnet <span class="pill${m.won ? ' on' : ''}">${T('{0} Treffer', nf(m.won))}</span></h2>${rows}
-      ${m.hits.length ? `<p>${m.hits.map((h) => `${esc(NAMES[h.chain] || h.chain)} · ${T('Block {0}', nf(h.h))} · ${since(h.t)}`).join('<br>')}</p>` : ''}</div>`;
+    const k = m.main, why = k.state === 'rule' ? [`<span class="warn">${T('wartet, bis Kotia wieder geminte Blöcke annimmt')}</span>`] : k.state === 'pause' ? [`<span class="warn">${T('Pause')}</span>`] : [];
+    if (k.diff != null) why.push(T('Schwierigkeit {0}', Number(k.diff).toLocaleString(locale(), { maximumSignificantDigits: 4 })));
+    if (k.lastmined) why.push(T('letzter geminter Block der Kette {0}', nf(k.lastmined)));
+    body = `<div class="box"><h2>${T('Wird gerade gesucht')}</h2>${line(k, k.key, why)}${m.riders.map((r) => line(r, r.chain, [])).join('')}</div>`;
+    if (m.hits.length) body += `<div class="box"><h2>${T('Eigene Treffer')} <span class="pill on">${nf(m.won)}</span></h2>${m.hits.slice().reverse().map((h) => `<div class="chain"><div class="name">${name(h.chain)}</div><div>${T('Block {0}', nf(h.h))}</div>
+      <div class="info">${since(h.t)} · ${h.ok ? `<span class="ok">${T('in der Kette')}</span>` : h.ok === false ? `<span class="warn">${T('nicht in der Kette')}</span>` : T('wird geprüft')}</div></div>`).join('')}</div>`;
   }
-  view.innerHTML = `<div class="box"><h2>${T('Merge-Miner')}</h2>
+  const solo = c.main === 'kot', off = solo || !c.merge;
+  const info = (x, no) => `<div class="info">${[!x.have ? `<span class="warn">${no}</span>` : '', x.pay ? T('Auszahlung an {0}', esc(x.pay)) : `<span class="warn">${T('keine Auszahlungsadresse hinterlegt')}</span>`].filter(Boolean).join(' · ')}</div>`;
+  const mains = a.mains.map((x) => `<label class="chain pick"><span class="name">${esc(x.name)}</span><input type="radio" name="mn-main" value="${esc(x.key)}" ${c.main === x.key ? 'checked' : ''} ${x.have && x.pay ? '' : 'disabled'}>${info(x, T('läuft hier nicht'))}</label>`).join('');
+  const coins = a.coins.map((x) => `<div class="chain"><div class="name">${esc(x.name)}</div>${sw(`mn-${x.key}`, !off && x.have && c.coins.includes(x.key), off || !x.have || !x.pay)}${info(x, T('wird hier weder betrieben noch geliehen'))}</div>`).join('');
+  const same = JSON.stringify(c) === JSON.stringify(kept);
+  view.innerHTML = `<div class="box"><h2>${T('Miner')}</h2>
       <div class="chain"><div class="name">${T('Miner an')}</div>${sw('mn-on', a.switch, !a.watcher)}
-        <div class="info">${state}${m ? ` · ${nf(m.rate)} H/s · ${T('gestartet {0}', since(m.start))}` : ''}<br>${T('Nach einem Neustart der Box ist er aus. Schalten signiert dein Admin-Konto.')}</div></div></div>${body}`;
+        <div class="info">${state}${m ? ` · ${nf(m.rate)} H/s · ${T('gestartet {0}', since(m.start))}` : ''}<br>${T('Nach einem Neustart der Box ist er aus. Schalten signiert dein Admin-Konto.')}</div></div></div>
+    <div class="box" id="mn-box"><h2>${T('Hauptziel')}</h2>${mains}
+      <h2 style="margin-top:18px">${T('Merge-Mining')}</h2>
+      <div class="chain"><div class="name">${T('Andere Coins mitschürfen')}</div>${sw('mn-merge', !solo && c.merge, solo)}
+        <div class="info">${solo ? `<span class="warn">${T('Bei Kotia geht das nicht: Kotia kennt kein Merge-Mining, und kein anderer Coin kann einen Kotia-Block als Nachweis lesen.')}</span>` : T('Dieselbe Rechenarbeit zählt dann für alle gewählten Coins, das Hauptziel wird dadurch nicht langsamer.')}</div></div>
+      ${coins}
+      <div class="row"><button id="mn-save" ${same ? 'disabled' : ''}>${T('Speichern')}</button>${same ? '' : `<button class="alt" id="mn-undo">${T('Verwerfen')}</button>`}</div>
+      <p class="muted">${T('Speichern signiert die Auswahl mit deinem Admin-Konto. Ein laufender Miner startet damit neu. Die Auswahl bleibt auch nach einem Neustart der Box.')}</p></div>${body}`;
   $('#mn-on').onchange = async (ev) => {
     const on = ev.target.checked, box = ev.target.closest('.box');
     try {
@@ -521,6 +540,26 @@ async function minerView(quiet) {
       msg(box, on ? T('An – startet in wenigen Sekunden.') : T('Aus – stoppt in wenigen Sekunden.'), 'ok');
       setTimeout(() => { if (tab === 'miner') minerView(true); }, 5000);
     } catch (e) { ev.target.checked = !on; msg(box, said(e.message)); }
+  };
+  const box = $('#mn-box');
+  box.onchange = () => {
+    const main = box.querySelector('input[name="mn-main"]:checked').value;
+    // bei Kotia sind die Schalter gesperrt und zeigen aus: die bisherige Wahl bleibt fuer spaeter stehen
+    const on = (x) => off ? c.coins.includes(x.key) && x.have : $(`#mn-${x.key}`).checked;
+    mnDraft = { main, merge: solo ? c.merge : $('#mn-merge').checked, coins: a.coins.filter(on).map((x) => x.key) };
+    if (JSON.stringify(mnDraft) === JSON.stringify(kept)) mnDraft = null;
+    minerView(true);
+  };
+  if (!same) $('#mn-undo').onclick = () => { mnDraft = null; minerView(true); };
+  $('#mn-save').onclick = async () => {
+    const coinsNow = a.coins.filter((x) => x.have && c.coins.includes(x.key)).map((x) => x.key), pick = { main: c.main, merge: c.merge, coins: coinsNow };
+    try {
+      msg(box, T('Signiere und speichere …'), 'wait');
+      await signed('/miner', 'monos-miner', [`main ${pick.main}`, `merge ${pick.merge ? 'on' : 'off'}`, `coins ${pick.coins.join(',') || '-'}`], pick);
+      mnDraft = null;
+      await minerView(true);
+      if (tab === 'miner') msg($('#mn-box'), a.switch ? T('Gespeichert. Der Miner startet mit der neuen Auswahl neu.') : T('Gespeichert.'), 'ok');
+    } catch (e) { msg(box, said(e.message)); }
   };
   clearInterval(timer);
   timer = setInterval(() => { if (tab === 'miner' && !document.querySelector('.msg.wait')) minerView(true); }, 10000);

@@ -1303,6 +1303,45 @@ pub(crate) mod tests {
         w.put(&b).unwrap();
     }
 
+    /// A block as the box's own miner builds it (miner/kot.py), on top of this world: the file is made by
+    /// `python3 miner/test_miner.py muster <the payment>`, the payment by the next test.
+    #[test]
+    fn a_block_of_our_own_miner_goes_in() {
+        let w = world("ours", &[]);
+        let hex = include_str!("../testdata/mined-by-our-miner.hex").trim();
+        let raw: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+        let read = |raw: &[u8]| Block::parse_with(raw, &PARAMS.format).unwrap();
+        let b = read(&raw);
+        assert_eq!((b.txs.len(), &b.txs[1].raw), (2, &w.pay(T - 5, 50 * KOT - 1_000).raw));
+        assert_eq!((b.txs[0].outputs.len(), b.txs[0].outputs[0].value), (1, 100 * KOT + 1_000));
+        chaind_core::sync::check_raw(&PARAMS, b.id, &raw).unwrap();
+        w.put(&b).unwrap();
+
+        // without bit 27, and before Scrypt is back
+        let mut staked = raw.clone();
+        staked[3] = 0x20;
+        refused(w.put(&read(&staked)), "bad-proof-type");
+        let mut wr = w.idx.env.write_txn().unwrap();
+        let early = index_block(&w.idx, &mut wr, &PARAMS, &rules(), &b, H, &mut PosState::genesis(), true, &|_| Some(SCRYPT_REACTIVATION_TIME - 1));
+        drop(wr);
+        refused(early, "bad-pow-height");
+        // another nonce has no work, and a satoshi more is too much
+        let mut idle = raw.clone();
+        idle[76] ^= 1;
+        refused(w.put(&read(&idle)), "high-hash");
+        let (pays, mut greedy) = ((100 * KOT + 1_000).to_le_bytes(), raw.clone());
+        let at = raw.windows(8).position(|x| x == pays).unwrap();
+        greedy[at] += 1;
+        refused(w.put_coins(&read(&greedy)), "bad-cb-amount");
+    }
+
+    #[test]
+    #[ignore]
+    fn the_payment_for_our_own_miner() {
+        let raw = world("print", &[]).pay(T - 5, 50 * KOT - 1_000).raw;
+        println!("PAY {} {H} {T_BACK}", raw.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    }
+
     #[test]
     #[ignore]
     fn mine_the_test_block() {
