@@ -1,6 +1,6 @@
 [package]
 name = "chaind"
-version = "0.2.0"
+version.workspace = true
 edition = "2021"
 description = "chaind: the one process. Wires the core to the chain modules compiled in (the only place that lists them)."
 license = "MIT"

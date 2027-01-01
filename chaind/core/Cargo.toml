@@ -1,6 +1,6 @@
 [package]
 name = "chaind-core"
-version = "0.2.0"
+version.workspace = true
 edition = "2021"
 description = "chaind core: what every blockchain needs (peers, headers, raw blocks, RAM pool, init slot). Knows no chain."
 license = "MIT"

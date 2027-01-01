@@ -1,6 +1,6 @@
 [package]
 name = "chaind-ltc"
-version = "0.2.0"
+version.workspace = true
 edition = "2021"
 description = "chaind chain module: Litecoin (ltcmain, ltctest): parameters + UTXO index grouped by address"
 license = "MIT"

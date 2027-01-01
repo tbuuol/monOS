@@ -12,9 +12,14 @@
 //! Since 2026-12-27 it outlives a restart, as Core's mempool.dat: a chain that stops writes what waits (`save`), the next
 //! start reads it (`load`) and checks every one again (`bring_back`), as after a reorg. Nothing of it is announced (user: no
 //! automatic resending). And it has Core's limits: 300 MB a chain, 14 days.
+//!
+//! Since 2027-01-01 Bitcoin's is that of Bitcoin Core 32 and Litecoin's that of Litecoin Core 24 (user): what a chain's nodes
+//! ask for is its module's ([`Policy`], standard.rs). On Bitcoin a transaction that pays more takes the place of those that
+//! spend the same coins, and groups of 64 wait together. Kotia and Pepecoin name no policy: nothing changed for them.
 
 use crate::consensus::{self, Spent};
 use crate::ram::Pool;
+use crate::standard::{self, Chunk, Policy};
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Hash256, Tx};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -144,6 +149,8 @@ pub struct MemTx {
     pub vsize: u64,
     /// what its signature operations count in a block (GetTransactionSigOpCost)
     pub cost: u64,
+    /// its weight as `vsize` comes from it (the signature operations in it), not rounded
+    pub weight: u64,
     pub time: u64,
     /// Litecoin: its MWEB part (a pure MWEB transaction, a peg-in)
     pub mweb: Option<MwInfo>,
@@ -169,6 +176,14 @@ fn memory(tx: &Tx) -> u64 {
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
+
+/// CFeeRate::GetFee: what `size` costs at so much for 1000, rounded up
+fn fee_for(per_kb: u64, size: u64) -> u64 {
+    (per_kb * size).div_ceil(1000)
+}
+
+/// The median time past of the block at a height of the chain
+pub type Mtp = Box<dyn Fn(u32) -> Option<u32> + Send + Sync>;
 
 /// What waiting transactions do to the coins of some output scripts, as the mempool stood at one moment. Taken in one go
 /// and BEFORE the index is read, so the mempool is free again while the index is: a block that comes in between then only
@@ -231,6 +246,9 @@ pub struct Mempool {
     pub min_fee_per_kb: u64,
     /// the chain's own rule, where its module has one (Kotia)
     rule: Option<PoolRule>,
+    /// what the chain's nodes ask for besides, and the median times past for its lock times (Bitcoin, Litecoin)
+    policy: Option<Policy>,
+    mtp: Option<Mtp>,
     /// set aside, oldest first
     waiting: Vec<Waiting>,
     /// on their way back (a start, a reorg), in the order to check them; `late`: those that wait for the MWEB index
@@ -269,6 +287,8 @@ impl Mempool {
             floor: 0.0,
             min_fee_per_kb,
             rule: None,
+            policy: None,
+            mtp: None,
             waiting: Vec::new(),
             back: VecDeque::new(),
             late: Vec::new(),
@@ -292,6 +312,12 @@ impl Mempool {
     /// The chain's own rule for what waits here, before anything comes in
     pub fn set_rule(&mut self, rule: PoolRule) {
         self.rule = Some(rule);
+    }
+
+    /// What the chain's nodes ask for, before anything comes in; `mtp` from the chain's headers
+    pub fn set_policy(&mut self, policy: Policy, mtp: Mtp) {
+        self.policy = Some(policy);
+        self.mtp = Some(mtp);
     }
 
     /// MWEB transactions from now on, checked against these coins (the MWEB index)
@@ -358,6 +384,164 @@ impl Mempool {
             }
         }
         false
+    }
+
+    /// The waiting transactions it builds on, each once
+    fn parents(&self, tx: &Tx) -> Vec<Hash256> {
+        let mut p: Vec<Hash256> = Vec::new();
+        for i in &tx.inputs {
+            if self.txs.contains_key(&i.prevout.txid) && !p.contains(&i.prevout.txid) {
+                p.push(i.prevout.txid);
+            }
+        }
+        p
+    }
+
+    /// The waiting transactions that spend its outputs, each once
+    fn children(&self, id: &Hash256) -> Vec<Hash256> {
+        let n = self.txs.get(id).map_or(0, |t| t.tx.outputs.len() as u32);
+        let mut c: Vec<Hash256> = Vec::new();
+        for by in (0..n).filter_map(|v| self.spends(&outkey(id, v))) {
+            if !c.contains(&by) {
+                c.push(by);
+            }
+        }
+        c
+    }
+
+    /// These and all that come after them (`down`) or before them
+    fn with_all(&self, from: &[Hash256], down: bool) -> HashSet<Hash256> {
+        let mut seen: HashSet<Hash256> = from.iter().copied().collect();
+        let mut todo = from.to_vec();
+        while let Some(x) = todo.pop() {
+            let next = if down { self.children(&x) } else { self.txs.get(&x).map_or(Vec::new(), |t| self.parents(&t.tx)) };
+            todo.extend(next.into_iter().filter(|n| seen.insert(*n)));
+        }
+        seen
+    }
+
+    /// The groups these are in: everything that hangs together through parents and children, without what is in `gone`. In
+    /// the order found; the same start gives the same order.
+    fn groups(&self, of: &[Hash256], gone: &HashSet<Hash256>) -> Vec<Vec<Hash256>> {
+        let mut seen: HashSet<Hash256> = HashSet::new();
+        let mut out = Vec::new();
+        for start in of {
+            if gone.contains(start) || !self.txs.contains_key(start) || !seen.insert(*start) {
+                continue;
+            }
+            let mut group = vec![*start];
+            let mut at = 0;
+            while let Some(x) = group.get(at).copied() {
+                let near = [self.parents(&self.txs[&x].tx), self.children(&x)].concat();
+                group.extend(near.into_iter().filter(|n| !gone.contains(n) && seen.insert(*n)));
+                at += 1;
+            }
+            out.push(group);
+        }
+        out
+    }
+
+    /// A group in the order it would be mined, in chunks; `more`: a transaction that is not in the mempool yet, built on
+    /// some of them
+    fn chunks_of(&self, group: &[Hash256], more: Option<(&Tx, Chunk)>) -> Vec<(Chunk, Vec<Hash256>)> {
+        let nr: HashMap<Hash256, usize> = group.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let on = |t: &Tx| -> Vec<usize> {
+            let mut p: Vec<usize> = t.inputs.iter().filter_map(|i| nr.get(&i.prevout.txid).copied()).collect();
+            p.sort_unstable();
+            p.dedup();
+            p
+        };
+        let mut sizes: Vec<Chunk> = Vec::with_capacity(group.len() + 1);
+        let mut parents: Vec<Vec<usize>> = Vec::with_capacity(group.len() + 1);
+        for t in group.iter().map(|id| &self.txs[id]) {
+            sizes.push(Chunk { fee: t.fee, size: t.weight.max(1) });
+            parents.push(on(&t.tx));
+        }
+        if let Some((t, size)) = more {
+            sizes.push(size);
+            parents.push(on(t));
+        }
+        standard::chunks(&sizes, &parents).into_iter().map(|(c, ids)| (c, ids.into_iter().filter_map(|i| group.get(i).copied()).collect())).collect()
+    }
+
+    /// Transactions of version 3 (Bitcoin Core 32, SingleTRUCChecks): two in a row at most, the second one small, and
+    /// nothing else with them. Ok(Some): the other child of its parent, which it may take the place of.
+    fn truc(&self, tx: &Tx, vsize: u64, conflicts: &[Hash256]) -> Result<Option<Hash256>, String> {
+        let no = |why: &str| Err(format!("TRUC-violation, {why}"));
+        let parents = self.parents(tx);
+        for p in &parents {
+            match (tx.version == 3, self.txs[p].tx.version == 3) {
+                (false, true) => return no("a transaction of another version cannot spend from one of version 3"),
+                (true, false) => return no("version 3 cannot spend from a waiting transaction of another version"),
+                _ => {}
+            }
+        }
+        if tx.version != 3 {
+            return Ok(None);
+        }
+        if vsize > 10_000 {
+            return no("version 3 is too big: 10000 virtual bytes at most");
+        }
+        if parents.len() > 1 {
+            return no("too many ancestors");
+        }
+        let Some(parent) = parents.first() else { return Ok(None) };
+        if !self.parents(&self.txs[parent].tx).is_empty() {
+            return no("too many ancestors");
+        }
+        if vsize > 1_000 {
+            return no("a version 3 child is too big: 1000 virtual bytes at most");
+        }
+        let mut others = self.with_all(&[*parent], true);
+        others.remove(parent);
+        if others.is_empty() || others.iter().any(|o| conflicts.contains(o)) {
+            return Ok(None);
+        }
+        let one = *others.iter().next().unwrap();
+        if others.len() == 1 && self.with_all(&[one], false).len() == 2 {
+            return Ok(Some(one));
+        }
+        no("its parent has a child already")
+    }
+
+    /// Whether it may take the place of `conflicts` and what builds on them (ReplacementChecks, rules 3 to 6 of Core's
+    /// doc/policy/mempool-replacements.md), and whether its group stays within the limits. Ok: everything that goes.
+    fn place(&self, p: &Policy, tx: &Tx, own: Chunk, vsize: u64, conflicts: &[Hash256]) -> Result<HashSet<Hash256>, String> {
+        let gone = self.with_all(conflicts, true);
+        if let (Some(more), false) = (p.replace, conflicts.is_empty()) {
+            if !self.with_all(&self.parents(tx), false).is_disjoint(&conflicts.iter().copied().collect()) {
+                return Err("bad-txns-spends-conflicting-tx".into());
+            }
+            if self.groups(conflicts, &HashSet::new()).len() > 100 {
+                return Err("too many potential replacements".into());
+            }
+            let paid: u64 = gone.iter().map(|id| self.txs[id].fee).sum();
+            let least = paid + fee_for(more, vsize);
+            if own.fee < least {
+                return Err(format!("insufficient fee, rejecting replacement: {} < {least}", own.fee));
+            }
+        }
+        let Some((count, vbytes)) = p.cluster else { return Ok(gone) };
+        let parents = self.parents(tx);
+        let joined: Vec<Hash256> = self.groups(&parents, &gone).concat();
+        let size = own.size + joined.iter().map(|id| self.txs[id].weight.max(1)).sum::<u64>();
+        if joined.len() + 1 > count || size > vbytes * 4 {
+            // (the page knows the second half of this from the chains of 25)
+            return Err(format!("too-large-cluster, too many unconfirmed ancestors or descendants [limit: {count} transactions, {vbytes} vbytes]"));
+        }
+        if !conflicts.is_empty() {
+            let of: Vec<Hash256> = [conflicts, &parents].concat();
+            let old = self.groups(&of, &HashSet::new());
+            // what is left of them, the groups that come apart each by itself
+            let rest: Vec<Hash256> = old.concat().into_iter().filter(|id| !joined.contains(id)).collect();
+            let sizes = |v: Vec<(Chunk, Vec<Hash256>)>| v.into_iter().map(|c| c.0);
+            let before: Vec<Chunk> = old.iter().flat_map(|g| sizes(self.chunks_of(g, None))).collect();
+            let after: Vec<Chunk> = self.groups(&rest, &gone).iter().flat_map(|g| sizes(self.chunks_of(g, None))).chain(sizes(self.chunks_of(&joined, Some((tx, own))))).collect();
+            if !standard::improves(&before, &after) {
+                return Err("replacement-failed, insufficient feerate: does not improve feerate diagram".into());
+            }
+        }
+        Ok(gone)
     }
 
     /// Take one transaction out, only itself: a block has it. What spends its outputs stays, they are coins of the
@@ -447,6 +631,9 @@ impl Mempool {
     /// Over its limit: what pays least for its room goes, and what builds on it (Core's TrimToSize). A twentieth is free
     /// afterwards, so that not every transaction that comes starts it again.
     fn trim(&mut self) {
+        if let Some(more) = self.policy.and_then(|p| p.cluster.map(|_| p.replace.unwrap_or(0))) {
+            return self.trim_chunks(more);
+        }
         let mut all: Vec<(f64, Hash256)> = self.order.iter().map(|id| (self.rate(id), *id)).collect();
         all.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (rate, id) in all {
@@ -455,6 +642,25 @@ impl Mempool {
             }
             self.remove(&id);
             self.floor = rate;
+        }
+        self.tidy();
+    }
+
+    /// The same where groups wait together (Core 31 and later): the chunk that would be mined last goes first. Whoever comes
+    /// next has to pay more than it did, by what a replacement has to pay more.
+    fn trim_chunks(&mut self, more: u64) {
+        let groups = self.groups(&self.order, &HashSet::new());
+        // (the last chunk of a group pays the least in it: nothing that stays builds on what goes)
+        let mut all: Vec<(Chunk, Vec<Hash256>)> = groups.iter().flat_map(|g| self.chunks_of(g, None).into_iter().rev()).collect();
+        all.sort_by(|a, b| a.0.rate(&b.0));
+        for (c, ids) in all {
+            if self.usage <= self.max_usage / 20 * 19 {
+                break;
+            }
+            for id in ids {
+                self.remove(&id);
+            }
+            self.floor = c.fee as f64 * 4.0 / c.size as f64 + more as f64 / 1000.0;
         }
         self.tidy();
     }
@@ -637,6 +843,16 @@ impl Mempool {
         if tx.encode_legacy().len() * 3 + canon_len > MAX_TX_WEIGHT {
             return Err("tx-size".into());
         }
+        let policy = self.policy;
+        if let Some(p) = &policy {
+            if p.standard {
+                standard::outputs_and_form(p, &tx, &mweb.as_ref().map_or(Vec::new(), |m| m.0.pegouts()))?;
+            }
+            // a transaction as short as a node of the block's hash tree (CVE-2017-12842)
+            if !only && tx.encode_legacy().len() < p.min_size {
+                return Err("tx-size-small".into());
+            }
+        }
         if self.txs.contains_key(&tx.txid) {
             return Err("txn-already-in-mempool".into());
         }
@@ -644,13 +860,20 @@ impl Mempool {
         let height = tip + 1;
         let mut seen = std::collections::HashSet::new();
         let mut spent = Vec::with_capacity(tx.inputs.len());
+        // waiting transactions that spend the same coins; they go if this one may take their place
+        let mut conflicts: Vec<Hash256> = Vec::new();
         for i in &tx.inputs {
             let k = outkey(&i.prevout.txid, i.prevout.vout);
             if !seen.insert(k) {
                 return Err("bad-txns-inputs-duplicate".into());
             }
-            if self.spends(&k).is_some() {
-                return Err("txn-mempool-conflict".into());
+            if let Some(by) = self.spends(&k) {
+                if policy.is_none_or(|p| p.replace.is_none()) {
+                    return Err("txn-mempool-conflict".into());
+                }
+                if !conflicts.contains(&by) {
+                    conflicts.push(by);
+                }
             }
             let c = match self.coin(&k) {
                 Some(c) => c,
@@ -676,6 +899,9 @@ impl Mempool {
             return Err("bad-txns-in-belowout".into());
         }
         let mut fee = (vin - vout) as u64;
+        if let Some(p) = policy.as_ref().filter(|p| p.standard) {
+            standard::inputs(p, &tx, &spent)?;
+        }
         let extra_cost = self.rule.map_or(Ok(0), |rule| rule(&tx, &spent, height))?;
         // Litecoin MWEB (Node::CheckTransaction, Policy::IsStandardTx/CheckWeight, CheckTxInputs, CheckTransactionMWEB)
         let mut mw_need = 0u64;
@@ -715,10 +941,17 @@ impl Mempool {
                 if self.mw_spent.contains_key(&i.output_id) {
                     return Err("txn-mempool-conflict".into());
                 }
+                if policy.is_some_and(|p| p.frozen.contains(&i.output_id)) {
+                    return Err("bad-txns-frozen-mweb-output".into());
+                }
                 let (c, ko) = src.mweb_coin(&i.output_id).ok_or(MISSING)?;
                 if c != i.commit || ko != i.ko {
                     return Err("bad-txns-input-mismatch".into());
                 }
+            }
+            // IsFinalTx: the highest lock height of its kernels
+            if policy.is_some() && m.kernels.iter().filter_map(|k| k.lock).any(|l| l > u64::from(height)) {
+                return Err("non-final".into());
             }
             m.validate().map_err(|e| format!("bad-mweb-txn ({e})"))?;
             fee = fee.checked_add(m.fee().ok_or("bad-txns-mwebfee-outofrange")?).ok_or("bad-txns-mwebfee-outofrange")?;
@@ -738,8 +971,13 @@ impl Mempool {
         // counts at least sigop cost x 20 weight. A bare CHECKMULTISIG output counts 20 sigops (= 400 vbytes): an Omni
         // Class B transaction at the plain size was taken here but refused by the network (user 2026-12-16)
         let cost = sigop_cost(&tx, &spent) + extra_cost;
-        let vsize = weight.max(cost * BYTES_PER_SIGOP).div_ceil(4);
-        let need = self.min_fee_per_kb * vsize / 1000 + mw_need;
+        let adjusted = weight.max(cost * BYTES_PER_SIGOP);
+        let vsize = adjusted.div_ceil(4);
+        if policy.is_some() && cost > standard::MAX_SIGOPS_COST {
+            return Err(format!("bad-txns-too-many-sigops, {cost}"));
+        }
+        // (the nodes round up; without a policy it stays as it always was here)
+        let need = if policy.is_some() { fee_for(self.min_fee_per_kb, vsize) } else { self.min_fee_per_kb * vsize / 1000 } + mw_need;
         if fee < need {
             return Err(format!("min relay fee not met: {fee} < {need} (66: insufficient priority)"));
         }
@@ -748,13 +986,36 @@ impl Mempool {
         } else if fee as f64 / room(vsize, info.as_ref()) as f64 <= self.floor {
             return Err("mempool min fee not met".into());
         }
-        if !arcade_chain::sigops::is_final(&tx, height, now() as u32) {
+        // BIP113: a lock time is held against the median time past, as in the next block
+        let past = match (&policy, &self.mtp) {
+            (Some(_), Some(mtp)) => Some((mtp, mtp(tip).ok_or("the median time past can't be read here")?)),
+            _ => None,
+        };
+        if !arcade_chain::sigops::is_final(&tx, height, past.as_ref().map_or(now() as u32, |p| p.1)) {
             return Err("non-final".into());
         }
-        if self.chain_too_long(&tx) {
+        if let Some((mtp, before)) = past {
+            // BIP68: a coin that still waits itself will be in the next block at the earliest
+            let heights: Vec<u32> = spent.iter().map(|c| if c.height == u32::MAX { height } else { c.height }).collect();
+            let (h, t) = arcade_chain::sigops::sequence_locks(&tx, &heights, &mut |h| mtp(h).map(i64::from)).ok_or("a coin's median time past can't be read here")?;
+            if h >= i64::from(height) || t >= i64::from(before) {
+                return Err("non-BIP68-final, non-final".into());
+            }
+        }
+        if policy.is_none_or(|p| p.cluster.is_none()) && self.chain_too_long(&tx) {
             return Err(format!("too-long-mempool-chain, too many unconfirmed ancestors [limit: {MAX_ANCESTORS}]"));
         }
+        let mut gone = HashSet::new();
+        if let Some(p) = &policy {
+            if p.truc {
+                if let Some(other) = self.truc(&tx, vsize, &conflicts)? {
+                    conflicts.push(other);
+                }
+            }
+            gone = self.place(p, &tx, Chunk { fee, size: adjusted.max(1) }, vsize, &conflicts)?;
+        }
         if let Some(flags) = consensus::script_flags(params, height, true) {
+            let flags = if policy.is_some() { flags | standard::SCRIPT_FLAGS } else { flags };
             let sp: Vec<Spent> = spent.iter().map(|c| Spent { value: c.value, script: &c.script, height: c.height.min(tip), coinbase: c.coinbase, pegout: c.pegout }).collect();
             // Litecoin MWEB: the scripts are checked on the canonical part (libbitcoinconsensus knows no MWEB part; the
             // signatures do not cover it)
@@ -766,7 +1027,7 @@ impl Mempool {
                 }
                 None => &tx,
             };
-            consensus::tx_scripts(params, checked, &sp, height, flags).map_err(|e| format!("mandatory-script-verify-flag-failed ({})", e.why))?;
+            consensus::tx_scripts(params, checked, &sp, height, flags).map_err(|e| if policy.is_some() { format!("mempool-script-verify-flag-failed (input script: {})", e.why) } else { format!("mandatory-script-verify-flag-failed ({})", e.why) })?;
         }
         // its memory comes from the process' pool: a full pool refuses it (the chain's own work goes first)
         let memory = memory(&tx);
@@ -774,6 +1035,13 @@ impl Mempool {
             return Err("mempool full".into());
         }
         let txid = tx.txid;
+        // what it takes the place of (nothing of `gone` is among what it builds on, see `place`)
+        for id in &gone {
+            self.take_out(id);
+        }
+        if !gone.is_empty() {
+            self.tidy();
+        }
         for i in &tx.inputs {
             self.spent_by.insert(outkey(&i.prevout.txid, i.prevout.vout), txid);
         }
@@ -791,7 +1059,7 @@ impl Mempool {
         self.bytes += raw.len() as u64;
         self.usage += memory;
         self.order.push(txid);
-        self.txs.insert(txid, MemTx { tx, fee, vsize, cost, time, mweb: info, memory });
+        self.txs.insert(txid, MemTx { tx, fee, vsize, cost, weight: adjusted, time, mweb: info, memory });
         if self.usage > self.max_usage {
             self.trim();
             if !self.txs.contains_key(&txid) {
@@ -1125,7 +1393,7 @@ mod tests {
                     mp.order.push(on);
                     mp.bytes += len;
                     mp.usage += len;
-                    mp.txs.insert(on, MemTx { tx: t, fee: 1, vsize: len, cost: 0, time: now(), mweb: None, memory: len });
+                    mp.txs.insert(on, MemTx { tx: t, fee: 1, vsize: len, cost: 0, weight: 4 * len, time: now(), mweb: None, memory: len });
                 }
                 how(&mut mp);
                 assert!(mp.txs.is_empty() && mp.order.is_empty() && mp.spent_by.is_empty());
@@ -1334,7 +1602,7 @@ mod tests {
             if i % 10 == 0 {
                 txs.push(t.clone());
             }
-            mp.txs.insert(t.txid, MemTx { tx: t, fee: 1, vsize: 60, cost: 0, time: now(), mweb: None, memory: 0 });
+            mp.txs.insert(t.txid, MemTx { tx: t, fee: 1, vsize: 60, cost: 0, weight: 240, time: now(), mweb: None, memory: 0 });
         }
         let t = Instant::now();
         mp.block_connected(&txs);
@@ -1414,6 +1682,262 @@ mod tests {
         let mut first = [9u8; 32];
         first[..4].copy_from_slice(&0u32.to_le_bytes());
         assert!(!mp.is_waiting(&Hash256(first)));
+    }
+}
+
+/// What the nodes of Bitcoin (Core 32) and Litecoin (Core 24) ask for, in the mempool
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use arcade_chain::params::{BITCOIN_REGTEST, LITECOIN_REGTEST};
+
+    const BTC: Policy = Policy { standard: true, max_version: 3, min_size: 65, dust_per_kb: 3_000, legacy_sigops: Some(2_500), anchor: true, truc: true, replace: Some(100), cluster: Some((64, 101_000)), frozen: &[] };
+    const LTC: Policy = Policy { max_version: 2, min_size: 82, dust_per_kb: 30_000, legacy_sigops: None, anchor: false, truc: false, replace: None, cluster: None, ..BTC };
+    const HEIGHT: u32 = 1_000;
+
+    struct Coins(HashMap<OutKey, Coin>);
+    impl CoinSource for Coins {
+        fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin> {
+            self.0.get(&outkey(txid, vout)).cloned()
+        }
+        fn height(&self) -> u32 {
+            HEIGHT
+        }
+    }
+
+    /// P2WSH of OP_TRUE: a standard output that needs no signature
+    fn open() -> Vec<u8> {
+        [&[0, 32][..], &arcade_chain::hash::sha256(&[0x51])].concat()
+    }
+
+    /// The coins [n; 32]:0 of 1,000,000, each at height n
+    fn setup(policy: Policy) -> (Mempool, Coins, &'static ChainParams) {
+        let (fee, p) = if policy.truc { (100, &BITCOIN_REGTEST) } else { (1_000, &LITECOIN_REGTEST) };
+        let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), fee);
+        // a block every 600 seconds
+        mp.set_policy(policy, Box::new(|h| Some(1_000_000 + 600 * h)));
+        let coin = |n: u32| Coin { value: 1_000_000, height: n, coinbase: false, pegout: false, script: open() };
+        (mp, Coins((1..=250u8).map(|n| (outkey(&Hash256([n; 32]), 0), coin(n.into()))).collect()), p)
+    }
+
+    struct T {
+        version: i32,
+        from: Vec<(Hash256, u32)>,
+        sequence: u32,
+        to: Vec<(u64, Vec<u8>)>,
+        lock: u32,
+    }
+
+    fn pay(from: &[(Hash256, u32)], to: &[u64]) -> T {
+        T { version: 2, from: from.to_vec(), sequence: 0xffff_fffd, to: to.iter().map(|v| (*v, open())).collect(), lock: 0 }
+    }
+
+    impl T {
+        fn v3(mut self) -> T {
+            self.version = 3;
+            self
+        }
+        /// so many bytes of data more
+        fn data(mut self, n: u16) -> T {
+            self.to.push((0, [&[0x6a, 0x4d][..], &n.to_le_bytes(), &vec![0; n.into()]].concat()));
+            self
+        }
+        fn raw(&self) -> Vec<u8> {
+            let mut v = self.version.to_le_bytes().to_vec();
+            v.extend([0, 1, self.from.len() as u8]);
+            for (t, n) in &self.from {
+                v.extend(t.0);
+                v.extend(n.to_le_bytes());
+                v.push(0);
+                v.extend(self.sequence.to_le_bytes());
+            }
+            v.push(self.to.len() as u8);
+            for (value, s) in &self.to {
+                v.extend(value.to_le_bytes());
+                if s.len() < 0xfd { v.push(s.len() as u8) } else { v.push(0xfd); v.extend((s.len() as u16).to_le_bytes()) }
+                v.extend(s);
+            }
+            for _ in &self.from {
+                v.extend([1, 1, 0x51]);
+            }
+            v.extend(self.lock.to_le_bytes());
+            v
+        }
+    }
+
+    const fn c(n: u8) -> (Hash256, u32) {
+        (Hash256([n; 32]), 0)
+    }
+
+    /// Nothing is left behind of what went
+    fn whole(mp: &Mempool) {
+        assert_eq!(mp.order.len(), mp.txs.len());
+        assert!(mp.order.iter().all(|id| mp.txs.contains_key(id)));
+        assert_eq!(mp.bytes, mp.txs.values().map(|t| t.tx.raw.len() as u64).sum::<u64>());
+        assert_eq!(mp.usage, mp.txs.values().map(|t| t.memory).sum::<u64>());
+        assert_eq!(mp.spent_by.len(), mp.txs.values().map(|t| t.tx.inputs.len()).sum::<usize>());
+    }
+
+    #[test]
+    fn who_pays_more_takes_the_place() {
+        let (mut mp, coins, p) = setup(BTC);
+        let a = mp.accept(p, &pay(&[c(1)], &[990_000]).raw(), &coins).unwrap();
+        let child = mp.accept(p, &pay(&[(a, 0)], &[970_000]).raw(), &coins).unwrap();
+        let other = mp.accept(p, &pay(&[c(2)], &[999_000]).raw(), &coins).unwrap();
+        let size = mp.txs[&a].vsize;
+        // 10,000 and the child's 20,000, and 0.1 sat/vB for itself
+        let least = 30_000 + size.div_ceil(10);
+        let e = mp.accept(p, &pay(&[c(1)], &[1_000_000 - least + 1]).raw(), &coins).unwrap_err();
+        assert_eq!(e, format!("insufficient fee, rejecting replacement: {} < {least}", least - 1));
+        assert_eq!(mp.txs.len(), 3, "nothing went");
+        let b = mp.accept(p, &pay(&[c(1)], &[1_000_000 - least]).raw(), &coins).unwrap();
+        assert!(mp.txs.contains_key(&b) && mp.txs.contains_key(&other) && !mp.txs.contains_key(&a) && !mp.txs.contains_key(&child));
+        assert_eq!(mp.spends(&outkey(&c(1).0, 0)), Some(b));
+        whole(&mp);
+        // one that replaces both at once
+        let d = mp.accept(p, &pay(&[c(1), c(2)], &[1_900_000]).raw(), &coins).unwrap();
+        assert_eq!(mp.order, [d]);
+        whole(&mp);
+        // it cannot build on what it takes the place of
+        let e = mp.accept(p, &pay(&[c(1), (d, 0)], &[100_000]).raw(), &coins).unwrap_err();
+        assert_eq!(e, "bad-txns-spends-conflicting-tx");
+        // on Litecoin the first one stays
+        let (mut mp, coins, p) = setup(LTC);
+        mp.accept(p, &pay(&[c(1)], &[990_000]).raw(), &coins).unwrap();
+        assert_eq!(mp.accept(p, &pay(&[c(1)], &[100_000]).raw(), &coins).unwrap_err(), "txn-mempool-conflict");
+    }
+
+    /// Rule 6: more fee in all, but for so many bytes that the miner has less of it
+    #[test]
+    fn a_big_one_with_a_low_rate_replaces_nothing() {
+        let (mut mp, coins, p) = setup(BTC);
+        let a = mp.accept(p, &pay(&[c(1)], &[990_000]).raw(), &coins).unwrap();
+        let big = pay(&[c(1)], &[980_000]).data(20_000);
+        assert_eq!(mp.accept(p, &big.raw(), &coins).unwrap_err(), "replacement-failed, insufficient feerate: does not improve feerate diagram");
+        // a transaction whose script fails replaces nothing either
+        let mut bad = pay(&[c(1)], &[900_000]).raw();
+        let n = bad.len();
+        bad[n - 5] = 0x52;
+        assert!(mp.accept(p, &bad, &coins).unwrap_err().starts_with("mempool-script-verify-flag-failed"));
+        assert_eq!(mp.order, [a]);
+        whole(&mp);
+    }
+
+    #[test]
+    fn sixty_four_wait_together() {
+        let (mut mp, coins, p) = setup(BTC);
+        let mut last = c(1);
+        for i in 1..=64u64 {
+            last = (mp.accept(p, &pay(&[last], &[1_000_000 - i * 1_000]).raw(), &coins).unwrap(), 0);
+        }
+        let next = pay(&[last], &[900_000]).raw();
+        let e = mp.accept(p, &next, &coins).unwrap_err();
+        // (admin/web/arcade/kit.js knows it by these words)
+        assert!(e.starts_with("too-large-cluster") && e.contains("too many unconfirmed ancestors"), "{e}");
+        // a block has the first: room for one more
+        let first = mp.txs[&mp.order[0]].tx.clone();
+        mp.block_connected(&[first]);
+        mp.accept(p, &next, &coins).unwrap();
+        // siblings count too, and bytes: 101,000 together
+        let (mut mp, coins, p) = setup(BTC);
+        let top = mp.accept(p, &pay(&[c(1)], &[300_000, 300_000, 300_000]).raw(), &coins).unwrap();
+        mp.accept(p, &pay(&[(top, 0)], &[200_000]).data(50_000).raw(), &coins).unwrap();
+        assert!(mp.accept(p, &pay(&[(top, 1)], &[200_000]).data(51_000).raw(), &coins).unwrap_err().starts_with("too-large-cluster"));
+        mp.accept(p, &pay(&[(top, 2)], &[200_000]).data(50_000).raw(), &coins).unwrap();
+        // on Litecoin it ends at 25, as before
+        let (mut mp, coins, p) = setup(LTC);
+        let mut last = c(1);
+        for i in 1..=25u64 {
+            last = (mp.accept(p, &pay(&[last], &[1_000_000 - i * 1_000]).raw(), &coins).unwrap(), 0);
+        }
+        assert!(mp.accept(p, &pay(&[last], &[900_000]).raw(), &coins).unwrap_err().starts_with("too-long-mempool-chain"));
+    }
+
+    #[test]
+    fn version_3_waits_in_pairs() {
+        let (mut mp, coins, p) = setup(BTC);
+        let why = |r: Result<Hash256, String>| r.unwrap_err();
+        let a = mp.accept(p, &pay(&[c(1)], &[400_000, 400_000]).v3().raw(), &coins).unwrap();
+        assert!(why(mp.accept(p, &pay(&[(a, 0)], &[300_000]).raw(), &coins)).contains("another version cannot spend"));
+        assert!(why(mp.accept(p, &pay(&[(a, 0)], &[300_000]).v3().data(1_000).raw(), &coins)).contains("child is too big"));
+        let b = mp.accept(p, &pay(&[(a, 0)], &[390_000]).v3().raw(), &coins).unwrap();
+        assert!(why(mp.accept(p, &pay(&[(b, 0)], &[300_000]).v3().raw(), &coins)).contains("too many ancestors"));
+        // the other child takes the place of the first, if it pays more
+        assert!(why(mp.accept(p, &pay(&[(a, 1)], &[395_000]).v3().raw(), &coins)).starts_with("insufficient fee"));
+        let d = mp.accept(p, &pay(&[(a, 1)], &[380_000]).v3().raw(), &coins).unwrap();
+        assert_eq!(mp.order, [a, d]);
+        whole(&mp);
+        let two = mp.accept(p, &pay(&[c(2)], &[900_000]).raw(), &coins).unwrap();
+        assert!(why(mp.accept(p, &pay(&[(two, 0)], &[800_000]).v3().raw(), &coins)).contains("another version"));
+        assert!(why(mp.accept(p, &pay(&[c(3)], &[800_000]).v3().data(10_000).raw(), &coins)).contains("too big"));
+    }
+
+    /// BIP68 and BIP113 (the tip is at 1,000, its median time past 1,600,000)
+    #[test]
+    fn lock_times_are_held_against_the_next_block() {
+        for policy in [BTC, LTC, Policy { standard: false, ..LTC }] {
+            let (mut mp, coins, p) = setup(policy);
+            let mut go = |from: u8, sequence: u32, lock: u32| mp.accept(p, &T { sequence, lock, ..pay(&[c(from)], &[900_000]) }.raw(), &coins).err().unwrap_or_default();
+            assert_eq!((go(1, 0, 1_000), go(2, 0, 1_001)), (String::new(), "non-final".into()));
+            // (sequence 0 alone: no wait at all)
+            // a coin of height 200 is 801 blocks deep in the next block
+            assert_eq!((go(200, 801, 0), go(201, 801, 0)), (String::new(), "non-BIP68-final, non-final".into()));
+            // in units of 512 seconds from the median time past before the coin's block: 801 x 600 seconds for height 200
+            let t = |n: u32| 1 << 22 | n;
+            assert_eq!((go(199, t(938), 0), go(203, t(939), 0)), (String::new(), "non-BIP68-final, non-final".into()));
+        }
+        let (mut mp, coins, p) = setup(BTC);
+        let mut at = |from: u8, lock: u32| mp.accept(p, &T { lock, ..pay(&[c(from)], &[900_000]) }.raw(), &coins).err().unwrap_or_default();
+        // a time as lock counts from 500,000,000 on: this chain's clock is long before it
+        assert_eq!(at(1, 500_000_000), "non-final");
+        let mut mp = Mempool::new("t", Arc::new(Pool::new(64 << 20)), 100);
+        mp.set_policy(BTC, Box::new(|_| Some(1_700_000_000)));
+        let mut at = |from: u8, lock: u32| mp.accept(p, &T { lock, ..pay(&[c(from)], &[900_000]) }.raw(), &coins).err().unwrap_or_default();
+        assert_eq!((at(1, 1_699_999_999), at(2, 1_700_000_000)), (String::new(), "non-final".into()), "the clock is later, and says nothing");
+        // an unconfirmed coin counts as of the next block
+        let (mut mp, coins, p) = setup(BTC);
+        let a = mp.accept(p, &pay(&[c(1)], &[900_000]).raw(), &coins).unwrap();
+        assert_eq!(mp.accept(p, &T { sequence: 1, ..pay(&[(a, 0)], &[800_000]) }.raw(), &coins).unwrap_err(), "non-BIP68-final, non-final");
+    }
+
+    /// Where the nodes do not ask for it (Litecoin's testnet), anything goes as before
+    #[test]
+    fn standard_is_asked_only_where_the_nodes_do() {
+        // (four of them: below 82 bytes nobody takes it, standard or not)
+        let odd = T { to: vec![(200_000, vec![0x51]); 4], ..pay(&[c(1)], &[]) }.raw();
+        let (mut mp, coins, p) = setup(LTC);
+        assert_eq!(mp.accept(p, &odd, &coins).unwrap_err(), "scriptpubkey");
+        let (mut mp, coins, p) = setup(Policy { standard: false, ..LTC });
+        mp.accept(p, &odd, &coins).unwrap();
+        // the strict script flags are asked everywhere: two things left on the stack
+        let (mut mp, mut coins, p) = setup(Policy { standard: false, ..LTC });
+        coins.0.insert(outkey(&Hash256([251; 32]), 0), Coin { value: 1_000_000, height: 5, coinbase: false, pegout: false, script: vec![0x51, 0x51] });
+        let mut two = pay(&[(Hash256([251; 32]), 0)], &[900_000]).raw();
+        let n = two.len();
+        two.drain(n - 7..n - 4);
+        two.drain(4..6);
+        assert!(mp.accept(p, &two, &coins).unwrap_err().starts_with("mempool-script-verify-flag-failed"));
+    }
+
+    /// A full mempool lets go of what would be mined last, and whoever comes next pays more than that
+    #[test]
+    fn a_full_one_lets_go_of_the_last_chunk() {
+        let (mut mp, coins, p) = setup(BTC);
+        // the parent pays little, its child for both; the third pays less than they do together
+        let a = mp.accept(p, &pay(&[c(1)], &[999_900]).raw(), &coins).unwrap();
+        let b = mp.accept(p, &pay(&[(a, 0)], &[950_000]).raw(), &coins).unwrap();
+        let low = mp.accept(p, &pay(&[c(2)], &[999_000]).raw(), &coins).unwrap();
+        let (fee, size) = (mp.txs[&low].fee as f64, mp.txs[&low].weight as f64 / 4.0);
+        mp.max_usage = mp.usage - 1;
+        mp.trim();
+        assert_eq!(mp.order, [a, b]);
+        assert!((mp.floor - (fee / size + 0.1)).abs() < 1e-6);
+        whole(&mp);
+        // then the two together
+        mp.max_usage = 1;
+        mp.trim();
+        assert!(mp.txs.is_empty());
+        whole(&mp);
     }
 }
 
@@ -1539,6 +2063,32 @@ mod mweb_tests {
         let p = &arcade_chain::params::LITECOIN_REGTEST;
         let (mut mp, coins) = setup(true);
         assert_eq!(mp.accept(p, &only(&load("js-pegout.hex")), &coins).unwrap_err(), "min relay fee not met: 2200 < 2231 (66: insufficient priority)");
+    }
+
+    /// What Litecoin Core 24 asks besides: outputs that are frozen, kernels that are locked
+    #[test]
+    fn a_frozen_output_and_a_locked_kernel_are_refused() {
+        let p = &arcade_chain::params::LITECOIN_REGTEST;
+        let mw = load("js-mweb-to-mweb.hex");
+        let policy = |frozen: &'static [[u8; 32]]| Policy { standard: true, max_version: 2, min_size: 82, dust_per_kb: 30_000, legacy_sigops: None, anchor: false, truc: false, replace: None, cluster: None, frozen };
+        let time = || Box::new(|h| Some(600 * h));
+        let (mut mp, coins) = setup(true);
+        mp.set_policy(policy(&[[9; 32]]), time());
+        mp.accept(p, &only(&mw), &coins).unwrap();
+        let (mut mp, coins) = setup(true);
+        let id = chaind_mwebzkp::parse(&mw).unwrap().inputs[0].output_id;
+        mp.set_policy(policy(Box::leak(vec![id].into_boxed_slice())), time());
+        assert_eq!(mp.accept(p, &only(&mw), &coins).unwrap_err(), "bad-txns-frozen-mweb-output");
+        // the same kernel with a lock height behind its fee (its signature no longer fits: that is asked later). The next
+        // block is 201.
+        let k = chaind_mwebzkp::parse(&mw).unwrap().kernels[0].clone();
+        let fee = [0x9d, 0x3c]; // 3,900 as Litecoin writes it
+        let at = mw.windows(3).rposition(|w| w[0] == k.features && w[1..] == fee).unwrap();
+        let locked = |l: [u8; 2]| [&mw[..at], &[k.features | 8], &fee, &l, &mw[at + 3..]].concat();
+        let (mut mp, coins) = setup(true);
+        mp.set_policy(policy(&[]), time());
+        assert_eq!(mp.accept(p, &only(&locked([0x80, 0x4a])), &coins).unwrap_err(), "non-final", "202");
+        assert!(mp.accept(p, &only(&locked([0x80, 0x49])), &coins).unwrap_err().starts_with("bad-mweb-txn"), "201");
     }
 
     #[test]

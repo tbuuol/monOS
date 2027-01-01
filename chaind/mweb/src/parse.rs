@@ -49,6 +49,8 @@ pub struct Std {
 pub struct Input {
     /// the output it spends
     pub output_id: [u8; 32],
+    /// what it says that output is: its commitment and its output key
+    pub coin: ([u8; 33], [u8; 33]),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +62,8 @@ pub struct Kernel {
     /// (amount, script) paid out to the canonical chain
     pub pegouts: Vec<(u64, Vec<u8>)>,
     pub lock_height: Option<u32>,
+    /// it says it has extra data, and there is none
+    pub empty_extra: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -148,7 +152,7 @@ impl<'a> R<'a> {
 fn input(r: &mut R) -> Result<Input, E> {
     let f = r.u8()?;
     let output_id = r.arr::<32>()?;
-    r.take(33 + 33)?; // commitment, output pubkey
+    let coin = (r.arr::<33>()?, r.arr::<33>()?); // commitment, output pubkey
     if f & 0x01 != 0 {
         r.take(33)?; // input pubkey
     }
@@ -156,7 +160,7 @@ fn input(r: &mut R) -> Result<Input, E> {
         r.bytes()?; // extra data
     }
     r.take(64)?; // signature
-    Ok(Input { output_id })
+    Ok(Input { output_id, coin })
 }
 
 fn output(r: &mut R) -> Result<Output, E> {
@@ -203,15 +207,17 @@ fn kernel(r: &mut R) -> Result<(Kernel, Vec<u8>), E> {
     if features & 0x10 != 0 {
         r.take(33)?;
     }
+    let mut empty_extra = false;
     if features & 0x20 != 0 {
         let at = r.i;
         if r.bytes()?.is_empty() {
+            empty_extra = true;
             empty.push(at..r.i);
         }
     }
     r.take(33 + 64)?; // excess, signature
     let raw: Vec<u8> = (k0..r.i).filter(|i| !empty.iter().any(|x| x.contains(i))).map(|i| r.b[i]).collect();
-    Ok((Kernel { id: hash(&[&raw]), features, fee, pegin, pegouts, lock_height }, raw))
+    Ok((Kernel { id: hash(&[&raw]), features, fee, pegin, pegouts, lock_height, empty_extra }, raw))
 }
 
 /// The bytes after a block's transactions (`Block::extra`). Ok(None): no extension block there. Its kernels are the

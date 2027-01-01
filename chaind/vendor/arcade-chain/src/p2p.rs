@@ -139,6 +139,18 @@ pub fn node_nonce() -> u64 {
     })
 }
 
+static CLIENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Name and version of the program that runs here, for the user agent: chaind says it once at its start.
+pub fn set_client(name_version: String) {
+    let _ = CLIENT.set(name_version);
+}
+
+/// What `set_client` said; a tool that said nothing goes by this crate's name.
+pub fn client() -> &'static str {
+    CLIENT.get().map_or(concat!("arcade-chain:", env!("CARGO_PKG_VERSION")), |s| s)
+}
+
 pub fn version_payload(params: &ChainParams, peer: Option<SocketAddr>, start_height: i32, relay: bool) -> Vec<u8> {
     version_payload_with(params, peer, start_height, relay, 0)
 }
@@ -162,9 +174,9 @@ pub fn version_payload_with(params: &ChainParams, peer: Option<SocketAddr>, star
     net_addr(&mut p, peer);
     net_addr(&mut p, None);
     p.extend_from_slice(&node_nonce().to_le_bytes());
-    let ua = params.user_agent().as_bytes();
+    let ua = params.user_agent();
     write_varint(&mut p, ua.len() as u64);
-    p.extend_from_slice(ua);
+    p.extend_from_slice(ua.as_bytes());
     p.extend_from_slice(&start_height.to_le_bytes());
     p.push(relay as u8); // relay: whether peers should announce unconfirmed transactions
     p
@@ -530,7 +542,7 @@ mod tests {
         let p = version_payload(&PEPECOIN_TEST, None, 7, false);
         let v = parse_version(&p).unwrap();
         assert_eq!(v.version, 70016);
-        assert_eq!(v.user_agent, "/arcade:1.0.0/");
+        assert_eq!(v.user_agent, PEPECOIN_TEST.user_agent());
         assert_eq!(v.start_height, 7);
     }
 
@@ -579,12 +591,22 @@ mod tests {
     }
 
     #[test]
-    fn kotia_litecoin_and_bitcoin_name_their_core_version() {
-        use crate::params::{BITCOIN_MAIN, BITCOIN_TEST4, KOTIA_MAIN, LITECOIN_MAIN, LITECOIN_TEST};
-        assert_eq!(KOTIA_MAIN.user_agent(), "/arcade:1.0.0(Kotia:28.4.0 compatible)/");
-        assert_eq!(LITECOIN_MAIN.user_agent(), "/arcade:1.0.0(LitecoinCore:0.21.5 compatible)/");
-        assert_eq!(LITECOIN_TEST.user_agent(), "/arcade:1.0.0(LitecoinCore:0.21.5 compatible)/");
-        assert_eq!(BITCOIN_MAIN.user_agent(), "/arcade:1.0.0(Satoshi:28.0.0 compatible)/");
-        assert_eq!(BITCOIN_TEST4.user_agent(), "/arcade:1.0.0(Satoshi:28.0.0 compatible)/");
+    fn the_user_agent_names_the_program_and_the_version_of_the_chain() {
+        use crate::params::{BITCOIN_MAIN, BITCOIN_TEST4, DOGECOIN_MAIN, FLOPCOIN_MAIN, KOTIA_MAIN, LITECOIN_MAIN, LITECOIN_TEST};
+        let c = client();
+        for (p, want) in [
+            (&KOTIA_MAIN, format!("/{c}(kotia:2.0.29)/")),
+            (&LITECOIN_MAIN, format!("/{c}(litecoin:24.0.1)/")),
+            (&LITECOIN_TEST, format!("/{c}(litecoin:24.0.1)/")),
+            (&BITCOIN_MAIN, format!("/{c}(bitcoin:32.2.0)/")),
+            (&BITCOIN_TEST4, format!("/{c}(bitcoin:32.2.0)/")),
+            (&PEPECOIN_TEST, format!("/{c}(pepecoin:1.1.0)/")),
+            (&DOGECOIN_MAIN, format!("/{c}/")),
+            (&FLOPCOIN_MAIN, "/Floptoshi:2.0.0/".to_string()),
+        ] {
+            assert_eq!(p.user_agent(), want);
+            assert_eq!(parse_version(&version_payload(p, None, 0, false)).unwrap().user_agent, want);
+        }
+        assert_eq!((KOTIA_MAIN.protocol_version, BITCOIN_MAIN.protocol_version, BITCOIN_TEST4.protocol_version), (70016, 70017, 70017));
     }
 }

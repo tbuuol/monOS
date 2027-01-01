@@ -8,6 +8,8 @@ pub mod rpc;
 pub mod run;
 pub mod store;
 
+pub use run::FROZEN;
+
 use chaind_core::config::ChainConf;
 use chaind_core::txindex::TxIndex;
 use chaind_core::ChainView;
@@ -61,6 +63,7 @@ impl Mw {
 struct On {
     view: ChainView,
     tx: Arc<TxIndex>,
+    rules: Option<run::Rules>,
 }
 
 impl run::Chain for On {
@@ -88,6 +91,9 @@ impl run::Chain for On {
     fn confirmed(&self, kernels: &[[u8; 32]], spent: &[[u8; 32]]) {
         self.view.mempool.lock().unwrap().mweb_confirmed(kernels, spent);
     }
+    fn rules(&self) -> Option<&run::Rules> {
+        self.rules.as_ref()
+    }
     fn mweb_from(&self) -> Option<u32> {
         self.view.params.block_rules.and_then(|r| r.mweb_from)
     }
@@ -102,9 +108,9 @@ impl run::Chain for On {
     }
 }
 
-/// The thread, behind the txindex
-pub fn spawn(view: &ChainView, mw: &Arc<Mw>, tx: &Arc<TxIndex>) -> Result<std::thread::JoinHandle<()>, String> {
-    let on = On { view: view.clone(), tx: tx.clone() };
+/// The thread, behind the txindex; `rules`: what else a block's MWEB part has to keep goes into the log
+pub fn spawn(view: &ChainView, mw: &Arc<Mw>, tx: &Arc<TxIndex>, rules: bool) -> Result<std::thread::JoinHandle<()>, String> {
+    let on = On { view: view.clone(), tx: tx.clone(), rules: rules.then(|| run::Rules::of(&view.chain)) };
     let mw = mw.clone();
     std::thread::Builder::new().name(format!("{}-mweb", view.chain)).spawn(move || run::run(&mw.store, &on)).map_err(|e| e.to_string())
 }

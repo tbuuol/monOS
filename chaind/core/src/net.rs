@@ -58,6 +58,30 @@ const HANDSHAKE: Duration = Duration::from_secs(30);
 #[cfg(not(test))]
 const WRITE: Duration = Duration::from_secs(60);
 #[cfg(test)]
+mod feature_tests {
+    use super::feature;
+
+    #[test]
+    fn a_feature_is_told_between_version_and_verack() {
+        let msg = |id: usize, data: usize| {
+            let len = |n: usize| if n < 253 { vec![n as u8] } else { [&[253][..], &(n as u16).to_le_bytes()].concat() };
+            [len(id), vec![b'x'; id], len(data), vec![1; data]].concat()
+        };
+        for (id, data) in [(4, 0), (80, 512), (20, 252), (20, 253)] {
+            feature(&msg(id, data), Some(70017), false).unwrap();
+        }
+        for (id, data) in [(0, 0), (3, 0), (81, 0), (10, 513)] {
+            assert!(feature(&msg(id, data), Some(70017), false).is_err(), "{id} {data}");
+        }
+        let good = msg(8, 3);
+        assert!(feature(&good[..good.len() - 1], Some(70017), false).is_err());
+        assert!(feature(&[&good[..], &[0]].concat(), Some(70017), false).is_err());
+        assert!(feature(&good, Some(70016), false).is_err() && feature(&good, None, false).is_err() && feature(&good, Some(70017), true).is_err());
+        assert!(feature(&[], Some(70017), false).is_err() && feature(&[8], Some(70017), false).is_err());
+    }
+}
+
+#[cfg(test)]
 const WRITE: Duration = Duration::from_secs(4);
 /// at most this many outbound connection attempts at a time
 const CONNECTING: usize = 3;
@@ -136,6 +160,29 @@ impl Known {
     }
 }
 
+/// `feature` (BIP434, Bitcoin Core 32 net_processing.cpp): an optional feature the peer knows, by name, with data of its
+/// own. We know none and ask for none. It comes after the version and before the verack, from a peer with protocol 70017;
+/// any other time, or not well formed, ends the connection, as Core does.
+fn feature(p: &[u8], version: Option<i32>, acked: bool) -> Result<(), String> {
+    if acked || version.is_none_or(|v| v < 70017) {
+        return Err("feature at the wrong time".into());
+    }
+    // the name (4 to 80 characters), then the data (up to 512 bytes); both lengths fit a CompactSize of one or three bytes
+    let part = |b: &[u8]| -> Option<(usize, usize)> {
+        match *b.first()? {
+            n @ 0..=252 => Some((1, n as usize)),
+            253 => Some((3, u16::from_le_bytes(b.get(1..3)?.try_into().ok()?) as usize)).filter(|x| x.1 >= 253),
+            _ => None,
+        }
+    };
+    let ok = part(p).and_then(|(a, n)| {
+        let rest = p.get(a + n..)?;
+        let (b, m) = part(rest)?;
+        Some((4..=80).contains(&n) && m <= 512 && rest.len() == b + m)
+    });
+    if ok == Some(true) { Ok(()) } else { Err("bad feature".into()) }
+}
+
 /// One connected peer, inbound or outbound, after the handshake.
 pub struct Conn {
     pub id: u64,
@@ -158,6 +205,8 @@ pub struct Conn {
     closed: AtomicBool,
     /// the peer sent something wrong: it rests (peers.rs)
     bad: AtomicBool,
+    /// its verack is there (an incoming peer's comes after we have taken it in)
+    acked: AtomicBool,
     lease: Mutex<Option<Lease>>,
     known: Mutex<Known>,
     asked: Mutex<HashSet<Hash256>>,
@@ -605,6 +654,7 @@ impl Net {
                         v = Some((pv, p));
                     }
                     "verack" => ack = true,
+                    "feature" if params.says_features() => feature(&p, v.as_ref().map(|v: &(PeerVersion, Vec<u8>)| v.0.version), false)?,
                     _ => {}
                 }
             }
@@ -695,6 +745,7 @@ impl Net {
             magic: self.magic,
             closed: AtomicBool::new(false),
             bad: AtomicBool::new(false),
+            acked: AtomicBool::new(kind != Kind::Inbound),
             lease: Mutex::new(lease),
             known: Mutex::new(Known::default()),
             asked: Mutex::new(HashSet::new()),
@@ -948,7 +999,9 @@ impl Net {
                     self.log(&format!("peers: {added} new from {} ({} known)", c.addr, chain.book().stats().known));
                 }
             }
-            // verack, sendheaders, sendcmpct, feefilter, wtxidrelay, sendaddrv2, mempool, reject, ...: nothing to do
+            "verack" => c.acked.store(true, Ordering::Relaxed),
+            "feature" if chain.params.says_features() => feature(p, Some(c.version.version), c.acked.load(Ordering::Relaxed))?,
+            // sendheaders, sendcmpct, feefilter, wtxidrelay, sendaddrv2, mempool, reject, ...: nothing to do
             _ => {}
         }
         Ok(())

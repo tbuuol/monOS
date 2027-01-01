@@ -237,7 +237,7 @@ mod tests {
         s.connect(&mut w, 10, 100, &b1).unwrap();
         s.set_done(&mut w, 10, [10; 32]).unwrap();
         // block 11: spends 1 (earlier block) and 2 (this block), and 9 nobody has seen
-        let b2 = MwBlock { height: 11, inputs: vec![Input { output_id: [1; 32] }, Input { output_id: [2; 32] }, Input { output_id: [9; 32] }], outputs: vec![out(2), out(3)], kernels: vec![], ..Default::default() };
+        let b2 = MwBlock { height: 11, inputs: vec![Input { output_id: [1; 32], coin: ([0; 33], [0; 33]) }, Input { output_id: [2; 32], coin: ([0; 33], [0; 33]) }, Input { output_id: [9; 32], coin: ([0; 33], [0; 33]) }], outputs: vec![out(2), out(3)], kernels: vec![], ..Default::default() };
         s.connect(&mut w, 11, 200, &b2).unwrap();
         s.set_done(&mut w, 11, [11; 32]).unwrap();
         w.commit().unwrap();

@@ -73,7 +73,12 @@ static bool verify_flags(unsigned int flags)
     constexpr unsigned int p2mr_needs{bitcoinconsensus_SCRIPT_FLAGS_VERIFY_P2SH | bitcoinconsensus_SCRIPT_FLAGS_VERIFY_WITNESS | bitcoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT};
     if ((flags & pq) && !ArcadeHasMLDSA44()) return false;
     if ((flags & ARCADE_VERIFY_P2MR) && (flags & p2mr_needs) != p2mr_needs) return false;
-    return (flags & ~(bitcoinconsensus_SCRIPT_FLAGS_VERIFY_ALL | (1U << 3) | (1U << 29) | pq)) == 0;
+    // And what nodes ask of a transaction before they pass it on (STANDARD_SCRIPT_VERIFY_FLAGS), for chaind's mempool.
+    constexpr unsigned int relay{SCRIPT_VERIFY_STRICTENC | SCRIPT_VERIFY_LOW_S | SCRIPT_VERIFY_MINIMALDATA |
+        SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS | SCRIPT_VERIFY_CLEANSTACK | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM |
+        SCRIPT_VERIFY_MINIMALIF | SCRIPT_VERIFY_NULLFAIL | SCRIPT_VERIFY_WITNESS_PUBKEYTYPE | SCRIPT_VERIFY_CONST_SCRIPTCODE |
+        SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION | SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE};
+    return (flags & ~(bitcoinconsensus_SCRIPT_FLAGS_VERIFY_ALL | relay | (1U << 3) | (1U << 29) | pq)) == 0;
 }
 
 static int verify_script(const unsigned char *scriptPubKey, unsigned int scriptPubKeyLen, CAmount amount,

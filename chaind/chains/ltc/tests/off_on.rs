@@ -122,6 +122,11 @@ fn a_chain_with_mweb_comes_back_after_off_and_on() {
     off_and_on("mweb", "mweb=on\n");
 }
 
+/// P2WSH of OP_TRUE: pays anyone, and is a standard output (what waits is asked for that since 1.3.0)
+fn open() -> Vec<u8> {
+    [&[0, 32][..], &arcade_chain::hash::sha256(&[0x51])].concat()
+}
+
 /// Blocks 1..=n on disk (nobody asks what is on disk for its work), each pays 50 LTC to anyone; stage Live. The coinbases.
 fn blocks(dir: &Path, n: u8) -> Vec<Tx> {
     let p = &LITECOIN_REGTEST;
@@ -132,7 +137,7 @@ fn blocks(dir: &Path, n: u8) -> Vec<Tx> {
     for h in 1..=n {
         // its height first (BIP34)
         let script = [&match h { 1..=16 => vec![0x50 + h], 17..=127 => vec![1, h], _ => vec![2, h, 0] }[..], &[0]].concat();
-        let cb = [&[1, 0, 0, 0, 1][..], &[0; 32], &[0xff; 4], &[script.len() as u8], &script, &[0xff; 4], &[1], &5_000_000_000u64.to_le_bytes(), &[1, 0x51], &[0; 4]].concat();
+        let cb = [&[1, 0, 0, 0, 1][..], &[0; 32], &[0xff; 4], &[script.len() as u8], &script, &[0xff; 4], &[1], &5_000_000_000u64.to_le_bytes(), &[34], &open(), &[0; 4]].concat();
         let cb = Tx::parse_with(&cb, &p.format).unwrap();
         let head = Header { version: 0x2000_0000, prev: p.block_id(&parent), merkle_root: cb.txid, time: parent.time + 60, bits: 0x207f_ffff, nonce: 0 };
         s.put_header(h as u32, &p.block_id(&head), &head).unwrap();
@@ -145,7 +150,7 @@ fn blocks(dir: &Path, n: u8) -> Vec<Tx> {
 }
 
 fn spend(on: Hash256, value: u64) -> String {
-    let raw = [&[2, 0, 0, 0, 1][..], &on.0, &[0; 4], &[0], &[0xfe, 0xff, 0xff, 0xff], &[1], &value.to_le_bytes(), &[1, 0x51], &[0; 4]].concat();
+    let raw = [&[2, 0, 0, 0, 0, 1, 1][..], &on.0, &[0; 4], &[0], &[0xfe, 0xff, 0xff, 0xff], &[1], &value.to_le_bytes(), &[34], &open(), &[1, 1, 0x51], &[0; 4]].concat();
     raw.iter().map(|b| format!("{b:02x}")).collect()
 }
 

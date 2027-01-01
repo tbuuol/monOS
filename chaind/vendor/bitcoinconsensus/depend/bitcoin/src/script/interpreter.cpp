@@ -2214,6 +2214,8 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
         return set_success(serror);
     } else {
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) {
+            // ARCADE PATCH (chaind): pay-to-anchor is known since Bitcoin Core 28 (CScript::IsPayToAnchor)
+            if (!is_p2sh && witversion == 1 && program.size() == 2 && program[0] == 0x4e && program[1] == 0x73) return true;
             return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
         }
         // Other version/size/p2sh combinations return true for future softfork compatibility

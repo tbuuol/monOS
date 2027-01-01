@@ -29,8 +29,71 @@ pub trait Chain {
     fn confirmed(&self, kernels: &[[u8; 32]], spent: &[[u8; 32]]);
     /// from this height on every block has an MWEB part (None: not known, regtest)
     fn mweb_from(&self) -> Option<u32>;
+    /// what Litecoin Core 24 asks of a block's MWEB part besides (None: nothing is asked)
+    fn rules(&self) -> Option<&Rules> {
+        None
+    }
     /// Block `h` once more from another peer; the first copy that passes `good` takes the place of the one on disk
     fn again(&self, h: u32, id: Hash256, good: &dyn Fn(&Block) -> Result<(), String>) -> Result<(), String>;
+}
+
+/// MWEB outputs that must not be spent any more (Litecoin Core 24, chainparams.cpp GetFrozenMWEBOutputIDs; not on testnet)
+pub const FROZEN: [[u8; 32]; 1] = [[
+    0x2f, 0x3a, 0x08, 0xd9, 0xf5, 0xef, 0x5f, 0x38, 0x83, 0x86, 0xc1, 0x1e, 0xfe, 0x93, 0x53, 0x94, 0xb1, 0x4b, 0x52, 0x42, 0x20, 0xcf, 0xf4, 0xec, 0x5c, 0x81, 0x94, 0x2b, 0x82, 0xe6, 0x94, 0xf7,
+]];
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The one block whose inputs say something else of their coins than the coins do (mweb_input_metadata_grandfather_blockhash)
+const OTHER_INPUTS: &str = "d1695b5d115f86927a9763768218118ba88b315844e1a0681fa08f6f008be622";
+/// KERNEL_LOCK_HEIGHT_GRANDFATHER_HEIGHT: above it a kernel's lock height is a rule of the block
+const LOCKS_ABOVE: u32 = 3_110_000;
+
+/// Rules of a block's MWEB part that came with Litecoin Core 0.21.5.x and 24 (mweb_node.cpp, Block.cpp). Here they only go
+/// into the log (user 2027-01-01), as `rules=check` does with the other rules of a block.
+pub struct Rules {
+    pub frozen: &'static [[u8; 32]],
+    /// from this height a kernel that says it has peg-outs has some
+    pub pegouts_from: u32,
+    /// and one that says it has extra data
+    pub extra_from: u32,
+}
+
+impl Rules {
+    pub fn of(chain: &str) -> Rules {
+        match chain {
+            "ltcmain" => Rules { frozen: &FROZEN, pegouts_from: 3_154_440, extra_from: 3_172_640 },
+            "ltctest" => Rules { frozen: &[], pegouts_from: 0, extra_from: 0 },
+            _ => Rules { frozen: &FROZEN, pegouts_from: 0, extra_from: 0 },
+        }
+    }
+
+    /// What block `h` breaks; `coin`: an output from before this block
+    fn broken(&self, m: &MwBlock, h: u32, id: &str, coin: &dyn Fn(&[u8; 32]) -> Option<([u8; 33], [u8; 33])>) -> Vec<String> {
+        let mut out = Vec::new();
+        for k in &m.kernels {
+            if let Some(l) = k.lock_height.filter(|l| h > LOCKS_ABOVE && *l > h) {
+                out.push(format!("kernel {} is locked until {l}", hex(&k.id)));
+            }
+            if h >= self.pegouts_from && k.features & 0x04 != 0 && k.pegouts.is_empty() {
+                out.push(format!("kernel {}: pegout feature set without pegouts (bad-mweb-empty-pegout)", hex(&k.id)));
+            }
+            if h >= self.extra_from && k.empty_extra {
+                out.push(format!("kernel {}: extra data feature set without extra data (bad-mweb-empty-extradata)", hex(&k.id)));
+            }
+        }
+        for i in &m.inputs {
+            if self.frozen.contains(&i.output_id) {
+                out.push(format!("frozen MWEB output {} spent (frozen-mweb-output-spent)", hex(&i.output_id)));
+            }
+            let own = m.outputs.iter().find(|o| o.id == i.output_id).map(|o| (o.commitment, o.ko));
+            if id != OTHER_INPUTS && own.or_else(|| coin(&i.output_id)).is_some_and(|c| c != i.coin) {
+                out.push(format!("an input says something else of output {} than the output does", hex(&i.output_id)));
+            }
+        }
+        out
+    }
 }
 
 /// This copy of block `h`, as far as it can be told without the outputs before it: its extension block (None: there is
@@ -146,6 +209,11 @@ fn round(s: &Store, c: &dyn Chain, st: &mut Option<State>) -> Result<bool, Stop>
         };
         match whole(&b, h, from).and_then(|m| m.map(|m| st.next(&m).map(|n| (m, n))).transpose()) {
             Ok(Some((m, n))) => {
+                if let Some(rules) = c.rules() {
+                    for why in rules.broken(&m, h, &b.id.to_hex(), &|id| s.coin(&w, id).ok().flatten()) {
+                        c.say(&format!("rules: mweb: block {h} ({}) breaks a rule: {why}", b.id.to_hex()));
+                    }
+                }
                 s.connect(&mut w, h, b.header.time, &m)?;
                 st.take(n);
                 kernels.extend(m.kernels.iter().map(|k| k.id));
@@ -224,6 +292,33 @@ mod rest_tests {
         assert_eq!(super::rest_after(Duration::from_secs(10)), Duration::from_secs(10));
         assert_eq!(super::rest_after(Duration::from_millis(1500)), Duration::from_millis(1500));
         assert_eq!(super::rest_after(Duration::from_millis(40)), Duration::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+    use crate::parse::{Input, Kernel};
+
+    #[test]
+    fn a_block_that_breaks_a_rule_is_named() {
+        let main = Rules::of("ltcmain");
+        let kernel = |features, lock_height, empty_extra| Kernel { id: [1; 32], features, fee: 0, pegin: 0, pegouts: vec![], lock_height, empty_extra };
+        let with = |k: Kernel| MwBlock { kernels: vec![k], ..Default::default() };
+        let n = |r: &Rules, m: &MwBlock, h| r.broken(m, h, "00", &|_| Some(([1; 33], [2; 33]))).len();
+        // a lock height counts above 3,110,000
+        let m = with(kernel(8, Some(3_110_002), false));
+        assert_eq!([3_110_000, 3_110_001, 3_110_002].map(|h| n(&main, &m, h)), [0, 1, 0]);
+        // empty fields, each from its height; on testnet from the start
+        let (pegout, extra) = (with(kernel(4, None, false)), with(kernel(0x20, None, true)));
+        assert_eq!([3_154_439, 3_154_440].map(|h| n(&main, &pegout, h)), [0, 1]);
+        assert_eq!([3_172_639, 3_172_640].map(|h| n(&main, &extra, h)), [0, 1]);
+        assert_eq!((n(&Rules::of("ltctest"), &pegout, 1), n(&Rules::of("ltctest"), &extra, 1)), (1, 1));
+        // the frozen output; an input that says something else than its coin, but for the one block
+        let spend = |id, c| MwBlock { inputs: vec![Input { output_id: id, coin: ([1; 33], [c; 33]) }], ..Default::default() };
+        assert_eq!((n(&main, &spend(FROZEN[0], 2), 9), n(&Rules::of("ltctest"), &spend(FROZEN[0], 2), 9), n(&main, &spend([7; 32], 2), 9), n(&main, &spend([7; 32], 3), 9)), (1, 0, 0, 1));
+        assert!(main.broken(&spend([7; 32], 3), 9, OTHER_INPUTS, &|_| Some(([1; 33], [2; 33]))).is_empty());
+        assert_eq!(hex(&FROZEN[0]), "2f3a08d9f5ef5f388386c11efe935394b14b524220cff4ec5c81942b82e694f7");
     }
 }
 

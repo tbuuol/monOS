@@ -20,6 +20,7 @@ use arcade_chain::params::{ChainParams, BITCOIN_MAIN, BITCOIN_TEST4, LITECOIN_MA
 use chaind_core::config::ChainConf;
 use chaind_core::mempool::Moment;
 use chaind_core::module::{ChainRpc, ModuleRun, RpcError};
+use chaind_core::standard::Policy;
 use chaind_core::{ChainModule, ChainView};
 use serde_json::{json, Value};
 use chaind_omni::list::OmniList;
@@ -53,6 +54,24 @@ impl ChainModule for Ltc {
     /// 1 sat/vByte (Litecoin Core validation.h DEFAULT_MIN_RELAY_TX_FEE 1000)
     fn min_fee_per_kb(&self, chain: &str) -> Option<u64> {
         self.params(chain).map(|_| 1_000)
+    }
+
+    /// Litecoin Core 24 (branch 24.x; user 2027-01-01): based on Bitcoin Core 24, dust and the fee ten times Bitcoin's, no
+    /// replacement, chains of 25 as before. Its testnet asks for no standard transactions (chainparams.cpp
+    /// fRequireStandard), and has no frozen output.
+    fn policy(&self, chain: &str) -> Option<Policy> {
+        self.params(chain).map(|_| Policy {
+            standard: chain != "ltctest",
+            max_version: 2,
+            min_size: 82,
+            dust_per_kb: 30_000,
+            legacy_sigops: None,
+            anchor: false,
+            truc: false,
+            replace: None,
+            cluster: None,
+            frozen: if chain == "ltctest" { &[] } else { &chaind_mweb::FROZEN },
+        })
     }
 
     fn start(&self, chain: &str, view: ChainView, conf: &ChainConf) -> Result<ModuleRun, String> {
@@ -148,6 +167,22 @@ impl ChainModule for Btc {
     /// 0.1 sat/vByte (Bitcoin Core from 29.1 on; user 2026-12-12)
     fn min_fee_per_kb(&self, chain: &str) -> Option<u64> {
         self.params(chain).map(|_| 100)
+    }
+
+    /// Bitcoin Core 32 (user 2027-01-01), on testnet4 as on mainnet
+    fn policy(&self, chain: &str) -> Option<Policy> {
+        self.params(chain).map(|_| Policy {
+            standard: true,
+            max_version: 3,
+            min_size: 65,
+            dust_per_kb: 3_000,
+            legacy_sigops: Some(2_500),
+            anchor: true,
+            truc: true,
+            replace: Some(100),
+            cluster: Some((64, 101_000)),
+            frozen: &[],
+        })
     }
 
     fn start(&self, chain: &str, view: ChainView, conf: &ChainConf) -> Result<ModuleRun, String> {
@@ -278,7 +313,7 @@ fn start_index_with(
         handles.push(chaind_moonbrix::hook::spawn(&view, m, &tx)?);
     }
     if let Some(m) = &mw {
-        handles.push(chaind_mweb::spawn(&view, m, &tx)?);
+        handles.push(chaind_mweb::spawn(&view, m, &tx, rules.is_some())?);
     }
     let ord = parts.as_ref().map(|p| p.query.clone());
     let txindex = tx.clone();

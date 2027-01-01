@@ -36,6 +36,11 @@ pub trait ChainModule: Send + Sync {
     }
 
     /// What the chain's own nodes ask of a transaction that waits for a block, beyond the core's checks.
+    fn policy(&self, _chain: &str) -> Option<crate::standard::Policy> {
+        None
+    }
+
+    /// What its nodes check of a transaction by a rule of their own, if the chain has one
     fn pool_rule(&self, _chain: &str) -> Option<crate::mempool::PoolRule> {
         None
     }

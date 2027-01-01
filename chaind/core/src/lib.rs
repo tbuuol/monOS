@@ -35,6 +35,7 @@ pub mod rpc;
 pub mod script_asm;
 pub mod sink;
 pub mod slot;
+pub mod standard;
 pub mod store;
 pub mod sync;
 pub mod txindex;

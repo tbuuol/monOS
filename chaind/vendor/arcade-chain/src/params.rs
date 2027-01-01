@@ -1127,7 +1127,8 @@ pub static KOTIA_MAIN: ChainParams = ChainParams {
     p2sh_version: 45,
     wif_version: 173,
     bip44_coin_type: 10,
-    protocol_version: 70013,
+    // Kotia 28 / qKotia 2.0.29 (node/protocol_version.h); 70013 was the number up to 2.0.27
+    protocol_version: 70016,
     // Kotia Core v2.4 (eleonoraandrea/kotiacash) lists node1, node2 and secondnode.kotia.cash;
     // node2 resolves to Cloudflare proxy addresses that carry no P2P, and node1 and secondnode
     // are the same single node. So also the nodes that served a whole V1.0 sync from block 0
@@ -1336,7 +1337,7 @@ pub static BITCOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 5,
     wif_version: 128,
     bip44_coin_type: 0,
-    protocol_version: 70016,
+    protocol_version: 70017,
     dns_seeds: &[
         "seed.bitcoin.sipa.be", "dnsseed.bluematt.me", "seed.bitcoin.jonasschnelli.ch", "seed.btc.petertodd.net",
         "seed.bitcoin.sprovoost.nl", "dnsseed.emzy.de", "seed.bitcoin.wiz.biz",
@@ -1378,7 +1379,7 @@ pub static BITCOIN_TEST4: ChainParams = ChainParams {
     p2sh_version: 196,
     wif_version: 239,
     bip44_coin_type: 1,
-    protocol_version: 70016,
+    protocol_version: 70017,
     dns_seeds: &["seed.testnet4.bitcoin.sprovoost.nl", "seed.testnet4.wiz.biz"],
     fixed_peers: &[],
     checkpoints: &[],
@@ -1789,7 +1790,7 @@ pub static BITCOIN_REGTEST: ChainParams = ChainParams {
     p2sh_version: 196,
     wif_version: 239,
     bip44_coin_type: 1,
-    protocol_version: 70016,
+    protocol_version: 70017,
     dns_seeds: &[],
     fixed_peers: &[],
     checkpoints: &[(0, "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206")],
@@ -1830,20 +1831,34 @@ pub const ARCADE_CHAINS: &[(u16, &str)] = &[(1000, "arc"), (1001, "arctest")];
 
 /// A chain by its mesh name (what the existing arcades call it).
 impl ChainParams {
-    /// The user agent sent in the P2P version message. Flopcoin Core 2.0 drops any peer whose
-    /// user agent isn't "/Floptoshi:X.Y.Z/" (1.3 or later) right after the handshake
-    /// (net_processing.cpp IsCompatibleVersion, from its V3 fork at 111,000).
-    pub fn user_agent(&self) -> &'static str {
-        match self.key {
-            "flop" => "/Floptoshi:2.0.0/",
+    /// The chain and the version of its own software whose rules we follow, as the user agent names them.
+    pub fn follows(&self) -> Option<(&'static str, &'static str)> {
+        Some(match self.key {
             // Junkcoin Core 4 (net_processing.cpp) drops a peer whose user agent holds neither "JKC:3.1.1" nor
-            // "JunkcoinCore:4." (it shares Litecoin's magic and keeps Litecoin nodes out); a BIP14 comment says it.
-            "jkc" => "/arcade:1.0.0(JunkcoinCore:4.0.3 compatible)/",
-            // die Core-Version, nach der die Kette gebaut ist (BIP14-Kommentar, Nutzer 2026-12-07)
-            "kot" => "/arcade:1.0.0(Kotia:28.4.0 compatible)/",
-            "ltc" | "ltctest" => "/arcade:1.0.0(LitecoinCore:0.21.5 compatible)/",
-            "btc" | "btctest" => "/arcade:1.0.0(Satoshi:28.0.0 compatible)/",
-            _ => "/arcade:1.0.0/",
+            // "JunkcoinCore:4." (it shares Litecoin's magic and keeps Litecoin nodes out).
+            "jkc" => ("JunkcoinCore", "4.0.3"),
+            "kot" => ("kotia", "2.0.29"),
+            "ltc" | "ltctest" => ("litecoin", "24.0.1"),
+            "btc" | "btctest" => ("bitcoin", "32.2.0"),
+            "pep" | "peptest" => ("pepecoin", "1.1.0"),
+            _ => return None,
+        })
+    }
+
+    /// Its nodes may say `feature` between version and verack (BIP434, Bitcoin from protocol 70017 on; in Litecoin the same
+    /// number means something else).
+    pub fn says_features(&self) -> bool {
+        matches!(self.key, "btc" | "btctest") && self.protocol_version >= 70017
+    }
+
+    /// The user agent sent in the P2P version message: `/monOS:<version>(<chain>:<its version>)/`, the version is chaind's (user 2027-01-01).
+    /// Flopcoin Core 2.0 drops any peer whose user agent isn't "/Floptoshi:X.Y.Z/" (1.3 or later) right after the
+    /// handshake (net_processing.cpp IsCompatibleVersion, from its V3 fork at 111,000).
+    pub fn user_agent(&self) -> String {
+        match (self.key, self.follows()) {
+            ("flop", _) => "/Floptoshi:2.0.0/".into(),
+            (_, Some((chain, version))) => format!("/{}({chain}:{version})/", crate::p2p::client()),
+            _ => format!("/{}/", crate::p2p::client()),
         }
     }
 }

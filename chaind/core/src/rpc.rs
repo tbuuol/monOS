@@ -575,12 +575,17 @@ fn core_call(ctx: &RpcCtx, m: &str, p: &[Value]) -> R {
             }))
             .collect::<Vec<_>>())),
         "getnetworkinfo" => Ok(json!({
-            "version": 20000, "subversion": format!("/chaind:{}/", env!("CARGO_PKG_VERSION")), "protocolversion": c.params.protocol_version,
+            "version": version_number(env!("CARGO_PKG_VERSION")), "subversion": c.params.user_agent(), "protocolversion": c.params.protocol_version,
             "localservices": "0000000000000000", "networkactive": true, "relayfee": 0.001, "warnings": "",
         })),
         "uptime" => Ok(json!(crate::log::uptime() as u64)),
         _ => err(-32601, "Method not found"),
     }
+}
+
+/// The version as one number, as Core writes it: 1.2.1 is 1020100
+fn version_number(v: &str) -> u64 {
+    v.split('.').filter_map(|x| x.parse::<u64>().ok()).zip([1_000_000, 10_000, 100]).map(|(x, m)| x * m).sum()
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -621,12 +626,17 @@ fn stage_json(ctx: &RpcCtx) -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_version_as_a_number() {
+        assert_eq!((super::version_number("0.2.0"), super::version_number("1.2.1"), super::version_number("2.0.0")), (20_000, 1_020_100, 2_000_000));
+    }
+
     /// `vsize` is what the fee counts, not the bytes on the wire (`size`): a fee per vbyte comes out right (user 2026-12-26)
     #[test]
     fn a_waiting_transaction_says_both_its_sizes() {
         let raw = [&[2u8, 0, 0, 0, 1][..], &[7; 32], &[0; 4], &[0], &[0xff; 4], &[1], &5u64.to_le_bytes(), &[1, 0x51], &[0; 4]].concat();
         let tx = arcade_chain::Tx::parse(&raw).unwrap();
-        let v = entry_json(&crate::mempool::MemTx { tx, fee: 141, vsize: 40, cost: 0, time: 9, mweb: None, memory: 0 });
+        let v = entry_json(&crate::mempool::MemTx { tx, fee: 141, vsize: 40, cost: 0, weight: 160, time: 9, mweb: None, memory: 0 });
         assert_eq!((v["size"].as_u64(), v["vsize"].as_u64(), v["time"].as_u64()), (Some(raw.len() as u64), Some(40), Some(9)));
         assert_eq!(v["fees"]["base"], v["fee"]);
     }

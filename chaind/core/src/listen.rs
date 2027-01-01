@@ -254,9 +254,9 @@ fn version(c: &Chain, peer: SocketAddr, txs: bool) -> Vec<u8> {
     net_addr(&mut v, None, services(p));
     // this node's nonce (the same as in its outgoing versions): if the "peer" is this node itself, it sees it (2026-12-04)
     v.extend_from_slice(&arcade_chain::p2p::node_nonce().to_le_bytes());
-    let ua = p.user_agent().as_bytes();
+    let ua = p.user_agent();
     write_varint(&mut v, ua.len() as u64);
-    v.extend_from_slice(ua);
+    v.extend_from_slice(ua.as_bytes());
     v.extend_from_slice(&(c.stored() as i32).to_le_bytes());
     v.push(txs as u8);
     v

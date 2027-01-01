@@ -71,6 +71,7 @@ pub struct Engine {
 impl Engine {
     /// `list`: the chain list file; `root`: the directory holding a directory per chain; `ram`: the pool's bytes.
     pub fn new(modules: Vec<Box<dyn ChainModule>>, list: PathBuf, root: PathBuf, ram: u64) -> Engine {
+        arcade_chain::p2p::set_client(format!("monOS:{}", env!("CARGO_PKG_VERSION")));
         Engine { modules, list, root, pool: Arc::new(Pool::new(ram)), slot: Arc::new(InitSlot::new()), running: HashMap::new(), closing: Vec::new(), retry: HashMap::new() }
     }
 
@@ -92,6 +93,15 @@ impl Engine {
         let mut mempool = Mempool::new(&e.name, self.pool.clone(), min_fee);
         if let Some(rule) = module.pool_rule(&e.name) {
             mempool.set_rule(rule);
+        }
+        if let Some(p) = module.policy(&e.name) {
+            // (the store alone: it holds neither the chain nor the mempool)
+            let store = chain.store.clone();
+            mempool.set_policy(p, Box::new(move |h| {
+                let mut t: Vec<u32> = (0..11u32).take_while(|i| *i <= h).map(|i| store.header(h - i).map(|x| x.1.time)).collect::<Option<_>>()?;
+                t.sort_unstable();
+                t.get(t.len() / 2).copied()
+            }));
         }
         let mempool_file = dir.join("mempool.dat");
         match mempool.load(params, &mempool_file) {
