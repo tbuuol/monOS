@@ -16,6 +16,8 @@
 //!   R ticker / Q name      a property / its name
 //!   B ticker addr          a balance (u64)
 //!   X tld ip h txid        a message
+//!   V addr h txid          a message this address sent: where it lies, whose the IP was, the key it was for (rows since 2026-12-31;
+//!                          only for reading, no rule asks them)
 //!   K addr                 the public key an address last showed
 //!   W addr                 an address's wallet proofs
 //!   S id / Y addr          a swap offer / an address's open offer
@@ -771,6 +773,14 @@ fn message(st: &mut St, c: &Ctx, tld: &str, ip: [u8; 4], cipher: &[u8]) -> Out {
     }
     let k = key(b'X', &[t.as_bytes(), &ip, &c.h.to_be_bytes(), &c.txid]);
     st.jput(&k, &json!({"from": c.sender, "txid": id_hex(&c.txid), "h": c.h, "time": c.time, "cipher": hex(cipher)}))?;
+    // for the sender: on another device their page finds it again and opens it (moonbrix.js openOwn)
+    let i = st.jget(&ip_key(&t, ip))?.unwrap_or_default();
+    let owner = i["owner"].as_str().unwrap_or_default();
+    let to = match i["key"].as_str() {
+        Some(k) => Some(k.to_string()),
+        None => st.get(&key(b'K', &[owner.as_bytes()]))?.map(|k| hex(&k)),
+    };
+    st.jput(&key(b'V', &[c.sender.as_bytes(), &c.h.to_be_bytes(), &c.txid]), &json!({"tld": t, "ip": ip_text(ip), "to": owner, "key": to}))?;
     Ok(Ok(()))
 }
 

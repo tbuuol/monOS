@@ -2,8 +2,9 @@
 // Schluessel der IP (mb_msgkey: ihr Nachrichten-Schluessel, sonst der, den ihr Besitzer zuletzt beim Senden gezeigt hat); die Box sieht nie, was
 // drinsteht. Der Browser oeffnet die Nachrichten an die eigenen IPs mit dem Konto-Schluessel.
 // Ein Gespraech gehoert der ADRESSE des anderen, nicht einem Namen: wer zwei Namen hat, ist eine Person (E24).
-// Eine Kopie des Gesendeten steht nicht auf der Chain. Die letzten 200 Texte behaelt darum dieser Browser, je Wallet und verschluesselt mit
-// einem Schluessel aus den 12 Woertern (Nutzer 2026-12-29); ein anderes Geraet kennt sie nicht.
+// Gesendetes liest der Absender auf jedem Geraet wieder von der Kette (Nutzer 2026-12-31; mb_sent, moonbrix.js openOwn), sobald es im Block steht.
+// Die letzten 200 Texte behaelt dazu dieser Browser, je Wallet und verschluesselt mit einem Schluessel aus den 12 Woertern (Nutzer 2026-12-29): fuer
+// die Zeit bis zum Block, und fuer alles vor dem 2026-12-31, das kennt kein anderes Geraet.
 import * as C from './crypto.js?v=18';
 import * as MB from './moonbrix.js?v=10';
 import * as K from './kit.js?v=6';
@@ -17,7 +18,7 @@ let X = null;   // aus app.js: mb, mbSend, splitName, nameOf (IP -> name.tld), a
 export let chain = 'kot', unit = 'KOT';
 export function setup(x) { X = x; chain = x.chain; unit = x.unit; }
 
-const empty = () => ({ mine: [], seen: new Set(), wait: new Map(), n: 0, ready: false });
+const empty = () => ({ mine: [], out: new Map(), outH: 0, seen: new Set(), wait: new Map(), n: 0, ready: false });   // out: Gesendetes von der Kette, txid -> Zeile
 let box = empty();
 const names = new Map(), nick = new Map();   // Adresse -> ihr gezeigter Name (mb_owner; null: keiner); -> ein Name, den jemand hier getippt hat
 const all = new Map();                       // Adresse -> alle ihre Namen
@@ -112,8 +113,9 @@ export const state = () => (!X.mine() ? '–' : X.mine().ips?.length ? 'on' : 'n
 /** Das Neueste zuerst. Eigene stehen hinter dem, was beim Senden schon da war: `after` (Block der letzten), `behind` (was da noch wartete) */
 export function rows() {
   const me = X.acct()?.address, own = [...sent.map()].map(([txid, x]) => ({ ...x, txid })).sort((a, b) => a.t - b.t), mine = sent.map();
-  const inc = [...box.mine, ...[...box.wait.values()].filter((x) => x.text != null)].filter((x) => !mine.has(x.txid))
-    .map((x) => ({ in: x.from !== me, id: x.txid, peer: x.from, at: x.from, text: x.text, to: x.to, h: x.h ?? Infinity, t: x.time || x.last || 0, n: x.n })).sort((a, b) => (a.h === b.h ? a.n - b.n : a.h - b.h));
+  const out_ = [...box.out.values()].filter((x) => !mine.has(x.txid)).map((x) => ({ in: false, id: x.txid, peer: x.owner, at: x.owner, text: x.text, to: x.to, h: x.h, t: x.time || 0, n: x.n }));
+  const inc = [...box.mine, ...[...box.wait.values()].filter((x) => x.text != null)].filter((x) => !mine.has(x.txid) && !box.out.has(x.txid))
+    .map((x) => ({ in: x.from !== me, id: x.txid, peer: x.from, at: x.from, text: x.text, to: x.to, h: x.h ?? Infinity, t: x.time || x.last || 0, n: x.n })).concat(out_).sort((a, b) => (a.h === b.h ? a.n - b.n : a.h - b.h));
   const out = [];
   let k = 0, from = -1;
   const at = own.map((x) => { inc.forEach((r, i) => { if (i > from && (r.h <= x.after || x.behind?.includes(tiny(r.id)))) from = i; }); return from; });
@@ -143,10 +145,27 @@ export async function poll() {
       b.wait.delete(it.txid);
     }
   }
+  await sentBefore(b);
+  if (b !== box) return;
   await waits(b);
   if (b !== box) return;
   b.ready = true;
   for (const x of sent.map().values()) if (!names.has(x.owner)) { nick.set(x.owner, x.to); nameFor(x.owner).then(() => { if (b === box) X.changed(); }); }
+}
+/** Was dieses Konto gesendet hat, von der Kette; ab dem hoechsten Block, den es schon kennt. Ein Knoten, der das nicht kann, haelt nichts auf */
+async function sentBefore(b) {
+  const { address, priv } = X.acct();
+  let l;
+  try { l = await X.mb('mb_sent', [address, b.outH]); } catch { return; }
+  for (const it of (l || []).reverse()) {
+    if (b !== box) return;
+    if (b.out.has(it.txid) || !it.key || !it.cipher) continue;
+    const text = await MB.openOwn(C.secp256k1, priv, C.hexToBytes(it.key), it.cipher);
+    b.outH = Math.max(b.outH, it.h);
+    if (text == null) continue;
+    if (!sent.map().has(it.txid)) { await nameFor(it.to); if (b !== box) return; }
+    b.out.set(it.txid, { txid: it.txid, owner: it.to, to: X.nameOf(it), text: clean(text), h: it.h, time: it.time, n: b.n++ });
+  }
 }
 const clean = (t) => String(t || '').replace(/[\u0000-\u0008\u000b-\u001f]/g, '');
 /** Was im Mempool an die eigenen IPs wartet (Nutzer 2026-12-24), jedes Mal alles. -> {changed, gone: etwas wartet dort nicht mehr}. Was fehlt,
@@ -190,7 +209,7 @@ export async function quick() {
 }
 
 // ------------------------------------------------------------------ Schreiben
-const command = async (t, text) => ({ cmd: 'message', tld: t.tld, ip: t.ip, cipher: await MB.seal(C.secp256k1, C.hexToBytes(t.key), text) });
+const command = async (t, text) => ({ cmd: 'message', tld: t.tld, ip: t.ip, cipher: await MB.seal(C.secp256k1, X.acct().priv, C.hexToBytes(t.key), text) });
 const prices = new Map();   // "Satz Laenge" -> {fee, at}: gleich lang kostet gleich viel, solange dieselben Coins da liegen
 export async function quote(peer, text, rate) {
   const c = await command(await target(peer), text), k = `${rate} ${c.cipher.length}`, had = prices.get(k);

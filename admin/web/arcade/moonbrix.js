@@ -230,11 +230,19 @@ async function aesKey(secp, priv, pub) {
   return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: INFO }, ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
-/** Cipher for the receiver's key (33 bytes): one-time key (33) | nonce (12) | AES-256-GCM(text) */
-export async function seal(secp, receiverPub, text) {
-  const eph = (secp.utils.randomSecretKey ?? secp.utils.randomPrivateKey)();
+// The one-time key comes from the sender's own private key, the nonce (random, open in the cipher) and the receiver's key (user 2026-12-31):
+// new for every message, nobody else can work it out, and the sender can again on any device. For the receiver nothing is different.
+const OWN = te.encode('MoonBrix one-time key');
+async function oneTime(priv, nonce, receiverPub) {
+  const k = await crypto.subtle.importKey('raw', priv, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', k, Uint8Array.from([...OWN, ...nonce, ...receiverPub])));
+}
+const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/** Cipher for the receiver's key (33 bytes), from the sender's private key: one-time key (33) | nonce (12) | AES-256-GCM(text) */
+export async function seal(secp, priv, receiverPub, text) {
+  const nonce = crypto.getRandomValues(new Uint8Array(12)), eph = await oneTime(priv, nonce, receiverPub);
   const k = await aesKey(secp, eph, receiverPub);
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, k, te.encode(text)));
   const out = new Uint8Array(33 + 12 + ct.length);
   out.set(secp.getPublicKey(eph, true)); out.set(nonce, 33); out.set(ct, 45);
@@ -246,6 +254,16 @@ export async function open(secp, priv, cipher) {
   try {
     const c = cipher instanceof Uint8Array ? cipher : unhex(cipher);
     const k = await aesKey(secp, priv, c.subarray(0, 33));
+    return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: c.subarray(33, 45) }, k, c.subarray(45)));
+  } catch { return null; }
+}
+
+/** Open a cipher this private key sent to `receiverPub`; null if it did not, or if it was sent before 2026-12-31 (its one-time key was random) */
+export async function openOwn(secp, priv, receiverPub, cipher) {
+  try {
+    const c = cipher instanceof Uint8Array ? cipher : unhex(cipher), eph = await oneTime(priv, c.subarray(33, 45), receiverPub);
+    if (!same(secp.getPublicKey(eph, true), c.subarray(0, 33))) return null;
+    const k = await aesKey(secp, eph, receiverPub);
     return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: c.subarray(33, 45) }, k, c.subarray(45)));
   } catch { return null; }
 }

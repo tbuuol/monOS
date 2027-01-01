@@ -9,7 +9,7 @@ use chaind_core::kv::RoTxn;
 use serde_json::{json, Value};
 
 pub const METHODS: &[&str] = &[
-    "mb_status", "mb_tld", "mb_tlds", "mb_ip", "mb_owner", "mb_files", "mb_inscription", "mb_property", "mb_balances", "mb_messages",
+    "mb_status", "mb_tld", "mb_tlds", "mb_ip", "mb_owner", "mb_files", "mb_inscription", "mb_property", "mb_balances", "mb_messages", "mb_sent",
     "mb_msgkey", "mb_wallets", "mb_swaps", "mb_events", "mb_apps", "mb_outputs",
     "mb_properties", "mb_holders", "mb_nft", "mb_nfts", "mb_offers", "mb_offer", "mb_trades", "mb_parts",
 ];
@@ -454,6 +454,28 @@ pub fn call(st: &Store, method: &str, p: &[Value]) -> Option<Out> {
                 let mut pre = key(b'X', &[t.as_bytes(), &ip]);
                 pre.push(0);
                 Ok(json!(scan(st, &r, &pre)?.into_iter().map(|(_, v)| j(Some(v))).collect::<Vec<_>>()))
+            }
+            "mb_sent" => {
+                // what an address sent, the newest first, at most PAGE: [address, from this height on]
+                let pre = pre(b'V', &[s(p, 0, "address")?.as_bytes()]);
+                let from = p.get(1).and_then(Value::as_u64).unwrap_or(0);
+                let mut out = Vec::new();
+                for x in st.t.rev_prefix_iter(&r, &pre).map_err(e)?.take(PAGE) {
+                    let (k, v) = x.map_err(e)?;
+                    let at = &k[pre.len()..];   // height (4) | 0 | txid (32)
+                    if at.len() != 37 || (u32::from_be_bytes(at[..4].try_into().unwrap()) as u64) < from {
+                        break;
+                    }
+                    let mut v = j(Some(v));
+                    let (Some(t), Some(ip)) = (v["tld"].as_str().map(str::to_string), v["ip"].as_str().and_then(ip_parse)) else { continue };
+                    let m = j(st.t.get(&r, &key(b'X', &[t.as_bytes(), &ip, &at[..4], &at[5..]])).map_err(e)?);
+                    v["name"] = j(st.t.get(&r, &key(b'I', &[t.as_bytes(), &ip])).map_err(e)?)["name"].clone();
+                    for f in ["txid", "h", "time", "cipher"] {
+                        v[f] = m[f].clone();
+                    }
+                    out.push(v);
+                }
+                Ok(json!(out))
             }
             "mb_msgkey" => {
                 // the key to encrypt a message to an IP with: its message key, else the last one its owner showed

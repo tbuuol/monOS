@@ -790,3 +790,26 @@ fn blocks_without_commands_end_acceptances_and_new_rules_read_again() {
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_sender_finds_what_they_sent() {
+    let mut t = T::new("sent");
+    let say = |ip: u8, x: u8| Cmd::Message { tld: "moon".into(), ip: [1, 0, 0, ip], cipher: vec![x; 60] };
+    let first = t.ok(1, say(2, 7));
+    let key = "02".to_string() + &"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    t.ok(2, Cmd::MsgKey { tld: "moon".into(), ip: [1, 0, 0, 2], key: std::array::from_fn(|i| u8::from_str_radix(&key[2 * i..2 * i + 2], 16).unwrap()) });
+    let second = t.ok(1, say(2, 8));
+    let h = t.h;
+    t.ok(3, say(2, 9));
+    let l = t.rpc("mb_sent", json!([a(1)]));
+    let ids: Vec<_> = l.as_array().unwrap().iter().map(|x| x["txid"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids, [crate::cmd::id_hex(&second), crate::cmd::id_hex(&first)]);
+    assert_eq!((&l[0]["to"], &l[0]["key"], &l[0]["ip"], &l[0]["h"]), (&json!(a(2)), &json!(key), &json!("1.0.0.2"), &json!(h)));
+    assert_eq!((&l[0]["cipher"], &l[1]["key"]), (&json!("08".repeat(60)), &Value::Null));
+    assert_eq!(t.rpc("mb_sent", json!([a(1), h])).as_array().unwrap().len(), 1);
+    assert_eq!(t.rpc("mb_sent", json!([a(2)])), json!([]));
+    // the block of the second one goes: so does the row
+    t.back(2);
+    assert_eq!(t.rpc("mb_sent", json!([a(1)])).as_array().unwrap().len(), 1);
+    assert!(t.no(1, say(77, 1)).contains("no such IP"));
+}
