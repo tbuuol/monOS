@@ -7,7 +7,7 @@
 import * as KIT from './kit.js?v=6';
 import * as ST from './steps.js?v=4';
 import * as PT from './parts.js?v=4';
-import * as PS from './packsign.js?v=1';
+import * as PS from './packsign.js?v=2';
 
 // Helfer aus ord.js: {api, esc, F (sein Rahmen), load, sendInsc, xa, rescue, wire, itsFate, GOING}
 let X = null;
@@ -61,7 +61,7 @@ async function build(s, { net, k, rate, after }) {
   if (after.length) return { later: 'A pack goes out on its own.' };
   const { parent, price } = s.req, o = await X.api('/api/packs/offer', { chain: net, address: k.addr, x: k.x, rate });
   const g = PS.checkAndSign(o, k, { parent, price, rate });
-  return { id: g.txid, fee: o.pack.fee, txs: [{ offer: { id: o.offer, sig: g.sig }, hex: g.hex, txid: g.txid, tx: o.tx, path: '/api/packs/buy', size: g.vsize }] };
+  return { id: g.txid, fee: o.pack.fee, together: o.tx.together === true, txs: [{ offer: { id: o.offer, sig: g.sig }, hex: g.hex, txid: g.txid, tx: o.tx, path: '/api/packs/buy', size: g.vsize }] };
 }
 const BUSY = (o) => o.state === 'paid' || (o.state === 'sent' && !o.block);
 function buy(a, s, me, st) {
@@ -73,7 +73,7 @@ function buy(a, s, me, st) {
   if (!st.on) return say('The sale is closed right now.');
   PT.foot(at(a, '.ft'), { id: 'dpgo', net: c, d, by: me.who, it: 'Your payment is confirmed', button: () => `Buy for ${u(st.price)}`,
     make: async () => ({ steps: [{ do: 'pack', req: { parent: st.parent, price: st.price } }], what: 'Buy a card pack?', ok: 'Buy it',
-      lines: (p) => [['Price', u(st.price)], ['On the cards', `${u(PS.CARDS * PS.POSTAGE)}, they stay with your cards`], ['Fee of the pack', u(p.built[0].fee)], ['Arrives', 'after two blocks: first your payment, then the pack']],
+      lines: (p) => [['Price', u(st.price)], ['On the cards', `${u(PS.CARDS * PS.POSTAGE)}, they stay with your cards`], ['Fee of the pack', u(p.built[0].fee)], ['Arrives', p.built[0].together ? 'with the next block, together with your payment' : 'after two blocks: first your payment, then the pack']],
       log: { kind: 'insc', text: 'Buy a card pack', item: 'pack' } }),
     sent: () => { shops.delete(c); delete s.d.buy; shop(c, 0).catch(() => {}).then(() => X.F.redraw('packs')); } });
 }
@@ -85,7 +85,7 @@ export async function draw(v, a, me, s) {
   // versiegelt, sobald die Karten zu lesen sind: auch wenn der Signierdienst den Block noch nicht gesehen hat
   const sealed = (t) => mine.includes(t) && !opened(c, t), closed = mine.filter((t) => L.packs.has(t) && sealed(t)), reading = there.filter((t) => !L.packs.has(t));
   const show = (all ? L.all : L.all.filter((x) => held.has(x.id))).filter((x) => !sealed(x.tx)).reverse(), most = 24 + (s.more || 0), l = show.slice(0, most);
-  const step = (o) => (o.state === 'paid' ? 'paid, waits for its first block' : 'on its way, it opens with the next block');
+  const step = (o) => (o.state === 'paid' ? 'paid, the pack follows' : 'on its way, it opens with the next block');
   v.innerHTML = `<h2>Card packs</h2><div class="plist">${PT.plus('Buy a pack', st.sold >= st.packs ? 'All packs are sold' : st.on ? `5 cards for ${ST.coins(c, st.price)}` : 'The sale is closed right now')}
     ${st.mine.filter((o) => BUSY(o) && !L.packs.has(o.pack)).map((o) => PT.coming('Your pack', { note: step(o) })).join('')}${reading.map(() => PT.coming('Your pack', { note: 'just arrived …' })).join('')}
     ${closed.map((t) => PT.row({ key: `pack ${t}`, title: `Pack ${KIT.fmt(Math.ceil(L.packs.get(t)[0].number / PS.CARDS))}`, sub: '<span class="going">sealed: open it</span>', cls: 'sealed' })).join('')}

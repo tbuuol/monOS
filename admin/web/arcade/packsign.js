@@ -40,6 +40,7 @@ export function checkAndSign(o, k, { parent, price, rate }) {
   // die Zahlung: eigene Muenzen, Ausgang 0 = genau das Pack mit seiner Gebuehr, der Rest zurueck
   if (!tx.inputs.length || tx.inputs.some((i) => i.script !== k.segScript)) no('The box offered coins that are not on your SegWit address');
   if (tx.outputs[0]?.script !== q.pay_to || tx.outputs[0].value !== q.value || tx.outputs.length > 2 || tx.outputs.slice(1).some((z) => z.script !== k.segScript)) no('The payment goes somewhere else');
+  if (tx.together && tx.inputs.some((i) => i.sequence !== SEQ)) no('The payment could still be replaced');
   const txid = T.txid({ version: tx.version, locktime: tx.locktime, inputs: tx.inputs, outputs: tx.outputs.map((z) => ({ value: z.value, script: T.unhex(z.script) })) });
   const pack = { version: 2, locktime: 0, outputs: outs.map((z) => ({ value: z.value, script: T.unhex(z.script) })),
     inputs: [{ txid: '00'.repeat(32), vout: 0, sequence: SEQ, witness: [new Uint8Array(72), new Uint8Array(33)] }, { txid, vout: 0, sequence: SEQ, witness: [new Uint8Array(65), s, control] }] };

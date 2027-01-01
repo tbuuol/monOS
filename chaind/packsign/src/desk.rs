@@ -1,4 +1,8 @@
-//! The queue: takes paid orders, waits for the block of each payment, then sends one pack after the other.
+//! The queue: takes paid orders and sends one pack after the other, each on the parent's coin the one before gave back.
+//!
+//! A pack follows its payment at once, so both may get the same block (user 2027-01-01), while fewer than LINKED packs wait
+//! for one and the payment is final (`quick`); any other pack waits for the block of its payment. Takes a buyer the payment
+//! away all the same, their pack and those behind it can never come: `mend` puts them back and they are signed anew.
 //!
 //! Every request carries the time, a salt used once and an HMAC-SHA256 over its text (key: a file only this service and the
 //! web service can read). Whoever takes over the web service has that key too, so a request decides nothing that matters:
@@ -20,8 +24,12 @@ use std::sync::Mutex;
 
 /// a request older (or newer) than this is refused (seconds)
 const FRESH: u64 = 60;
-/// Core takes 25 linked transactions without a block
-const LINKED: usize = 24;
+/// Packs without a block at once (user 2027-01-01). Core takes 25 linked transactions: a pack and its payment are two
+const LINKED: usize = 10;
+/// A payment with a lower sequence says it may be replaced (BIP125)
+const FINAL: u32 = 0xffff_fffe;
+/// so long a pack must be seen to be impossible before those behind it are signed anew (seconds)
+const SURE: u64 = 30;
 /// blocks on top of a pack until it is left alone
 const DEEP: u64 = 6;
 /// a payment no one has seen for so long is given up (seconds)
@@ -65,11 +73,21 @@ pub enum SendErr {
     Unknown(String),
 }
 
+/// Where a transaction is
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Place {
+    Block,
+    Waiting,
+    Nowhere,
+}
+
 /// What is asked of the node (the tests put their own here)
 pub trait Net: Send + Sync {
     /// an unspent output, the mempool included: (value, script, confirmations)
     fn output(&self, op: &OutPoint) -> Result<Option<(u64, Vec<u8>, u64)>, String>;
-    fn in_mempool(&self, txid: &Hash256) -> Result<bool, String>;
+    /// what an output holds that no block has spent, whatever waits in the mempool
+    fn in_chain(&self, op: &OutPoint) -> Result<Option<u64>, String>;
+    fn place(&self, txid: &Hash256) -> Result<Place, String>;
     fn send(&self, raw: &[u8]) -> Result<(), SendErr>;
 }
 
@@ -100,6 +118,18 @@ struct State {
     salts: HashMap<String, u64>,
     /// writing failed: nothing is signed any more
     broken: bool,
+    /// the pack that seems impossible, and since when
+    doubt: Option<(Hash256, u64)>,
+}
+
+/// Back into the queue: paid, and no pack made yet
+fn put_back(o: &mut Value) {
+    if let Some(m) = o.as_object_mut() {
+        for k in ["pack", "raw", "from", "number", "block"] {
+            m.remove(k);
+        }
+        m.insert("state".into(), json!("paid"));
+    }
 }
 
 /// Written whole, then renamed
@@ -162,7 +192,7 @@ impl Desk {
             return Err(format!("{} belongs to another collection", file.display()));
         }
         coin_of(&v["parent"])?;
-        Ok(Desk { p, sale, key, own, web_key, file, net, st: Mutex::new(State { v, salts: HashMap::new(), broken: false }) })
+        Ok(Desk { p, sale, key, own, web_key, file, net, st: Mutex::new(State { v, salts: HashMap::new(), broken: false, doubt: None }) })
     }
 
     fn save(&self, st: &mut State) -> Result<(), String> {
@@ -186,6 +216,10 @@ impl Desk {
             return Err("this price is too small to be paid".into());
         }
         Ok(Wish { x, to: to.ok_or("the cards go to a Native SegWit address only")?, price })
+    }
+
+    fn orders<'a>(&self, st: &'a State) -> impl Iterator<Item = &'a Value> {
+        st.v["orders"].as_array().into_iter().flatten()
     }
 
     /// (sold and in the queue, all there are)
@@ -249,6 +283,8 @@ impl Desk {
         let p = self.pack(parent.value, &w).map_err(no)?;
         let fee = p.vsize() * rate;
         Ok(json!({"parent": self.sale.parent.id, "script": hexs(&p.script), "control": hexs(&p.control), "pay_to": hexs(&p.pay_to), "value": p.needs() + fee, "fee": fee, "vsize": p.vsize(),
+            // may this pack go out together with its payment? (the page says when it comes)
+            "room": self.orders(st).filter(|o| open(o)).count() < LINKED,
             "outputs": p.outputs.iter().map(|o| json!({"value": o.value, "script": hexs(&o.script_pubkey)})).collect::<Vec<_>>()}))
     }
 
@@ -307,29 +343,31 @@ impl Desk {
     fn turn(&self, st: &mut State, now: u64) -> Result<(), String> {
         let before = st.v.to_string();
         let n = st.v["orders"].as_array().map_or(0, Vec::len);
-        let mut waiting = 0;
         for i in 0..n {
             let o = &mut st.v["orders"][i];
-            if o["state"] == "sent" {
-                let depth = self.depth(&id_of(o, "pack")?)?;
-                if depth == Some(0) || depth.is_none() && o["block"].is_null() {
-                    waiting += 1;
-                }
-                match depth {
-                    // a reorg took its block
-                    Some(0) => o["block"] = Value::Null,
-                    Some(d) if d > DEEP => {
-                        (o["state"], o["block"]) = (json!("done"), json!(true));
-                        for k in ["raw", "payment", "sig", "from"] {
-                            o.as_object_mut().map(|m| m.remove(k));
-                        }
-                    }
-                    Some(_) => o["block"] = json!(true),
-                    // all its cards moved on, or it fell out: `resend` tells which
-                    None => {}
+            if o["state"] != "sent" {
+                continue;
+            }
+            let pack = id_of(o, "pack")?;
+            let done = match self.depth(&pack)? {
+                // a reorg took its block
+                Some(0) => { o["block"] = Value::Null; false }
+                Some(d) => { o["block"] = json!(true); d > DEEP }
+                // all its cards moved on already, or it fell out (`mend`)
+                None if o["block"].is_null() => { if self.net.place(&pack)? == Place::Block { o["block"] = json!(true); } false }
+                None => now > o["at"].as_u64().unwrap_or(now) + LOST,
+            };
+            if done {
+                o["state"] = json!("done");
+                for k in ["raw", "payment", "sig", "from"] {
+                    o.as_object_mut().map(|m| m.remove(k));
                 }
             }
         }
+        self.mend(st, now)?;
+        let mut waiting = self.orders(st).filter(|o| o["state"] == "sent" && o["block"].is_null()).count();
+        // gone while a pack before it is missing: nothing can follow until `mend` or `resend` has put that right
+        let there = self.net.output(&coin_of(&st.v["parent"])?.op)?.is_some();
         for i in 0..n {
             if st.v["orders"][i]["state"] != "paid" {
                 continue;
@@ -337,17 +375,22 @@ impl Desk {
             let o = st.v["orders"][i].clone();
             let pay = id_of(&o, "id")?;
             match self.net.output(&OutPoint { txid: pay, vout: 0 })? {
-                Some((_, _, 0)) => {}
-                Some(_) => {
-                    st.v["orders"][i]["seen"] = json!(true);
-                    if waiting < LINKED && self.send_pack(st, i)? {
-                        waiting += 1;
+                Some((_, _, blocks)) => {
+                    if blocks > 0 {
+                        st.v["orders"][i]["seen"] = json!(true);
+                    }
+                    if waiting < LINKED && (blocks > 0 || self.quick(&o)?) {
+                        if !there {
+                            st.v["orders"][i]["error"] = json!("a pack before it is missing");
+                        } else if self.send_pack(st, i)? {
+                            waiting += 1;
+                        }
                     }
                 }
                 // taken back by the buyer (also while this service was off), or never arrived
                 None => {
                     let old = o["seen"] == true || now > o["at"].as_u64().unwrap_or(0) + LOST;
-                    if !self.net.in_mempool(&pay)? && (old || self.inputs_gone(&o)?) {
+                    if self.net.place(&pay)? != Place::Waiting && (old || self.inputs_gone(&o)?) {
                         eprintln!("packsign: order {} given up: its payment is gone", text(&o, "id"));
                         st.v["orders"][i]["state"] = json!("lost");
                     }
@@ -360,10 +403,87 @@ impl Desk {
         Ok(())
     }
 
+    fn payment(&self, o: &Value) -> Result<Tx, String> {
+        Tx::parse_with(&unhex(text(o, "payment")).ok_or("payment")?, &self.p.format).map_err(|e| e.to_string())
+    }
+
+    /// May the pack go out before its payment has a block? Only if no node replaces the payment, every coin it spends has a
+    /// block itself (so at most two transactions wait for each pack), and its fee is one that nodes pass on.
+    fn quick(&self, o: &Value) -> Result<bool, String> {
+        let t = self.payment(o)?;
+        let mut fee = 0u64;
+        for i in &t.inputs {
+            match self.net.in_chain(&i.prevout)? {
+                Some(v) if i.sequence >= FINAL => fee += v,
+                _ => return Ok(false),
+            }
+        }
+        let size = (t.encode_legacy().len() as u64 * 3 + t.raw.len() as u64).div_ceil(4);
+        Ok(fee.checked_sub(t.outputs.iter().map(|o| o.value).sum()).is_some_and(|f| f >= size))
+    }
+
+    /// Can this payment never pay for its pack again? A block spent one of its coins another way, or what it paid in.
+    fn payment_gone(&self, o: &Value) -> Result<bool, String> {
+        let pay = id_of(o, "id")?;
+        if self.net.in_chain(&OutPoint { txid: pay, vout: 0 })?.is_some() {
+            return Ok(false);
+        }
+        // the coins first: gets the payment its block right now, it is found below
+        let mut spent = false;
+        for i in &self.payment(o)?.inputs {
+            spent |= self.net.in_chain(&i.prevout)?.is_none();
+        }
+        Ok(match self.net.place(&pay)? {
+            Place::Waiting => false,
+            Place::Block => true,
+            Place::Nowhere => spent,
+        })
+    }
+
+    /// The first pack that can never have a block takes all behind it along. They go back into the queue: the payment of the
+    /// first is gone (`turn` gives it up), the others are signed anew on the parent's last good coin; the buyers' signatures
+    /// hold on any. A pack that is only missing (the node started again) stays as it is: that is for `resend`, by hand.
+    fn mend(&self, st: &mut State, now: u64) -> Result<(), String> {
+        let sent = self.without_block(st);
+        for (n, i) in sent.iter().enumerate() {
+            let o = &st.v["orders"][*i];
+            let pack = id_of(o, "pack")?;
+            if self.net.place(&pack)? != Place::Nowhere || self.depth(&pack)?.is_some() {
+                continue;
+            }
+            let from = coin_of(&o["from"])?;
+            // had the pack a block, the parent's coin before it would be spent
+            if self.net.output(&from.op)?.is_none() || !self.payment_gone(o)? {
+                break;
+            }
+            let since = st.doubt.filter(|d| d.0 == pack).map_or(now, |d| d.1);
+            if now < since + SURE {
+                st.doubt = Some((pack, since));
+                return Ok(());
+            }
+            eprintln!("packsign: pack {} can never have a block: {} behind it are signed anew", pack.to_hex(), sent.len() - n - 1);
+            for i in &sent[n..] {
+                put_back(&mut st.v["orders"][*i]);
+            }
+            st.v["parent"] = coin_json(&from);
+            st.doubt = None;
+            return self.save(st);
+        }
+        st.doubt = None;
+        Ok(())
+    }
+
+    /// The orders whose packs are out and have no block, in the order of the packs
+    fn without_block(&self, st: &State) -> Vec<usize> {
+        let l = st.v["orders"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut sent: Vec<usize> = (0..l.len()).filter(|i| l[*i]["state"] == "sent" && l[*i]["block"].is_null()).collect();
+        sent.sort_by_key(|i| l[*i]["number"].as_u64());
+        sent
+    }
+
     /// Is a coin the payment spends no longer there? With the payment itself nowhere to be seen it was spent on, or never comes
     fn inputs_gone(&self, o: &Value) -> Result<bool, String> {
-        let t = Tx::parse(&unhex(text(o, "payment")).ok_or("payment")?).map_err(|e| e.to_string())?;
-        for i in &t.inputs {
+        for i in &self.payment(o)?.inputs {
             if self.net.output(&i.prevout)?.is_none() {
                 return Ok(true);
             }
@@ -378,7 +498,7 @@ impl Desk {
                 return Ok(Some(d));
             }
         }
-        Ok(self.net.in_mempool(pack)?.then_some(0))
+        Ok((self.net.place(pack)? == Place::Waiting).then_some(0))
     }
 
     /// Signs and sends the pack of order `i`. The state is on disk before the bytes leave.
@@ -415,8 +535,7 @@ impl Desk {
     /// the node refuses on, the packs go back into the queue and are signed anew on the parent's last good coin.
     fn resend(&self, st: &mut State) -> Result<Value, String> {
         let l = st.v["orders"].as_array().cloned().unwrap_or_default();
-        let mut sent: Vec<usize> = (0..l.len()).filter(|i| l[*i]["state"] == "sent" && l[*i]["block"].is_null()).collect();
-        sent.sort_by_key(|i| l[*i]["number"].as_u64());
+        let sent = self.without_block(st);
         let (mut again, mut back) = (0, 0);
         for (n, i) in sent.iter().enumerate() {
             let o = &l[*i];
@@ -438,11 +557,7 @@ impl Desk {
                         return Err(format!("the parent's coin before pack {} is not there: {e}", o["number"]));
                     }
                     for i in &sent[n..] {
-                        let o = st.v["orders"][*i].as_object_mut().ok_or("order")?;
-                        for k in ["pack", "raw", "from", "number", "block"] {
-                            o.remove(k);
-                        }
-                        o.insert("state".into(), json!("paid"));
+                        put_back(&mut st.v["orders"][*i]);
                         back += 1;
                     }
                     st.v["parent"] = coin_json(&from);
@@ -465,37 +580,65 @@ mod tests {
 
     const T: u64 = 1_798_700_000;
 
-    /// A chain in memory: outputs with their confirmations, the mempool in order
+    /// A chain in memory: what no block has spent, with its confirmations, the transactions in blocks, the mempool in order
     #[derive(Default)]
     struct Chain {
         outs: HashMap<(Hash256, u32), (u64, Vec<u8>, u64)>,
+        mined: Vec<Hash256>,
         pool: Vec<Tx>,
         refuse: bool,
+    }
+    impl Chain {
+        fn output(&self, op: &OutPoint) -> Option<(u64, Vec<u8>, u64)> {
+            if self.pool.iter().any(|t| t.inputs.iter().any(|i| i.prevout == *op)) {
+                return None;
+            }
+            self.outs.get(&(op.txid, op.vout)).cloned()
+                .or_else(|| self.pool.iter().find(|t| t.txid == op.txid)?.outputs.get(op.vout as usize).map(|o| (o.value, o.script_pubkey.clone(), 0)))
+        }
     }
     #[derive(Clone, Default)]
     struct Fake(Arc<Mutex<Chain>>);
     impl Fake {
         fn block(&self) {
             let mut c = self.0.lock().unwrap();
-            c.pool.clear();
+            for t in std::mem::take(&mut c.pool) {
+                t.inputs.iter().for_each(|i| { c.outs.remove(&(i.prevout.txid, i.prevout.vout)); });
+                t.outputs.iter().enumerate().for_each(|(n, o)| { c.outs.insert((t.txid, n as u32), (o.value, o.script_pubkey.clone(), 0)); });
+                c.mined.push(t.txid);
+            }
             c.outs.values_mut().for_each(|o| o.2 += 1);
         }
+        /// a block holds another transaction that spends this coin: all that was built on it is void
+        fn spent_elsewhere(&self, coin: Hash256) {
+            let mut c = self.0.lock().unwrap();
+            c.outs.remove(&(coin, 0));
+            let mut void = vec![coin];
+            c.pool.retain(|t| {
+                let bad = t.inputs.iter().any(|i| void.contains(&i.prevout.txid));
+                if bad { void.push(t.txid); }
+                !bad
+            });
+        }
+        fn pool(&self) -> Vec<Tx> { self.0.lock().unwrap().pool.clone() }
     }
     impl Net for Fake {
         fn output(&self, op: &OutPoint) -> Result<Option<(u64, Vec<u8>, u64)>, String> {
-            Ok(self.0.lock().unwrap().outs.get(&(op.txid, op.vout)).cloned())
+            Ok(self.0.lock().unwrap().output(op))
         }
-        fn in_mempool(&self, t: &Hash256) -> Result<bool, String> {
-            Ok(self.0.lock().unwrap().pool.iter().any(|x| x.txid == *t))
+        fn in_chain(&self, op: &OutPoint) -> Result<Option<u64>, String> {
+            Ok(self.0.lock().unwrap().outs.get(&(op.txid, op.vout)).map(|o| o.0))
+        }
+        fn place(&self, t: &Hash256) -> Result<Place, String> {
+            let c = self.0.lock().unwrap();
+            Ok(if c.mined.contains(t) { Place::Block } else if c.pool.iter().any(|x| x.txid == *t) { Place::Waiting } else { Place::Nowhere })
         }
         fn send(&self, raw: &[u8]) -> Result<(), SendErr> {
             let t = Tx::parse(raw).map_err(|e| SendErr::Refused(e.to_string()))?;
             let mut c = self.0.lock().unwrap();
-            if c.refuse || t.inputs.iter().any(|i| !c.outs.contains_key(&(i.prevout.txid, i.prevout.vout))) {
+            if c.refuse || t.inputs.iter().any(|i| c.output(&i.prevout).is_none()) {
                 return Err(SendErr::Refused("missing inputs".into()));
             }
-            t.inputs.iter().for_each(|i| { c.outs.remove(&(i.prevout.txid, i.prevout.vout)); });
-            t.outputs.iter().enumerate().for_each(|(n, o)| { c.outs.insert((t.txid, n as u32), (o.value, o.script_pubkey.clone(), 0)); });
             c.pool.push(t);
             Ok(())
         }
@@ -530,15 +673,18 @@ mod tests {
         }
         /// a payment as the browser makes it; `n` keeps them apart
         fn paid(&self, who: &str, n: u8, change: impl Fn(&mut Value)) -> Value {
+            self.paid_by(who, n, u32::MAX, 500, change)
+        }
+        fn paid_by(&self, who: &str, n: u8, sequence: u32, fee: u64, change: impl Fn(&mut Value)) -> Value {
             let q = self.ask(self.wish(who));
             if q["code"].is_string() {
                 return q;
             }
             let coin = Hash256([n; 32]);
             let value = q["value"].as_u64().unwrap();
-            self.net.0.lock().unwrap().outs.insert((coin, 0), (value + 500, vec![0x51], 3));
+            self.net.0.lock().unwrap().outs.insert((coin, 0), (value + fee, vec![0x51], 3));
             let mut t = Tx { version: 2, time: None, lock_time: 0, txid: Hash256::ZERO, raw: vec![], hogex: false,
-                inputs: vec![TxIn { prevout: OutPoint { txid: coin, vout: 0 }, script_sig: vec![], sequence: u32::MAX, witness: vec![] }],
+                inputs: vec![TxIn { prevout: OutPoint { txid: coin, vout: 0 }, script_sig: vec![], sequence, witness: vec![] }],
                 outputs: vec![TxOut { value, script_pubkey: unhex(q["pay_to"].as_str().unwrap()).unwrap() }] };
             t.raw = t.encode_legacy();
             let id = arcade_chain::hash::sha256d(&t.raw);
@@ -554,28 +700,123 @@ mod tests {
     }
 
     #[test]
-    fn a_pack_goes_out_once_its_payment_has_a_block() {
+    fn a_pack_goes_out_with_its_payment() {
         let s = stand("buy", 10);
         assert_eq!(s.paid("a", 1, |_| {})["state"], "paid");
-        s.desk.tick(T);
-        assert_eq!(s.states(), "p", "without a block nothing goes out");
-        assert_eq!(s.paid("a", 2, |_| {})["code"], "open", "one at a time for each account");
         assert_eq!(s.paid("b", 3, |_| {})["state"], "paid");
-        s.net.block();
         s.desk.tick(T);
         assert_eq!(s.states(), "ss");
-        // the second one spends what the first one gave back
-        let pool: Vec<Tx> = s.net.0.lock().unwrap().pool.clone();
-        assert_eq!(pool[1].inputs[0].prevout, OutPoint { txid: pool[0].txid, vout: 0 });
-        assert_eq!(s.paid("a", 4, |_| {})["code"], "open");
+        assert_eq!(s.paid("a", 2, |_| {})["code"], "open", "one at a time for each account");
+        // the second one spends what the first one gave back, and one block takes all four
+        let pool = s.net.pool();
+        assert_eq!((pool.len(), pool[3].inputs[0].prevout), (4, OutPoint { txid: pool[2].txid, vout: 0 }));
         s.net.block();
         s.desk.tick(T);
+        assert_eq!(s.ask(json!({"op": "info"}))["orders"][1]["block"], true);
         assert_eq!(s.paid("a", 4, |_| {})["state"], "paid");
         (0..7).for_each(|_| s.net.block());
         s.desk.tick(T);
         assert_eq!(s.states(), "dds");
         // after a restart the count and the parent's coin are the same
         assert_eq!(open_desk(&s.net, &s.dir, 10).unwrap().st.lock().unwrap().v, s.desk.st.lock().unwrap().v);
+    }
+
+    #[test]
+    fn only_ten_packs_wait_at_once() {
+        let s = stand("ten", 20);
+        for n in 1..=12 {
+            assert_eq!(s.ask(s.wish("x"))["room"], n <= 10, "{n}");
+            assert_eq!(s.paid(&n.to_string(), n, |_| {})["state"], "paid");
+        }
+        s.desk.tick(T);
+        s.desk.tick(T);
+        assert_eq!(s.states(), "sssssssssspp", "nobody is turned away");
+        s.net.block();
+        s.desk.tick(T);
+        assert_eq!((s.states(), s.net.pool().len()), ("s".repeat(12), 2));
+    }
+
+    #[test]
+    fn a_payment_that_may_still_change_waits_for_its_block() {
+        let s = stand("slow", 10);
+        s.paid_by("a", 1, 0xffff_fffd, 500, |_| {});
+        s.paid_by("b", 2, u32::MAX, 20, |_| {});
+        s.paid("c", 3, |_| {});
+        // c pays with a coin that has no block itself
+        let coin = s.net.0.lock().unwrap().outs.remove(&(Hash256([3; 32]), 0)).unwrap();
+        s.desk.tick(T);
+        assert_eq!(s.states(), "ppp");
+        s.net.0.lock().unwrap().outs.insert((Hash256([3; 32]), 0), coin);
+        s.desk.tick(T);
+        assert_eq!(s.states(), "pps", "the ones before it hold nobody up");
+        s.net.block();
+        s.desk.tick(T);
+        assert_eq!(s.states(), "sss");
+    }
+
+    #[test]
+    fn who_takes_a_payment_back_loses_only_the_own_pack() {
+        let s = stand("back", 3);
+        for (who, n) in [("a", 1), ("b", 2), ("c", 3)] {
+            s.paid(who, n, |_| {});
+        }
+        s.desk.tick(T);
+        let old = s.net.pool();
+        assert_eq!((s.states().as_str(), old.len()), ("sss", 6));
+        s.net.spent_elsewhere(Hash256([2; 32]));
+        assert_eq!(s.net.pool().len(), 3, "a whole, and the payment of c");
+        s.desk.tick(T);
+        s.desk.tick(T + SURE - 1);
+        assert_eq!(s.states(), "sss", "first it must last");
+        s.desk.tick(T + SURE);
+        assert_eq!(s.states(), "sls");
+        // c's new pack hangs on a's, with the signature c gave once
+        let pool = s.net.pool();
+        assert_eq!((pool.len(), pool[3].inputs[0].prevout.txid, pool[3].inputs[1].prevout), (4, old[3].txid, old[5].inputs[1].prevout));
+        assert_eq!(s.ask(json!({"op": "info"}))["sold"], 2, "b's pack is free again");
+        s.net.block();
+        s.desk.tick(T + SURE);
+        assert_eq!(s.ask(json!({"op": "info"}))["orders"][2]["block"], true);
+        // b also takes back what a block holds already: the payment itself, before the pack has one
+        s.paid("b", 4, |_| {});
+        s.paid("d", 5, |_| {});
+        assert_eq!(s.states(), "slsp", "three are all there are");
+        s.desk.tick(T);
+        let pay = s.net.pool()[0].clone();
+        {
+            let mut c = s.net.0.lock().unwrap();
+            c.pool.clear();
+            c.outs.remove(&(Hash256([4; 32]), 0));
+            c.mined.push(pay.txid);
+        }
+        s.desk.tick(T);
+        s.desk.tick(T + SURE);
+        assert_eq!(s.states(), "slsl");
+    }
+
+    #[test]
+    fn a_pack_that_is_only_missing_is_never_sent_by_itself() {
+        let s = stand("missing", 10);
+        s.paid("a", 1, |_| {});
+        s.paid("b", 2, |_| {});
+        s.desk.tick(T);
+        let v = s.desk.st.lock().unwrap().v.clone();
+        s.net.0.lock().unwrap().pool.clear();
+        for t in [0, SURE, LOST + 9] {
+            s.desk.tick(T + t);
+        }
+        assert_eq!((s.desk.st.lock().unwrap().v.clone(), s.net.pool().len()), (v, 0));
+        // the next one waits behind it, and is not tried again and again
+        s.paid("c", 3, |_| {});
+        s.desk.tick(T);
+        let v = s.desk.st.lock().unwrap().v.clone();
+        assert_eq!((s.states().as_str(), v["orders"][2]["error"].as_str()), ("ssp", Some("a pack before it is missing")));
+        s.desk.tick(T + SURE);
+        assert_eq!(s.desk.st.lock().unwrap().v, v);
+        // by hand, with its payment
+        assert_eq!(s.ask(json!({"op": "resend"})), json!({"again": 2, "back": 0}));
+        s.desk.tick(T);
+        assert_eq!((s.states().as_str(), s.net.pool().len()), ("sss", 6));
     }
 
     #[test]
@@ -614,12 +855,7 @@ mod tests {
     fn a_payment_that_fell_out_may_come_back() {
         let s = stand("fell", 10);
         s.paid("a", 1, |_| {});
-        let tx = s.net.0.lock().unwrap().pool.pop().unwrap();
-        {
-            let mut c = s.net.0.lock().unwrap();
-            c.outs.remove(&(tx.txid, 0));
-            c.outs.insert((tx.inputs[0].prevout.txid, 0), (1_000_000, vec![0x51], 3));
-        }
+        s.net.0.lock().unwrap().pool.clear();
         s.desk.tick(T);
         assert_eq!(s.states(), "p", "its coins are still there");
         s.desk.tick(T + LOST + 9);
@@ -646,16 +882,17 @@ mod tests {
         s.paid("a", 1, |_| {});
         s.paid("b", 2, |_| {});
         s.net.block();
-        let (outs, orders) = (s.net.0.lock().unwrap().outs.clone(), s.ask(json!({"op": "info"})));
+        let orders = s.ask(json!({"op": "info"}));
         s.desk.tick(T);
         // both gone from the mempool, the chain is as before
-        let fall = |outs: HashMap<_, _>| { let mut c = s.net.0.lock().unwrap(); c.pool.clear(); c.outs = outs; };
-        fall(outs.clone());
+        s.net.0.lock().unwrap().pool.clear();
         assert_eq!(s.ask(json!({"op": "resend"})), json!({"again": 2, "back": 0}));
         // now a's payment is spent elsewhere: b's pack must not hang on a's
-        let mut less = outs;
-        less.remove(&(Hash256::from_hex(orders["orders"][0]["id"].as_str().unwrap()).unwrap(), 0));
-        fall(less);
+        {
+            let mut c = s.net.0.lock().unwrap();
+            c.pool.clear();
+            c.outs.remove(&(Hash256::from_hex(orders["orders"][0]["id"].as_str().unwrap()).unwrap(), 0));
+        }
         assert_eq!(s.ask(json!({"op": "resend"})), json!({"again": 0, "back": 2}));
         s.desk.tick(T);
         assert_eq!(s.states(), "ls");

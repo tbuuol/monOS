@@ -639,24 +639,30 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
 }
 
 /// The payment for a card pack (packs.rs, user 2026-12-31): clean SegWit coins of `address` -> `value` to the Taproot script
-/// `pay_to` + change. The pack itself is made by the signing service once this has its block. `leaf`: for Recover.
-pub fn pack_payment(node: &dyn Node, n: &Net, address: &str, pay_to: &str, leaf: &str, value: u64, rate: f64) -> Result<Value, String> {
+/// `pay_to` + change. The pack itself is made by the signing service. `leaf`: for Recover. `room` (user 2027-01-01): may the
+/// pack go out at once (None: a service that always waits for the block of the payment)? For that no node may replace the
+/// payment, and it says "together" if its coins have their blocks too.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_payment(node: &dyn Node, n: &Net, address: &str, pay_to: &str, leaf: &str, value: u64, rate: f64, room: Option<bool>) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
     let mine = crate::wallets::script_to(crate::wallets::params(n.net).ok_or("unknown chain")?, &address)?;
     check_rate(n, rate)?;
     let weight = |k: usize, ch: bool| 42 + IN_WU * k as u64 + out_wu(34) + if ch { out_wu(22) } else { 0 };
-    let (got, pile) = match choose(node, n, &address, &mine, &Row::default(), &Next { spend: value, rate, weight: &weight, with: None, then: None })? {
+    let (mut got, pile) = match choose(node, n, &address, &mine, &Row::default(), &Next { spend: value, rate, weight: &weight, with: None, then: None })? {
         Choice::Go(got, pile) => (got, pile),
         Choice::Short(coins) => return Err(format!("Not enough free {} on {address}: about {} needed, {} free (coins with inscriptions or runes are never spent).{}", n.unit,
             crate::nice(value + fee_at(vsize(weight(1, true)), rate)), crate::nice(coins.iter().map(sat).sum()), waits_but(node, n, &address, &coins))),
     };
+    if room.is_some() {
+        got.inputs.iter_mut().for_each(|i| i["sequence"] = json!(u32::MAX));
+    }
     let mut outputs = vec![json!({"value": value, "script": pay_to})];
     if got.change > 0 {
         outputs.push(json!({"value": got.change, "script": mine}));
     }
     let size = vsize(weight(got.inputs.len(), got.change > 0));
     let mut tx = json!({"version": 2, "locktime": 0, "inputs": got.inputs, "outputs": outputs, "fee": got.fee, "chain": n.net, "kind": "native",
-        "note": {"kind": "pack", "script": pay_to, "leaf": leaf}});
+        "together": room == Some(true) && pile.is_empty(), "note": {"kind": "pack", "script": pay_to, "leaf": leaf}});
     crate::waiting::note_size(&mut tx, size, &pile);
     Ok(tx)
 }
@@ -2682,6 +2688,24 @@ mod tests {
         m.insert(format!("ord_outputs_address [\"{a}\",\"inscribed\",null]"), json!({"more": false, "outputs": [
             {"inscriptions": [id("a1")], "confirmations": 3}, {"inscriptions": [id("c3"), id("d4")], "confirmations": 9}, {"inscriptions": [id("b2")], "confirmations": 40}]}));
         assert_eq!(order(&m), [5, 8, 7, 9], "by the time it lies there, in one block the higher number first");
+    }
+
+    /// Card packs: final where the signing service sends the pack at once, as before with a service that does not say so
+    #[test]
+    fn the_payment_of_a_pack_is_final() {
+        let n = net("ltctest").unwrap();
+        let a = crate::swaps::bech32_encode("tltc", 0, &[7; 20]);
+        let mine = crate::wallets::script_to(crate::wallets::params("ltctest").unwrap(), &a).unwrap();
+        let mut m: HashMap<String, Value> = HashMap::new();
+        m.insert("getrawmempool".into(), json!([]));
+        m.insert("getaddresscoins".into(), json!({"height": 9, "coins": []}));
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:1", "5e".repeat(32)), "value": 90_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+        let pay = |room| pack_payment(&Fake(m.clone()), n, &a, &format!("5120{}", "11".repeat(32)), "aa", 60_000, 2.0, room).unwrap();
+        for (room, sequence, together) in [(None, SEQ, false), (Some(false), 0xffff_ffff, false), (Some(true), 0xffff_ffff, true)] {
+            let t = pay(room);
+            assert_eq!((t["inputs"][0]["sequence"].as_u64(), t["together"].as_bool()), (Some(sequence), Some(together)), "{room:?}");
+        }
     }
 
     /// Package 6: an inscription and its sending, a MoonBrix command and the next one, in one row and so in one block

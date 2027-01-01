@@ -12,7 +12,7 @@ mod pack;
 use arcade_chain::hash::sha256;
 use arcade_chain::params::{ChainParams, LITECOIN_MAIN, LITECOIN_TEST};
 use arcade_chain::{Hash256, OutPoint};
-use desk::{hexs, unhex, Desk, Net, Sale, SendErr};
+use desk::{hexs, unhex, Desk, Net, Place, Sale, SendErr};
 use k256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -88,9 +88,20 @@ impl Net for Node {
         let script = v["scriptPubKey"]["hex"].as_str().and_then(unhex);
         Ok(Some((value.ok_or("no value")?, script.ok_or("no script")?, v["confirmations"].as_u64().ok_or("no confirmations")?)))
     }
-    fn in_mempool(&self, txid: &Hash256) -> Result<bool, String> {
-        let l = self.call("getrawmempool", json!([]))?;
-        Ok(l.as_array().ok_or("no mempool")?.iter().any(|t| t.as_str() == Some(&txid.to_hex())))
+    fn in_chain(&self, op: &OutPoint) -> Result<Option<u64>, String> {
+        let v = self.call("gettxout", json!([op.txid.to_hex(), op.vout, false]))?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(v["value"].as_f64().map(|x| (x * 1e8).round() as u64).ok_or("no value")?))
+    }
+    fn place(&self, txid: &Hash256) -> Result<Place, String> {
+        match self.call("getrawtransaction", json!([txid.to_hex()])) {
+            Ok(v) if v["hex"].is_string() => Ok(if v["height"].is_u64() { Place::Block } else { Place::Waiting }),
+            Ok(_) => Err("node: no transaction in the answer".into()),
+            Err(NodeErr::Said(e)) if e.starts_with("No such mempool") => Ok(Place::Nowhere),
+            Err(e) => Err(e.into()),
+        }
     }
     fn send(&self, raw: &[u8]) -> Result<(), SendErr> {
         match self.call("sendrawtransaction", json!([hexs(raw)])) {
@@ -155,7 +166,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let d = desk.clone();
     std::thread::spawn(move || loop {
         d.tick(now());
-        std::thread::sleep(Duration::from_secs(10));
+        std::thread::sleep(Duration::from_secs(3));
     });
     for c in l.incoming() {
         match c {

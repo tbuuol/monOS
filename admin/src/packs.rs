@@ -109,7 +109,7 @@ pub fn api(app: &App, pk: &str, address: &str, method: &str, op: &str, query: &s
                 return Err(said(&q));
             }
             let leaf = hex::encode(crate::ord::tap_leaf(&hex::decode(q["script"].as_str().unwrap_or("")).map_err(|_| down("script".into()))?));
-            let mut tx = crate::ord::pack_payment(&node, n, to, q["pay_to"].as_str().unwrap_or(""), &leaf, q["value"].as_u64().ok_or(down("value".into()))?, rate).map_err(|e| (400, e))?;
+            let mut tx = crate::ord::pack_payment(&node, n, to, q["pay_to"].as_str().unwrap_or(""), &leaf, q["value"].as_u64().ok_or(down("value".into()))?, rate, q["room"].as_bool()).map_err(|e| (400, e))?;
             // fuer die Bestellung: genau das, wonach gefragt wurde
             tx["pack"] = json!({"to": to, "x": x, "price": price});
             let id = crate::wallets::store_offer(app, chain, &tx, pk);
