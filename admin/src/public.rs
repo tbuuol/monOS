@@ -691,6 +691,17 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     Err((c, e)) => bad(c, e),
                 };
             }
+            // Karten-Packs (packs.rs, Nutzer 2026-12-31)
+            if let Some(op) = path.strip_prefix("/api/packs/") {
+                if !p.limit(&format!("packs:{pk}"), 1200, 3600) {
+                    return bad(429, too_many());
+                }
+                let addr = crate::home::norm(p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or(""));
+                return match crate::packs::api(app, &pk, &addr, r.method, op, r.query, r.body) {
+                    Ok(v) => ok(v),
+                    Err((c, e)) => bad(c, e),
+                };
+            }
             // Coins von den alten Arcade-Adressen umziehen (oldaddr.rs, Nutzer 2026-12-25); gesendet wird ueber /api/chainsend
             if let ("POST", Some(op)) = (r.method, path.strip_prefix("/api/old/")) {
                 if !p.limit(&format!("old:{pk}"), 600, 3600) {
@@ -935,7 +946,7 @@ fn only_reads(method: &str, path: &str) -> bool {
     match method {
         "GET" => {
             matches!(path, "/api/home" | "/api/apps" | "/api/me" | "/api/chainparams" | "/api/feehint" | "/api/txstate" | "/api/wallets" | "/api/coins" | "/api/mweb"
-                | "/api/dust" | "/api/payto" | "/api/faucet" | "/api/swaps" | "/api/omni/status")
+                | "/api/dust" | "/api/payto" | "/api/faucet" | "/api/swaps" | "/api/omni/status" | "/api/packs/state" | "/api/packs/cards")
                 || path.strip_prefix("/api/arc/").is_some_and(|op| {
                     matches!(op, "me" | "msgs" | "waiting" | "name" | "payto" | "profile" | "follows" | "search" | "contacts" | "history")
                 })

@@ -1,0 +1,30 @@
+#!/bin/sh
+# packsign-supervise <Kette>: haelt den Signierdienst der Karten-Packs am Laufen (Neustart nach 10 s; Nutzer 2026-12-31).
+# Er allein hat den Schluessel des Haupt-Scripts (uid 1038) und unterschreibt nur gueltige Packs zu fuenf Karten. monos-admin fragt
+# ueber /run/packsign/<Kette>.sock (Ordner 1038:1001, 0750: ausser root nur der Admin), jede Anfrage mit HMAC.
+#   /state/packsign/<Kette>/key         der Schluessel (1038, 0600). Eine Kopie davon gehoert NICHT auf die Box, sondern zum Betreiber
+#   /state/packsign/<Kette>/sale.json   Kette, Haupt-Script, Auszahlungs-Adresse, Mindestpreis, Zahl der Packs (root, 0644)
+#   /state/packsign/<Kette>/state/      Bestellungen und die Muenze des Haupt-Scripts (1038, 0700)
+#   /state/packsign/web.key             gemeinsamer HMAC-Schluessel (1038, 0600); Kopie fuer den Admin: /state/arcade/packs.key
+# Aus: /state/packsign/disabled
+C=$1 U=1038 ADMIN=1001 K=/state/packsign
+BIN=${PACKSIGN_BIN:-/usr/sbin/packsign}
+case "$C" in ltctest|ltc) ;; *) echo "packsign-supervise ltctest|ltc"; exit 1;; esac
+[ -f $K/disabled ] && { logger -t "packsign-$C" "aus ($K/disabled)"; exit 0; }
+[ "$(stat -c %u:%a "$K/$C/key")" = "$U:600" ] && [ "$(stat -c %u:%a $K/web.key)" = "$U:600" ] && [ "$(stat -c %u "$K/$C/sale.json")" = 0 ] \
+	|| { logger -t "packsign-$C" "key und web.key muessen $U mit 0600, sale.json root gehoeren - Start verweigert"; exit 1; }
+install -d -m 0700 -o $U -g $U "$K/$C/state"
+install -d -m 0750 -o $U -g $ADMIN /run/packsign
+child=""
+trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null; exit 0' TERM INT
+log=/run/packsign-$C.log
+while :; do
+	rm -f "$log"; mkfifo -m 0600 "$log"
+	logger -t "packsign-$C" < "$log" &
+	/usr/lib/monos/runas $U $U "$BIN" --key "$K/$C/key" --sale "$K/$C/sale.json" --web-key $K/web.key --state "$K/$C/state" --sock "/run/packsign/$C.sock" > "$log" 2>&1 &
+	child=$!
+	wait "$child"
+	child=""
+	[ -f /run/packsign.stop ] && exit 0
+	sleep 10
+done

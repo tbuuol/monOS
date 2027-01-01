@@ -1,0 +1,14 @@
+[package]
+name = "packsign"
+version = "0.1.0"
+edition = "2021"
+description = "Signs card packs: one transaction with exactly five children of the collection's main script"
+license = "MIT"
+publish = false
+
+[dependencies]
+chaind-core = { path = "../core" }
+arcade-chain = { path = "../vendor/arcade-chain" }
+bitcoinconsensus = { path = "../vendor/bitcoinconsensus" }
+serde_json = "1"
+k256 = { version = "0.13", features = ["ecdsa", "schnorr"] }

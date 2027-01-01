@@ -6,6 +6,7 @@
 //!   /api/<kette>/inscription/<id | nummer>       alles ueber eine Inschrift
 //!   /api/<kette>/children|parents|gallery/<id>?page=
 //!   /api/<kette>/collections|galleries?page=
+//!   /api/<kette>/packs                           alle Karten der eigenen Kollektion (packs.rs)
 //!   /api/<kette>/runes?page=, /rune/<name | id | nummer>
 //!   /api/<kette>/tokens?q=&sort=&page=, /token/<ticker>?page=      LTC-20 / BRC-20 mit Haltern
 //!   /api/<kette>/names?q=&after=, /maps?q=&after=, /map/<block>    .ltc/.sats, Litemaps/Bitmaps
@@ -24,6 +25,7 @@ use crate::content::{self, Content};
 use crate::http::{Reply, Request};
 use crate::list::{Kind, List, Row, State};
 use crate::node::NodeErr;
+use crate::packs::Packs;
 
 const PAGE: usize = 48;
 const LINES: usize = 50;
@@ -54,6 +56,7 @@ pub struct Api {
     /// je Kette: (Reorgs bisher, Id -> Karte)
     cards: Mutex<HashMap<&'static str, (u64, HashMap<String, Value>)>>,
     slow: AtomicUsize,
+    packs: Packs,
 }
 
 fn node_err((code, m): NodeErr) -> (u16, String) {
@@ -166,8 +169,8 @@ impl Drop for Slow<'_> {
 }
 
 impl Api {
-    pub fn new(lists: Vec<Arc<List>>) -> Api {
-        Api { lists, kept: Mutex::default(), cards: Mutex::default(), slow: AtomicUsize::new(0) }
+    pub fn new(lists: Vec<Arc<List>>, packs: Packs) -> Api {
+        Api { lists, kept: Mutex::default(), cards: Mutex::default(), slow: AtomicUsize::new(0), packs }
     }
 
     pub fn answer(&self, q: &Request) -> Reply {
@@ -228,6 +231,7 @@ impl Api {
             ["gallery", i] => self.gallery(l, i, q),
             ["collections"] => self.ord_list(l, "ord_collections", vec![], q),
             ["galleries"] => self.ord_list(l, "ord_galleries", vec![], q),
+            ["packs"] => self.packs.all(l).map_err(node_err),
             ["runes"] => self.runes(l, q),
             ["rune", r] => self.rune(l, r),
             ["tokens"] => self.tokens(l, q),

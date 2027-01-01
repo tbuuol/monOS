@@ -1,0 +1,29 @@
+#!/bin/sh
+#
+# packsign: signiert die Karten-Packs (Nutzer 2026-12-31), nach chaind (S64), vor dem Admin (S67).
+# Einrichtung und Dateien: /usr/lib/monos/packsign-supervise. Abschalten: Datei /state/packsign/disabled.
+#
+
+start() {
+	printf "Starting packsign: "
+	set -- /state/packsign/*/sale.json
+	if [ ! -f "$1" ]; then echo "nicht eingerichtet"; return 0; fi
+	rm -f /run/packsign.stop
+	for f; do
+		c=$(basename "$(dirname "$f")")
+		start-stop-daemon -S -b -m -p "/run/packsign-$c.pid" -x /usr/lib/monos/packsign-supervise -- "$c" && echo "$c OK" || echo "$c FAIL"
+	done
+}
+
+stop() {
+	printf "Stopping packsign: "
+	touch /run/packsign.stop
+	for p in /run/packsign-*.pid; do [ -f "$p" ] && start-stop-daemon -K -q -p "$p"; done
+	echo "OK"
+}
+
+case "$1" in
+	start|stop) "$1";;
+	restart|reload) stop; sleep 1; start;;
+	*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1;;
+esac

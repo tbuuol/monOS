@@ -10,7 +10,7 @@ import * as C from './crypto.js?v=18';
 import * as W from './wallet.js?v=19';
 import * as O from './omni.js?v=28';
 import * as S from './swap.js?v=16';
-import * as D from './ord.js?v=26';
+import * as D from './ord.js?v=27';
 import * as U from './upload.js?v=26';
 import * as MT from './mbtools.js?v=31';
 import { qrSvg } from './qr.js?v=1';
@@ -33,7 +33,7 @@ import * as BF from './bigfile.js?v=4';
 import * as PT from './parts.js?v=4';
 import * as BUY from './buy.js?v=4';
 import * as T from './talk.js?v=2';
-import * as MM from './mbmsg.js?v=2';
+import * as MM from './mbmsg.js?v=3';
 import * as PS from './person.js?v=3';
 // die Fassung dieser Seite, wie sie in index.html steht: daran merkt ein offener Tab, dass es eine neuere gibt (LW7)
 const VERSION = Number(new URL(import.meta.url).searchParams.get('v') || 0);

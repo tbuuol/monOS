@@ -68,6 +68,7 @@ mod miner;
 mod mbx;
 mod mweb;
 mod faucet;
+mod packs;
 mod sites;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
@@ -744,6 +745,25 @@ fn set_miner(app: &App, b: &Value) -> Resp {
     }
 }
 
+/// Karten-Packs (packs.rs): Preis, Verkauf, Konten oder "noch einmal senden", signiert vom Betreiber wie die Apps
+fn set_packs(app: &App, b: &Value) -> Resp {
+    let Some(addr) = app.operator_addr() else { return err(409, "noch kein Betreiber") };
+    let (Some(line), Some(nonce), Some(sig)) = (packs::line(b), b["nonce"].as_str(), b["sig"].as_str()) else {
+        return err(400, "chain, price, who, nonce, sig fehlen");
+    };
+    if app.nonces.lock().unwrap().remove(nonce).is_none() {
+        return err(400, "Zufallszahl unbekannt oder abgelaufen, bitte neu laden");
+    }
+    let Some(node) = app.node_id() else { return err(503, "meshd laeuft nicht") };
+    if !verify_message(sig, &format!("monos-packs\n{node}\n{nonce}\n{line}"), &addr) {
+        return err(403, "Signatur passt nicht zum Betreiber-Konto");
+    }
+    match packs::set(app, b) {
+        Ok(v) => (200, v),
+        Err(e) => err(400, &e),
+    }
+}
+
 fn route(app: &App, method: &str, url: &str, body: &Value) -> Resp {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let path = path.trim_start_matches("/admin/api");
@@ -766,6 +786,8 @@ fn route(app: &App, method: &str, url: &str, body: &Value) -> Resp {
         ("GET", "/miner") => (200, miner::status(&app.cfg.state)),
         ("POST", "/miner") => set_miner(app, body),
         ("GET", "/faucet") => (200, faucet::overview(app)),
+        ("GET", "/packs") => (200, packs::overview(app)),
+        ("POST", "/packs") => set_packs(app, body),
         _ => err(404, "unbekannt"),
     }
 }

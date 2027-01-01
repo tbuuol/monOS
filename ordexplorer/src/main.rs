@@ -11,6 +11,7 @@ mod content;
 mod http;
 mod list;
 mod node;
+mod packs;
 
 use std::sync::Arc;
 
@@ -43,5 +44,5 @@ fn run() -> Result<(), String> {
         std::thread::spawn(move || run.run());
         all.push(l);
     }
-    http::serve(&var("ORDEXPLORER_HTTP", "127.0.0.1:47750"), Arc::new(api::Api::new(all)))
+    http::serve(&var("ORDEXPLORER_HTTP", "127.0.0.1:47750"), Arc::new(api::Api::new(all, packs::Packs::new(dir.join("packs.json")))))
 }

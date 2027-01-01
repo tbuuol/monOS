@@ -1482,6 +1482,19 @@ pub fn fund_on(app: &App, from: &str, net: &str, mut outputs: Vec<Value>, fee: u
     Ok(json!({"offer": id, "tx": tx, "from": from, "unit": unit(net), "min_rate": min_rate(net)}))
 }
 
+/// Ist `t` genau das Angebot `tx` (Eingaenge und Ausgaenge, in dieser Reihenfolge)?
+pub(crate) fn is_offered(tx: &Value, t: &arcade_chain::Tx) -> bool {
+    let want_in = tx["inputs"].as_array().cloned().unwrap_or_default();
+    let want_out = tx["outputs"].as_array().cloned().unwrap_or_default();
+    let same_in = t.inputs.len() == want_in.len() && t.inputs.iter().zip(&want_in).all(|(i, w)| {
+        Some(i.prevout.txid.to_hex()) == w["txid"].as_str().map(|s| s.to_ascii_lowercase()) && w["vout"].as_u64() == Some(i.prevout.vout as u64)
+    });
+    let same_out = t.outputs.len() == want_out.len() && t.outputs.iter().zip(&want_out).all(|(o, w)| {
+        w["value"].as_u64() == Some(o.value) && w["script"].as_str() == Some(hex::encode(&o.script_pubkey).as_str())
+    });
+    same_in && same_out
+}
+
 /// Die signierte Transaktion zum Angebot: pruefen (dieselben Eingaenge und Ausgaenge) und weitergeben
 pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     let (Some(id), Some(hexs)) = (b["offer"].as_str(), b["hex"].as_str()) else { return Err("offer and hex missing".into()) };
@@ -1499,15 +1512,7 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
     }
     let canonical = parts.map_or(raw, |x| x.0);
     let t = arcade_chain::Tx::parse_with(&canonical, &p.format).map_err(|_| "transaction unreadable")?;
-    let want_in = tx["inputs"].as_array().cloned().unwrap_or_default();
-    let want_out = tx["outputs"].as_array().cloned().unwrap_or_default();
-    let same_in = t.inputs.len() == want_in.len() && t.inputs.iter().zip(&want_in).all(|(i, w)| {
-        Some(i.prevout.txid.to_hex()) == w["txid"].as_str().map(|s| s.to_ascii_lowercase()) && w["vout"].as_u64() == Some(i.prevout.vout as u64)
-    });
-    let same_out = t.outputs.len() == want_out.len() && t.outputs.iter().zip(&want_out).all(|(o, w)| {
-        w["value"].as_u64() == Some(o.value) && w["script"].as_str() == Some(hex::encode(&o.script_pubkey).as_str())
-    });
-    if !same_in || !same_out {
+    if !is_offered(&tx, &t) {
         return Err("That is not the offered transaction – nothing sent.".into());
     }
     // erst herausnehmen, dann senden: ein zweiter Klick findet nichts mehr, auch wenn beide zugleich ankommen

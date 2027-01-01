@@ -75,7 +75,7 @@ pub const LTC_MB: Net = Net { net: "ltc", unit: "LTC", tokens: "ltc20_", names: 
 /// Bitcoin: only MoonBrix, none of the Ordinals tools (user 2026-12-25)
 const BTC_MB: Net = Net { net: "btc", unit: "BTC", tokens: "", names: "", maps: "", token_name: "", map_suffix: "" };
 
-fn live(n: &Net) -> Result<Live, String> {
+pub(crate) fn live(n: &Net) -> Result<impl Node, String> {
     let plain = (n.net == BTC_MB.net).then_some(BTC_MB.net);
     Ok(Live { port: crate::wallets::own_port(n.net).ok_or("this chain is not an own node here")?, plain })
 }
@@ -636,6 +636,35 @@ pub fn envelope_offer(node: &dyn Node, n: &Net, address: &str, xb: &[u8; 32], sc
     Ok(json!({"phase": "commit", "commit": commit, "reveal": reveal, "commit_txid": ctxid, "reveal_weight": rw, "reveal_vsize": vsize(rw),
         "postage": back, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT,
         "reveal_txid": txid_of(&reveal)?}))
+}
+
+/// The payment for a card pack (packs.rs, user 2026-12-31): clean SegWit coins of `address` -> `value` to the Taproot script
+/// `pay_to` + change. The pack itself is made by the signing service once this has its block. `leaf`: for Recover.
+pub fn pack_payment(node: &dyn Node, n: &Net, address: &str, pay_to: &str, leaf: &str, value: u64, rate: f64) -> Result<Value, String> {
+    let address = segwit_address(n, address)?;
+    let mine = crate::wallets::script_to(crate::wallets::params(n.net).ok_or("unknown chain")?, &address)?;
+    check_rate(n, rate)?;
+    let weight = |k: usize, ch: bool| 42 + IN_WU * k as u64 + out_wu(34) + if ch { out_wu(22) } else { 0 };
+    let (got, pile) = match choose(node, n, &address, &mine, &Row::default(), &Next { spend: value, rate, weight: &weight, with: None, then: None })? {
+        Choice::Go(got, pile) => (got, pile),
+        Choice::Short(coins) => return Err(format!("Not enough free {} on {address}: about {} needed, {} free (coins with inscriptions or runes are never spent).{}", n.unit,
+            crate::nice(value + fee_at(vsize(weight(1, true)), rate)), crate::nice(coins.iter().map(sat).sum()), waits_but(node, n, &address, &coins))),
+    };
+    let mut outputs = vec![json!({"value": value, "script": pay_to})];
+    if got.change > 0 {
+        outputs.push(json!({"value": got.change, "script": mine}));
+    }
+    let size = vsize(weight(got.inputs.len(), got.change > 0));
+    let mut tx = json!({"version": 2, "locktime": 0, "inputs": got.inputs, "outputs": outputs, "fee": got.fee, "chain": n.net, "kind": "native",
+        "note": {"kind": "pack", "script": pay_to, "leaf": leaf}});
+    crate::waiting::note_size(&mut tx, size, &pile);
+    Ok(tx)
+}
+
+/// Room for the payment of a pack in the list of unfinished ones (Recover)
+pub fn pack_room(node: &dyn Node, n: &Net, account: &str) -> Result<(), String> {
+    open_commits(node, n, account)?;
+    note_room(account)
 }
 
 // ------------------------------------------------------------------ MoonBrix on tLTC / tBTC (user 2026-12-19, S4 H1)
@@ -1583,7 +1612,7 @@ fn notes_of(account: &str, chain: &str) -> Vec<Value> {
     with_notes(false, |m| m.get(account).and_then(|l| l.as_array()).map(|l| l.iter().filter(|x| x["chain"] == chain).cloned().collect()).unwrap_or_default())
 }
 
-fn note_remove(account: &str, ids: &[String]) {
+pub fn note_remove(account: &str, ids: &[String]) {
     with_notes(true, |m| {
         if let Some(l) = m.get_mut(account).and_then(|l| l.as_array_mut()) {
             l.retain(|x| !ids.iter().any(|i| x["id"].as_str() == Some(i.as_str())));

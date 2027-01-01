@@ -21,7 +21,7 @@ let acct = null;       // entsperrtes Konto (nur im Speicher dieses Tabs)
 let draft = null;      // neue Woerter waehrend der Einrichtung
 let timer = null;
 let again = render;    // zeichnet die Ansicht neu, die gerade zu sehen ist (nach dem Sprachwechsel)
-let tab = 'setup';     // Reiter: setup (Arcade), chains, apps, miner, faucet
+let tab = 'setup';     // Reiter: setup (Arcade), chains, apps, miner, faucet, packs
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const pep = (s) => (Number(s || 0) / 1e8).toLocaleString(locale(), { maximumFractionDigits: 8 });
@@ -106,6 +106,7 @@ function render() {
   if (me && tab === 'apps') return appsView();
   if (me && tab === 'miner') return minerView();
   if (me && tab === 'faucet') return faucetView();
+  if (me && tab === 'packs') return packsView();
   if (!S.operator) return draft ? confirmWords() : start();
   if (!acct) return unlock();
   if (acct.address !== S.operator.address) {
@@ -557,6 +558,48 @@ async function faucetView(quiet) {
   }
   clearInterval(timer);
   timer = setInterval(() => { if (tab === 'faucet') faucetView(true); }, 30000);
+}
+
+// ------------------------------------------------------------------ Reiter: Packs (Karten-Packs verkaufen, packs.rs)
+/** "0,01" oder "0.01" -> kleinste Einheit; null: keine Zahl */
+const sats = (t) => { const m = String(t).trim().replace(',', '.').match(/^(\d{1,8})(?:\.(\d{1,8}))?$/); return m ? Number(m[1] + (m[2] || '').padEnd(8, '0')) : null; };
+async function packsView() {
+  view.innerHTML = `<div class="box"><p class="muted">${T('Lade …')}</p></div>`;
+  let a;
+  try { a = await api('/packs'); } catch (e) { if (tab === 'packs') view.innerHTML = `<div class="box"><p class="msg err">${esc(said(e.message))}</p></div>`; return; }
+  if (tab !== 'packs') return;
+  if (!a.sales.length) { view.innerHTML = `<div class="box"><p class="muted">${T('Auf dieser Box ist noch kein Verkauf eingerichtet.')}</p></div>`; return; }
+  const one = (p) => {
+    const c = esc(p.chain), set = p.set, open = p.orders || [];
+    const order = (o) => `<div class="chain"><div class="name">${o.number ? T('Pack {0}', nf(o.number)) : T('Neues Pack')}</div><div>${o.state === 'paid' ? T('wartet auf den Block der Zahlung') : T('gesendet, wartet auf seinen Block')}</div>
+      <div class="info">${new Date(o.at * 1000).toLocaleString(locale())}${o.error ? ` · <span class="msg err">${esc(o.error)}</span>` : ''}</div></div>`;
+    return `<div class="box" data-sale="${c}"><h2>${T('Karten-Packs')} <span class="pill">${esc(p.unit)}</span></h2>
+      ${p.error ? `<p class="msg err">${esc(said(p.error))}</p>` : `<p class="big">${T('{0} von {1} verkauft', nf(p.sold), nf(p.packs))}</p>`}
+      <div class="chain"><div class="name">${T('Verkauf an')}</div>${sw(`pk-on-${p.chain}`, set.on)}<div class="info">${T('Aus: Niemand kann kaufen. Bezahlte Packs gehen trotzdem hinaus.')}</div></div>
+      <div class="chain"><div class="name">${T('Für alle sichtbar')}</div>${sw(`pk-all-${p.chain}`, set.all)}<div class="info">${T('Aus: Nur die Konten unten sehen die Packs.')}</div></div>
+      <label for="pk-price-${c}">${T('Preis je Pack in {0}', esc(p.unit))}</label><input id="pk-price-${c}" inputmode="decimal" value="${esc(set.price != null ? (set.price / 1e8).toFixed(8).replace(/\.?0+$/, '') : '')}">
+      <label for="pk-who-${c}">${T('Konten (Kotia-Adressen, eine je Zeile)')}</label><textarea id="pk-who-${c}" rows="4" spellcheck="false">${esc((set.who || []).join('\n'))}</textarea>
+      <div class="row"><button type="button" data-save>${T('Speichern')}</button></div>
+      <p class="muted">${T('Speichern signiert diese Angaben mit deinem Admin-Konto.')}</p>
+      ${p.payout ? `<label>${T('Der Preis geht an')}</label><div class="addr">${esc(p.payout)}</div>` : ''}</div>
+      ${open.length ? `<div class="box" data-open="${c}"><h2>${T('Unterwegs')} <span class="pill">${open.length}</span></h2>${open.map(order).join('')}
+        <div class="row"><button type="button" class="alt" data-resend>${T('Noch einmal senden')}</button></div>
+        <p class="muted">${T('Nur nötig, wenn ein gesendetes Pack lange keinen Block bekommt. Doppelt entsteht dabei nichts.')}</p></div>` : ''}`;
+  };
+  view.innerHTML = a.sales.map(one).join('');
+  const change = async (box, line, body, ok) => {
+    try {
+      msg(box, T('Signiere …'), 'wait');
+      const r = await signed('/packs', 'monos-packs', [line], body);
+      msg(box, ok(r), 'ok');
+    } catch (e) { msg(box, said(e.message)); }
+  };
+  view.querySelectorAll('[data-save]').forEach((b) => { b.onclick = () => {
+    const box = b.closest('.box'), chain = box.dataset.sale, at = (k) => $(`#pk-${k}-${chain}`), price = sats(at('price').value), who = at('who').value.split(/[\s,]+/).filter(Boolean), on = at('on').checked, all = at('all').checked;
+    if (price === null) { msg(box, T('Der Preis ist keine Zahl.')); return; }
+    change(box, `packs ${chain} price=${price} on=${on ? 1 : 0} all=${all ? 1 : 0} who=${who.join(',')}`, { chain, price, on, all, who }, () => T('Gespeichert.'));
+  }; });
+  view.querySelectorAll('[data-resend]').forEach((b) => { b.onclick = () => { const box = b.closest('.box'), chain = box.dataset.open; change(box, `packs ${chain} resend`, { chain, resend: true }, (r) => T('{0} Packs noch einmal gesendet.', nf(r.again))); }; });
 }
 
 refresh();

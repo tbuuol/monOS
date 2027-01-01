@@ -193,7 +193,8 @@ fn r(l: &List, seg: &[&str]) -> Result<Reply, NodeErr> {
     let relatives = |method: &str, key: &str, i: &str, p: u32| {
         let v = n.one(method, json!([i, p]))?;
         let calls: Vec<_> = v["ids"].as_array().into_iter().flatten().map(|x| ("ord_inscription", json!([x]))).collect();
-        let list = n.many(&calls)?.into_iter().filter_map(Result::ok).map(|x| recursive(&x, None)).collect::<Vec<_>>();
+        // alles oder nichts: fehlte eine in der Liste, zaehlte das Script der Karten-Packs alle folgenden falsch (2026-12-31)
+        let list = n.many(&calls)?.into_iter().map(|x| x.map(|x| recursive(&x, None))).collect::<Result<Vec<_>, _>>()?;
         Ok(js(json!({key: list, "more": v["more"], "page": p})))
     };
     let plain = |v: &Value| text(200, &v.as_str().map_or_else(|| v.to_string(), String::from));

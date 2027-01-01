@@ -2,10 +2,11 @@
 // Nur lesen, ohne Anmeldung. Alles kommt vom eigenen Dienst (ordexplorer: /ord-explorer/api/..., Inhalte /ord-explorer/on/...).
 // Die Seite hat dieselbe Herkunft wie die Arcade: was von der Kette kommt, geht nur durch esc() in die Seite, nie als HTML.
 // Bilder erscheinen erst nach einem Klick oder mit dem Schalter "Show pictures"; HTML laeuft nur in einem Rahmen ohne eigene
-// Herkunft und wird, wie Video, Ton und 3D, immer einzeln gestartet.
+// Herkunft und wird, wie Video, Ton und 3D, immer einzeln gestartet. Nur die eigenen Sammelkarten zeichnet die Seite selbst (cards.js).
 import * as BM from '/blockmap.js';
 import { back } from '/back.js?v=1';
 import * as X from '/omni-explorer/common.js?v=2';
+import * as TC from './cards.js?v=1';
 
 const BASE = '/ord-explorer';
 const NETS = {
@@ -93,8 +94,26 @@ function picture(i) {
   if (i.kind !== 'image') return `<span class="what">${esc(what(i))}</span>`;
   return pics ? img(i.id, `Inscription ${i.number}`) : `<span class="what">Picture</span><button type="button" class="alt" data-pic="${i.id}" aria-label="Show the picture of inscription ${esc(i.number)}">Show</button>`;
 }
-const card = (i) => `<a class="card" href="${esc(url(`inscription/${i.id}`))}"><span class="pic">${picture(i)}</span><span class="cap"><b>${i.title ? esc(i.title) : num(i.number)}</b><small title="${esc(i.type)}">${i.title ? num(i.number) : esc((i.type || 'no type').split(';')[0])}</small><small>${when(i.time)}</small></span></a>`;
+const card = (i) => `<a class="card"${i.kind === 'html' ? ` data-tc="${esc(i.id)}" data-num="${esc(i.number)}"` : ''} href="${esc(url(`inscription/${i.id}`))}"><span class="pic">${picture(i)}</span><span class="cap"><b>${i.title ? esc(i.title) : num(i.number)}</b><small title="${esc(i.type)}">${i.title ? num(i.number) : esc((i.type || 'no type').split(';')[0])}</small><small>${when(i.time)}</small></span></a>`;
 const cards = (list, empty = 'Nothing here.', few = false) => (list?.length ? `<div class="cards${few ? ' few' : ''}">${list.map(card).join('')}</div>` : none(empty));
+
+/** Die eigenen Sammelkarten einer Liste: Bild und Name statt "HTML". Ohne Antwort bleibt es beim Wort */
+async function tradingCards(still) {
+  const l = [...main.querySelectorAll('[data-tc]')];
+  if (!l.length) return;
+  const put = (by) => l.forEach((el) => {
+    const x = by.get(el.dataset.tc);
+    if (!x || el.dataset.done) return;
+    el.dataset.done = 1;
+    el.classList.add('tc');
+    TC.small($('.pic', el), el.dataset.tc, x);
+    $('.cap b', el).textContent = TC.name(x);
+    $('.cap small', el).textContent = `${num(el.dataset.num)} · ${TC.rarity(x)}`;
+  });
+  const now = TC.known(net);
+  if (now) put(now);   // ohne Flackern beim Auffrischen
+  try { const by = await TC.cards(net, tip, get); if (still()) put(by); } catch { /* dann steht dort weiter HTML */ }
+}
 
 // ------------------------------------------------------------------ Metadaten (CBOR, RFC 8949)
 /** Bytes -> {t: Art, v: Wert}; wirft bei allem, was nicht aufgeht */
@@ -209,14 +228,14 @@ const pages = {
   },
 
   async inscription(id) {
-    const v = await get(`inscription/${e1(id)}`), i = v.inscription, d = v.details, p = i.properties?.attributes || {}, N = NETS[net];
+    const v = await get(`inscription/${e1(id)}`), i = v.inscription, d = v.details, p = i.properties?.attributes || {}, N = NETS[net], tc = v.kind === 'html' ? (await TC.cards(net, tip, get).catch(() => TC.known(net)))?.get(i.id) : null;
     const step = (x, t) => (x ? a(`inscription/${x}`, t, 'pg') : `<span class="pg off">${t}</span>`), [txid] = i.id.split('i'), at = i.satpoint?.lastIndexOf(':') ?? -1, output = at > 0 ? i.satpoint.slice(0, at) : '';
     const events = (v.token_events || []).map((e) => `${esc({ 'deploy-inscribe': 'Deploy', 'mint-inscribe': 'Mint', 'transfer-inscribe': 'Transfer', 'transfer-transfer': 'Transfer sent' }[e.type] || e.type)} ${e.amount ? `${amount(e.amount)} ` : ''}${e.tick ? a(`token/${e1(e.tick)}`, esc(e.tick)) : ''}`).join('<br>');
     const group4 = (t, list, n, path) => (list.length ? box(`${t}${n == null ? '' : ` <small>${group(n)}</small>`}`, cards(list, '', true), path && (n ?? 9) > list.length ? a(path, 'All', 'more') : '') : '');
-    return { title: `Inscription ${num(i.number)}`, html: `${box(`${p.title ? `${esc(p.title)} <small>${num(i.number)}</small>` : `Inscription ${num(i.number)}`}`, `<div class="insc"><div><div class="stage" id="stage">${stage(v)}</div>
-        <div class="under"><span class="step">${step(i.previous, 'Previous')}${step(i.next, 'Next')}</span>${v.active ? '<button type="button" class="alt" data-start="html">Run with scripts</button>' : ''}${i.content_length || d.delegate ? `<a href="${file(i.id)}?download" download>Download</a>` : ''}</div>
+    return { title: tc ? TC.name(tc) : `Inscription ${num(i.number)}`, html: `${box(`${tc ? `${esc(TC.name(tc))} <small>${num(i.number)}</small>` : p.title ? `${esc(p.title)} <small>${num(i.number)}</small>` : `Inscription ${num(i.number)}`}`, `<div class="insc"><div><div class="stage" id="stage">${tc ? '' : stage(v)}</div>
+        <div class="under"><span class="step">${step(i.previous, 'Previous')}${step(i.next, 'Next')}</span>${v.active || tc ? '<button type="button" class="alt" data-start="html">Run with scripts</button>' : ''}${i.content_length || d.delegate ? `<a href="${file(i.id)}?download" download>Download</a>` : ''}</div>
         ${v.map != null ? `<h3>${group(v.map)}.${N.map}</h3><div class="mappic" id="map">${none('Drawing the block …')}</div>` : ''}</div>
-        <div>${kv([['Kind', `${tag(what({ kind: v.kind, type: i.effective_content_type }), 'acc')}${i.number < 0 ? tag('cursed', 'bad') : ''}${(i.charms || []).filter((c) => c !== 'cursed').map((c) => tag(c)).join('')}`],
+        <div>${kv([...(tc ? [['Card', `<b>${group(tc.number)}</b> of ${group(tc.E.CONFIG.maxSupply)} · pack ${group(TC.pack(tc))}`], ['Rarity', esc(TC.rarity(tc))], ...TC.traits(tc).filter(([k]) => k !== 'Rarity').map(([k, x]) => [esc(k), esc(x)])] : []), ['Kind', `${tag(what({ kind: v.kind, type: i.effective_content_type }), 'acc')}${i.number < 0 ? tag('cursed', 'bad') : ''}${(i.charms || []).filter((c) => c !== 'cursed').map((c) => tag(c)).join('')}`],
           ['Name', v.name ? `<b>${esc(v.name)}</b>` : ''], [N.map === 'litemap' ? 'Litemap' : 'Bitmap', v.map != null ? a(`map/${v.map}`, `Block ${group(v.map)}`) : ''], [N.token, events],
           ...Object.entries(p.traits || {}).map(([k, x]) => [esc(k), esc(x === null ? '–' : x)]),
           ['Owner', addr(i.address, true)], ['Value', coins(i.value)], ['Rune', i.rune ? ofRune(i.rune) : ''], ['Metaprotocol', esc(i.metaprotocol)],
@@ -228,6 +247,7 @@ const pages = {
       ${group4('Parents', v.parents, null, `parents/${i.id}`)}${group4('Children', v.children, i.child_count, `children/${i.id}`)}${group4('Gallery', v.gallery, v.gallery_total, `gallery/${i.id}`)}`,
     ready(still) {
       main.onclick = (e) => { const b = e.target.closest('[data-start]'); if (b) begin($('#stage'), b.dataset.start, v, still); };
+      if (tc) TC.big($('#stage'), tc);
       if (v.map != null) mapPicture($('#map'), v.map, still);
     } };
   },
@@ -373,6 +393,7 @@ async function draw(quiet) {
   main.classList.remove('busy');
   if (!quiet) window.scrollTo(0, 0);
   v.ready?.(still);
+  tradingCards(still);
   if (v.live) again(still);
 }
 /** Was sich von selbst aendert, jede Minute neu, nur wenn jemand hinschaut */

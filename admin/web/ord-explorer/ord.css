@@ -11,6 +11,9 @@
 .card .cap { padding:6px 10px 8px; line-height:1.3; } .card b { display:block; font:700 .95rem var(--head); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .card small { display:block; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .cards.few { grid-template-columns:repeat(auto-fill, minmax(110px, 1fr)); } .cards.few .cap { padding:4px 8px 6px; }
 
+/* eigene Sammelkarten (cards.js) */
+.card.tc .pic { aspect-ratio:5/7; background:none; padding:8px; } .card.tc .pic canvas { display:block; width:100%; height:auto; } .tcg { width:min(88%, 26rem); margin:min(3rem, 8vw) auto; } .stage:has(> .tcg) { overflow:hidden; } /* die Karte kippt unter der Maus: Platz dafuer, nie eine Scrollleiste */
+
 /* Eine Inschrift */
 .insc { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:18px 28px; align-items:start; }
 .pager + .kv { margin-top:12px; }

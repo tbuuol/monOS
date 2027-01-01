@@ -15,6 +15,7 @@ import * as KIT from './kit.js?v=6';
 import * as S from './ordsign.js?v=3';
 import * as ST from './steps.js?v=4';
 import * as PT from './parts.js?v=4';
+import * as P from './packs.js?v=1';
 
 // Helfer aus app.js: {api, esc, msg, toast, note, unlock, loadParams, chainParams, chain, acct, pot, all, panel, txLink, openAccount, fate, flying, going}
 let X = null, revealTimer = null;
@@ -23,6 +24,7 @@ export function setup(x) {
   ST.kind('runemint', runeMint, { most: (_, rate) => 10000 + Math.ceil(400 * rate) });
   ST.kind('runesend', runeSend, { most: (_, rate) => 20000 + Math.ceil(900 * rate) });
   ST.kind('etch', etch, { most: (_, rate) => 10000 + Math.ceil(900 * rate) });
+  P.setup({ ...x, F, load, sendInsc, xa, rescue: RESCUE, wire, itsFate: fate, GOING });
   ST.kind('recover', recover, { most: (_, rate) => Math.ceil(600 * rate) });
   if (revealTimer || !X.note) return;
   X.note.register('reveal', REVEAL);
@@ -31,7 +33,7 @@ export function setup(x) {
 const e = (v) => X.esc(v), at = (el, q) => el.querySelector(q), enc = (t) => new TextEncoder().encode(t);
 const ask = (op, body) => X.api(`/api/ord/${op}`, body);
 const TEXT = 'text/plain;charset=utf-8', MAX_FILE = 397000;
-const SUBS = [['insc', 'Inscriptions'], ['tok', 'Tokens'], ['runes', 'Runes'], ['names', 'Names']];
+const SUBS = [['insc', 'Inscriptions'], ['tok', 'Tokens'], ['runes', 'Runes'], ['names', 'Names']], PACKS = ['packs', 'Packs'];   // Packs nur, wo es welche gibt (packs.js)
 // Unser Ordinals-Explorer (2026-12-24), immer in einem neuen Tab: das Wallet bleibt offen
 const XPL = { ltc: '', ltctest: '/tltc', btctest: '/tbtc' };
 const href = (path, chain = X.chain()) => `/ord-explorer${XPL[chain]}/${path}`;
@@ -78,17 +80,22 @@ function load(me, old = 3000) {
   }).finally(() => { me.run = null; });
 }
 const spot = (k) => PT.spot(`ord ${here()?.key || ''} ${k}`);
-const F = PT.frame({ id: 'dsub', subs: SUBS, fn: () => ({ insc, tok: tokens, runes, names }), key: (k) => `${here()?.key || ''} ${k}`, who: () => `${X.chain()} ${X.pot()?.n || 0}`, spot,
-  stand: () => { const me = here(); return load(me, 1000).then(() => me.ver); }, ready: () => !!here() });
+let shown = '';   // der offene Unterreiter
+const F = PT.frame({ id: 'dsub', get subs() { return P.here(X?.chain()) ? [...SUBS, PACKS] : SUBS; }, note: (k) => { shown = k; return ''; }, fn: () => ({ insc, tok: tokens, runes, names, packs: (v, a) => P.draw(v, a, here(), spot('packs')) }), key: (k) => `${here()?.key || ''} ${k}`, who: () => `${X.chain()} ${X.pot()?.n || 0}`, spot,
+  stand: () => { const me = here(); return load(me, 1000).then(() => P.stand(me.chain)).then((p) => `${me.ver} ${p}`); }, ready: () => !!here() });
 export const { news, choose } = F, refresh = () => F.tick();
 /** Beim Abmelden: nichts von diesem Konto bleibt */
-export function forget() { F.forget(); places.clear(); texts.clear(); says.clear(); pre.clear(); want = null; }
+export function forget() { F.forget(); P.forget(); places.clear(); texts.clear(); says.clear(); pre.clear(); want = null; }
 
 let want = null;   // aus der Muenzliste heraus (B19): was auf diesem Coin liegt, soll gleich aufgehen
 /** Beim naechsten Zeichnen: die Inschrift auf `coin` ({txid, vout, held}); liegen dort nur Runes, ihre Liste; ohne ihn die Liste der Inschriften */
 export function find(coin = null) { want = coin; F.choose('insc'); }
 export function draw(view, act) {
+  const chain = X.chain();
+  if (shown === 'packs' && !P.here(chain)) F.choose('insc');   // auf dieser Kette gibt es keine
   F.draw(view, act);
+  // gibt es hier Packs, kommt ihr Unterreiter dazu, sobald die Box es sagt
+  if (X.pot() && P.here(chain) === null) P.ask(chain).then((yes) => { if (yes && X.chain() === chain && view.isConnected && !view.classList.contains('hidden') && !want) F.draw(view, act); }, () => {});
   const c = want;
   want = null;
   if (c) X.loadParams().then(() => here() && load(here(), 60e3)).then((d) => {
@@ -233,7 +240,7 @@ function sendInsc(el, s, me, i, w) {
       return { steps: [{ move: { id: i.id, to: r.address, at: i.satpoint } }], what: `Send ${t}?`, log: { kind: 'insc', text: `Send ${w.t ? `${t} (${no(i)})` : `inscription ${t}`}`, item: `insc ${i.id}`, goes: true, ...PT.toLog(r) },
         lines: (p) => [...(w.t ? [['Inscription', no(i)]] : []), PT.toLine(r), ...(w.note && !w.used ? [['Note', w.note]] : []), ['Coins along', coins(me, p.built[0].value)]],
         warn: (p) => [...PT.toWarn(r), w.used ? w.note : '', p.built[0].others?.length ? `This coin carries ${many(p.built[0].others.length, 'more inscription')}: all of them go to the recipient.` : ''] };
-    }, sent: () => { delete s.d.send; F.redraw('insc', 'tok', 'names'); } });
+    }, sent: () => { delete s.d.send; F.redraw('insc', 'tok', 'names', 'packs'); } });
 }
 
 /** Was getippter Text ist: eine Webseite und eine Zeichnung erkennt man an ihrem Anfang */
@@ -705,8 +712,9 @@ function look(me, el) {
     const row = (text, buttons = '') => rows.push(`<div class="dfound"><p>${text}</p>${buttons ? `<div class="row">${buttons}</div>` : ''}</div>`), back = (id) => `<button type="button" class="alt" data-back-to="${e(id)}">Bring back to SegWit</button>`;
     if (o.key.outputs) { ready.push('key'); row(`<b>Background Taproot address</b>: ${u(o.key.total)} in ${many(o.key.outputs, 'coin')}${o.key.carried ? ` (${o.key.carried} with inscriptions or runes, they come along)` : ''}.`, back('key')); }
     for (const c of o.commits) {
-      const what = c.kind === 'etch' ? `The rune <b>${e(c.form?.rune || '?')}</b>` : c.kind === 'moonbrix' ? 'A MoonBrix command' : `An inscription: ${e(kindOf(c.content_type))}, ${e(PT.size(Number(c.size || 0)))}`, who = ownerOf(me, c);
+      const what = c.kind === 'etch' ? `The rune <b>${e(c.form?.rune || '?')}</b>` : c.kind === 'moonbrix' ? 'A MoonBrix command' : c.kind === 'pack' ? 'The payment for a card pack' : `An inscription: ${e(kindOf(c.content_type))}, ${e(PT.size(Number(c.size || 0)))}`, who = ownerOf(me, c);
       if (who !== me.who.n) { row(`${what}. ${elsewhere(who)}`, openIt(who)); continue; }
+      if (c.kind === 'pack' && await P.busy(me.chain, c.id)) { row(`${what}. The pack goes out by itself.`); continue; }
       if (c.state !== 'ready') { row(`${what}: ${c.state === 'unseen' ? 'this arcade does not see its first part right now. It can still arrive.' : 'its first part waits for its block.'}`); continue; }
       ready.push(c.id);
       const wait = c.kind === 'etch' && !c.name_taken && c.blocks_left > 0;
