@@ -6,9 +6,12 @@
 #   /state/packsign/<Kette>/sale.json   Kette, Haupt-Script, Auszahlungs-Adresse, Mindestpreis, Zahl der Packs (root, 0644)
 #   /state/packsign/<Kette>/state/      Bestellungen und die Muenze des Haupt-Scripts (1038, 0700)
 #   /state/packsign/web.key             gemeinsamer HMAC-Schluessel (1038, 0600); Kopie fuer den Admin: /state/arcade/packs.key
+#   /usr/sbin/packsign-<Kette>          falls da: eigene Fassung nur fuer diese Kette (Zahlung + Pack in einem Block zuerst nur tLTC,
+#                                       Nutzer 2027-01-01); sonst gilt /usr/sbin/packsign
 # Aus: /state/packsign/disabled
 C=$1 U=1038 ADMIN=1001 K=/state/packsign
-BIN=${PACKSIGN_BIN:-/usr/sbin/packsign}
+BIN=/usr/sbin/packsign-$C; [ -x "$BIN" ] || BIN=/usr/sbin/packsign
+BIN=${PACKSIGN_BIN:-$BIN}
 case "$C" in ltctest|ltc) ;; *) echo "packsign-supervise ltctest|ltc"; exit 1;; esac
 [ -f $K/disabled ] && { logger -t "packsign-$C" "aus ($K/disabled)"; exit 0; }
 [ "$(stat -c %u:%a "$K/$C/key")" = "$U:600" ] && [ "$(stat -c %u:%a $K/web.key)" = "$U:600" ] && [ "$(stat -c %u "$K/$C/sale.json")" = 0 ] \
